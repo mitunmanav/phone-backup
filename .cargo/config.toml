@@ -12,6 +12,8 @@ phone = "test --no-fail-fast -- --ignored --test-threads=1 on_phone::"
 # --release is in the alias itself: cargo puts words typed after an alias at its end, past `--`.
 speed = "test --release --no-fail-fast -- --ignored --nocapture --test-threads=1 speed::"
 
-# The C runtime is built into the exe, so no PC needs the Visual C++ runtime installed.
+# The C runtime is built into the exe, so no PC needs the Visual C++ runtime installed. The exe
+# holds no time of its build (/Brepro), so the same source gives the same file; docs/REBUILD.md
+# says how to compare.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=/Brepro"]
