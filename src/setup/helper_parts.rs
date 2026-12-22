@@ -23,8 +23,6 @@ pub const WALLPAPERS: [(&str, &str); 2] = [(HOME_WALLPAPER, "home"), (LOCK_WALLP
 /// Where the helper leaves the wallpaper for this computer to copy, on the phone.
 const HELPER_OUT: &str = "/storage/emulated/0/Android/data/org.phonebackup.companion/files/out/";
 
-const NOT_SHARED: &str = "This phone does not share its wallpaper with apps (Android 13 and newer keep it), so it was not saved.";
-
 /// Saves the phone's wallpapers through `save` (a name inside the backup and the bytes). The
 /// files saved, and a line for the backup's result when one is worth saying.
 pub(crate) fn save_wallpaper(
@@ -34,7 +32,9 @@ pub(crate) fn save_wallpaper(
 ) -> (Vec<PathBuf>, Option<String>) {
     let items = match helper.items("wallpaper") {
         Ok(items) => items,
-        Err(Failure::Denied) => return (Vec::new(), Some(NOT_SHARED.into())),
+        // Android 13 and newer keep the wallpaper from apps. Said in Choose what to back up,
+        // not after each backup of most phones.
+        Err(Failure::Denied) => return (Vec::new(), None),
         // A helper from before 2.6 knows no wallpaper; one that stopped answering says so
         // through the rest of the backup.
         Err(_) => return (Vec::new(), None),
@@ -63,9 +63,8 @@ pub(crate) fn save_wallpaper(
             "The wallpaper could not all be copied from the phone, so it was not saved this time."
                 .into(),
         ),
-        (false, 0) => Some(
-            "The phone uses a moving or built-in wallpaper, which has no picture to save.".into(),
-        ),
+        // A moving or built-in wallpaper has no picture: nothing to save, nothing to say.
+        (false, 0) => None,
         (false, 1) => Some("Wallpaper saved.".into()),
         (false, _) => Some("Home and lock screen wallpapers saved.".into()),
     };

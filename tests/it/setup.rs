@@ -203,7 +203,7 @@ fn without_the_tick_blocked_numbers_are_not_read_and_the_phone_asks_nothing() {
 }
 
 #[test]
-fn a_phone_that_keeps_its_wallpaper_says_so() {
+fn a_phone_that_keeps_its_wallpaper_is_backed_up_without_it_and_without_a_word() {
     let phone = phone_with_blocked_numbers();
     phone.refuse_wallpaper();
     let dest = folder();
@@ -212,9 +212,12 @@ fn a_phone_that_keeps_its_wallpaper_says_so() {
 
     assert!(!s.root.join("data/wallpaper-home").exists());
     assert!(
+        !s.notes.iter().any(|n| n.contains("allpaper")),
+        "{:?}",
         s.notes
-            .iter()
-            .any(|n| n.starts_with("This phone does not share its wallpaper")),
+    );
+    assert!(
+        s.notes.contains(&"2 blocked numbers saved.".to_string()),
         "{:?}",
         s.notes
     );

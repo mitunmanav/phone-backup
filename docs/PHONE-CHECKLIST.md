@@ -844,8 +844,8 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      again.
 192. [manual] Back up a phone on Android 12 or older with a wallpaper of your own, and one on
      Android 13 or newer. Look for: the first saves the wallpaper and a restore to another
-     phone sets it on the home and lock screen; the second says the phone does not share its
-     wallpaper. Do it once on a Samsung phone.
+     phone sets it on the home and lock screen; the second backs up with no wallpaper and no
+     line about it. Do it once on a Samsung phone.
 193. [manual] Back up a phone with messages once, then in Choose what to back up tick "Only
      the conversations I choose" and leave all but two unticked, with one that has picture
      messages. Back up. Look for: the result says only 2 chosen conversations were saved,
