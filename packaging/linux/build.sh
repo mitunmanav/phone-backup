@@ -118,7 +118,7 @@ Architecture: amd64
 Maintainer: Mitun Manav <238927830+mitunmanav@users.noreply.github.com>
 Installed-Size: $size_kb
 Depends: libc6 (>= 2.39), curl, xdg-utils, libmtp-common, libegl1, libgl1-mesa-dri, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-egl1
-Recommends: dbus-bin | dbus, libnotify-bin, pipewire-bin | pulseaudio-utils | alsa-utils, zenity, xdg-desktop-portal-gtk | xdg-desktop-portal-backend, libdbus-1-3, gnome-keyring | org.freedesktop.secrets, udisks2
+Recommends: dbus-bin | dbus, libnotify-bin, pipewire-bin | pulseaudio-utils | alsa-utils, zenity, xdg-desktop-portal-gtk | xdg-desktop-portal-backend, libdbus-1-3, gnome-keyring | org.freedesktop.secrets, udisks2, fonts-noto-core | fonts-deva
 Section: utils
 Priority: optional
 Homepage: https://phonebackup.oddlybuilt.in
@@ -156,7 +156,7 @@ URL: https://phonebackup.oddlybuilt.in
 BuildArch: x86_64
 AutoReqProv: no
 Requires: glibc >= 2.39, curl, xdg-utils, libmtp, libglvnd-egl, mesa-dri-drivers, libxkbcommon, libxkbcommon-x11, libwayland-client, libwayland-egl
-Recommends: dbus-tools, libnotify, pipewire-utils, zenity, xdg-desktop-portal-gtk, dbus-libs, (gnome-keyring or kf6-kwallet or keepassxc), udisks2
+Recommends: dbus-tools, libnotify, pipewire-utils, zenity, xdg-desktop-portal-gtk, dbus-libs, (gnome-keyring or kf6-kwallet or keepassxc), udisks2, google-noto-sans-devanagari-vf-fonts
 
 %description
 Photos, videos, files, contacts, messages, call log and apps, over USB, Wi-Fi or File
