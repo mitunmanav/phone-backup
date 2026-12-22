@@ -50,6 +50,7 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 - **Phone to phone (beta):** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
 - **Read (beta) and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
 - **Password:** Lock encrypts a backup with your password (AES-256-GCM, Argon2id), and a recovery key opens it if the password is forgotten. Verify still works without the password.
+- **iPhone (3.0, Windows):** back up an iPhone's photos, contacts, messages, calendar, notes and voice memos through Apple's free Apple Devices app, with call history when you give the iPhone a backup password, or open a backup the Apple Devices app or iTunes made.
 - **Tools (beta)** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and save a backup as one `.zip` and open it again.
 
 Beta parts work in our tests but have run on fewer phones. Back up first, and [tell us what breaks](https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml).
@@ -66,7 +67,7 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 | Checksum for every file | Yes, SHA-256 | Not documented | Not documented |
 | Open source | Yes | No | No |
 
-<sub>Prices and limits from Wondershare's own pages for Windows, checked November 2026. More apps and features are compared in the [feature map](docs/feature-map.md). MobileTrans and Dr.Fone do more in some areas, such as iPhone and WhatsApp transfer.</sub>
+<sub>Prices and limits from Wondershare's own pages for Windows, checked November 2026. More apps and features are compared in the [feature map](docs/feature-map.md). MobileTrans and Dr.Fone do more in some areas, such as moving between iPhone and Android, and WhatsApp transfer.</sub>
 
 ## Get started
 

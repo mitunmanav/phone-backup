@@ -891,3 +891,52 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      backup's result names the .novabackup file as saved, the restore's result names where it
      was put back and the buttons to press in Nova, and restoring it there brings the layout.
      Do it once with Lawnchair, and once on a Samsung phone with Home Up.
+
+## Version 3.0.0: iPhone backup to this PC (plan 21)
+
+These need a real iPhone (iOS 16 or newer) and a Windows PC. The emulators cannot stand in for
+one: the scenario tests in `tests/it/iphone.rs` and `tests/it/apple_backup.rs` use a stand-in
+iPhone and made-up Apple backups instead.
+
+205. [manual] On a PC without the Apple Devices app or iTunes, plug in an iPhone. Look for: the
+     Backup page says the Apple Devices app is needed, Back up now stays off, and Get the Apple
+     Devices app opens Apple's download page. Install the app from the Microsoft Store, open it
+     once, plug the iPhone in again. Look for: within a few seconds the page changes on its own.
+206. [manual] Plug in a locked iPhone that has never trusted this PC. Look for: "Unlock the
+     iPhone" first; once unlocked, "Trust this computer on the iPhone" and the iPhone's own
+     Trust question; after Trust and its passcode, the page shows What to back up from the
+     iPhone with the iPhone's name at the top, without unplugging.
+207. [manual] Back up the iPhone with Photos and videos and Contacts, messages, calendar, notes
+     and voice memos ticked, no password. Look for: the iPhone shows it is backing up, the
+     progress line moves, and the result names the counts. The backup folder (named after the
+     iPhone with the start of its ID) holds `apple\<ID>\Manifest.db`, `files\DCIM` with the
+     camera roll, `files\Notes`, `files\Voice memos` and `data\contacts.vcf`, `data\sms.txt`,
+     `data\calendar.txt`. The result says call history needs a backup password.
+208. [manual] On the Read tool, open the backup of step 207. Look for: contacts with their
+     photos, texts and group chats with pictures shown, calendar events with the right times
+     (check one all-day event and one repeating event against the iPhone).
+209. [manual] Take two new photos on the iPhone and back up again. Look for: only the new
+     photos and what changed are copied, and the iPhone's own backup takes far less time
+     than the first.
+210. [manual] Turn on Include call history, type a new backup password twice and back up.
+     Look for: the iPhone asks for its passcode, the Apple Devices app now shows the iPhone
+     as encrypted, and the result lists call history; call_log.txt holds recent calls.
+     Back up again with the password box empty. Look for: the result says the iPhone's
+     backup is encrypted and Apple's copy was kept but not read. Type the password and back
+     up again: everything is read.
+211. [manual] Give the backup folder of step 207 a password while its apple folder is not
+     encrypted. Look for: it is refused with the message to turn on Include call history
+     first. Do step 210, then add the password. Look for: it is accepted.
+212. [manual] Unplug the iPhone halfway through its photos. Look for: the result says the
+     iPhone was unplugged, the photos copied so far are kept, and the next backup finishes
+     the rest.
+213. [manual] Plug in an Android phone with USB debugging and the iPhone together and back up.
+     Look for: the Android phone is backed up first, then the iPhone, each in its own folder.
+214. [manual] Back up the iPhone once with the Apple Devices app itself (encrypted, then not).
+     On Tools, One file, press Open an iPhone backup… Look for: it opens in Apple's backup
+     folder, asks the backup password for the encrypted one, and makes a backup folder that
+     the Read tool opens. Opening it again copies nothing new.
+215. [manual] Turn on iCloud Photos with Optimize iPhone Storage and Messages in iCloud, then
+     back up. Look for: the page and the result say what stays in iCloud, and nothing fails.
+216. [manual] Check a locked note and a note with a drawing. Look for: the locked note is
+     counted as not read, the drawing's note keeps its text.

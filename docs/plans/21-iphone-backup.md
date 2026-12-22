@@ -99,32 +99,38 @@ to Android read them with the code they already have.
 
 Apple's backup changes in place on each run (`Manifest.db` is rewritten, files are moved and
 removed by the phone), and Apple already versions it, so `apple/` is kept the way the phone
-asks: it is not copied into `history/` and not listed in this app's checksums. Verify checks it
-with Apple's own lists instead (every file `Manifest.db` names is there, of the size it
-gives). What a person reads (photos, `data/`, notes) is listed and versioned as in every
+asks: it is not copied into `history/`, not listed in this app's checksums and not sealed by
+the password lock. Verify skips it for now; checking it against Apple's own lists (every file
+`Manifest.db` names is there, of the size it gives) is left for later. What a person reads (photos, `data/`, notes) is listed and versioned as in every
 backup.
 
 A backup with a password must never hold plain personal data. So when the backup folder has a
 password, `apple/` is kept only if the iPhone's own backup password is on, and Apple's
-encryption protects it. If it is off, the app offers to turn it on (that also brings call
-history); if the user says no, the conversion runs from a copy the phone sends to a temporary
-folder that is removed at the end, and only the sealed results stay. Without `apple/` the next
-backup is a full one again.
+encryption protects it. If it is off, the backup of contacts and messages is refused with the
+way out: turn on "Include call history", which sets the iPhone's backup password. Photos alone
+still back up. The other way round, giving a password to a backup folder whose `apple/` is not
+encrypted is refused with the same way out. (A first draft ran the conversion from a temporary
+copy instead; it was dropped as it would make every backup a full one.)
 
 ### Space
 
 An Apple backup holds the photos too, unless iCloud Photos is on. Photos then sit twice on the
-PC: once in `apple/`, once in `files/DCIM` where they can be opened. The estimate line says
-so. A later version may share one copy.
+PC: once in `apple/`, once in `files/DCIM` where they can be opened. A later version may say
+so in an estimate line and share one copy.
 
 ### The Backup page
 
-An iPhone appears in the phone list beside Android phones, with its name. When Apple's service
-is missing the page says "Install the free Apple Devices app from the Microsoft Store, then
-plug the iPhone in again" with a button that opens the Store's search for it. When the phone
-is not trusted yet: "Unlock the iPhone. If it asks, tap Trust and type its passcode. If it
-does not ask, open the Apple Devices app once." When ready: what will be saved, the switch
-"Include call history (asks for an iPhone backup password)" and Back up. Progress, Stop and the
+An iPhone appears at the top of the page with its name. When Apple's service is missing the
+page says the Apple Devices app is needed, with a button "Get the Apple Devices app" that opens
+Apple's own download page (support.apple.com/118290), which links to the Microsoft Store. When
+the phone is locked: "Unlock the iPhone". When it is not trusted yet: "Unlock the iPhone. If it
+asks whether to trust this computer, tap Trust and type its passcode. If it does not ask, open
+the Apple Devices app once with the iPhone plugged in." The page asks again every few seconds
+while an iPhone is plugged in, so it changes without unplugging. When ready: two ticks
+(Photos and videos; Contacts, messages, calendar, notes and voice memos), a box for the
+iPhone's backup password if it already has one, and the switch "Include call history", which
+shows two boxes for a new backup password. Back up now stays off until the two match. With an
+Android phone plugged in too, the Android phone is backed up first, then the iPhone. Progress, Stop and the
 finished summary work as for Android. An iPhone backup appears on the Restore page and the Read
 page like any backup; restoring onto an iPhone is not offered (later version).
 
@@ -153,8 +159,9 @@ Each step one commit that builds, passes `cargo fmt`, `cargo clippy -D warnings`
 12. `backup.rs`: the whole run on the fake iPhone; photos copied and skipped when unchanged.
 13. The phone list: iPhones found and kept out of the MTP list.
 14. The Backup page: iPhone states, the call history switch, Back up, progress, Stop.
-15. Verify, test restore and the Read page on an iPhone backup; "Open an Apple Devices or
-    iTunes backup".
+15. Verify, test restore and the Read page on an iPhone backup; "Open an iPhone backup…" on
+    Tools, One file, for a backup the Apple Devices app or iTunes made (asks its password when
+    encrypted).
 16. Docs: guide, FAQ, privacy page, README, phone checklist steps for a real iPhone.
 
 ## Tests
@@ -179,6 +186,12 @@ Each step one commit that builds, passes `cargo fmt`, `cargo clippy -D warnings`
 - A forgotten iPhone backup password cannot be got round; the app says so and never guesses.
 - The pairing record is Apple's: if Apple Devices was never opened and the phone never asked to
   trust this PC, the user opens Apple Devices once.
+
+## What was built (22 Dec 2026)
+
+All 16 steps, in three commits on `claude/dev-3.0-iphone-backup-windows`, plus the docs. Left
+for later, as said above: Verify checking `apple/` against Apple's lists, and an estimate line
+for an iPhone. A real iPhone has not been tried: the checklist steps 205 to 216 are for that.
 
 ## Not in this group
 
