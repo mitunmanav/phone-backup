@@ -210,6 +210,9 @@ impl App {
         self.trail(ui, t, "Settings", Tab::Settings);
         self.doc_head(ui, t, glyph, title, lede);
         info_cards(ui, t, parts);
+        if self.tab == Tab::Privacy {
+            helper_sum(ui, t);
+        }
         if self.tab == Tab::License {
             ui.hyperlink_to(
                 "Read the full license text",
@@ -385,6 +388,26 @@ impl App {
 /// home folder that uninstalling does not touch: the window's settings (eframe names their
 /// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
 /// changed on a phone (`disk::state_dir`).
+/// The helper app's checksum, for anyone who wants to be sure that what goes on their phone is
+/// the file each release publishes.
+fn helper_sum(ui: &mut egui::Ui, t: &Tokens) {
+    static SUM: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let Some(sum) = SUM.get_or_init(phone::helper_sum) else {
+        return;
+    };
+    ui.label(txt("The helper's checksum (SHA-256)", 13.0, 600.0, t.ink));
+    ui.add(
+        egui::Label::new(txt(
+            "The same as in the SHA256SUMS file of this version on GitHub.",
+            12.0,
+            400.0,
+            t.muted,
+        ))
+        .wrap(),
+    );
+    ui.add(egui::Label::new(RichText::new(sum).monospace().color(t.ink)).wrap());
+}
+
 /// What the app promises never to do. The website's questions say the same.
 const NEVER: (&str, &str, &str, &[(&str, &str, &str)]) = (
     "\u{E72E}",

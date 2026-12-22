@@ -44,6 +44,7 @@ pub use helper::fuzz_helper;
 pub use helper::{
     DUMPSYS as HELPER_DUMPSYS, HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING,
     Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
+    helper_sum,
 };
 #[doc(hidden)]
 pub use link::pull_listed_by_streams;

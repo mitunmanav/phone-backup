@@ -36,6 +36,13 @@ use std::time::{Duration, Instant};
 /// Empty in a build made without the Android tools; see build.rs.
 const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
 
+/// The SHA-256 of the helper app this copy carries, in hex, to compare with the one published
+/// with each release. None in a build without the helper.
+pub fn helper_sum() -> Option<String> {
+    use sha2::Digest;
+    (!APK.is_empty()).then(|| hex(&sha2::Sha256::digest(APK)))
+}
+
 const PACKAGE: &str = "org.phonebackup.companion";
 
 /// True for the helper app's package, which is never saved as one of the phone's apps.
