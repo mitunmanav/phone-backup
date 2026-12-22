@@ -93,8 +93,9 @@ differs from the design above:
   does not block yet, matched by their last ten digits.
 - **Wallpapers:** the home and lock screen pictures, kept as `data/wallpaper-home` and
   `data/wallpaper-lock` with no extension, as the phone does not say the type. Phones that
-  keep them from apps (Android 13 and newer, most of them) are told apart by the helper's
-  refusal, and the result says so. Helper versionCode 11.
+  keep them from apps (Android 13 and newer, most of them) refuse the helper; Choose what to
+  back up says this once, and a backup's result does not repeat it each time. Helper
+  versionCode 11.
 - Contact photos and groups were built in 2.2.0.
 
 ## Not in this group
