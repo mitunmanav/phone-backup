@@ -442,7 +442,7 @@ impl App {
             move || {
                 // The dialog gives many files; the first stands for them all below.
                 let files = rfd::FileDialog::new()
-                    .add_filter(tr("Contacts"), &people::READS)
+                    .add_filter(tr("Contacts"), &crate::jobs::endings(&people::READS))
                     .pick_files()?;
                 let first = files.first().cloned();
                 *keep.lock().unwrap_or_else(|e| e.into_inner()) = files;
@@ -708,7 +708,10 @@ impl App {
                 self.choose_path(
                     || {
                         rfd::FileDialog::new()
-                            .add_filter(tr("Pictures"), &["jpg", "jpeg", "png", "webp"])
+                            .add_filter(
+                                tr("Pictures"),
+                                &crate::jobs::endings(&["jpg", "jpeg", "png", "webp"]),
+                            )
                             .pick_file()
                     },
                     |app, file| {

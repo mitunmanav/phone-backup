@@ -37,6 +37,22 @@ fn uses_phone(job: Job) -> bool {
     matches!(job, Job::Backup | Job::Restore)
 }
 
+/// The endings a file dialog shows, whichever case they are written in. Windows does that by
+/// itself; a Linux dialog takes each as a pattern, and an old phone's "CONTACTS.VCF" would be
+/// hidden.
+pub(crate) fn endings(of: &[&str]) -> Vec<String> {
+    let either = |c: char| match c.is_ascii_alphabetic() {
+        true => format!("[{}{}]", c.to_ascii_lowercase(), c.to_ascii_uppercase()),
+        false => c.to_string(),
+    };
+    of.iter()
+        .map(|ending| match cfg!(target_os = "linux") {
+            true => ending.chars().map(either).collect(),
+            false => (*ending).to_string(),
+        })
+        .collect()
+}
+
 impl App {
     /// Pause, or Resume: the job waits between batches while paused.
     pub(crate) fn pause_or_resume(&mut self) {
@@ -1536,5 +1552,15 @@ mod tests {
         assert!(!app.running());
         let said = app.restore_msg.clone().unwrap().unwrap_err();
         assert!(said.contains("(checked) is no longer connected"), "{said}");
+    }
+
+    #[test]
+    fn a_file_dialog_shows_endings_in_either_case() {
+        let shown = endings(&["vcf", "mp4"]);
+
+        match cfg!(target_os = "linux") {
+            true => assert_eq!(shown, ["[vV][cC][fF]", "[mM][pP]4"]),
+            false => assert_eq!(shown, ["vcf", "mp4"]),
+        }
     }
 }

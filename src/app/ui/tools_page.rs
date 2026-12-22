@@ -732,7 +732,7 @@ impl App {
                         self.choose_path(
                             || {
                                 rfd::FileDialog::new()
-                                    .add_filter(tr("Zip archive"), &["zip"])
+                                    .add_filter(tr("Zip archive"), &crate::jobs::endings(&["zip"]))
                                     .pick_file()
                             },
                             |app, zip| app.open_zip_picked(zip),
@@ -1038,7 +1038,7 @@ impl App {
                     let files = rfd::FileDialog::new()
                         .add_filter(
                             tr("Texts, calls, contacts and calendars"),
-                            &phone_backup::import::TAKES,
+                            &crate::jobs::endings(&phone_backup::import::TAKES),
                         )
                         .pick_files()?;
                     let first = files.first().cloned();

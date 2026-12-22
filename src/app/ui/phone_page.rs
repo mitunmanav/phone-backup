@@ -708,7 +708,10 @@ impl App {
                 self.choose_path(
                     || {
                         rfd::FileDialog::new()
-                            .add_filter(tr("App installers"), manage::INSTALLABLE)
+                            .add_filter(
+                                tr("App installers"),
+                                &crate::jobs::endings(manage::INSTALLABLE),
+                            )
                             .pick_file()
                     },
                     |app, file| {
