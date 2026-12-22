@@ -990,3 +990,7 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
 243. [manual] In Settings, choose each language in turn, best with someone who speaks it, and do a
      backup, a check and a restore. Look for: no word cut off, nothing in English but the details
      of a problem, and sentences a person would say. Hindi letters must show whole, with every dot.
+244. [manual] On Linux, do steps 237 to 241 and 243, with the desktop's own High contrast setting
+     (GNOME: Settings, Accessibility, Seeing) and the Orca screen reader. Look for: the app
+     changes at once when High contrast is turned on or off, dark or light stays as chosen, Orca
+     reads every button, and a folder can be dropped from the file manager.

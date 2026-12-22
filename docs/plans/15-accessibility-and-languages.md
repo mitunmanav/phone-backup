@@ -80,4 +80,7 @@ Mac and Linux builds (16).
   Indonesian and Hindi, as `.po` files instead of Fluent: common tools open them, and the English
   sentence is the key, so the code still reads as the window does and nothing is ever shown as a
   key. Numbers and sizes are written as the language does.
-- No fonts are bundled for Windows, whose own fonts hold every letter of these languages.
+- No fonts are bundled for Windows, whose own fonts hold every letter of these languages. On Linux
+  the packages recommend one for Hindi.
+- On Linux, high contrast comes from the settings portal, or GNOME's own key where the portal is
+  older, and changes with it at once.

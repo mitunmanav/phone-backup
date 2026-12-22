@@ -137,9 +137,27 @@ pub(crate) fn system_contrast() -> SystemContrast {
     }
 }
 
-#[cfg(not(windows))]
+/// The Linux desktop's "High contrast" setting, as it last said. It has no colours of its own to
+/// follow, so dark or light stays as chosen.
+#[cfg(target_os = "linux")]
+pub(crate) fn system_contrast() -> SystemContrast {
+    SystemContrast {
+        on: STRONG
+            .get_or_init(read_desktop_contrast)
+            .load(Ordering::Relaxed),
+        dark: None,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 pub(crate) fn system_contrast() -> SystemContrast {
     SystemContrast::default()
+}
+
+/// Whether the Linux desktop said something new about contrast since this was last asked.
+#[cfg(target_os = "linux")]
+pub(crate) fn contrast_changed() -> bool {
+    STRONG_NEWS.swap(false, Ordering::Relaxed)
 }
 
 /// Whether a colour as Windows gives it (0x00BBGGRR) is one that light text goes on.
@@ -271,12 +289,16 @@ pub(crate) fn motion_on() -> bool {
     true
 }
 
-/// The Linux desktop's two settings the window opens with, each asked once: a portal that is
+/// The Linux desktop's three settings the window opens with, each asked once: a portal that is
 /// slow to answer costs up to a second a question.
 #[cfg(target_os = "linux")]
 static MOTION: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 #[cfg(target_os = "linux")]
 static DARK: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static STRONG: std::sync::OnceLock<AtomicBool> = std::sync::OnceLock::new();
+#[cfg(target_os = "linux")]
+static STRONG_NEWS: AtomicBool = AtomicBool::new(false);
 
 /// Asks the Linux desktop for the settings the window opens with, each on a thread of its own,
 /// as the app starts: their answers come while the window is made, not one after another
@@ -285,6 +307,7 @@ static DARK: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
 pub(crate) fn ask_desktop_ahead() {
     ask_ahead(&MOTION, desktop_motion);
     ask_ahead(&DARK, read_desktop_dark);
+    ask_ahead(&STRONG, read_desktop_contrast);
 }
 
 /// Starts `ask` on a thread of its own to fill `cell`: a first read of the cell meanwhile waits
@@ -310,7 +333,7 @@ fn desktop_motion() -> bool {
 /// Whether the Linux desktop asks for dark, as its settings say (the desktop's standard
 /// `org.freedesktop.appearance color-scheme`). None when it has no wish or does not say; the
 /// window then follows what the window system says, or stays dark. Asked once (see
-/// [`ask_desktop_ahead`]); later changes come through [`follow_desktop_theme`].
+/// [`ask_desktop_ahead`]); later changes come through [`follow_desktop_look`].
 #[cfg(target_os = "linux")]
 pub(crate) fn desktop_dark() -> Option<bool> {
     *DARK.get_or_init(read_desktop_dark)
@@ -327,6 +350,20 @@ fn read_desktop_dark() -> Option<bool> {
     }
 }
 
+/// Whether the Linux desktop asks for high contrast: the settings portal's standard key, or
+/// GNOME's own where the portal is older than that key.
+#[cfg(target_os = "linux")]
+fn read_desktop_contrast() -> AtomicBool {
+    let standard = desktop_setting("org.freedesktop.appearance", "contrast");
+    let on = match standard.as_deref().and_then(portal_number) {
+        Some(wish) => wish == 1,
+        None => desktop_setting("org.gnome.desktop.a11y.interface", "high-contrast")
+            .and_then(|reply| portal_bool(&reply))
+            .unwrap_or(false),
+    };
+    AtomicBool::new(on)
+}
+
 /// The theme the window falls back on when the window system does not say: as the Linux desktop
 /// asks (see [`desktop_dark`]), or egui's own when it has no wish.
 #[cfg(any(target_os = "linux", test))]
@@ -338,24 +375,33 @@ pub(crate) fn fallback_theme(dark: Option<bool>) -> egui::Theme {
     }
 }
 
-/// The match rule for the settings portal's news that the desktop's dark or light wish changed.
+/// The match rules for the settings portal's news that the desktop's wish for dark or light, or
+/// for high contrast, changed.
 #[cfg(target_os = "linux")]
-const THEME_CHANGED: &str = "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance',arg1='color-scheme'";
+const LOOK_CHANGED: [&str; 2] = [
+    "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.freedesktop.appearance'",
+    "type='signal',interface='org.freedesktop.portal.Settings',member='SettingChanged',arg0='org.gnome.desktop.a11y.interface',arg1='high-contrast'",
+];
 
-/// The listener that follows the desktop's dark or light wish, ended as the app closes.
+/// The listener that follows the desktop's look, ended as the app closes.
 #[cfg(target_os = "linux")]
 static LISTENER: std::sync::Mutex<Option<std::process::Child>> = std::sync::Mutex::new(None);
 
-/// Follows the Linux desktop's dark or light wish while the app runs, as Windows' own setting
-/// is followed: `set` gets each new wish, as [`desktop_dark`] reads it, as soon as the desktop
-/// changes it. dbus-monitor, from the same package as dbus-send, passes on the settings
-/// portal's news; without it the wish read at start stays.
+/// Follows the Linux desktop's look while the app runs, as Windows' own settings are followed.
+/// `set_dark` gets each new wish for dark or light, as [`desktop_dark`] reads it, and `redraw`
+/// is called for high contrast, which [`system_contrast`] then tells. dbus-monitor, from the
+/// same package as dbus-send, passes on the settings portal's news; without it the wishes read
+/// at start stay.
 #[cfg(target_os = "linux")]
-pub(crate) fn follow_desktop_theme(set: impl Fn(Option<bool>) + Send + 'static) {
+pub(crate) fn follow_desktop_look(
+    set_dark: impl Fn(Option<bool>) + Send + 'static,
+    redraw: impl Fn() + Send + 'static,
+) {
     use std::io::BufRead;
     std::thread::spawn(move || {
         let started = std::process::Command::new("/usr/bin/dbus-monitor")
-            .args(["--session", THEME_CHANGED])
+            .arg("--session")
+            .args(LOOK_CHANGED)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -363,42 +409,61 @@ pub(crate) fn follow_desktop_theme(set: impl Fn(Option<bool>) + Send + 'static) 
         let Ok(mut child) = started else { return };
         let out = child.stdout.take();
         *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
-        let mut news = ThemeNews::default();
+        let mut news = LookNews::default();
         for line in out
             .into_iter()
             .flat_map(|o| std::io::BufReader::new(o).lines())
         {
             let Ok(line) = line else { break };
-            if let Some(dark) = news.read(&line) {
-                set(dark);
+            match news.read(&line) {
+                Some(Look::Dark(dark)) => set_dark(dark),
+                Some(Look::Contrast(on)) => {
+                    STRONG
+                        .get_or_init(|| AtomicBool::new(on))
+                        .store(on, Ordering::Relaxed);
+                    STRONG_NEWS.store(true, Ordering::Relaxed);
+                    redraw();
+                }
+                None => {}
             }
         }
-        stop_following_desktop_theme();
+        stop_following_desktop_look();
     });
 }
 
-/// Ends the listener of [`follow_desktop_theme`], as the app closes.
+/// Ends the listener of [`follow_desktop_look`], as the app closes.
 #[cfg(target_os = "linux")]
-pub(crate) fn stop_following_desktop_theme() {
+pub(crate) fn stop_following_desktop_look() {
     if let Some(mut child) = LISTENER.lock().unwrap_or_else(|e| e.into_inner()).take() {
         let _ = child.kill();
         let _ = child.wait();
     }
 }
 
-/// Reads dbus-monitor's printout line by line for the news of [`THEME_CHANGED`]: a signal line
-/// that names `SettingChanged`, then its words, the last of them the new wish
-/// (`variant uint32 1`).
+/// A new wish of the desktop.
+#[cfg(any(target_os = "linux", test))]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Look {
+    /// Dark (true), light (false) or none.
+    Dark(Option<bool>),
+    Contrast(bool),
+}
+
+/// Reads dbus-monitor's printout line by line for the news of [`LOOK_CHANGED`]: a signal line
+/// that names `SettingChanged`, then its words, the setting's name (`string "color-scheme"`)
+/// and last the new wish (`variant uint32 1`).
 #[cfg(any(target_os = "linux", test))]
 #[derive(Default)]
-struct ThemeNews {
+struct LookNews {
     in_change: bool,
+    /// The last word before the wish: the setting's name.
+    key: String,
 }
 
 #[cfg(any(target_os = "linux", test))]
-impl ThemeNews {
-    /// The new wish once `line` holds it: dark (true), light (false) or none.
-    fn read(&mut self, line: &str) -> Option<Option<bool>> {
+impl LookNews {
+    /// The new wish once `line` holds it.
+    fn read(&mut self, line: &str) -> Option<Look> {
         if !line.starts_with(char::is_whitespace) {
             self.in_change = line.contains("member=SettingChanged");
             return None;
@@ -406,13 +471,21 @@ impl ThemeNews {
         if !self.in_change {
             return None;
         }
-        let wish = portal_number(line)?;
+        if let Some(word) = line.trim().strip_prefix("string ") {
+            self.key = word.trim_matches('"').to_string();
+            return None;
+        }
         self.in_change = false;
-        Some(match wish {
-            1 => Some(true),
-            2 => Some(false),
+        match self.key.as_str() {
+            "color-scheme" => Some(Look::Dark(match portal_number(line)? {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            })),
+            "contrast" => Some(Look::Contrast(portal_number(line)? == 1)),
+            "high-contrast" => Some(Look::Contrast(portal_bool(line)?)),
             _ => None,
-        })
+        }
     }
 }
 
@@ -492,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn a_change_of_the_desktops_dark_or_light_wish_is_read_as_it_comes() {
+    fn a_change_of_the_desktops_look_is_read_as_it_comes() {
         let printed = "signal time=1.0 sender=org.freedesktop.DBus -> destination=:1.80 serial=2 path=/org/freedesktop/DBus; interface=org.freedesktop.DBus; member=NameAcquired
    string \":1.80\"
 signal time=2.5 sender=:1.12 -> destination=(null destination) serial=901 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
@@ -507,10 +580,33 @@ signal time=9.2 sender=:1.12 -> destination=(null destination) serial=951 path=/
    string \"org.freedesktop.appearance\"
    string \"color-scheme\"
    variant       uint32 0
+signal time=9.8 sender=:1.12 -> destination=(null destination) serial=960 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.freedesktop.appearance\"
+   string \"accent-color\"
+   variant       struct {
+         double 0.2
+      }
+signal time=10.1 sender=:1.12 -> destination=(null destination) serial=961 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.freedesktop.appearance\"
+   string \"contrast\"
+   variant       uint32 1
+signal time=12.0 sender=:1.12 -> destination=(null destination) serial=970 path=/org/freedesktop/portal/desktop; interface=org.freedesktop.portal.Settings; member=SettingChanged
+   string \"org.gnome.desktop.a11y.interface\"
+   string \"high-contrast\"
+   variant       boolean false
 ";
-        let mut news = ThemeNews::default();
-        let wishes: Vec<Option<bool>> = printed.lines().filter_map(|l| news.read(l)).collect();
-        assert_eq!(wishes, [Some(true), Some(false), None]);
+        let mut news = LookNews::default();
+        let wishes: Vec<Look> = printed.lines().filter_map(|l| news.read(l)).collect();
+        assert_eq!(
+            wishes,
+            [
+                Look::Dark(Some(true)),
+                Look::Dark(Some(false)),
+                Look::Dark(None),
+                Look::Contrast(true),
+                Look::Contrast(false),
+            ]
+        );
         assert_eq!(fallback_theme(Some(false)), egui::Theme::Light);
         assert_eq!(fallback_theme(Some(true)), egui::Theme::Dark);
     }

@@ -840,11 +840,15 @@ impl App {
         }
     }
 
-    /// The system's contrast setting is changed outside the window, so it is read again each time
-    /// the window gets the keyboard back.
+    /// The system's contrast setting is changed outside the window. Windows is asked again each
+    /// time the window gets the keyboard back; a Linux desktop tells as it changes.
     fn follow_contrast(&mut self, ctx: &egui::Context) {
         let focused = ctx.input(|i| i.focused);
-        if focused && !self.had_focus {
+        #[cfg(target_os = "linux")]
+        let changed = contrast_changed();
+        #[cfg(not(target_os = "linux"))]
+        let changed = focused && !self.had_focus;
+        if changed {
             apply_look(ctx, self.contrast, system_contrast());
         }
         self.had_focus = focused;
@@ -869,11 +873,12 @@ impl App {
         // And when the desktop changes it later, at once, as on Windows.
         #[cfg(target_os = "linux")]
         {
-            let ctx = ctx.clone();
-            follow_desktop_theme(move |dark| {
+            let (ctx, other) = (ctx.clone(), ctx.clone());
+            let set_dark = move |dark| {
                 ctx.options_mut(|o| o.fallback_theme = fallback_theme(dark));
                 ctx.request_repaint();
-            });
+            };
+            follow_desktop_look(set_dark, move || other.request_repaint());
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -1293,7 +1298,7 @@ impl eframe::App for App {
         // A recovery key still on the clipboard goes too, unless something was copied since.
         clip::clear_secret_now();
         #[cfg(target_os = "linux")]
-        stop_following_desktop_theme();
+        stop_following_desktop_look();
         // An adb server the Store version started can keep its package "in use", so a Store
         // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
         if disk::is_packaged() {
