@@ -1,8 +1,9 @@
-//! The Phone page, opened from Tools: the connected phone's files and apps, managed from this
-//! computer. Every change runs as a Tools job, so nothing else uses the phone meanwhile.
+//! The Phone page, opened from Tools: the connected phone's files, apps and storage, managed from
+//! this computer. Every change runs as a Tools job, so nothing else uses the phone meanwhile.
 
+use super::space_tab::SpaceTab;
 use crate::*;
-use phone_backup::manage::{self, AppInfo, Item, Tree};
+use phone_backup::manage::{self, AppInfo, Item, Room, Tree};
 use std::sync::Mutex;
 
 /// What the Phone page shows.
@@ -10,6 +11,7 @@ use std::sync::Mutex;
 pub(crate) enum PhoneTab {
     #[default]
     Files,
+    Space,
     Apps,
 }
 
@@ -28,19 +30,23 @@ pub(crate) struct Manage {
     pub(crate) tab: PhoneTab,
     /// The listing, shared with the job that changes it. None until read.
     tree: Arc<Mutex<Option<Tree>>>,
+    /// The room the phone says it has, read with the listing.
+    room: Arc<Mutex<Option<Room>>>,
+    /// What the Space tab shows and what is chosen there.
+    pub(crate) space: SpaceTab,
     /// The folder shown.
-    dir: String,
+    pub(super) dir: String,
     /// The folder's items with their dates, made when the folder or the tree changes.
     shown: Option<Shown>,
     /// Bumped by each change to the tree, so `shown` is made again.
-    changes: Arc<AtomicU64>,
-    picked: BTreeSet<String>,
+    pub(super) changes: Arc<AtomicU64>,
+    pub(super) picked: BTreeSet<String>,
     /// Items chosen to move, picked up in their folder and put down in another.
     moving: Vec<String>,
     /// The name being typed: for a rename (the item's path) or a new folder (None).
     naming: Option<(Option<String>, String)>,
     /// Chosen items waiting for the second click that deletes them.
-    deleting: Option<Vec<String>>,
+    pub(super) deleting: Option<Vec<String>>,
     pub(crate) apps: Option<Vec<AppInfo>>,
     /// Show the system's apps too.
     system: bool,
@@ -58,8 +64,21 @@ impl Manage {
         }
     }
 
-    fn tree(&self) -> std::sync::MutexGuard<'_, Option<Tree>> {
+    pub(super) fn tree(&self) -> std::sync::MutexGuard<'_, Option<Tree>> {
         self.tree.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(super) fn room(&self) -> Room {
+        let room = self.room.lock().unwrap_or_else(|e| e.into_inner());
+        room.clone().unwrap_or_default()
+    }
+
+    /// Shows `tree` and `room` as if they had just been read.
+    #[cfg(any(debug_assertions, test))]
+    pub(crate) fn hold(&mut self, tree: Tree, room: Room) {
+        *self.tree() = Some(tree);
+        *self.room.lock().unwrap_or_else(|e| e.into_inner()) = Some(room);
+        self.changes.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -87,11 +106,12 @@ impl App {
     }
 
     /// Reads the phone's files, and its apps, as a Tools job.
-    fn read_phone(&mut self) {
+    pub(super) fn read_phone(&mut self) {
         let Some((serial, _)) = self.manage.phone.clone() else {
             return;
         };
         let (tree, changes) = (self.manage.tree.clone(), self.manage.changes.clone());
+        let room = self.manage.room.clone();
         let apps_tab = self.manage.tab == PhoneTab::Apps;
         self.manage.apps = None;
         self.run_tool("manage", move |say| {
@@ -99,6 +119,7 @@ impl App {
             say("Reading the phone's files…".into());
             let read = Tree::read(&phone);
             let r = read.map(|t| {
+                *room.lock().unwrap_or_else(|e| e.into_inner()) = Some(Room::read(&phone, &t));
                 *tree.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
                 changes.fetch_add(1, Ordering::Relaxed);
             });
@@ -114,7 +135,7 @@ impl App {
     }
 
     /// Runs `work` on the phone's tree as a Tools job; what it says is shown after.
-    fn change_phone(
+    pub(super) fn change_phone(
         &mut self,
         work: impl FnOnce(&dyn phone::Device, &mut Tree, &dyn Fn(String)) -> Result<String, String>
         + Send
@@ -124,7 +145,9 @@ impl App {
             return;
         };
         let (tree, changes) = (self.manage.tree.clone(), self.manage.changes.clone());
+        let room = self.manage.room.clone();
         self.manage.picked.clear();
+        self.manage.space.chosen.clear();
         self.run_tool("manage", move |say| {
             let phone = phone::AdbDevice::new(serial.as_str());
             let mut held = tree.lock().unwrap_or_else(|e| e.into_inner());
@@ -134,7 +157,9 @@ impl App {
                     .into()));
             };
             let r = work(&phone, t, say);
+            let now = Room::read(&phone, t);
             drop(held);
+            *room.lock().unwrap_or_else(|e| e.into_inner()) = Some(now);
             changes.fetch_add(1, Ordering::Relaxed);
             tools::Done::Text(r.map_err(Into::into))
         });
@@ -167,9 +192,14 @@ impl App {
             return;
         }
         ui.horizontal(|ui| {
-            for (tab, label) in [(PhoneTab::Files, "Files"), (PhoneTab::Apps, "Apps")] {
+            for (tab, label) in [
+                (PhoneTab::Files, "Files"),
+                (PhoneTab::Space, "Space"),
+                (PhoneTab::Apps, "Apps"),
+            ] {
                 if ui.selectable_label(self.manage.tab == tab, label).clicked() {
                     self.manage.tab = tab;
+                    self.manage.deleting = None;
                     if tab == PhoneTab::Apps && self.manage.apps.is_none() && !self.running() {
                         self.read_apps();
                     }
@@ -197,6 +227,7 @@ impl App {
         ui.add_space(6.0);
         match self.manage.tab {
             PhoneTab::Files => self.phone_files(ui, t, busy),
+            PhoneTab::Space => self.phone_space(ui, t, busy),
             PhoneTab::Apps => self.phone_apps(ui, t, busy),
         }
     }
@@ -314,38 +345,7 @@ impl App {
             }
             return;
         }
-        if let Some(gone) = self.manage.deleting.clone() {
-            let in_all: usize = self
-                .manage
-                .tree()
-                .as_ref()
-                .map_or(0, |tree| tree.files_of(&gone).len());
-            let names: Vec<&str> = gone
-                .iter()
-                .map(|p| p.rsplit('/').next().unwrap_or(p))
-                .collect();
-            let shown = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
-            let more = names.len().saturating_sub(8);
-            let mut said = format!("Delete {shown}");
-            if more > 0 {
-                said += &format!(" and {more} more");
-            }
-            said += &format!(
-                " from the phone: {} in all. They do not go to a bin.",
-                files(in_all)
-            );
-            ui.add(egui::Label::new(txt(&said, 13.0, 600.0, t.error)).wrap());
-            ui.horizontal(|ui| {
-                if primary(ui, t, "Delete from the phone", can) {
-                    self.manage.deleting = None;
-                    self.change_phone(move |phone, tree, _| {
-                        manage::delete(phone, tree, &gone).map(|n| format!("Deleted {}.", count(n)))
-                    });
-                }
-                if quiet(ui, t, "Cancel", true).clicked() {
-                    self.manage.deleting = None;
-                }
-            });
+        if self.delete_question(ui, t, can) {
             return;
         }
         ui.horizontal_wrapped(|ui| {
@@ -422,6 +422,46 @@ impl App {
                     .color(t.muted),
             );
         }
+    }
+
+    /// The chosen items waiting for the second click that deletes them, with its buttons. False
+    /// when none are.
+    pub(super) fn delete_question(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) -> bool {
+        let Some(gone) = self.manage.deleting.clone() else {
+            return false;
+        };
+        let in_all: usize = self
+            .manage
+            .tree()
+            .as_ref()
+            .map_or(0, |tree| tree.files_of(&gone).len());
+        let names: Vec<&str> = gone
+            .iter()
+            .map(|p| p.rsplit('/').next().unwrap_or(p))
+            .collect();
+        let shown = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
+        let more = names.len().saturating_sub(8);
+        let mut said = format!("Delete {shown}");
+        if more > 0 {
+            said += &format!(" and {more} more");
+        }
+        said += &format!(
+            " from the phone: {} in all. They do not go to a bin.",
+            files(in_all)
+        );
+        ui.add(egui::Label::new(txt(&said, 13.0, 600.0, t.error)).wrap());
+        ui.horizontal(|ui| {
+            if primary(ui, t, "Delete from the phone", can) {
+                self.manage.deleting = None;
+                self.change_phone(move |phone, tree, _| {
+                    manage::delete(phone, tree, &gone).map(|n| format!("Deleted {}.", count(n)))
+                });
+            }
+            if quiet(ui, t, "Cancel", true).clicked() {
+                self.manage.deleting = None;
+            }
+        });
+        true
     }
 
     /// The folder's items: a tick, the name (a folder opens on a click), size and date.

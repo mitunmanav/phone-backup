@@ -16,6 +16,54 @@ pub(crate) enum Fixture {
 
 #[cfg(any(debug_assertions, test))]
 impl App {
+    /// The Phone page's Space tab on `list`, with a phone that is nearly full.
+    fn show_space(&mut self, list: &str) {
+        use phone_backup::backup::PhoneFile;
+        use phone_backup::manage::{Room, Tree};
+        let file = |path: &str, size: u64| PhoneFile {
+            path: format!("/sdcard/{path}"),
+            size,
+            mtime: 1_765_000_000,
+        };
+        let mut files: Vec<PhoneFile> = (1..40)
+            .map(|i| {
+                file(
+                    &format!("DCIM/Camera/PXL_20240817_{i:06}.jpg"),
+                    i * 90_000_000,
+                )
+            })
+            .collect();
+        files.extend([
+            file("DCIM/Camera/VID_20240817_183455123_HDR.mp4", 9_400_000_000),
+            file(
+                "Movies/Family/Grandmother's birthday, the whole evening, second camera.mkv",
+                7_100_000_000,
+            ),
+            file("Download/map-of-europe.zip", 3_200_000_000),
+            file("Music/album.flac", 1_400_000_000),
+            file("Documents/scan.pdf", 240_000_000),
+        ]);
+        let mut tree = Tree::of(vec!["/sdcard".into()], files);
+        tree.leave_out(vec![
+            file("Android/data/com.maps/cache/tiles.bin", 1_300_000_000),
+            file("DCIM/.thumbnails/1.jpg", 86_000_000),
+        ]);
+        let room = Room::of(
+            &[("/sdcard", 118_000_000_000, 6_300_000_000)],
+            Some(11_000_000_000),
+        );
+        self.manage.phone = self.adb_phone();
+        self.manage.hold(tree, room);
+        self.manage.tab = PhoneTab::Space;
+        self.manage.space.list = match list {
+            "folders" => SpaceList::Folders,
+            "empty" => SpaceList::Empty,
+            "caches" => SpaceList::Caches,
+            _ => SpaceList::Files,
+        };
+        self.tab = Tab::Phone;
+    }
+
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
         let saved = |name: &str, files: bool, apps: bool, age: Option<u64>| library::Saved {
@@ -462,6 +510,7 @@ impl App {
                 }
                 _ if word.starts_with("pick=") => self.open_picker(ctx, word[5..].into(), false),
                 _ if word.starts_with("big=") => self.show_big(word[4..].into(), word[4..].into()),
+                _ if word.starts_with("space=") => self.show_space(&word[6..]),
                 _ if word.starts_with("read=") => {
                     if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
                         self.reading = Some(Reading::new("Test backup".into(), book));

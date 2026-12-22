@@ -1,5 +1,6 @@
 use super::thumbs::{large, tile_picture, video_picture};
 use crate::*;
+use phone_backup::manage::{self, Kind};
 
 /// What the file picker's worker sends back.
 pub(crate) enum Found {
@@ -206,32 +207,15 @@ pub(super) enum Media {
     Music,
 }
 
-const PHOTOS: &[&str] = &[
-    "jpg", "jpeg", "png", "webp", "gif", "bmp", "heic", "heif", "avif", "dng", "tif", "tiff",
-];
-const VIDEOS: &[&str] = &[
-    "mp4", "m4v", "mov", "3gp", "3g2", "mkv", "webm", "avi", "wmv",
-];
-const MUSIC: &[&str] = &[
-    "mp3", "m4a", "aac", "wav", "ogg", "oga", "opus", "flac", "amr", "wma", "mid", "midi",
-];
-
 /// A photo, video or music file by its own name's type (a protected file's name without its
 /// added ending); None for anything else, which is never opened: "photo.bat" would run.
 pub(super) fn media(path: &Path) -> Option<Media> {
-    let ext = store::plain_path(path)
-        .extension()?
-        .to_string_lossy()
-        .to_lowercase();
-    let is = |list: &[&str]| list.contains(&ext.as_str());
-    if is(PHOTOS) {
-        Some(Media::Photo)
-    } else if is(VIDEOS) {
-        Some(Media::Video)
-    } else if is(MUSIC) {
-        Some(Media::Music)
-    } else {
-        None
+    let path = store::plain_path(path);
+    match manage::kind_of(&path.file_name()?.to_string_lossy()) {
+        Kind::Photos => Some(Media::Photo),
+        Kind::Videos => Some(Media::Video),
+        Kind::Music => Some(Media::Music),
+        Kind::Documents | Kind::Other => None,
     }
 }
 
