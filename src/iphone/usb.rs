@@ -32,7 +32,7 @@ pub const NO_APPLE_SERVICE: &str = "To back up an iPhone, this PC needs Apple's 
 pub const NOT_TRUSTED: &str = "Unlock the iPhone. If it asks whether to trust this computer, tap Trust and type its passcode. If it does not ask, open the Apple Devices app once with the iPhone plugged in.";
 
 /// Said when the iPhone is locked and will not answer until it is unlocked.
-pub const LOCKED: &str = "Unlock the iPhone, then try again.";
+pub const IPHONE_LOCKED: &str = "Unlock the iPhone, then try again.";
 
 /// How an iPhone plugged in stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,7 +63,7 @@ fn said(e: &IdeviceError) -> String {
         {
             NO_APPLE_SERVICE.into()
         }
-        IdeviceError::DeviceLocked | IdeviceError::SessionInactive => LOCKED.into(),
+        IdeviceError::DeviceLocked | IdeviceError::SessionInactive => IPHONE_LOCKED.into(),
         IdeviceError::InvalidHostID | IdeviceError::NotFound => NOT_TRUSTED.into(),
         IdeviceError::DeviceNotFound | IdeviceError::NoEstablishedConnection => {
             "The iPhone is no longer connected. Plug it in again and unlock it.".into()

@@ -14,4 +14,4 @@ mod usb;
 
 pub use backup::{IphonePick, NEEDS_IPHONE_PASSWORD, iphone_backup};
 pub use link::{Details, Iphone, Photo, Progress};
-pub use usb::{Found, LOCKED, NO_APPLE_SERVICE, NOT_TRUSTED, UsbIphone, find_iphones};
+pub use usb::{Found, IPHONE_LOCKED, NO_APPLE_SERVICE, NOT_TRUSTED, UsbIphone, find_iphones};
