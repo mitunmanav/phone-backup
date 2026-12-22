@@ -40,8 +40,9 @@ finishes the job once group 01 can write personal data.
   `transfer_tab.rs`; reused in the report.
 - **Cannot move:** a fixed table with reasons and a hint:
   - App data and logins → "Sign in again; WhatsApp: see the WhatsApp page (07)."
-  - Alarms, home screen, settings, Wi-Fi passwords → "No public way to copy them."
+  - Alarms, settings, Wi-Fi passwords → "No public way to copy them."
     (Some settings move later in 05.)
+  - Home screen → goes over as pictures, one per page; Tools, Home screen puts it back (20).
   - eSIM, bank and authenticator apps → "Move these with the app's own transfer."
 - **Accounts:** `adb shell dumpsys account` lists account types and names; show only types
   and a masked name ("Google: a…@gmail.com") on screen, never in the report file.
