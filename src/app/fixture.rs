@@ -526,6 +526,10 @@ mod tests {
 
     #[test]
     fn esc_that_closes_a_dialog_leaves_the_page_where_it_is() {
+        // No file dialog from a test beside this one may count as open.
+        let _alone = crate::jobs::FILE_DIALOG_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut app = app();
         app.tab = Tab::Privacy;
         esc_frame(&mut app, true);
