@@ -402,8 +402,13 @@ fn drag_line(geo: &Geometry, a: At, b: At, pages: i32) -> String {
         format!("input motionevent MOVE {} {}", a.0 + 6, a.1 + 6),
         "sleep 0.2".into(),
     ];
-    let edge_y = a.1;
-    let (w, _) = geo.screen;
+    // Halfway down the screen, over the pages: the dock does not turn the page.
+    let (w, h) = geo.screen;
+    let edge_y = if pages == 0 { a.1 } else { h / 2 };
+    if pages != 0 {
+        steps.push(format!("input motionevent MOVE {} {edge_y}", a.0));
+        steps.push("sleep 0.2".into());
+    }
     for n in 0..pages.unsigned_abs() {
         let x = if pages > 0 {
             w - 6 - (n as i32 % 2) * 3
@@ -1232,7 +1237,8 @@ mod tests {
         let line = drag_line(&g, (135, 250), (405, 550), 2);
 
         assert_eq!(line.matches("sleep 1.3").count(), 2);
-        assert!(line.contains("MOVE 1074 250"), "{line}");
+        // At the right edge halfway down, where the pages turn and the dock is not.
+        assert!(line.contains("MOVE 1074 1200"), "{line}");
     }
 
     #[test]
@@ -1350,11 +1356,30 @@ mod tests {
                 work: false,
             });
             let said = std::sync::Mutex::new(Vec::new());
-            let say = |s: &str| said.lock().unwrap().push(s.to_string());
+            // A picture of the screen and its view before each move, which the phone tests
+            // keep when this test fails.
+            let shots = std::sync::atomic::AtomicUsize::new(0);
+            let shoot = |tag: &str| {
+                let n = shots.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let tag: String = tag.chars().filter(char::is_ascii_alphanumeric).collect();
+                let _ = phone.shell(&format!(
+                    "mkdir -p /sdcard/pb-shots; screencap -p /sdcard/pb-shots/{n:02}-{tag}.png; uiautomator dump /sdcard/pb-shots/{n:02}-{tag}.xml >/dev/null 2>&1"
+                ));
+            };
+            let say = |s: &str| {
+                said.lock().unwrap().push(s.to_string());
+                shoot(s);
+            };
+            if let Ok(nodes) = show_page(&phone, &before, 0) {
+                let grid = before.grid_or_least();
+                let screen = screen_size(&phone).unwrap_or((1080, 2400));
+                eprintln!("measured: {:?}", measure(&nodes, &before, 0, grid, screen));
+            }
 
             let done = arrange(&phone, &want, &say, &|| false)
                 .unwrap_or_else(|e| panic!("{e:?}\n{:?}", said.lock().unwrap()));
 
+            shoot("arranged");
             let Ok(Read::Saved(now)) = read_home_screen(&phone) else {
                 panic!("not read after arranging");
             };
