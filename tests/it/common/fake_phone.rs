@@ -52,6 +52,10 @@ struct State {
     apps: BTreeSet<String>,
     /// Apps installed only in a work profile: `pm list packages --user 0` leaves them out.
     work_apps: BTreeSet<String>,
+    /// Apps of the phone's system, not the user's.
+    system_apps: BTreeSet<String>,
+    /// Apps turned off (`pm disable-user`).
+    off_apps: BTreeSet<String>,
     /// Other Android users beside the main user 0, such as a work profile: id and name.
     extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
@@ -607,6 +611,21 @@ impl FakePhone {
                 (bytes.as_bytes().to_vec(), TIME),
             );
         }
+    }
+
+    /// Adds an app of the phone's system, which the user did not install.
+    pub fn add_system_app(&self, package: &str) {
+        self.state().system_apps.insert(package.into());
+    }
+
+    /// The apps turned off.
+    pub fn apps_off(&self) -> Vec<String> {
+        self.state().off_apps.iter().cloned().collect()
+    }
+
+    /// True while the user's app `package` is installed.
+    pub fn has_app(&self, package: &str) -> bool {
+        self.state().apps.contains(package)
     }
 
     /// Stop is pressed while the next app installs, so that install fails.
@@ -1596,9 +1615,22 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             }
             out
         }
+        ("pm", "list") if w.iter().any(|a| a == "-s" || a == "-d") => {
+            let (mut out, listed) = match w.iter().any(|a| a == "-s") {
+                true => ("package:android\n".to_string(), &s.system_apps),
+                false => (String::new(), &s.off_apps),
+            };
+            for pkg in listed {
+                out += &format!("package:{pkg}\n");
+            }
+            if line.ends_with("; echo __pb_end=0") {
+                out += "__pb_end=0\n";
+            }
+            out
+        }
         ("pm", "list") => {
             let mut out = "package:android\n".to_string();
-            for pkg in &s.apps {
+            for pkg in s.apps.iter().chain(&s.system_apps) {
                 out += &format!("package:{pkg}\n");
             }
             // Without `--user 0` the list holds every profile's apps.
@@ -1608,6 +1640,44 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
                 }
             }
             if line.ends_with("; echo __pb_end=0") {
+                out += "__pb_end=0\n";
+            }
+            out
+        }
+        ("pm", "uninstall") => {
+            let pkg = w.last().cloned().unwrap_or_default();
+            match s.apps.remove(&pkg) {
+                true => {
+                    let dir = format!("/data/app/{pkg}/");
+                    s.files.retain(|p, _| !p.starts_with(&dir));
+                    "Success\n".into()
+                }
+                false => "Failure [DELETE_FAILED_INTERNAL_ERROR]\n".into(),
+            }
+        }
+        ("pm", "disable-user") | ("pm", "enable") => {
+            let pkg = w.last().cloned().unwrap_or_default();
+            if !s.apps.contains(&pkg) && !s.system_apps.contains(&pkg) {
+                return format!("Error: Unknown package: {pkg}\n");
+            }
+            if arg(1) == "enable" {
+                s.off_apps.remove(&pkg);
+                format!("Package {pkg} new state: enabled\n")
+            } else {
+                s.off_apps.insert(pkg.clone());
+                format!("Package {pkg} new state: disabled-user\n")
+            }
+        }
+        ("pm", "path") => {
+            let pkg = arg(2).trim_end_matches(';').to_string();
+            let dir = format!("/data/app/{pkg}/");
+            let mut out: String = s
+                .files
+                .keys()
+                .filter(|p| p.starts_with(&dir))
+                .map(|p| format!("package:{p}\n"))
+                .collect();
+            if line.ends_with("echo __pb_end=0") {
                 out += "__pb_end=0\n";
             }
             out

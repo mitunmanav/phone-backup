@@ -1,9 +1,11 @@
 //! Phone manager: the phone's files listed, copied to this computer and back, renamed, moved,
-//! put in new folders and deleted, on the fake phone, never outside shared storage.
+//! put in new folders and deleted, never outside shared storage; and its apps listed,
+//! installed, removed, turned off and saved, never one the phone needs.
 
 use crate::common::{FakePhone, folder};
 use phone_backup::manage::{
-    Tree, copy_to_pc, copy_to_phone, delete, move_into, new_folder, rename,
+    Tree, copy_to_pc, copy_to_phone, delete, install, list_apps, move_into, new_folder, rename,
+    save_apk, set_on, uninstall,
 };
 use std::fs;
 
@@ -204,4 +206,115 @@ fn a_delete_outside_shared_storage_is_refused_before_anything_goes() {
 
     assert!(err.contains("Only the phone's own storage"), "{err}");
     assert!(phone.file("/sdcard/notes.txt").is_some());
+}
+
+/// A phone with two apps the user installed, one in two pieces, and two of the system's.
+fn phone_with_apps() -> FakePhone {
+    let phone = FakePhone::new();
+    phone.add_app("com.whatsapp", &[("base.apk", "whatsapp")]);
+    phone.add_app(
+        "org.videolan.vlc",
+        &[("base.apk", "vlc"), ("split_config.arm64_v8a.apk", "arm")],
+    );
+    phone.add_system_app("com.android.systemui");
+    phone.add_system_app("com.samsung.android.bixby.agent");
+    phone
+}
+
+#[test]
+fn apps_are_listed_with_the_users_own_first_and_their_sizes() {
+    let phone = phone_with_apps();
+
+    let apps = list_apps(&phone).unwrap();
+
+    let listed: Vec<(&str, bool, u64)> = apps
+        .iter()
+        .map(|a| (a.package.as_str(), a.system, a.size))
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ("com.whatsapp", false, 8),
+            ("org.videolan.vlc", false, 6),
+            ("android", true, 0),
+            ("com.android.systemui", true, 0),
+            ("com.samsung.android.bixby.agent", true, 0)
+        ]
+    );
+}
+
+#[test]
+fn a_system_app_can_be_turned_off_and_on_but_never_one_the_phone_needs() {
+    let phone = phone_with_apps();
+
+    set_on(&phone, "com.samsung.android.bixby.agent", false).unwrap();
+    let refused = set_on(&phone, "com.android.systemui", false).unwrap_err();
+
+    assert!(refused.contains("keeps the phone working"), "{refused}");
+    assert_eq!(phone.apps_off(), ["com.samsung.android.bixby.agent"]);
+    assert!(list_apps(&phone).unwrap().iter().any(|a| a.off));
+    set_on(&phone, "com.samsung.android.bixby.agent", true).unwrap();
+    assert!(phone.apps_off().is_empty());
+}
+
+#[test]
+fn an_app_is_removed_and_one_not_there_says_the_phone_refused() {
+    let phone = phone_with_apps();
+
+    uninstall(&phone, "com.whatsapp", true).unwrap();
+    let err = uninstall(&phone, "com.whatsapp", false).unwrap_err();
+
+    assert!(!phone.has_app("com.whatsapp"));
+    assert!(err.contains("did not remove"), "{err}");
+}
+
+#[test]
+fn an_apps_installers_are_saved_to_this_computer_never_over_a_file() {
+    let phone = phone_with_apps();
+    let to = folder();
+    fs::write(to.path().join("com.whatsapp.apk"), "an older copy").unwrap();
+
+    let one = save_apk(&phone, "com.whatsapp", to.path()).unwrap();
+    let set = save_apk(&phone, "org.videolan.vlc", to.path()).unwrap();
+
+    assert_eq!(one, to.path().join("com.whatsapp (2).apk"));
+    assert_eq!(fs::read(&one).unwrap(), b"whatsapp");
+    assert_eq!(
+        fs::read(set.join("split_config.arm64_v8a.apk")).unwrap(),
+        b"arm"
+    );
+}
+
+#[test]
+fn a_folder_of_split_installers_installs_as_one_app() {
+    let phone = phone_with_apps();
+    let here = folder();
+    let set = here.path().join("Maps");
+    fs::create_dir(&set).unwrap();
+    fs::write(set.join("base.apk"), "maps").unwrap();
+    fs::write(set.join("split_config.en.apk"), "en").unwrap();
+    fs::write(set.join("readme.txt"), "not an app").unwrap();
+
+    let said = install(&phone, &set, &quiet).unwrap();
+
+    assert_eq!(said, "Installed Maps.");
+    assert_eq!(
+        phone.installed(),
+        [vec![
+            "base.apk".to_string(),
+            "split_config.en.apk".to_string()
+        ]]
+    );
+}
+
+#[test]
+fn a_file_that_is_not_an_installer_is_refused_before_the_phone_is_asked() {
+    let phone = phone_with_apps();
+    let here = folder();
+    fs::write(here.path().join("photo.jpg"), "jpeg").unwrap();
+
+    let err = install(&phone, &here.path().join("photo.jpg"), &quiet).unwrap_err();
+
+    assert!(err.contains("is not an app installer"), "{err}");
+    assert!(phone.installed().is_empty());
 }

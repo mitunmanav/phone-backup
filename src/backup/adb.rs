@@ -221,6 +221,21 @@ pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), Strin
     Ok((files, apps_size(&apps.0)))
 }
 
+/// Every installer file of the apps the user installed (not the system's): (package, path on
+/// the phone, size, time). An app whose installers could not all be listed is left out. Only
+/// reads.
+pub fn app_installers(phone: &dyn Device) -> Result<Vec<(String, String, u64, i64)>, String> {
+    let said = phone.shell(APPS)?;
+    let (apks, _) = parse_apps(&said).ok_or(NOT_LISTED_APPS)?;
+    Ok(apks
+        .into_iter()
+        .map(|(size, mtime, pkg, path)| (pkg, path, size, mtime))
+        .collect())
+}
+
+const NOT_LISTED_APPS: &str =
+    "The phone's apps could not be listed. Unlock the phone and keep it unlocked, then try again.";
+
 /// One file on the phone as its listing gave it: the whole path on the phone, its size and its
 /// time (seconds since 1970).
 #[derive(Clone, Debug, PartialEq, Eq)]
