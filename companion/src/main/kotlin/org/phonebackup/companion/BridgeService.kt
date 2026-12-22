@@ -1,17 +1,22 @@
 package org.phonebackup.companion
 
 import android.Manifest
+import android.annotation.SuppressLint
 import android.annotation.TargetApi
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.app.Service
 import android.app.WallpaperManager
+import android.content.BroadcastReceiver
 import android.content.ContentProviderOperation
 import android.content.ContentResolver
 import android.content.ContentUris
 import android.content.ContentValues
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
@@ -22,6 +27,8 @@ import android.provider.CalendarContract
 import android.provider.CallLog
 import android.provider.ContactsContract
 import android.provider.Telephony
+import android.telephony.SmsManager
+import android.telephony.SubscriptionManager
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -34,12 +41,17 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketTimeoutException
 import java.util.TimeZone
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import org.json.JSONArray
 import org.json.JSONObject
 import kotlin.concurrent.thread
 
 private const val PORT = 47621
 private const val IDLE_MS = 10 * 60 * 1000
+/** How long to wait for a text to go out: the phone may ask its user about it first. */
+private const val SEND_WAIT_S = 90L
 /** The columns of a contact's detail row the helper lists. */
 private val CONTACT_LIST_COLUMNS =
     arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") + (1..15).map { "data$it" }
@@ -54,6 +66,8 @@ private const val TIME_LIMIT = "time_limit"
 class BridgeService : Service() {
     /** The token, the proof and the connection each start from the PC changes. */
     private val starts = Starts()
+    /** How many texts were sent, so each hears only its own answers. */
+    private val sent = AtomicInteger()
     /** The listening socket, closed when Android says time is up. */
     @Volatile private var server: ServerSocket? = null
 
@@ -239,6 +253,7 @@ class BridgeService : Service() {
                     }
                 }
                 "mms" -> listMms(each)
+                "sims" -> listSims(each)
                 // Only the messages app may read these: anything else is refused with a
                 // SecurityException, which the PC hears as permission_denied.
                 "blocked" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) listBlocked(each)
@@ -276,6 +291,8 @@ class BridgeService : Service() {
             "join" -> joinContacts(item)
             else -> false
         }
+
+        override fun send(to: String, body: String, sim: Int?) = sendText(to, body, sim)
 
         override fun messagesApp(): JSONObject {
             val current = Telephony.Sms.getDefaultSmsPackage(this@BridgeService)
@@ -373,6 +390,73 @@ class BridgeService : Service() {
         val id = item.optString("_id").toLongOrNull() ?: return false
         val date = item.optString("date").toLongOrNull() ?: return false
         return contentResolver.delete(all, "_id=? AND date=?", arrayOf("$id", "$date")) == 1
+    }
+
+    /** The SIMs in the phone, with `default` on the one texts go out from unless told otherwise. */
+    @SuppressLint("MissingPermission") // Without it Android throws, which the PC hears as permission_denied.
+    private fun listSims(each: (JSONObject) -> Unit) {
+        val usual = if (Build.VERSION.SDK_INT >= 24) SubscriptionManager.getDefaultSmsSubscriptionId() else null
+        val sims = getSystemService(SubscriptionManager::class.java)?.activeSubscriptionInfoList ?: return
+        for (sim in sims) {
+            val item = JSONObject()
+                .put("sub_id", "${sim.subscriptionId}")
+                .put("slot", "${sim.simSlotIndex}")
+                .put("name", sim.displayName?.toString() ?: "")
+                .put("carrier", sim.carrierName?.toString() ?: "")
+            if (sim.subscriptionId == usual) item.put("default", "1")
+            each(item)
+        }
+    }
+
+    /**
+     * Sends one text and waits for what became of each part. Android keeps it in the messages app
+     * as sent. A phone that asks its user first, as for a number that costs extra, answers once
+     * they have.
+     */
+    @SuppressLint("MissingPermission") // Without it Android throws, which the PC hears as permission_denied.
+    private fun sendText(to: String, body: String, sim: Int?): List<Int?> {
+        val sms = messagesOf(sim)
+        val parts = sms.divideMessage(body)
+        val results = arrayOfNulls<Int>(parts.size)
+        val waiting = CountDownLatch(parts.size)
+        val action = "$packageName.SENT.${sent.incrementAndGet()}"
+        val receiver = object : BroadcastReceiver() {
+            override fun onReceive(context: Context, intent: Intent) {
+                val part = intent.getIntExtra("part", -1)
+                if (part !in results.indices || results[part] != null) return
+                results[part] = resultCode
+                waiting.countDown()
+            }
+        }
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(receiver, IntentFilter(action), RECEIVER_NOT_EXPORTED)
+        } else {
+            @SuppressLint("UnspecifiedRegisterReceiverFlag")
+            registerReceiver(receiver, IntentFilter(action))
+        }
+        try {
+            val answers = parts.indices.mapTo(ArrayList()) { part ->
+                val intent = Intent(action).setPackage(packageName).putExtra("part", part)
+                PendingIntent.getBroadcast(this, part, intent, PendingIntent.FLAG_ONE_SHOT or PendingIntent.FLAG_IMMUTABLE)
+            }
+            if (parts.size == 1) {
+                sms.sendTextMessage(to, null, body, answers[0], null)
+            } else {
+                sms.sendMultipartTextMessage(to, null, parts, answers, null)
+            }
+            waiting.await(SEND_WAIT_S, TimeUnit.SECONDS)
+        } finally {
+            unregisterReceiver(receiver)
+        }
+        return results.toList()
+    }
+
+    /** What sends texts from the SIM with the subscription id `sim`, or from the phone's usual one. */
+    @Suppress("DEPRECATION")
+    private fun messagesOf(sim: Int?): SmsManager = when {
+        Build.VERSION.SDK_INT >= 31 -> getSystemService(SmsManager::class.java).let { if (sim == null) it else it.createForSubscriptionId(sim) }
+        sim == null -> SmsManager.getDefault()
+        else -> SmsManager.getSmsManagerForSubscriptionId(sim)
     }
 
     /** Every event's reminders, by the event's id; none when the phone will not tell. */

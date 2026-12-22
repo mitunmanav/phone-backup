@@ -106,6 +106,15 @@ pub struct Personal {
     /// Picture messages (numbered from 1) deleted from the phone through the helper.
     pub deleted_mms: Vec<usize>,
     pub role: Role,
+    /// The phone's SIMs, as `sims` lists them.
+    pub sims: Vec<Value>,
+    /// The phone does not let the helper send texts.
+    pub send_denied: bool,
+    /// Android's result for each part of a text to a number, "" for a part it says nothing of. A
+    /// text to any other number goes out in one part.
+    pub send_results: Map<String, Value>,
+    /// The texts sent: to whom, what, and the SIM's subscription id or "" for the usual one.
+    pub sent: Vec<(String, String, String)>,
     /// The numbers the user blocked, which only the messages app may read and add.
     pub blocked: Vec<Value>,
     /// The wallpapers the helper copies out for the PC: which screen, the phone file and its
@@ -258,6 +267,12 @@ impl Personal {
             sms: items("sms"),
             mms,
             about: Some(json!({"app": phone["app"], "sdk": phone["sdk"], "perms": phone["perms"]})),
+            sims: items("sims"),
+            send_denied: phone["send_denied"] == true,
+            send_results: phone["send_results"]
+                .as_object()
+                .cloned()
+                .unwrap_or_default(),
             zone: phone["zone"].as_str().map(str::to_string),
             role: Role {
                 holder,
@@ -500,6 +515,36 @@ impl Personal {
         }
     }
 
+    /// Sends one text, as the helper does: its answer, or the error it gives.
+    fn send(&mut self, request: &Value) -> Result<Value, &'static str> {
+        let (to, body) = (field(request, "to"), field(request, "body"));
+        let to = to.trim();
+        if to.is_empty() || body.trim().is_empty() {
+            return Err("bad_request");
+        }
+        if self.send_denied {
+            return Err("permission_denied");
+        }
+        let results = match self.send_results.get(to).and_then(Value::as_array) {
+            Some(results) => results.iter().map(Value::as_i64).collect(),
+            None => vec![Some(-1)],
+        };
+        let why = match results.iter().find(|r| **r != Some(-1)) {
+            None => "",
+            Some(None) => "no_answer",
+            Some(Some(2 | 100)) => "radio_off",
+            Some(Some(4)) => "no_service",
+            Some(Some(5..=8 | 33)) => "refused",
+            Some(Some(_)) => "failed",
+        };
+        let sent = results.iter().filter(|r| **r == Some(-1)).count();
+        if sent > 0 {
+            self.sent
+                .push((to.to_string(), body, field(request, "sub_id")));
+        }
+        Ok(json!({"ok": true, "parts": results.len(), "sent": sent, "why": why}))
+    }
+
     fn update_contact(&mut self, raw: &str, item: &Value) -> bool {
         let Some(remove) = ids(item, "remove") else {
             return false;
@@ -582,6 +627,7 @@ impl Personal {
                 .filter(|(i, _)| !self.deleted_mms.contains(&(i + 1)))
                 .map(|(i, m)| mms_item(i + 1, m))
                 .collect(),
+            "sims" => self.sims.clone(),
             "blocked" => self.blocked.clone(),
             "wallpaper" => self
                 .wallpapers
@@ -1101,6 +1147,10 @@ fn answers(
                 json!({"ok": true, "done": done, "failed": failed}),
             )]
         }
+        "send" => match personal.send(request) {
+            Ok(answer) => vec![with_id(id, answer)],
+            Err(code) => error(code),
+        },
         "sms_role" => vec![personal.role.answer(id)],
         _ => error("unknown_op"),
     }

@@ -168,7 +168,7 @@ class TranscriptTest {
         private var texts = 0
 
         init {
-            for (kind in listOf("contacts", "calllog", "calendar", "sms", "mms")) {
+            for (kind in listOf("contacts", "calllog", "calendar", "sms", "mms", "sims")) {
                 val items = state.optJSONArray(kind) ?: JSONArray()
                 kept[kind] = (0 until items.length()).map { items.getJSONObject(it) }.toMutableList()
             }
@@ -314,6 +314,13 @@ class TranscriptTest {
                 .put("addresses", people)
                 .put("parts", listed)
             return true
+        }
+
+        /** `send_results` names what becomes of a text to a number; any other goes out in one part. */
+        override fun send(to: String, body: String, sim: Int?): List<Int?> {
+            if (state.optBoolean("send_denied")) throw SecurityException("SEND_SMS")
+            val results = state.optJSONObject("send_results")?.optJSONArray(to) ?: return listOf(SENT)
+            return (0 until results.length()).map { (results.get(it) as? Number)?.toInt() }
         }
 
         override fun messagesApp(): JSONObject {

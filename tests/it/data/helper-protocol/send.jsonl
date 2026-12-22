@@ -1,0 +1,30 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "sims": [{"sub_id": "1", "slot": "0", "name": "Home", "carrier": "Example Mobile", "default": "1"}, {"sub_id": "4", "slot": "1", "name": "Work", "carrier": ""}], "send_results": {"+15550101": [-1, -1, -1], "+15550102": [-1, 4], "+15550103": [""], "+15550104": [2], "+15550105": [5], "+15550106": [1]}}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "a", "op": "list", "kind": "sims"}}
+{"get": {"id": "a", "item": {"sub_id": "1", "slot": "0", "name": "Home", "carrier": "Example Mobile", "default": "1"}}}
+{"get": {"id": "a", "item": {"sub_id": "4", "slot": "1", "name": "Work", "carrier": ""}}}
+{"get": {"id": "a", "end": true, "count": 2}}
+{"send": {"id": "send-0", "op": "send", "to": "+15550100", "body": "On my way"}}
+{"get": {"id": "send-0", "ok": true, "parts": 1, "sent": 1, "why": ""}}
+{"send": {"id": "send-1", "op": "send", "to": " +15550100 ", "body": "From the other SIM", "sub_id": "4"}}
+{"get": {"id": "send-1", "ok": true, "parts": 1, "sent": 1, "why": ""}}
+{"send": {"id": "send-2", "op": "send", "to": "+15550101", "body": "A long one"}}
+{"get": {"id": "send-2", "ok": true, "parts": 3, "sent": 3, "why": ""}}
+{"send": {"id": "send-3", "op": "send", "to": "+15550102", "body": "Half"}}
+{"get": {"id": "send-3", "ok": true, "parts": 2, "sent": 1, "why": "no_service"}}
+{"send": {"id": "send-4", "op": "send", "to": "+15550103", "body": "x"}}
+{"get": {"id": "send-4", "ok": true, "parts": 1, "sent": 0, "why": "no_answer"}}
+{"send": {"id": "send-5", "op": "send", "to": "+15550104", "body": "x"}}
+{"get": {"id": "send-5", "ok": true, "parts": 1, "sent": 0, "why": "radio_off"}}
+{"send": {"id": "send-6", "op": "send", "to": "+15550105", "body": "x"}}
+{"get": {"id": "send-6", "ok": true, "parts": 1, "sent": 0, "why": "refused"}}
+{"send": {"id": "send-7", "op": "send", "to": "+15550106", "body": "x"}}
+{"get": {"id": "send-7", "ok": true, "parts": 1, "sent": 0, "why": "failed"}}
+{"send": {"id": "send-8", "op": "send", "to": "", "body": "x"}}
+{"get": {"id": "send-8", "ok": false, "error": "bad_request"}}
+{"send": {"id": "send-9", "op": "send", "to": "+15550100", "body": " \n"}}
+{"get": {"id": "send-9", "ok": false, "error": "bad_request"}}
+{"send": {"id": "bye-0", "op": "bye"}}
+{"get": {"id": "bye-0", "ok": true}}
+{"closed": true}

@@ -1,0 +1,8 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "send_denied": true}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "send-0", "op": "send", "to": "+15550100", "body": "hi"}}
+{"get": {"id": "send-0", "ok": false, "error": "permission_denied"}}
+{"send": {"id": "bye-0", "op": "bye"}}
+{"get": {"id": "bye-0", "ok": true}}
+{"closed": true}

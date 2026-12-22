@@ -844,6 +844,17 @@ fn ask(mut socket: &TcpStream, request: &str, stopped: fn() -> bool) -> String {
     }
 }
 
+/// What became of a text the helper sent (see [`Helper::send_text`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TextSent {
+    /// The parts a long text goes out in.
+    pub parts: u64,
+    pub sent: u64,
+    /// Why the first part that did not go out did not: "radio_off", "no_service", "refused",
+    /// "no_answer" or "failed"; "" when all did.
+    pub why: String,
+}
+
 /// The phone's messages app now, as the helper sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SmsRole {
@@ -978,6 +989,34 @@ impl Helper {
         let mut conn = self.conn.borrow_mut();
         conn.timeout(120);
         items_done(&mut conn, what.op(), kind, items, "done")
+    }
+
+    /// Sends one text to one number, from the SIM with the subscription id `sim` or the phone's
+    /// usual one. Once asked, Stop does not cut it short: the caller must say what became of it.
+    /// [`Failure::Lost`] means the phone did not say, so it may have gone out.
+    pub fn send_text(&self, to: &str, body: &str, sim: Option<&str>) -> Result<TextSent, Failure> {
+        if stopped() {
+            return Err(Failure::Stopped);
+        }
+        let mut conn = self.conn.borrow_mut();
+        // Longer than the helper itself waits for the phone.
+        conn.timeout(120);
+        let id = next_id("send");
+        let mut request = serde_json::json!({"id": id, "op": "send", "to": to, "body": body});
+        if let (Some(sim), Some(request)) = (sim, request.as_object_mut()) {
+            request.insert("sub_id".into(), sim.into());
+        }
+        let request = request.to_string();
+        if request.len() > MAX_REQUEST {
+            return Err(Failure::Failed("too_long".into()));
+        }
+        let reply = conn.reply(&request, &id, false)?;
+        let n = |key: &str| field(&reply, key).as_u64().ok_or(Failure::Lost);
+        Ok(TextSent {
+            parts: n("parts")?,
+            sent: n("sent")?,
+            why: field(&reply, "why").as_str().unwrap_or("").to_string(),
+        })
     }
 
     /// The phone's messages app now; None when the phone did not answer. Not cut short by

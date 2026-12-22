@@ -101,6 +101,12 @@ internal interface Phone {
     /** Does `op` (see [CHANGES]) to one item of `kind` already on the phone; false when nothing changed. */
     fun change(op: String, kind: String, item: JSONObject): Boolean
 
+    /**
+     * Sends one text, from the SIM with the subscription id `sim`, or the phone's usual one. Gives
+     * Android's result for each part a long text is sent in, null for a part it said nothing of.
+     */
+    fun send(to: String, body: String, sim: Int?): List<Int?>
+
     /** `default`, `package`, `name` and `request`, for `sms_role`. */
     fun messagesApp(): JSONObject
 }
@@ -179,6 +185,7 @@ internal class Protocol(
                 "list" -> list(id, request.optString("kind"))
                 "insert" -> insert(id, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
                 in CHANGES -> change(id, op, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
+                "send" -> send(id, request)
                 "sms_role" -> {
                     val answer = JSONObject().put("id", id).put("ok", true)
                     val role = phone.messagesApp()
@@ -235,6 +242,19 @@ internal class Protocol(
             if (ok) inserted++
         }
         send(JSONObject().put("id", id).put("ok", true).put("inserted", inserted).put("failed", items.length() - inserted), true)
+    }
+
+    /** Sends the one text the user wrote on the computer. The PC paces several of them. */
+    private fun send(id: Any?, request: JSONObject) {
+        val to = request.optString("to").trim()
+        val body = request.optString("body")
+        if (to.isEmpty() || body.isBlank()) return send(failure(id, "bad_request"), true)
+        val results = phone.send(to, body, request.optString("sub_id").toIntOrNull())
+        val answer = JSONObject().put("id", id).put("ok", true)
+            .put("parts", results.size)
+            .put("sent", results.count { it == SENT })
+            .put("why", results.firstOrNull { it != SENT }.let { if (results.all { r -> r == SENT }) "" else whyNotSent(it) })
+        send(answer, true)
     }
 
     /** Changes each item on its own, so one the phone refuses fails alone. A missing permission ends them all. */
@@ -383,6 +403,20 @@ internal fun pairs(ids: List<Long>): List<Pair<Long, Long>> =
 
 /** The most contacts joined at once: more than any person has, and few enough for one request. */
 internal const val MAX_JOINED = 30
+
+/** Android's result for a part of a text that went out: Activity.RESULT_OK. */
+internal const val SENT = -1
+
+/** Why a part of a text did not go out, from Android's result (SmsManager.RESULT_…), null for none. */
+internal fun whyNotSent(result: Int?): String = when (result) {
+    null -> "no_answer"
+    // The phone is in flight mode, or its radio is off.
+    2, 100 -> "radio_off"
+    4 -> "no_service"
+    // The user or the phone's rules said no, or too many texts went out in a short time.
+    5, 6, 7, 8, 33 -> "refused"
+    else -> "failed"
+}
 
 /** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */
 internal fun smsType(type: Int) = if (type == 4 || type == 6) 5 else type
