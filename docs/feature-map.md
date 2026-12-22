@@ -167,7 +167,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Alarms and clock | Alarm list and settings | MT, SS, CP | — |
 | Wallpapers | Home and lock screen pictures | MT, SB, G1 | — |
 | Ringtones | Custom ringtones | MT, SY | ~ (as files) |
-| Home screen layout | Icons, folders, widgets | SS, SC, G1 (Pixel) | — |
+| Home screen layout | Icons, folders, widgets | SS, SC, G1 (Pixel) | ~ (Launcher3 phones: saved, shown, a guide, arranged by touch in beta) |
 | Phone settings | Display, sound, accessibility, keyboard | SS, SC, G1, HS | — |
 | Wi-Fi networks and passwords | Saved networks | SS, G1, SB (Shizuku or R), NB (R), TB (R) | — |
 | Bluetooth pairings | Paired headphones, cars, watches | SC, G1 | — |
@@ -319,7 +319,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | Copy contacts, messages, calls to the new phone | Personal data | MT, DF, SS, CP, MM, VE, G1 | Planned |
 | Copy apps | Reinstall on the new phone | MT, SS, CP, MM, G1 | ✓ |
 | Copy app data | Logins and saves | SS (Samsung), CP (some), G1 (some) | Out of scope |
-| Copy settings and home screen | Feels like the old phone | SS, G1 (Pixel) | — |
+| Copy settings and home screen | Feels like the old phone | SS, G1 (Pixel) | ~ (home screen as pictures and a guide, arranged by touch in beta) |
 | Keep using the old phone while it copies | Background transfer | SS, G1 | — |
 
 ### I. iPhone and cross-platform

@@ -405,7 +405,7 @@ impl App {
         for fact in [
             "The first phone is backed up into its own folder, then copied to the second.",
             "Anything the second phone already has is skipped, never replaced. Apps come back without their logins and data.",
-            "These do not move: app data and logins, alarms, settings, Wi-Fi passwords and the home screen. Move bank, authenticator and eSIM apps with their own transfer.",
+            "These do not move: app data and logins, alarms and Wi-Fi passwords. The home screen goes over as pictures; Tools, Home screen puts it back. Move bank, authenticator and eSIM apps with their own transfer.",
         ] {
             ui.add(egui::Label::new(txt(fact, 12.0, 400.0, t.muted)).wrap());
         }
