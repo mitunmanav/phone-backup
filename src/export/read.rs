@@ -3,7 +3,7 @@
 use super::calendar::{Event, checked_events};
 use super::format::{call_rows, contact_rows, who};
 use super::read_data;
-use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
+use super::text::{Message, calls, filed_under, messages, mms_tables, names, number_key, people};
 use super::time::{hold_zone, utc, when, when_ms};
 use crate::job::JobError;
 use crate::library;
@@ -199,15 +199,14 @@ pub(crate) fn picture_messages(
                     }
                 })
                 .collect();
-            // Address type 137 is the sender, 151 a recipient; "No result found." can follow it.
             // shortcut: a group message files under one person, until the page shows group chats.
-            let want = if me { "151" } else { "137" };
-            let people = people_of.get(m[0].as_str()).map_or(&[][..], Vec::as_slice);
-            let number = people
+            let people: Vec<(&str, &str)> = people_of
+                .get(m[0].as_str())
+                .map_or(&[][..], Vec::as_slice)
                 .iter()
-                .find(|a| a[2].starts_with(want))
-                .or(people.first())
-                .map_or(String::new(), |a| a[1].clone());
+                .map(|a| (a[1].as_str(), a[2].as_str()))
+                .collect();
+            let number = filed_under(!me, &people).to_string();
             let name = names.get(&number_key(&number)).cloned().unwrap_or_default();
             ((ms, number, name, me, text), files)
         })

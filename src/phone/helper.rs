@@ -1105,7 +1105,7 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
 }
 
 /// `items` as a JSON list, one item a line, as `fuller` saves them.
-fn json_list(items: &[Value]) -> String {
+pub(crate) fn json_list(items: &[Value]) -> String {
     use std::fmt::Write as _;
     let mut out = String::from("[\n");
     for (i, item) in items.iter().enumerate() {

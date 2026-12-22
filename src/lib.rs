@@ -6,6 +6,7 @@
 pub mod auto;
 pub mod backup;
 pub mod cloud;
+pub mod conversations;
 pub mod disk;
 pub mod drill;
 pub mod estimate;
