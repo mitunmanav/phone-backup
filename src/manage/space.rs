@@ -704,4 +704,71 @@ mod tests {
         assert_eq!(shared_folder(&files), "/sdcard/DCIM");
         assert_eq!(shared_folder(&files[..1]), "/sdcard/DCIM/A");
     }
+
+    /// Against a phone or emulator, in a folder of its own that it removes again.
+    mod on_phone {
+        use super::*;
+        use crate::phone::AdbDevice;
+
+        const DIR: &str = "/sdcard/E2E-space";
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn what_fills_the_phone_is_read_and_cleaned_up() {
+            let phone = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let make = format!(
+                "rm -rf {DIR}; mkdir -p {DIR}/empty/inner {DIR}/kept {DIR}/.cache; head -c 9000000 /dev/zero > {DIR}/kept/big.mp4; echo x > {DIR}/.cache/x.bin"
+            );
+            phone.shell(&make).unwrap();
+            let mut tree = Tree::read(&phone).unwrap();
+            let sdk = phone.shell("getprop ro.build.version.sdk").unwrap();
+            let sdk: u32 = sdk.trim().parse().unwrap();
+
+            let filled = Room::read(&phone, &tree).filled(&tree, "/sdcard");
+            assert!(
+                filled
+                    .shares
+                    .iter()
+                    .any(|(kind, n)| *kind == "Videos" && *n >= 9_000_000)
+            );
+            // Older phones print no use percentage and do not count their apps.
+            if sdk >= 28 {
+                let (used, free) = filled.total.expect("the phone's room");
+                assert!(used > 0 && free > 0);
+                assert!(
+                    filled
+                        .shares
+                        .iter()
+                        .any(|(kind, _)| *kind == "Apps and their data")
+                );
+            }
+
+            let empty = format!("{DIR}/empty");
+            assert!(
+                tree.empty_folders().contains(&empty),
+                "{:?}",
+                tree.empty_folders()
+            );
+            delete_empty(&phone, &mut tree, &[empty]).unwrap();
+            let cache = format!("{DIR}/.cache");
+            assert!(tree.caches().iter().any(|c| c.path == cache));
+            assert_eq!(clear_caches(&phone, &mut tree, &[cache]).unwrap().0, 1);
+
+            let big = tree.files_of(&[format!("{DIR}/kept")]);
+            let to = tempfile::tempdir().unwrap();
+            let moved = move_to_pc(&phone, &mut tree, &big, to.path(), &|_| {});
+            if phone.can_hash() {
+                moved.unwrap();
+                assert_eq!(
+                    std::fs::metadata(to.path().join("big.mp4")).unwrap().len(),
+                    9_000_000
+                );
+            } else {
+                moved.unwrap_err();
+            }
+            let left = phone.shell(&format!("find {DIR} -type f")).unwrap();
+            assert_eq!(left.trim().is_empty(), phone.can_hash(), "{left}");
+            phone.shell(&format!("rm -rf {DIR}")).unwrap();
+        }
+    }
 }

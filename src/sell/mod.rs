@@ -208,4 +208,26 @@ mod tests {
         facts.accounts = None;
         assert_eq!(facts.locking(), None);
     }
+
+    /// Against a phone or emulator. Only reads.
+    mod on_phone {
+        use super::*;
+        use crate::phone::AdbDevice;
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_real_phone_says_what_a_sale_needs() {
+            let phone = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let dest = tempfile::tempdir().unwrap();
+
+            let facts = look(&phone, "Emulator", dest.path()).unwrap();
+
+            assert_eq!(facts.backup, None);
+            assert!(facts.accounts.is_some(), "the accounts were not read");
+            assert!(facts.card.is_some());
+            open_accounts(&phone).unwrap();
+            open_phone_settings(&phone).unwrap();
+            phone.shell("input keyevent KEYCODE_HOME").unwrap();
+        }
+    }
 }
