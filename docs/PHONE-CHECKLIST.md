@@ -1024,3 +1024,5 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
 253. [manual] In Choose what to back up, set messages older than 1 year to be offered, then back
      up. Look for: the offer under the finished backup, the check of the backup, and the number of
      messages that would go. Cancel deletes nothing.
+254. [manual] On Linux, do steps 246 to 253. Look for: the same results as on Windows, the desktop's
+     own file dialogs, and in Import a file whose ending is in capitals, such as CONTACTS.VCF.
