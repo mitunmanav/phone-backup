@@ -3,7 +3,8 @@
 
 use crate::common::{FakeHome, FakePhone, folder};
 use phone_backup::backup::{Pick, adb_backup};
-use phone_backup::home_screen::{Grid, Item, Kind, Layout, Place, saved};
+use phone_backup::home_screen::{Grid, Item, Kind, Layout, PHONE_FOLDER, Place, saved};
+use phone_backup::restore::restore_version;
 
 fn quiet(_: phone_backup::job::Msg) {}
 
@@ -146,4 +147,55 @@ fn a_backup_of_files_alone_leaves_the_home_screen_out() {
 
     assert_eq!(saved(&s.root), None);
     assert!(!phone.shell_lines().iter().any(|l| l.contains("__pb_home")));
+}
+
+#[test]
+fn a_restore_puts_one_picture_per_page_on_the_phone_and_says_where() {
+    let old = FakePhone::new();
+    old.home_screen(FakeHome::launcher3(pixel_home()));
+    let dest = folder();
+    let root = adb_backup(&old, "Pixel", dest.path(), pick(), &quiet)
+        .unwrap()
+        .root;
+    let new = FakePhone::new();
+
+    let (said, _) =
+        restore_version(&new, "Pixel", &root, pick(), None, None, false, &quiet).unwrap();
+
+    let pushed: Vec<String> = new
+        .pushed()
+        .into_iter()
+        .filter(|p| p.starts_with(PHONE_FOLDER))
+        .collect();
+    assert_eq!(
+        pushed,
+        [
+            format!("{PHONE_FOLDER}/home-screen-page-1.png"),
+            format!("{PHONE_FOLDER}/home-screen-page-2.png")
+        ]
+    );
+    assert!(
+        said.contains("Pictures of the old home screen (2 pages, 6 icons, 1 folder and 1 widget) are on the phone in Pictures > Phone Backup > Home screen, 2 pages."),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_restore_check_puts_nothing_on_the_phone() {
+    let old = FakePhone::new();
+    old.home_screen(FakeHome::launcher3(pixel_home()));
+    let dest = folder();
+    let root = adb_backup(&old, "Pixel", dest.path(), pick(), &quiet)
+        .unwrap()
+        .root;
+    let new = FakePhone::new();
+
+    let (said, _) =
+        restore_version(&new, "Pixel", &root, pick(), None, None, true, &quiet).unwrap();
+
+    assert!(new.pushed().iter().all(|p| !p.starts_with(PHONE_FOLDER)));
+    assert!(
+        said.contains("The old home screen (2 pages, 6 icons, 1 folder and 1 widget) goes on the phone as pictures, one per page."),
+        "{said}"
+    );
 }

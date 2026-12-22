@@ -1784,6 +1784,14 @@ pub(crate) fn restore_in(
             (pick.data, pick.apps),
             check,
         ));
+        if pick.apps {
+            if !check {
+                report(Msg::Status(
+                    "Putting pictures of the home screen on the phone…".into(),
+                ));
+            }
+            keep(crate::home_screen::put_back(device, root, check));
+        }
     }
     let mut result = match result {
         Ok(()) => Ok((

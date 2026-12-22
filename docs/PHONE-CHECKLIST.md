@@ -867,3 +867,6 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      screen shows each page as you left it, the folder's apps listed under its page.
 197. [manual] Back up a Samsung phone with apps. Look for: the result says One UI Home does not
      share its layout, and the backup is otherwise whole.
+198. [manual] Restore the backup of step 196 with apps to a second phone. Look for: the result
+     says the pictures are in Pictures > Phone Backup > Home screen, and the phone's gallery
+     shows one picture per page with every app, the folder and the widget where they were.
