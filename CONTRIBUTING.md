@@ -85,7 +85,7 @@ check. `check_list` in `src/password/lists.rs` is the example.
 ## Branches and releases
 
 - `main` holds only released code, each release tagged `vX.Y.Z`. A merge to `main` that changes the app publishes it.
-- Work for the next version goes on one branch, `dev/X.Y.Z`: `dev/2.1.1` now, then `dev/2.2.0`. At release it merges to `main` and is deleted.
+- Work for the next version goes on one branch, `dev/X.Y.Z`: `dev/2.1.3` now, then `dev/2.2.0`. At release it merges to `main` and is deleted.
 - Cloud work lands on a temporary `claude/...` branch. The owner moves the `dev` branch onto it, then deletes it.
 - Dependabot opens its pull requests from `dependabot/...` branches against the `dev` branch, one grouped request per kind of dependency. Its commits may change only dependency versions; anything else is redone as the owner's commit.
 - Any other branch name fails `Check the branch name`.
