@@ -26,6 +26,7 @@ mod layout;
 mod library;
 mod manage;
 mod password;
+mod people;
 mod phone;
 mod restore;
 mod search;

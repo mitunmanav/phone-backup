@@ -26,7 +26,7 @@ pub use history::{
     AsOf, HISTORY, Recorder, Replaced, Run, as_of, changed_records, file_as_of, file_in, gone_from,
     keeps_run, rename_in_runs, runs, versions,
 };
-pub(crate) use history::{each_earlier, sign_records};
+pub(crate) use history::{each_earlier, sign_records, stamp_now};
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, delete_for_good, has_no_trash, merge_backups, rename_backup};
 pub use prune::{prune, runs_to_prune};

@@ -33,6 +33,13 @@ const KNOWN: [(&str, &str, bool); 8] = [
     ("com.microsoft.workaccount", "Microsoft", false),
 ];
 
+/// Whose accounts of the type `kind` are, such as "Google"; the type's own name when the app does
+/// not know it.
+pub(crate) fn maker(kind: &str) -> &str {
+    let known = KNOWN.iter().find(|(k, ..)| *k == kind);
+    known.map_or(kind, |k| k.1)
+}
+
 /// The accounts on the phone, each once; None when the phone does not say.
 pub fn accounts(phone: &dyn Device) -> Option<Vec<Account>> {
     listed(&phone.shell("dumpsys account").unwrap_or_default())

@@ -16,6 +16,7 @@ mod track;
 mod wifi;
 pub(crate) mod wire;
 
+pub(crate) use accounts::maker;
 pub use accounts::{Account, accounts};
 #[cfg(test)]
 pub(crate) use adb::adb_started;

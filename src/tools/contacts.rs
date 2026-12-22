@@ -84,12 +84,12 @@ fn key(line: &str) -> Option<String> {
     }
 }
 
-/// Merges vCards of one person: cards that share a phone number (last 10 digits) or an email
-/// and whose names agree, in any case. A card with no name joins by number or email alone. Two
-/// people with one name, or two people who share a home number or an email, stay apart.
-/// Returns the merged file and the number of cards before and after.
-fn merge_vcards(text: &str) -> (String, usize, usize) {
-    let cards = cards(text);
+/// The cards that are one person, as groups of places in `cards`: cards that share a phone number
+/// (last 10 digits) or an email and whose names agree, in any case. A card with no name joins by
+/// number or email alone. Two people with one name, or two people who share a home number or an
+/// email, stay apart. Each card is a contact's vCard lines; every card is in exactly one group,
+/// and a card with a name comes first in its group.
+pub(crate) fn same_people(cards: &[Vec<String>]) -> Vec<Vec<usize>> {
     let mut parent: Vec<usize> = (0..cards.len()).collect();
     fn root(p: &mut [usize], mut i: usize) -> usize {
         while p[i] != i {
@@ -184,6 +184,14 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
     for group in &mut groups {
         group.sort_by_key(|&i| !named[i]);
     }
+    groups
+}
+
+/// Merges vCards of one person (see [`same_people`]). Returns the merged file and the number of
+/// cards before and after.
+fn merge_vcards(text: &str) -> (String, usize, usize) {
+    let cards = cards(text);
+    let groups = same_people(&cards);
     let mut out = String::new();
     for group in &groups {
         out += "BEGIN:VCARD\r\nVERSION:3.0\r\n";

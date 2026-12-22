@@ -291,6 +291,35 @@ impl FakePhone {
         self.personal().add_contact(rows);
     }
 
+    /// Adds a contact kept in an account, its type and name split by a space ("com.google
+    /// ann@x.com"; "" for the phone's own), with details as [`FakePhone::add_contact`] takes them.
+    pub fn add_contact_in(&self, account: &str, name: &str, details: &[(&str, &str)]) {
+        let rows: Vec<Value> = std::iter::once(("name", name))
+            .chain(details.iter().copied())
+            .map(|(kind, value)| json!({"mimetype": format!("{MIME}{kind}"), "data1": value}))
+            .collect();
+        let account = account.split_once(' ').unwrap_or_default();
+        self.personal().add_contact_in(&rows, account);
+    }
+
+    /// The app of the account type `kind` keeps its contacts to itself, as WhatsApp does.
+    pub fn only_reads(&self, kind: &str) {
+        for row in &mut self.personal().contacts {
+            if row["account_type"] == kind {
+                row["read_only"] = "1".into();
+            }
+        }
+    }
+
+    /// Changes a number on the phone, as its user would.
+    pub fn change_number(&self, from: &str, to: &str) {
+        for row in &mut self.personal().contacts {
+            if row["data1"] == from {
+                row["data1"] = to.into();
+            }
+        }
+    }
+
     /// Gives the contact called `name` a photo, its thumbnail's bytes as Base64 `photo`.
     pub fn give_photo(&self, name: &str, photo: &str) {
         self.personal().add_detail(

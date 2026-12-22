@@ -1283,7 +1283,7 @@ fn added_line(path: &BackupRel, size: u64) -> serde_json::Value {
 
 /// The local date and time as a folder name: "2026-11-10_143205".
 #[cfg(windows)]
-fn stamp_now() -> String {
+pub(crate) fn stamp_now() -> String {
     // SAFETY: GetLocalTime only fills the struct it is given.
     let t = unsafe {
         let mut t = std::mem::zeroed();
@@ -1298,7 +1298,7 @@ fn stamp_now() -> String {
 
 /// The local date and time as a folder name, in the zone Linux names; UTC when it names none.
 #[cfg(target_os = "linux")]
-fn stamp_now() -> String {
+pub(crate) fn stamp_now() -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX));
@@ -1316,7 +1316,7 @@ fn local_stamp(ms: i64) -> String {
 
 /// The UTC date and time as a folder name, where the local time zone is not read.
 #[cfg(not(any(windows, target_os = "linux")))]
-fn stamp_now() -> String {
+pub(crate) fn stamp_now() -> String {
     let secs = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64);

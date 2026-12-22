@@ -7,11 +7,11 @@ mod free;
 mod heic;
 mod small;
 
-pub(crate) use contacts::folded;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use contacts::fuzz_vcards;
 pub use contacts::{MERGED, merge_contacts, unmerge_contacts};
+pub(crate) use contacts::{folded, same_people};
 pub use dupes::{delete_copies, duplicates};
 pub use free::{CHECK_STOPPED, NO_CHECKSUMS, chosen_on_phone, delete_from_phone, match_on_phone};
 #[cfg(feature = "fuzzing")]

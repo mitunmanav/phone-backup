@@ -18,6 +18,7 @@ pub mod job;
 pub mod library;
 pub mod manage;
 pub mod password;
+pub mod people;
 pub mod phone;
 pub mod restore;
 pub mod search;

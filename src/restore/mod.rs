@@ -23,6 +23,7 @@ pub(crate) use files::{backup_sums, rescan, storage_of};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use items::fuzz_items;
+pub(crate) use items::{contacts, missing, saved_contacts};
 pub(crate) use personal::saved_counts;
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
 pub(crate) use personal::{Previous, RoleFor, give_back_sms_role, take_sms_role_for};
