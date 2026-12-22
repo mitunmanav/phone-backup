@@ -994,3 +994,33 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      (GNOME: Settings, Accessibility, Seeing) and the Orca screen reader. Look for: the app
      changes at once when High contrast is turned on or off, dark or light stays as chosen, Orca
      reads every button, and a folder can be dropped from the file manager.
+
+## Version 2.10.0: contacts and texts from the computer
+
+245. [auto: `contacts_are_added_changed_joined_deleted_and_put_back`] Open Tools, Phone, Contacts
+     and read the contacts. Add one, change its number, join it with another, split them, delete
+     both and put them back. Look for: each step shows in the phone's own Contacts app.
+246. [manual] On a phone with a Google account, change a contact's photo, birthday, address and
+     groups. Look for: the same on contacts.google.com a minute later, nothing else of the contact
+     changed, and Put back brings the old one back. A WhatsApp contact says it takes no changes.
+247. [manual] Export contacts from Google Contacts and from Outlook as .csv, and import both files
+     on the Contacts tab. Look for: names, numbers, emails, addresses and birthdays in the right
+     fields, and nothing added twice the second time. Then save all contacts as each of the three
+     kinds and import them in Google Contacts and Outlook.
+248. [manual] With more than 1,000 contacts, press Find duplicates. Look for: only pairs that are
+     one person, and after Join each shows once in the phone's Contacts app with all its numbers.
+249. [auto: `a_text_goes_out_and_shows_in_its_conversation`] Answer a conversation on the Messages
+     tab. Look for: "Sent to" and the name, and the text in the phone's messages app.
+250. [manual] On a Samsung, a Xiaomi and a Pixel, send yourself a text with an emoji longer than
+     70 letters, one to three people at once, and one in flight mode. Look for: the phone asks at
+     most once whether the helper may send, each person gets a text of their own, the parts are
+     counted right, and flight mode is named. On a phone with two SIMs, the one chosen is used.
+251. [manual] Look at Play Protect while the helper is put on a Samsung with sending built in. Look
+     for: no stronger warning than version 2.1.2 gave. If there is one, sending is taken out again.
+252. [manual] Delete three messages of a conversation, one with a picture, then a whole
+     conversation, then those older than 5 years. Look for: the phone asks to make Phone Backup
+     Helper its messages app, exactly the chosen messages go, your own app is the messages app
+     again after, and Put back brings them all back with their pictures.
+253. [manual] In Choose what to back up, set messages older than 1 year to be offered, then back
+     up. Look for: the offer under the finished backup, the check of the backup, and the number of
+     messages that would go. Cancel deletes nothing.
