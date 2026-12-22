@@ -658,6 +658,43 @@ workspace {
         );
     }
 
+    /// Against a real phone or emulator. It only reads, and presses Home once if the home
+    /// screen has not shown since the phone started.
+    mod on_phone {
+        use super::*;
+        use crate::phone::AdbDevice;
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_home_screen_is_read_with_its_pages_dock_and_grid() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            let phone = AdbDevice::new(serial.as_str());
+            let sdk: u32 = phone
+                .shell("getprop ro.build.version.sdk")
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .unwrap_or(0);
+            let raw = phone.shell(&command()).unwrap_or_default();
+
+            let read = read_home_screen(&phone);
+
+            match read {
+                Ok(Read::Saved(layout)) => {
+                    assert!(
+                        layout.pages() > 0 || !layout.in_dock().is_empty(),
+                        "{layout:?}\n{raw}"
+                    );
+                    assert!(layout.grid.is_some(), "no grid in:\n{raw}");
+                }
+                // Android 9 and older name no home screen app to the shell, and older Launcher3
+                // prints nothing: the backup goes on without a layout.
+                Ok(Read::NotShared { .. }) | Err(_) if sdk < 29 => {}
+                other => panic!("{other:?} on Android SDK {sdk}, from:\n{raw}"),
+            }
+        }
+    }
+
     #[test]
     fn the_command_reads_only_a_plain_package_name() {
         let c = command();

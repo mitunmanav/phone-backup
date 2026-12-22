@@ -855,3 +855,15 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      for: the same results as on Windows, a pattern typed with \ such as Movies\Old\** works
      like one with /, and the app list in Choose what to back up reads while the phone is on
      Wi-Fi.
+
+## Version 2.7.0: your home screen comes back
+
+195. [auto: `the_home_screen_is_read_with_its_pages_dock_and_grid`] On the emulator, the home
+     screen is read with its pages, dock and grid; on Android 9 and older the backup goes on
+     without it.
+196. [manual] On your own phone (a Pixel, Nothing or Motorola), put a widget, a folder of three
+     apps and an app on page 2, then back up with apps. Look for: the result says "Home screen
+     layout saved" with the right number of pages, icons, folders and widgets, and Tools, Home
+     screen shows each page as you left it, the folder's apps listed under its page.
+197. [manual] Back up a Samsung phone with apps. Look for: the result says One UI Home does not
+     share its layout, and the backup is otherwise whole.

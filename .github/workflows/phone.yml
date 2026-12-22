@@ -90,14 +90,15 @@ jobs:
           done
           exit 1
 
-      # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
-      # again if the phone's shell was cut off before the seed's last line (it can be, early on),
-      # adds the emulator over TCP too, prints what its shell tools can do (they differ by
-      # Android version), then runs `cargo phone` for the library, with the phone's warnings when
-      # a test fails. Skipped: the MTP test (an emulator has no USB file transfer) and the
-      # pending picture message test, which needs a tap to make the helper the messages app
-      # (docs/PHONE-CHECKLIST.md, step 27), and one that fails on these emulators for a reason
-      # not yet fixed: a name with a line break (step 19).
+      # Each script line runs on its own. Seeds the test files and messages
+      # (docs/e2e-seed.sh), again if the phone's shell was cut off before the seed's last
+      # line (it can be, early on), adds the emulator over TCP too, prints what its shell
+      # tools can do (they differ by Android version) and what its home screen app prints of
+      # its layout and screen, then runs `cargo phone` for the library, with the phone's
+      # warnings when a test fails. Skipped: the MTP test (an emulator has no USB file
+      # transfer) and the pending picture message test, which needs a tap to make the helper
+      # the messages app (docs/PHONE-CHECKLIST.md, step 27), and one that fails on these
+      # emulators for a reason not yet fixed: a name with a line break (step 19).
       - name: Run phone tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
@@ -116,4 +117,5 @@ jobs:
             sleep 15
             adb connect 127.0.0.1:5555
             adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; grep /storage /proc/mounts; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
+            adb -s emulator-5554 shell 'p=$(cmd role get-role-holders android.app.role.HOME 2>/dev/null | head -n 1); echo "home screen app: $p"; wm size; if [ -n "$p" ]; then dumpsys activity provider "$p" | head -120; dumpsys activity "$p" | grep -E "inv\.num|numShownHotseat|cellWidthPx|cellHeightPx"; fi; uiautomator dump /sdcard/home.xml >/dev/null 2>&1 && head -c 4000 /sdcard/home.xml; echo; rm -f /sdcard/home.xml; true'
             cargo test --locked --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }
