@@ -62,6 +62,7 @@ fn pick_json(p: &Pick) -> serde_json::Value {
         "check_contents": p.check_contents,
         "personal": p.personal,
         "keep_helper": p.keep_helper,
+        "skip": p.skip,
     })
 }
 
@@ -109,6 +110,7 @@ fn pick_from_json(v: &serde_json::Value) -> Option<Pick> {
         check_contents: flag("check_contents", base.check_contents)?,
         personal: flags(v.get("personal"), base.personal)?,
         keep_helper: flag("keep_helper", base.keep_helper)?,
+        skip: names("skip")?,
         ..base
     })
 }
@@ -200,6 +202,8 @@ impl Prefs {
             check_before_restore: text("check_before_restore") != "0",
             check_after_restore: text("check_after_restore") != "0",
             keep_helper: text("keep_helper") == "1",
+            // Patterns of files to leave out, one per line; none leaves nothing out.
+            skip: lines_of(&text("skip")),
             ..Pick::default()
         };
         Prefs {
@@ -288,6 +292,7 @@ impl Prefs {
             // not as nothing, which would load back as all folders.
             ("folders", as_lines(&p.folders)),
             ("only", as_lines(&p.only)),
+            ("skip", as_lines(&p.skip)),
             (
                 "max_size",
                 p.max_size.map(|m| m.to_string()).unwrap_or_default(),
@@ -397,6 +402,7 @@ mod tests {
                 check_before_restore: false,
                 check_after_restore: false,
                 keep_helper: true,
+                skip: ["**/Screenshots/**".into(), "*.tmp".into()].into(),
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),

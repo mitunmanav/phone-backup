@@ -24,6 +24,7 @@ mod mtp;
 mod names;
 mod pull;
 mod report;
+pub mod skip;
 pub(crate) mod tag;
 
 pub use adb::{
@@ -134,6 +135,9 @@ pub struct Pick {
     /// installs it only when it is missing, older than this app's or lost its permissions. Off
     /// by default: it is installed for each job and removed after.
     pub keep_helper: bool,
+    /// Backup only: patterns of files to leave out, such as `**/Screenshots/**` (see
+    /// [`skip`]). Single files picked by hand are copied whatever these say.
+    pub skip: BTreeSet<String>,
 }
 
 impl Default for Pick {
@@ -152,6 +156,7 @@ impl Default for Pick {
             check_before_restore: true,
             check_after_restore: true,
             keep_helper: false,
+            skip: BTreeSet::new(),
         }
     }
 }
@@ -184,6 +189,12 @@ impl Pick {
         self.wants_kind(kind(rel))
             && self.max_size.is_none_or(|m| size <= m)
             && self.in_folders(rel)
+            && !self.skips(rel)
+    }
+
+    /// True when one of the `skip` patterns leaves the file at `rel` out.
+    fn skips(&self, rel: &str) -> bool {
+        self.skip.iter().any(|p| skip::matches(p, rel))
     }
 
     /// True when files of type `k` (see [`kind`]) are chosen.
@@ -236,6 +247,7 @@ impl Pick {
         if let Some(max) = self.max_size {
             said.push(format!("Skips files over {}.", size(max)));
         }
+        said.extend(skip::words(&self.skip));
         said.join(" ")
     }
 
@@ -295,6 +307,7 @@ pub fn tally(files: &[(String, u64)], pick: &Pick) -> Tally {
         *t.folders.entry(top.to_string()).or_default() += *size;
         if fits
             && pick.in_folders(rel)
+            && !pick.skips(rel)
             && let Some(of_kind) = t.kinds.get_mut(k)
         {
             *of_kind += *size;

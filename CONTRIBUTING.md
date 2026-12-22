@@ -45,7 +45,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Finding adb, phone commands, spotting phones, Wi-Fi pairing, app updates | `src/phone/` (`adb.rs`, `devices.rs`, `wifi.rs`, `setup.rs`); the phone list kept up to date from adb's and Windows' news in `track.rs` |
 | The one way the library talks to a phone (`Device`, `AdbDevice`) | `src/phone/device.rs` |
 | Folders of small files from the phone in one `tar` stream: the phone's `tar` tested, the stream read and split into files | `src/phone/tar.rs`, used by `src/phone/link.rs` |
-| Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |
+| Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs`; files left out by name or folder in `src/backup/skip.rs` |
 | Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
 | The estimate before a backup: what is new since the last one, how long it takes, the room left on the backup drive | `src/estimate/` (`size.rs`, `time.rs`, `room.rs`); its line on the Backup page in `src/app/ui/backup_tab.rs`, speeds learned per phone kept in `src/app/prefs.rs` |
 | Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |

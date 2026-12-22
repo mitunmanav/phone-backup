@@ -443,6 +443,9 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose folders and files" dialog is open.
     choosing: bool,
+    /// A pattern being typed in the choose dialog's Leave out list, and why the last one typed
+    /// was refused.
+    skip_typed: (String, Option<&'static str>),
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
     mtp_folders: Option<(String, Option<TopFolders>)>,
@@ -929,6 +932,7 @@ impl App {
             sizes: None,
             tally: None,
             choosing: false,
+            skip_typed: (String::new(), None),
             mtp_folders: None,
             mtp_reading: false,
             again: false,

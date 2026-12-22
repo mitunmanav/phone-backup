@@ -731,6 +731,54 @@ fn statuses(phone: &FakePhone, dest: &Path, pick: Pick) -> Vec<String> {
 }
 
 #[test]
+fn files_left_out_by_name_or_folder_are_not_copied_and_the_report_says_so() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/IMG_1.jpg", "photo");
+    phone.put("/sdcard/DCIM/Screenshots/shot.png", "screen");
+    phone.put("/sdcard/Pictures/Screenshots/old.png", "screen");
+    phone.put("/sdcard/Download/setup.tmp", "temp");
+    phone.put("/sdcard/Download/menu.pdf", "menu");
+    let dest = folder();
+    let pick = Pick {
+        skip: ["**/Screenshots/**".into(), "*.TMP".into()].into(),
+        ..files_only()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &|_| {}).unwrap();
+
+    let root = &s.root;
+    assert!(root.join("files/DCIM/Camera/IMG_1.jpg").exists());
+    assert!(root.join("files/Download/menu.pdf").exists());
+    assert!(!root.join("files/DCIM/Screenshots").exists());
+    assert!(!root.join("files/Pictures/Screenshots").exists());
+    assert!(!root.join("files/Download/setup.tmp").exists());
+    assert_eq!(s.copied, 2);
+    assert!(
+        s.pick
+            .limits()
+            .contains("Leaves out screenshots and 1 pattern of yours."),
+        "{}",
+        s.pick.limits()
+    );
+}
+
+#[test]
+fn a_file_left_out_later_is_kept_in_the_backup_not_taken_as_gone() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Screenshots/shot.png", "screen");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    let pick = Pick {
+        skip: ["**/Screenshots/**".into()].into(),
+        ..files_only()
+    };
+
+    adb_backup(&phone, "Pixel", dest.path(), pick, &|_| {}).unwrap();
+
+    assert!(root.join("files/DCIM/Screenshots/shot.png").exists());
+}
+
+#[test]
 fn reading_the_phones_file_list_counts_the_files_found() {
     let phone = FakePhone::new();
     for i in 0..1200 {

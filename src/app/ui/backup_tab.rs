@@ -161,9 +161,13 @@ fn folders_line(pick: &Pick) -> String {
         }
         format!("Only {}", words::and_list(&names))
     };
-    match pick.max_size {
+    let line = match pick.max_size {
         Some(most) => format!("{folders}, skipping files over {}", size(most)),
         None => folders,
+    };
+    match backup::skip::words(&pick.skip) {
+        Some(left_out) => format!("{line}. {left_out}"),
+        None => line,
     }
 }
 
@@ -1532,6 +1536,7 @@ impl App {
             _ => None,
         };
         let pick = &mut self.pick;
+        let typed = &mut self.skip_typed;
         // A tick box on the left and the size of that choice on the right; long names are cut.
         let row =
             |ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: String, bytes: Option<u64>| {
@@ -1651,6 +1656,56 @@ impl App {
                             }
                         });
                 });
+                heading(ui, "Leave out");
+                for (label, pattern) in backup::skip::READY {
+                    let mut on = pick.skip.contains(pattern);
+                    if ui.checkbox(&mut on, label).changed() {
+                        if on {
+                            pick.skip.insert(pattern.to_string());
+                        } else {
+                            pick.skip.remove(pattern);
+                        }
+                    }
+                }
+                let own: Vec<String> = pick
+                    .skip
+                    .iter()
+                    .filter(|p| !backup::skip::READY.iter().any(|(_, r)| r == p))
+                    .cloned()
+                    .collect();
+                for pattern in own {
+                    ui.horizontal(|ui| {
+                        ui.label(&pattern);
+                        if ui.small_button("Remove").clicked() {
+                            pick.skip.remove(&pattern);
+                        }
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut typed.0)
+                            .hint_text("*.tmp or Movies/Old/**")
+                            .desired_width(200.0),
+                    );
+                    let entered =
+                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button("Add").clicked() || entered {
+                        match backup::skip::check_pattern(&typed.0) {
+                            Ok(p) => {
+                                pick.skip.insert(p);
+                                *typed = Default::default();
+                            }
+                            Err(why) => typed.1 = Some(why),
+                        }
+                    }
+                });
+                if let Some(why) = typed.1 {
+                    ui.label(RichText::new(why).color(t.warning));
+                }
+                ui.add(
+                    egui::Label::new(RichText::new(backup::skip::ALWAYS_SKIPPED).color(t.muted))
+                        .wrap(),
+                );
             });
             heading(ui, "Checking");
             ui.checkbox(&mut pick.check_contents, "Check file contents");
@@ -1898,6 +1953,20 @@ fn speed_key(way: estimate::Way, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_choices_line_says_what_is_left_out() {
+        let pick = Pick {
+            max_size: Some(1_000_000_000),
+            skip: [backup::skip::READY[0].1.to_string()].into(),
+            ..Pick::default()
+        };
+
+        assert_eq!(
+            folders_line(&pick),
+            "All folders, skipping files over 1.0 GB. Leaves out screenshots."
+        );
+    }
 
     #[test]
     fn the_usb_rule_shown_is_the_one_the_package_installs() {
