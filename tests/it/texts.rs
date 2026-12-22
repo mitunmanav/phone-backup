@@ -5,7 +5,8 @@ use crate::common::{Asked, FakePhone, folder};
 use phone_backup::backup::{Pick, adb_backup, verify};
 use phone_backup::people::{Halt, Phone};
 use phone_backup::texts::{
-    Chat, Message, Outcome, delete, kept, older_than, put_back, read, send, sims,
+    Chat, Message, Outcome, delete, kept, months_ago, old_ones, older_than, put_back, read, send,
+    sims,
 };
 use std::path::{Path, PathBuf};
 
@@ -145,6 +146,25 @@ fn messages_older_than_a_day_chosen_are_the_only_ones_deleted() {
 
     assert_eq!(old.len(), 2);
     assert_eq!(bodies(&gone.texts.chats), ["code 1", "hello"]);
+}
+
+#[test]
+fn old_messages_are_offered_only_once_the_backup_passed_its_check() {
+    let dest = folder();
+    let (phone, root) = backed_up(dest.path());
+    phone.add_text("HDFCBK", months_ago(1), 1, "code 2");
+    let to = at(&phone, dest.path());
+
+    let (now, old) = old_ones(&to, months_ago(6), &quiet).unwrap();
+
+    assert_eq!(bodies(&now.chats).len(), 5);
+    let mut said: Vec<&str> = old.iter().map(|m| m.body.as_str()).collect();
+    said.sort_unstable();
+    assert_eq!(said, ["code 1", "hello", "hi", "look"]);
+
+    std::fs::write(root.join("data/sms.txt"), "damaged").unwrap();
+    let refused = old_ones(&to, months_ago(6), &quiet).unwrap_err().words();
+    assert!(refused.contains("did not pass its check"), "{refused}");
 }
 
 #[test]

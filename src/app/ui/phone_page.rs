@@ -1,7 +1,10 @@
 //! The Phone page, opened from Tools: the connected phone's files, apps and storage, managed from
 //! this computer. Every change runs as a Tools job, so nothing else uses the phone meanwhile.
 
+use super::people_tab::PeopleTab;
+use super::read_page::{ROW, pick_row};
 use super::space_tab::SpaceTab;
+use super::texts_tab::TextsTab;
 use crate::*;
 use phone_backup::manage::{self, AppInfo, Item, Room, Tree};
 use std::sync::Mutex;
@@ -13,6 +16,8 @@ pub(crate) enum PhoneTab {
     Files,
     Space,
     Apps,
+    Contacts,
+    Messages,
 }
 
 /// A folder's items with their dates, kept with the folder and the change they were made for.
@@ -34,6 +39,8 @@ pub(crate) struct Manage {
     room: Arc<Mutex<Option<Room>>>,
     /// What the Space tab shows and what is chosen there.
     pub(crate) space: SpaceTab,
+    pub(crate) people: PeopleTab,
+    pub(crate) texts: TextsTab,
     /// The folder shown.
     pub(super) dir: String,
     /// The folder's items with their dates, made when the folder or the tree changes.
@@ -93,14 +100,30 @@ fn size_or_none(bytes: u64) -> String {
 impl App {
     /// Opens the Phone page for the connected phone, reading its files when it is a new one.
     pub(crate) fn open_phone_page(&mut self) {
+        let tab = self.manage.tab;
+        if self.show_phone(tab) {
+            self.read_unread_files();
+        }
+    }
+
+    /// Goes to the Phone page's `tab` for the connected phone, starting over when it is a new
+    /// one. False with no phone.
+    pub(super) fn show_phone(&mut self, tab: PhoneTab) -> bool {
         let Some((serial, model)) = self.adb_phone() else {
-            return;
+            return false;
         };
         if self.manage.phone.as_ref().map(|p| &p.0) != Some(&serial) {
             self.manage = Manage::for_phone(serial, model);
         }
+        self.manage.tab = tab;
         self.go(Tab::Phone);
-        if self.manage.tree().is_none() {
+        true
+    }
+
+    /// Reads the phone's files for the tabs that show them, unless they were read.
+    fn read_unread_files(&mut self) {
+        let shown = matches!(self.manage.tab, PhoneTab::Files | PhoneTab::Space);
+        if shown && self.manage.tree().is_none() && !self.running() {
             self.read_phone();
         }
     }
@@ -211,6 +234,8 @@ impl App {
                 (PhoneTab::Files, tr("Files")),
                 (PhoneTab::Space, tr("Space")),
                 (PhoneTab::Apps, tr("Apps")),
+                (PhoneTab::Contacts, tr("Contacts")),
+                (PhoneTab::Messages, tr("Messages")),
             ] {
                 if ui.selectable_label(self.manage.tab == tab, label).clicked() {
                     self.manage.tab = tab;
@@ -218,6 +243,7 @@ impl App {
                     if tab == PhoneTab::Apps && self.manage.apps.is_none() && !self.running() {
                         self.read_apps();
                     }
+                    self.read_unread_files();
                 }
             }
         });
@@ -250,6 +276,8 @@ impl App {
             PhoneTab::Files => self.phone_files(ui, t, busy),
             PhoneTab::Space => self.phone_space(ui, t, busy),
             PhoneTab::Apps => self.phone_apps(ui, t, busy),
+            PhoneTab::Contacts => self.phone_people(ui, t, busy),
+            PhoneTab::Messages => self.phone_texts(ui, t, busy),
         }
     }
 
@@ -619,21 +647,27 @@ impl App {
         });
     }
 
-    /// Reads the phone's apps as a Tools job.
-    /// The Apps part of the Phone page is on screen: it has a search box.
-    pub(crate) fn apps_shown(&self) -> bool {
-        self.manage.tab == PhoneTab::Apps && self.manage.apps.is_some()
+    /// The part of the Phone page on screen has a search box.
+    pub(crate) fn phone_searchable(&self) -> bool {
+        match self.manage.tab {
+            PhoneTab::Files | PhoneTab::Space => false,
+            PhoneTab::Apps => self.manage.apps.is_some(),
+            PhoneTab::Contacts => self.manage.people.searchable(),
+            PhoneTab::Messages => self.manage.texts.searchable(),
+        }
     }
 
     /// Reads again what the Phone page shows, as its Refresh does.
     pub(crate) fn refresh_phone(&mut self) {
-        if self.manage.tab == PhoneTab::Apps {
-            self.read_apps();
-        } else {
-            self.read_phone();
+        match self.manage.tab {
+            PhoneTab::Files | PhoneTab::Space => self.read_phone(),
+            PhoneTab::Apps => self.read_apps(),
+            PhoneTab::Contacts => self.read_people(),
+            PhoneTab::Messages => self.read_texts(),
         }
     }
 
+    /// Reads the phone's apps as a Tools job.
     fn read_apps(&mut self) {
         let Some((serial, _)) = self.manage.phone.clone() else {
             return;
@@ -825,4 +859,41 @@ impl App {
             },
         );
     }
+}
+
+/// One line of a list: a tick, and a name with a line of details that opens it. Whether the tick
+/// changed, and whether the name was pressed.
+pub(super) fn tick_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    can: bool,
+    on: &mut bool,
+    title: &str,
+    note: &str,
+) -> (bool, bool) {
+    ui.horizontal(|ui| {
+        ui.set_height(ROW);
+        let tick = ui.add_enabled(can, egui::Checkbox::without_text(on));
+        tick.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, can, *on, title));
+        let pressed = pick_row(ui, t, title, note, false).clicked();
+        (tick.changed(), pressed)
+    })
+    .inner
+}
+
+/// A copy that can be put back: when it was kept and what it holds, with its button. True when
+/// that was pressed.
+pub(super) fn copy_row(ui: &mut egui::Ui, t: &Tokens, can: bool, what: &str, who: &str) -> bool {
+    ui.horizontal(|ui| {
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let pressed = quiet(ui, t, tr("Put back"), can).clicked();
+            ui.with_layout(Layout::top_down(Align::Min), |ui| {
+                ui.add(egui::Label::new(txt(what, 13.0, 600.0, t.ink)).truncate());
+                ui.add(egui::Label::new(txt(who, 13.0, 400.0, t.muted)).truncate());
+            });
+            pressed
+        })
+        .inner
+    })
+    .inner
 }

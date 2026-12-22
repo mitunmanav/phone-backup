@@ -64,6 +64,102 @@ impl App {
         self.tab = Tab::Phone;
     }
 
+    /// The Phone page's Contacts tab with a few contacts, `what` of it open.
+    fn show_people(&mut self, what: &str) {
+        use phone_backup::people::{Account, Card, Detail, Person};
+        let google = Account {
+            kind: "com.google".into(),
+            name: "ann@example.com".into(),
+        };
+        let person = |id: u32, name: &str, phone_only: bool, details: &[(&str, &str, &str)]| {
+            let details = details.iter().enumerate().map(|(n, (kind, value, sort))| {
+                let fields = [("data1", value), ("data2", sort), ("group_title", value)];
+                let fields = fields.iter().map(|(k, v)| (k.to_string(), (**v).into()));
+                Detail {
+                    id: format!("{id}{n}"),
+                    kind: (*kind).into(),
+                    fields: fields.collect(),
+                }
+            });
+            Person {
+                id: id.to_string(),
+                name: name.into(),
+                cards: vec![Card {
+                    raw: id.to_string(),
+                    account: (!phone_only).then(|| google.clone()),
+                    read_only: false,
+                    details: details.collect(),
+                }],
+            }
+        };
+        let mut people = vec![
+            person(
+                1,
+                "Aleksandra Featherstonehaugh",
+                false,
+                &[
+                    ("name", "Aleksandra", ""),
+                    ("phone_v2", "+91 98450 12345", "2"),
+                    ("phone_v2", "022 5550 0100", "3"),
+                    ("email_v2", "aleksandra.featherstonehaugh@example.com", "2"),
+                    ("organization", "Lakeside Dental", ""),
+                    ("group_membership", "Family", ""),
+                ],
+            ),
+            person(2, "Dana", true, &[("phone_v2", "+91 98450 67890", "2")]),
+            person(3, "", true, &[("phone_v2", "1800 22 1234", "2")]),
+        ];
+        people.extend((4..60).map(|n| {
+            let number = format!("+91 98450 {n:05}");
+            person(n, "", false, &[("phone_v2", &number, "2")])
+        }));
+        self.manage.phone = self.adb_phone();
+        self.manage.tab = PhoneTab::Contacts;
+        self.manage.people.hold(people);
+        self.manage.people.show(what);
+        self.tab = Tab::Phone;
+    }
+
+    /// The Phone page's Messages tab with a few conversations, `what` of it open.
+    fn show_texts(&mut self, what: &str) {
+        use phone_backup::texts::{Chat, Texts};
+        const START: i64 = 1_765_000_000_000;
+        let long = "Can you bring the blue folder with the papers for the house? The bank wants the first two pages and the one with the stamp, and they close at four on Fridays.";
+        let talk: Vec<(i64, bool, &str)> = (0..30)
+            .map(|n| match n % 3 {
+                0 => (START + n * 60_000, false, long),
+                1 => (START + n * 60_000, true, "On my way."),
+                _ => (START + n * 60_000, false, "Thanks!"),
+            })
+            .collect();
+        let mut chats = vec![
+            Chat::of("+91 98450 12345", "Aleksandra Featherstonehaugh", &talk),
+            Chat::of("HDFCBK", "", &[(START, false, "000000")]),
+        ];
+        chats.extend((2..40).map(|n| {
+            let number = format!("+91 98450 {n:05}");
+            Chat::of(
+                &number,
+                "",
+                &[(START - n * 9_000_000, n % 2 == 0, "Thanks!")],
+            )
+        }));
+        let book = [
+            ("Aleksandra Featherstonehaugh", "+91 98450 12345"),
+            ("Anna", "022 5550 0100"),
+            ("Anna", "+91 98450 67890"),
+            ("Dana", "+91 98450 24680"),
+        ];
+        self.manage.phone = self.adb_phone();
+        self.manage.tab = PhoneTab::Messages;
+        self.manage.texts.hold(Texts {
+            chats,
+            book: book.map(|(n, to)| (n.to_string(), to.to_string())).to_vec(),
+        });
+        self.manage.texts.show(what);
+        self.tab = Tab::Phone;
+    }
+
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
         let saved = |name: &str, files: bool, apps: bool, age: Option<u64>| library::Saved {
@@ -537,7 +633,10 @@ impl App {
                         }));
                     }
                 }
+                "oldtexts" => self.old_texts = 12,
                 _ if word.starts_with("space=") => self.show_space(&word[6..]),
+                _ if word.starts_with("contacts=") => self.show_people(&word[9..]),
+                _ if word.starts_with("texts=") => self.show_texts(&word[6..]),
                 _ if word.starts_with("read=") => {
                     if let Ok(book) = export::book_as_of(Path::new(&word[5..]), None) {
                         self.reading = Some(Reading::new("Test backup".into(), book));

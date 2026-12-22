@@ -638,6 +638,9 @@ struct App {
     auto_zoom: Option<f32>,
     /// High contrast on or off, as chosen in Settings; None: as the system asks.
     contrast: Option<bool>,
+    /// After a backup, messages older than this many months are offered to be deleted from the
+    /// phone; 0: not offered.
+    old_texts: u32,
     /// The code of the language chosen in Settings; None: the system's own.
     language: Option<&'static str>,
     /// Ctrl+Enter was pressed in this frame: the page's main button runs.
@@ -1132,6 +1135,7 @@ impl App {
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             contrast: prefs.contrast,
+            old_texts: prefs.old_texts,
             language: prefs.language,
             had_focus: true,
             press_main: false,
@@ -1179,6 +1183,7 @@ impl App {
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
             contrast: self.contrast,
+            old_texts: self.old_texts,
             language: self.language,
             speeds: self.speeds.clone(),
             drills: self.drills.clone(),

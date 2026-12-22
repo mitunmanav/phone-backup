@@ -104,7 +104,7 @@ impl App {
     fn find(&mut self, ctx: &egui::Context) {
         let has_box = match self.tab {
             Tab::Read | Tab::Search => true,
-            Tab::Phone => self.apps_shown(),
+            Tab::Phone => self.phone_searchable(),
             _ => false,
         };
         if has_box {

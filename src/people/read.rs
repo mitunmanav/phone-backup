@@ -3,7 +3,7 @@
 
 use crate::phone::maker;
 use serde_json::{Map, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 /// What every kind of contact detail starts with on Android.
 pub(super) const MIME: &str = "vnd.android.cursor.item/";
@@ -143,14 +143,42 @@ impl Person {
         out
     }
 
-    /// The thumbnail's bytes as Base64 text, when it has a photo.
-    pub fn photo(&self) -> Option<&str> {
+    /// Its small picture's file, when it has a photo.
+    pub fn photo(&self) -> Option<Vec<u8>> {
         self.cards
             .iter()
             .flat_map(|c| c.of_kind("photo"))
             .map(|d| d.get(PHOTO_BYTES))
             .find(|b| !b.is_empty())
+            .and_then(crate::import::decoded)
     }
+}
+
+/// Where a new contact can go: every place `people` are kept in that takes changes, the one with
+/// the most first. None, on the phone only, is always one of them.
+pub fn homes(people: &[Person]) -> Vec<Option<Account>> {
+    let mut found: BTreeMap<Option<&Account>, usize> = BTreeMap::from([(None, 0)]);
+    for card in people.iter().flat_map(|p| &p.cards) {
+        if !card.read_only {
+            let n = found.entry(card.account.as_ref()).or_default();
+            *n = n.saturating_add(1);
+        }
+    }
+    let mut homes: Vec<_> = found.into_iter().collect();
+    homes.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
+    homes.into_iter().map(|(a, _)| a.cloned()).collect()
+}
+
+/// The titles of the groups `people` are in, by name.
+pub fn groups(people: &[Person]) -> Vec<String> {
+    let cards = people.iter().flat_map(|p| &p.cards);
+    let titles: BTreeSet<&str> = cards
+        .filter(|c| !c.read_only)
+        .flat_map(|c| c.of_kind("group_membership"))
+        .map(|d| d.get(GROUP_TITLE))
+        .filter(|t| !t.is_empty())
+        .collect();
+    titles.into_iter().map(str::to_string).collect()
 }
 
 /// The people of the helper's `people` rows, by name; those with no name last.
@@ -282,6 +310,32 @@ pub(super) mod tests {
         assert!(zoe.can_change() && zoe.cards[1].read_only);
         assert_eq!(people[2].name, "");
         assert_eq!(people[0].places(), ["On the phone only"]);
+    }
+
+    #[test]
+    fn a_new_contact_can_go_where_most_are_or_on_the_phone_only() {
+        let rows = [
+            row(1, 1, 1, "com.google ann@x.com", "name", "Ann"),
+            row(2, 2, 2, "com.google ann@x.com", "name", "Bo"),
+            row(3, 3, 3, "com.whatsapp WhatsApp", "name", "Cy"),
+        ];
+
+        let homes = homes(&people(&rows));
+
+        let labels: Vec<_> = homes
+            .iter()
+            .map(|h| h.as_ref().map(Account::label))
+            .collect();
+        assert_eq!(labels, [Some("Google (ann@x.com)".to_string()), None]);
+    }
+
+    #[test]
+    fn groups_are_named_once_each() {
+        let mut rows = [1, 2, 3].map(|n| row(n, n, n, "", "group_membership", "9"));
+        for (row, title) in rows.iter_mut().zip(["Work", "Family", "Work"]) {
+            row[GROUP_TITLE] = title.into();
+        }
+        assert_eq!(groups(&people(&rows)), ["Family", "Work"]);
     }
 
     #[test]

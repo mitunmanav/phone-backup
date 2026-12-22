@@ -6,7 +6,7 @@ use crate::*;
 
 /// How many messages of a conversation are drawn at first, and how many more each click adds.
 const PAGE: usize = 200;
-const ROW: f32 = 48.0;
+pub(super) const ROW: f32 = 48.0;
 /// Past this many previews, those of messages no longer on screen are freed.
 const PREVIEWS_KEPT: usize = 200;
 /// Before a conversation is first drawn, its newest this many messages are taken as on screen:

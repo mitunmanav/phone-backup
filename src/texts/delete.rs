@@ -30,6 +30,35 @@ pub fn older_than(chats: &[Chat], ms: i64) -> Vec<Message> {
     all.filter(|m| m.ms > 0 && m.ms < ms).cloned().collect()
 }
 
+/// Checks the phone's backup, then gives the phone's messages and those from before `ms`,
+/// milliseconds since 1970. A backup that does not pass offers none.
+pub fn old_ones(
+    phone: &Phone,
+    ms: i64,
+    say: &dyn Fn(String),
+) -> Result<(Texts, Vec<Message>), Halt> {
+    let backup = phone.backup(NO_BACKUP)?;
+    say("Checking the backup…".into());
+    crate::backup::verify(&backup, &|m| {
+        if let Msg::Progress { done, total, .. } = m {
+            say(format!("Checking {} of {}…", count(done), count(total)));
+        }
+    })
+    .map_err(|e| format!("The backup did not pass its check, so nothing is deleted. {e}"))?;
+    let texts = super::read(phone, say)?;
+    let old = older_than(&texts.chats, ms);
+    Ok((texts, old))
+}
+
+/// The time `months` months ago, in milliseconds since 1970. A month counts as 30.4 days.
+pub fn months_ago(months: u32) -> i64 {
+    const MONTH: u64 = 2_629_800_000;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+    let now = now.map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
+    let ago = u64::from(months).saturating_mul(MONTH);
+    now.saturating_sub(i64::try_from(ago).unwrap_or(i64::MAX))
+}
+
 /// What tells one message of the phone from every other: its kind, id and date.
 fn own(message: &Message) -> (bool, &str, &str) {
     let item = &message.item;

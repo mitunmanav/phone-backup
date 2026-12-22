@@ -22,6 +22,7 @@ mod texts;
 mod vcard;
 mod xml;
 
+pub(crate) use base64::decoded;
 pub(crate) use vcard::small_photo;
 
 use crate::backup::{PARTS, parts_text, save_report, update_sums_with, vcard as contact_file};

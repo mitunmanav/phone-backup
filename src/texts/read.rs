@@ -40,6 +40,26 @@ pub struct Chat {
 }
 
 impl Chat {
+    /// A conversation with `number`, whose texts are when, whether the owner wrote it, and what.
+    pub fn of(number: &str, name: &str, texts: &[(i64, bool, &str)]) -> Chat {
+        let messages = texts.iter().map(|(ms, me, body)| Message {
+            picture: false,
+            ms: *ms,
+            me: *me,
+            failed: false,
+            body: (*body).into(),
+            files: Vec::new(),
+            item: Value::Null,
+        });
+        Chat {
+            key: number_key(number),
+            number: number.into(),
+            name: name.into(),
+            sim: None,
+            messages: messages.collect(),
+        }
+    }
+
     /// The contact's name, or the number.
     pub fn who(&self) -> &str {
         match self.name.is_empty() {

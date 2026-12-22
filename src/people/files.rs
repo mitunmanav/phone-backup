@@ -24,7 +24,7 @@ impl Opened {
     pub fn said(&self) -> String {
         let mut said = format!("Found {}.", contacts(self.items.len()));
         for file in &self.none {
-            said += &format!(" {file} holds none.");
+            said += &format!(" There are none in {file}.");
         }
         said
     }

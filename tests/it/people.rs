@@ -95,7 +95,7 @@ fn deleted_contacts_are_kept_in_the_backup_first_and_can_be_put_back() {
 
     assert_eq!(
         said(&gone),
-        "Deleted 2 contacts. A copy is in the phone's backup. 1 contact was left: the app it is in takes no changes from others."
+        "Deleted 2 contacts. A copy is in the phone's backup. 1 contact was left: its app takes no changes from others."
     );
     assert_eq!(names(&gone.people), ["Cy", "Di"]);
 
@@ -219,11 +219,11 @@ fn contacts_from_a_file_are_added_once() {
 
     assert_eq!(
         said(&first),
-        "Added 1 of 2 contacts. 1 was on the phone already."
+        "Added 1 of 2 contacts. On the phone already: 1."
     );
     assert_eq!(names(&first.people), ["Ann Lee", "Bo"]);
     assert_eq!(
         said(&again),
-        "Added 0 of 2 contacts. 2 were on the phone already."
+        "Added 0 of 2 contacts. On the phone already: 2."
     );
 }

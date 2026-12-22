@@ -70,6 +70,20 @@ pub(super) fn number(text: &str) -> Option<String> {
     })
 }
 
+/// Whether two numbers are one, whatever spaces or country code they are written with.
+pub fn same_number(a: &str, b: &str) -> bool {
+    crate::export::number_key(a) == crate::export::number_key(b)
+}
+
+/// Whether the digits typed are in `number`. False for words with letters in them.
+pub fn number_has(number: &str, typed: &str) -> bool {
+    let digits = |s: &str| -> String { s.chars().filter(char::is_ascii_digit).collect() };
+    let typed_digits = digits(typed);
+    !typed_digits.is_empty()
+        && !typed.chars().any(char::is_alphabetic)
+        && digits(number).contains(&typed_digits)
+}
+
 /// The numbers in what the user typed, split by commas, semicolons or lines, each once. Err names
 /// the first that is not one.
 pub fn numbers_in(typed: &str) -> Result<Vec<String>, String> {
@@ -242,6 +256,40 @@ mod tests {
             ("🙂".repeat(36), 2),
         ] {
             assert_eq!(parts(&body), n, "{} letters", body.chars().count());
+        }
+    }
+
+    mod on_phone {
+        use super::*;
+        use crate::phone::AdbDevice;
+
+        /// Emulator only: a real phone would send the text, to a number that is nobody's.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_text_goes_out_and_shows_in_its_conversation() {
+            let serial = std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL");
+            if !serial.starts_with("emulator-") {
+                return;
+            }
+            let device = AdbDevice::new(serial);
+            let dest = tempfile::tempdir().unwrap();
+            let phone = Phone {
+                device: &device,
+                model: "E2E phone",
+                dest: dest.path(),
+            };
+            let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+            let body = format!("E2E sent {}", now.unwrap().as_secs());
+            let to = ["+15550177".to_string()];
+
+            assert!(!sims(&phone, &|_| {}).unwrap().is_empty());
+            let sent = send(&phone, &to, &body, None, &|_| {}).unwrap();
+
+            assert_eq!(sent.outcomes, [(to[0].clone(), Outcome::Sent)]);
+            let chats = sent.texts.unwrap().chats;
+            let chat = chats.iter().find(|c| same_number(&c.number, &to[0]));
+            let last = chat.and_then(|c| c.messages.last()).unwrap();
+            assert!(last.me && !last.failed && last.body == body, "{last:?}");
         }
     }
 }

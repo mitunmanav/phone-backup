@@ -22,6 +22,9 @@ pub(crate) struct Prefs {
     pub(crate) auto_zoom: bool,
     /// High contrast on or off; None: as the system asks.
     pub(crate) contrast: Option<bool>,
+    /// After a backup, messages older than this many months are offered to be deleted from the
+    /// phone. 0: not offered.
+    pub(crate) old_texts: u32,
     /// The code of the language chosen in Settings; None: the system's own.
     pub(crate) language: Option<&'static str>,
     /// Bytes a second that earlier backups reached, by connection and phone model.
@@ -246,6 +249,12 @@ impl Prefs {
                 "off" => Some(false),
                 _ => None,
             },
+            // Only what the list offers: an age read wrong must not delete newer messages.
+            old_texts: text("old_texts")
+                .parse()
+                .ok()
+                .filter(|months| AGES.iter().any(|(age, _)| age == months))
+                .unwrap_or(0),
             language: lang::LANGS
                 .iter()
                 .find(|l| l.code == text("language"))
@@ -322,6 +331,7 @@ impl Prefs {
                 "auto_zoom",
                 if self.auto_zoom { "on" } else { "off" }.into(),
             ),
+            ("old_texts", self.old_texts.to_string()),
             (
                 "contrast",
                 match self.contrast {
@@ -495,6 +505,7 @@ mod tests {
             grey: GREY_MAX,
             auto_zoom: false,
             contrast: Some(true),
+            old_texts: 24,
             language: Some("es"),
             speeds: [
                 ("usb Pixel 8".into(), 31_000_000),
@@ -553,6 +564,14 @@ mod tests {
     }
 
     #[test]
+    fn an_age_of_messages_the_list_does_not_offer_deletes_none() {
+        for damaged in ["1", "-12", "12 ", "a year"] {
+            assert_eq!(read(&[("old_texts", damaged)]).old_texts, 0, "{damaged}");
+        }
+        assert_eq!(read(&[("old_texts", "12")]).old_texts, 12);
+    }
+
+    #[test]
     fn a_speed_that_does_not_read_is_dropped_and_the_rest_kept() {
         let p = read(&[(
             "speeds",
@@ -577,6 +596,7 @@ mod tests {
         assert!(p.pick == Pick::default());
         assert!(p.auto_zoom);
         assert_eq!(p.contrast, None);
+        assert_eq!(p.old_texts, 0);
         assert_eq!(p.language, None);
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
         assert!(p.speeds.is_empty());

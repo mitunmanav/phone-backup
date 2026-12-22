@@ -5,7 +5,7 @@ use crate::*;
 use egui::accesskit::{Action, Node, NodeId, Role};
 
 /// Pages as `PB_FIXTURE` opens them, without the ones that need a real folder.
-const PAGES: [&str; 47] = [
+const PAGES: [&str; 64] = [
     "worst done",
     "worst busy",
     "worst restore checked",
@@ -53,6 +53,23 @@ const PAGES: [&str; 47] = [
     "intro=0",
     "sell",
     "space=files",
+    "one done oldtexts",
+    "one choose oldtexts",
+    "contacts=list",
+    "contacts=edit",
+    "contacts=new",
+    "contacts=delete",
+    "contacts=save",
+    "contacts=twins",
+    "contacts=copies",
+    "texts=list",
+    "texts=open",
+    "texts=reply",
+    "texts=pick",
+    "texts=new",
+    "texts=older",
+    "texts=delete",
+    "texts=kept",
 ];
 
 /// What `words` puts on the page: the nodes a screen reader gets, and the texts drawn.
@@ -209,7 +226,27 @@ fn every_word_the_app_shows_can_be_translated() {
         "Redmi Note 13 Pro+ 5G",
         "K7QF-M2XA-PL4D-RRTE-WB3N-C6HJ-ZS5V-GU2Y",
     ];
+    // Of the made-up contacts and texts, wherever they stand in a line.
+    const PEOPLE: [&str; 14] = [
+        "Aleksandra Featherstonehaugh",
+        "aleksandra.featherstonehaugh@example.com",
+        "Google (ann@example.com)",
+        "Aleksandra",
+        "Lakeside Dental",
+        "Family",
+        "Anna",
+        "Dana",
+        "HDFCBK",
+        "Jio",
+        "On my way.",
+        "Thanks!",
+        "See you at seven, at the usual place.",
+        "Can you bring the blue folder with the papers for the house? The bank wants the first two pages and the one with the stamp, and they close at four on Fridays.",
+    ];
     let words_in = |s: &str| {
+        let s = PEOPLE
+            .iter()
+            .fold(s.to_string(), |s, said| s.replace(said, ""));
         let path = s.contains('/') || s.contains('\\') || s.ends_with(".mp4");
         // The helper's checksum, shown once a build holds the helper.
         let sum = s.len() == 64 && s.chars().all(|c| c.is_ascii_hexdigit());

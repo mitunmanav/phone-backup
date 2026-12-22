@@ -190,6 +190,15 @@ impl Draft {
         None
     }
 
+    /// The picture file to show for it, a contact's own or the one chosen for it.
+    pub fn picture(&self, person: Option<&Person>) -> Option<Vec<u8>> {
+        match &self.photo {
+            Photo::Kept => person?.photo(),
+            Photo::Removed => None,
+            Photo::New(bytes) => crate::import::decoded(bytes),
+        }
+    }
+
     /// Takes a picture file as the new photo: made small, in the middle when it is not square.
     pub fn take_photo(&mut self, picture: &std::path::Path) -> Result<(), String> {
         let cannot = "This picture could not be read. Choose a JPG or PNG.";

@@ -8,6 +8,7 @@ mod docs;
 mod dropped;
 mod home_tool;
 mod keys;
+mod people_tab;
 mod phone_page;
 mod photos_page;
 mod picker;
@@ -23,6 +24,7 @@ mod sell_page;
 mod settings;
 mod shell;
 mod space_tab;
+mod texts_tab;
 mod theme;
 mod thumbs;
 mod tools_page;
@@ -49,6 +51,7 @@ pub(crate) use sell_page::Sell;
 pub(crate) use shell::{settings_page, side_page};
 #[cfg(any(debug_assertions, test))]
 pub(crate) use space_tab::List as SpaceList;
+pub(crate) use texts_tab::{AGES, age_words};
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};
 #[cfg(any(debug_assertions, test))]

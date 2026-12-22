@@ -49,6 +49,7 @@ impl App {
             Tab::Backup => {
                 let cmd = self.backup_tab(ui, t);
                 self.backup_result(ui, t);
+                self.old_texts_offer(ui, t);
                 cmd
             }
             Tab::Restore => self.restore_tab(ui, t),

@@ -1841,6 +1841,7 @@ impl App {
         let pick = &mut self.pick;
         let typed = &mut self.skip_typed;
         let conv_filter = &mut self.conversation_filter;
+        let old_texts = &mut self.old_texts;
         let (saved, naming) = (&mut self.saved_picks, &mut self.naming_pick);
         let apps_read = self
             .app_list
@@ -2101,6 +2102,7 @@ impl App {
                         Some(list) => conversation_rows(ui, t, chosen, list.as_ref(), conv_filter),
                     }
                 }
+                old_texts_choice(ui, t, old_texts);
             }
             heading(ui, tr("Checking"));
             ui.checkbox(&mut pick.check_contents, tr("Check file contents"));
@@ -2209,6 +2211,31 @@ impl App {
                 *list = Some(r.and_then(|r| r));
             }
         });
+    }
+
+    /// The phone's old messages, offered to be deleted now that a backup has them, when the user
+    /// asked for that in the choices.
+    pub(super) fn old_texts_offer(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        let saved = |s: &Summary| {
+            let kept = s.data.iter().find(|d| d.0 == "Messages");
+            kept.is_some_and(|d| d.1 == Kept::Saved)
+        };
+        let offered = matches!(&self.result, Some(Ok(done)) if done.len() == 1 && saved(&done[0]));
+        if self.old_texts == 0 || !offered || self.adb_phone().is_none() || self.running() {
+            return;
+        }
+        ui.add_space(16.0);
+        let mut go = false;
+        result_box(t).show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let title = tf!("Messages older than {}", age_words(self.old_texts));
+            ui.label(RichText::new(title).font(semibold(16.0)));
+            ui.add(egui::Label::new(tr("They can go from the phone now. The backup is checked first, then you see how many there are, and nothing goes without your yes.")).wrap());
+            go = quiet(ui, t, tr("Check the backup and show them…"), true).clicked();
+        });
+        if go {
+            self.offer_old_texts(self.old_texts);
+        }
     }
 
     /// What the last backup did.
@@ -2347,6 +2374,28 @@ impl App {
             None => {}
         }
     }
+}
+
+/// The age from which messages are offered to be deleted from the phone after a backup.
+fn old_texts_choice(ui: &mut egui::Ui, t: &Tokens, old_texts: &mut u32) {
+    let label = tr("After a backup, offer to delete from the phone messages older than");
+    let words = |months: u32| match months {
+        0 => tr("Never"),
+        months => age_words(months),
+    };
+    ui.horizontal_wrapped(|ui| {
+        ui.label(label);
+        let r = egui::ComboBox::from_id_salt("old_texts")
+            .selected_text(words(*old_texts))
+            .show_ui(ui, |ui| {
+                for months in std::iter::once(0).chain(AGES.map(|(months, _)| months)) {
+                    ui.selectable_value(old_texts, months, words(months));
+                }
+            });
+        named(&r.response, label);
+    });
+    let note = tr("The backup is checked first, and nothing goes without your yes.");
+    ui.add(egui::Label::new(RichText::new(note).color(t.muted)).wrap());
 }
 
 /// Where the Linux packages put the rule that lets the person at the computer use a phone's USB

@@ -11,7 +11,7 @@ use crate::phone::Device;
 use crate::phone::conn::Failure;
 use crate::phone::helper::{Change, Helper, Put, batches};
 use crate::restore::missing;
-use crate::words::{count, were};
+use crate::words::count;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -42,6 +42,11 @@ const CHANGED_MEANWHILE: &str =
 impl Phone<'_> {
     pub(crate) fn helper(&self, say: &dyn Fn(String)) -> Result<Helper, Halt> {
         Ok(self.device.helper(Put::Fresh, &|s| say(s.to_string()))?)
+    }
+
+    /// The phone's own backup folder, whose copies can be put back.
+    pub fn backup_folder(&self) -> Result<PathBuf, Halt> {
+        self.backup("This phone has no backup yet, so there is no copy to put back.")
     }
 
     /// The phone's own backup folder, for the copy kept first.
@@ -176,17 +181,22 @@ pub fn delete(phone: &Phone, chosen: &[Person], say: &dyn Fn(String)) -> Result<
     }
     let mut left = String::new();
     if theirs > 0 {
-        left += &format!(
-            " {} left: the app {} in takes no changes from others.",
-            contacts_were(theirs),
-            if theirs == 1 { "it is" } else { "they are" }
-        );
+        left += &match theirs {
+            1 => " 1 contact was left: its app takes no changes from others.".into(),
+            n => format!(
+                " {} contacts were left: their app takes no changes from others.",
+                count(n)
+            ),
+        };
     }
     if meanwhile > 0 {
-        left += &format!(
-            " {} left: changed on the phone meanwhile.",
-            contacts_were(meanwhile)
-        );
+        left += &match meanwhile {
+            1 => " 1 contact was left: it changed on the phone meanwhile.".into(),
+            n => format!(
+                " {} contacts were left: they changed on the phone meanwhile.",
+                count(n)
+            ),
+        };
     }
     let cards = changeable(&gone);
     if cards.is_empty() {
@@ -239,14 +249,6 @@ pub(super) fn contacts(n: usize) -> String {
     }
 }
 
-/// "3 contacts were".
-fn contacts_were(n: usize) -> String {
-    match n {
-        1 => "1 contact was".into(),
-        n => format!("{} contacts were", count(n)),
-    }
-}
-
 /// Shows each group of contacts as one person. Nothing is deleted: every contact stays in its
 /// account, and [`split`] shows them apart again.
 pub fn join(phone: &Phone, groups: &[Vec<Person>], say: &dyn Fn(String)) -> Result<Changed, Halt> {
@@ -278,7 +280,7 @@ pub fn join(phone: &Phone, groups: &[Vec<Person>], say: &dyn Fn(String)) -> Resu
     let not = groups.len().saturating_sub(done);
     let mut said = format!("Joined {} into {}.", contacts(from), count(done));
     if not > 0 {
-        said += &format!(" {} not joined by the phone.", groups_were(not));
+        said += &format!(" The phone did not join {}.", count(not));
     }
     changed.said = match ended {
         Some(e) => Err(format!("{said} {e}")),
@@ -286,13 +288,6 @@ pub fn join(phone: &Phone, groups: &[Vec<Person>], say: &dyn Fn(String)) -> Resu
         None => Ok(said),
     };
     Ok(changed)
-}
-
-fn groups_were(n: usize) -> String {
-    match n {
-        1 => "1 group was".into(),
-        n => format!("{} groups {}", count(n), were(n)),
-    }
 }
 
 /// Shows the cards of `person` as contacts of their own again.
@@ -348,11 +343,7 @@ pub fn add(
     let mut said = format!("Added {} of {}.", count(added), contacts(of));
     let already = of.saturating_sub(new.len());
     if already > 0 {
-        said += &format!(
-            " {} {} on the phone already.",
-            count(already),
-            were(already)
-        );
+        said += &format!(" On the phone already: {}.", count(already));
     }
     let failed = new.len().saturating_sub(added);
     if failed > 0 && ended.is_none() {
@@ -417,4 +408,92 @@ pub fn put_back(phone: &Phone, copy: &Copy, say: &dyn Fn(String)) -> Result<Chan
         None => Ok(said),
     };
     after(&helper, said)
+}
+
+#[cfg(test)]
+mod tests {
+    mod on_phone {
+        use crate::backup::{Pick, adb_backup};
+        use crate::people::{
+            Draft, Entry, Person, Phone, Sort, copies, delete, join, put_back, read, save, split,
+        };
+        use crate::phone::AdbDevice;
+        use std::time::UNIX_EPOCH;
+
+        const MODEL: &str = "E2E phone";
+
+        fn quiet(_: String) {}
+
+        /// The contacts whose name ends with `mark`, by name.
+        fn ours(people: Vec<Person>, mark: &str) -> Vec<Person> {
+            let mut ours = people;
+            ours.retain(|p| p.name.ends_with(mark));
+            ours
+        }
+
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn contacts_are_added_changed_joined_deleted_and_put_back() {
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let dest = tempfile::tempdir().unwrap();
+            let contacts_only = Pick {
+                files: false,
+                apps: false,
+                personal: [true, false, false, false],
+                ..Pick::default()
+            };
+            let root = adb_backup(&device, MODEL, dest.path(), contacts_only, &|_| {})
+                .unwrap()
+                .root;
+            let phone = Phone {
+                device: &device,
+                model: MODEL,
+                dest: dest.path(),
+            };
+            let now = std::time::SystemTime::now().duration_since(UNIX_EPOCH);
+            let mark = format!("E2E{}", now.unwrap().as_secs());
+
+            for first in ["Ann", "Bo"] {
+                let mut draft = Draft::new();
+                draft.first = first.into();
+                draft.last = mark.clone();
+                draft.entries[0].value = "+1 555 0142".into();
+                let added = save(&phone, None, &draft, None, &quiet).unwrap();
+                assert!(added.said.is_ok(), "{:?}", added.said);
+            }
+            let two = ours(read(&phone, &quiet).unwrap(), &mark);
+            assert_eq!(two.len(), 2, "{two:?}");
+
+            let mut draft = Draft::of(&two[0]);
+            draft.note = "changed from the computer".into();
+            let mut email = Entry::new(Sort::Email);
+            email.value = "ann@example.com".into();
+            draft.entries.push(email);
+            let changed = save(&phone, Some(&two[0]), &draft, None, &quiet).unwrap();
+            assert!(changed.said.is_ok(), "{:?}", changed.said);
+            let two = ours(changed.people, &mark);
+            assert_eq!(two[0].values("email_v2"), ["ann@example.com"]);
+            assert_eq!(two[0].values("note"), ["changed from the computer"]);
+
+            let joined = join(&phone, &[two], &quiet).unwrap();
+            assert!(joined.said.is_ok(), "{:?}", joined.said);
+            let one = ours(joined.people, &mark);
+            assert_eq!((one.len(), one[0].cards.len()), (1, 2), "{one:?}");
+            let apart = split(&phone, &one[0], &quiet).unwrap();
+            let two = ours(apart.people, &mark);
+            assert_eq!(two.len(), 2, "{two:?}");
+
+            let gone = delete(&phone, &two, &quiet).unwrap();
+            assert!(gone.said.is_ok(), "{:?}", gone.said);
+            assert!(ours(gone.people, &mark).is_empty());
+            let kept = copies(&root).unwrap();
+            let back = put_back(&phone, &kept[0], &quiet).unwrap();
+            assert!(back.said.is_ok(), "{:?}", back.said);
+            let two = ours(back.people, &mark);
+            assert_eq!(two.len(), 2, "{two:?}");
+            assert_eq!(two[0].values("email_v2"), ["ann@example.com"]);
+
+            delete(&phone, &two, &quiet).unwrap();
+        }
+    }
 }

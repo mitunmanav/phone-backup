@@ -3,6 +3,7 @@
 
 use crate::jobs::{End, Event, backup_outcome};
 use crate::*;
+use phone_backup::{people, texts};
 
 /// The progress line and how full the bar is, for `done` of `total` items of `job`.
 /// The bar never passes the end, even when files appear while the job runs.
@@ -464,6 +465,8 @@ impl App {
                 self.tool_msg = Some((which, Ok(said)));
                 self.manage.apps = apps.ok();
             }
+            tools::Done::People(news) => self.people_news(which, news),
+            tools::Done::Texts(news) => self.texts_news(which, news),
             tools::Done::Imported(r) => {
                 let made = r.as_ref().ok().map(|i| i.folder.clone());
                 let dir = self.scanned.clone();
@@ -542,6 +545,20 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         tools::Done::Text(r) => Some(r.is_ok()),
         tools::Done::Opened(r) => Some(r.is_ok()),
         tools::Done::Imported(r) => Some(r.is_ok()),
+        // What was read shows on the page, and a password asked for is a question.
+        tools::Done::People(Ok(people::News::Read(_) | people::News::Copies(_)))
+        | tools::Done::Texts(Ok(
+            texts::News::Read(_)
+            | texts::News::Old(..)
+            | texts::News::Kept(_)
+            | texts::News::Sims(_),
+        ))
+        | tools::Done::People(Err(people::Halt::Locked(_)))
+        | tools::Done::Texts(Err(people::Halt::Locked(_))) => None,
+        tools::Done::People(Err(_)) | tools::Done::Texts(Err(_)) => Some(false),
+        tools::Done::People(Ok(people::News::Changed(c))) => Some(c.said.is_ok()),
+        tools::Done::Texts(Ok(texts::News::Deleted(d))) => Some(d.said.is_ok()),
+        tools::Done::Texts(Ok(texts::News::Sent(s))) => Some(s.all()),
         // The map and the phone's read show on the tool itself.
         tools::Done::HomeShown(Ok(_)) | tools::Done::HomePhone(Ok(_)) => None,
         tools::Done::HomeShown(Err(_)) | tools::Done::HomePhone(Err(_)) => Some(false),
@@ -1076,6 +1093,62 @@ mod tests {
 
         assert!(app.manage.apps.is_none());
         assert!(matches!(&app.tool_msg, Some(("manage", Err(_)))));
+    }
+
+    #[test]
+    fn a_contact_that_was_not_saved_stays_in_the_editor() {
+        use people::{Changed, Halt, News};
+        let mut app = app();
+        let changed = |said| {
+            let people = Vec::new();
+            tools::Done::People(Ok(News::Changed(Changed { said, people })))
+        };
+        app.manage.people.hold(Vec::new());
+        app.manage.people.show("new");
+
+        for refused in [
+            changed(Err("The phone did not take the contact.".into())),
+            tools::Done::People(Err(Halt::Said("The phone stopped answering.".into()))),
+            tools::Done::People(Err(Halt::Locked("Pixel 8".into()))),
+        ] {
+            app.on_tool(refused);
+            assert!(!app.manage.people.searchable(), "the editor closed");
+        }
+        assert!(matches!(app.ask, Some(Ask::Unlock(..))));
+
+        app.on_tool(changed(Ok("Added the contact.".into())));
+        assert!(app.manage.people.searchable());
+    }
+
+    #[test]
+    fn a_text_some_did_not_get_stays_written_for_them_alone() {
+        use texts::{Chat, News, Outcome, Sent, Texts};
+        let mut app = app();
+        let chats = vec![Chat::of("+91 98450 12345", "Ann", &[(1, false, "hi")])];
+        let book = vec![
+            ("Ann".into(), "+91 98450 12345".into()),
+            ("Bo".into(), "022 5550 0100".into()),
+        ];
+        app.manage.texts.hold(Texts { chats, book });
+        app.manage.texts.show("new");
+        let sent = |bo| {
+            let outcomes = vec![
+                ("+919845012345".into(), Outcome::Sent),
+                ("02255500100".into(), bo),
+            ];
+            let texts = None;
+            tools::Done::Texts(Ok(News::Sent(Sent { outcomes, texts })))
+        };
+
+        app.on_tool(sent(Outcome::Not("the phone has no signal")));
+
+        let said = "Sent to Ann.\nNot sent to Bo: the phone has no signal.";
+        assert!(matches!(&app.tool_msg, Some((_, Err(e))) if e == said));
+        assert!(!app.manage.texts.searchable(), "the text was put away");
+
+        app.on_tool(sent(Outcome::Sent));
+        assert!(app.manage.texts.searchable());
+        assert!(matches!(&app.tool_msg, Some((_, Ok(_)))));
     }
 
     #[test]

@@ -18,16 +18,18 @@ mod kept;
 mod read;
 mod send;
 
-pub use delete::{Deleted, delete, older_than, put_back};
+pub use delete::{Deleted, delete, months_ago, old_ones, older_than, put_back};
 pub use kept::{Kept, kept};
 pub use read::{Chat, Message, Texts, read, when};
+pub use send::{MOST, Outcome, Sent, Sim, number_has, numbers_in, parts, same_number, send, sims};
+
 /// What a job on the phone's messages brings back for the Phone page.
 pub enum News {
     Read(Texts),
+    /// The phone's messages, and the old ones among them that the checked backup has.
+    Old(Texts, Vec<Message>),
     Deleted(Deleted),
     Sims(Vec<Sim>),
     Sent(Sent),
     Kept(Vec<Kept>),
 }
-
-pub use send::{MOST, Outcome, Sent, Sim, numbers_in, parts, send, sims};

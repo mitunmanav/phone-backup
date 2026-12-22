@@ -25,7 +25,7 @@ pub use draft::{Draft, Entry, Photo, Sort};
 pub(crate) use earlier::when as kept_when;
 pub use earlier::{Copy, copies};
 pub use files::{Layout, Opened, READS, open_files, save_file};
-pub use read::{Account, Card, Detail, Person};
+pub use read::{Account, Card, Detail, Person, groups, homes};
 pub use twins::{MOST_JOINED, twins};
 
 use crate::job::JobError;

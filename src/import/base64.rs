@@ -2,7 +2,7 @@
 
 /// The bytes `text` stands for; None when it is not Base64. Line breaks and spaces are left
 /// out, as files fold long lines.
-pub(super) fn decoded(text: &str) -> Option<Vec<u8>> {
+pub(crate) fn decoded(text: &str) -> Option<Vec<u8>> {
     let mut out = Vec::with_capacity(text.len());
     let (mut bits, mut held) = (0u32, 0u8);
     let mut ended = false;
