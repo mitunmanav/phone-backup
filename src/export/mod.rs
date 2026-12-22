@@ -16,6 +16,7 @@
 mod calendar;
 mod format;
 mod pages;
+mod photo_date;
 mod photos;
 mod read;
 mod text;
@@ -33,7 +34,7 @@ pub(crate) use format::{html_escape, who};
 pub(crate) use pages::{Chat, bubble, href, picture, save_chats};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
-pub use photos::fuzz_heif;
+pub use photo_date::fuzz_heif;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
 pub(crate) use read::picture_messages;

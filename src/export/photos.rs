@@ -1,6 +1,6 @@
 //! Sorting a backup's photos and videos into year and month folders.
 
-use super::time::local;
+use super::photo_date::{extension, file_date, own_date};
 use crate::backup::rel;
 use crate::disk::Inside;
 use crate::disk::{Staged, fold_case};
@@ -18,13 +18,6 @@ pub(crate) const MEDIA: [&str; 14] = [
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "dng", "mp4", "mov", "3gp", "mkv", "webm",
     "avi",
 ];
-
-/// Photos whose own date (Exif) is read: it stays right when the file's time was reset by a
-/// copy or a move to a new phone.
-const EXIF: [&str; 6] = ["jpg", "jpeg", "heic", "heif", "dng", "tif"];
-
-/// How much of a photo is read for its date; a JPG keeps its Exif within its first 64 KB.
-const HEAD: u64 = 65_536;
 
 /// What [`sort_photos`] did.
 #[derive(Debug, Default)]
@@ -50,7 +43,7 @@ impl Sorted {
 }
 
 /// Puts a copy of each photo and video of the backup in `<to>/<year>/<month>/`, by the photo's
-/// own date, or else the date the phone gave the file. The backup's own files are only read:
+/// own date (see [`own_date`]), or else the date the phone gave the file. The backup's own files are only read:
 /// changing an exported copy never changes the backup. A copy already there from an earlier
 /// export is kept; a same-named file that is not this photo gets " (2)", " (3)"... instead.
 /// A photo that does not match its checksum is not copied: it was damaged after the backup.
@@ -98,13 +91,9 @@ pub(crate) fn sort_photos(
                 count(media.len())
             )));
         }
-        let month = EXIF
-            .contains(&extension(path).as_str())
-            .then(|| photo_month(&inside, path))
-            .flatten()
-            .or_else(|| file_month(*mtime));
-        let dir = match month {
-            Some((y, m)) => to.join(y.to_string()).join(format!("{m:02}")),
+        let taken_on = own_date(&inside, path).or_else(|| file_date(*mtime));
+        let dir = match taken_on {
+            Some(t) => to.join(t.year.to_string()).join(format!("{:02}", t.month)),
             None => to.join("Unknown date"),
         };
         let time = Some(*mtime)
@@ -139,21 +128,6 @@ pub(crate) fn sort_photos(
         done.sorted = done.sorted.saturating_add(1);
     }
     Ok(done)
-}
-
-/// The lowercase extension of a file's own name (a sealed file's name without `.pbenc`).
-fn extension(path: &Path) -> String {
-    store::plain_path(path)
-        .extension()
-        .map(|e| e.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
-}
-
-/// Year and month of a file time in Unix seconds, in this computer's time zone. A missing
-/// time (0 or before 1970) is not a date.
-fn file_month(secs: i64) -> Option<(u16, u16)> {
-    let ms = secs.checked_mul(1000).filter(|&ms| ms > 0)?;
-    local(ms).map(|[y, m, ..]| (y, m))
 }
 
 /// Where a photo goes in `dir`, and whether an earlier export already put it there. Names
@@ -270,203 +244,6 @@ fn copy_out(
     staged.commit_new()
 }
 
-/// The most of a HEIC's Exif item that is read: far more than a date needs.
-const EXIF_ITEM_MAX: u64 = 1 << 20;
-
-/// Year and month a photo was taken, from its Exif. A HEIC can keep its Exif anywhere in the
-/// file, so when its first bytes do not hold it, it is read from where the file says it is.
-fn photo_month(inside: &Inside, path: &Path) -> Option<(u16, u16)> {
-    let head = store::read_part(inside, path, 0, HEAD)?;
-    exif_month(&head).or_else(|| {
-        let (at, len) = heif_exif_at(&head)?;
-        exif_month(heif_tiff(&store::read_part(
-            inside,
-            path,
-            at,
-            len.min(EXIF_ITEM_MAX),
-        )?))
-    })
-}
-
-/// The boxes of an ISO media file (HEIC, MP4) in `b`: each one's type and contents. A box cut
-/// off at the end of `b` ends the list.
-fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
-    let mut out = Vec::new();
-    let mut rest = b;
-    while let Some(&[s0, s1, s2, s3, k0, k1, k2, k3]) = rest.first_chunk::<8>() {
-        // A size too big for this computer is a box cut off, so it ends the list.
-        let fits = |n: u64| usize::try_from(n).unwrap_or(usize::MAX);
-        let (size, start) = match u32::from_be_bytes([s0, s1, s2, s3]) {
-            0 => (rest.len(), 8),
-            1 => match rest.get(8..).and_then(<[u8]>::first_chunk::<8>) {
-                Some(l) => (fits(u64::from_be_bytes(*l)), 16),
-                None => break,
-            },
-            n => (fits(u64::from(n)), 8),
-        };
-        let Some(body) = (size >= start).then(|| rest.get(start..size)).flatten() else {
-            break;
-        };
-        out.push(([k0, k1, k2, k3], body));
-        rest = rest.get(size..).unwrap_or_default();
-    }
-    out
-}
-
-/// A big-endian number of `n` bytes (0, 2, 4 or 8) from `b` at `*at`, moving `*at` past it.
-fn number(b: &[u8], at: &mut usize, n: usize) -> Option<u64> {
-    let end = at.checked_add(n)?;
-    let bytes = b.get(*at..end)?;
-    *at = end;
-    Some(bytes.iter().fold(0, |v, &x| (v << 8) | u64::from(x)))
-}
-
-/// Where a HEIC file keeps its Exif item, from its `meta` box in `head`: the item's place in
-/// the file and its length.
-fn heif_exif_at(head: &[u8]) -> Option<(u64, u64)> {
-    let top = boxes(head);
-    let meta = top.iter().find(|(k, _)| k == b"meta")?.1.get(4..)?;
-    let inside = boxes(meta);
-    let find = |kind: &[u8; 4]| inside.iter().find(|(k, _)| k == kind).map(|(_, b)| *b);
-
-    // The item list: which item is the Exif one.
-    let iinf = find(b"iinf")?;
-    // An empty box has no version byte, and is no list.
-    let version = *iinf.first()?;
-    let mut at = 4;
-    number(iinf, &mut at, if version == 0 { 2 } else { 4 })?;
-    let id = boxes(iinf.get(at..)?).into_iter().find_map(|(k, infe)| {
-        let v = *infe.first()?;
-        if k != *b"infe" || v < 2 {
-            return None;
-        }
-        let mut at = 4;
-        let id = number(infe, &mut at, if v == 2 { 2 } else { 4 })?;
-        at = at.checked_add(2)?;
-        (infe.get(at..at.checked_add(4)?)? == b"Exif").then_some(id)
-    })?;
-
-    // The item locations: where that item's bytes are.
-    let iloc = find(b"iloc")?;
-    let v = *iloc.first()?;
-    let mut at = 4;
-    let sizes = usize::try_from(number(iloc, &mut at, 2)?).ok()?;
-    let (off_size, len_size) = (sizes >> 12, (sizes >> 8) & 15);
-    let (base_size, index_size) = ((sizes >> 4) & 15, if v == 0 { 0 } else { sizes & 15 });
-    // HEIF allows field sizes 0, 4 and 8 only. A length of 0 bytes would let each extent read
-    // nothing, and a damaged file spin through millions of them.
-    let allowed = |n: usize| matches!(n, 0 | 4 | 8);
-    if ![off_size, len_size, base_size, index_size]
-        .into_iter()
-        .all(allowed)
-        || len_size == 0
-    {
-        return None;
-    }
-    let items = number(iloc, &mut at, if v < 2 { 2 } else { 4 })?;
-    for _ in 0..items {
-        let item = number(iloc, &mut at, if v < 2 { 2 } else { 4 })?;
-        let method = if v == 0 {
-            0
-        } else {
-            number(iloc, &mut at, 2)? & 15
-        };
-        number(iloc, &mut at, 2)?;
-        let base = number(iloc, &mut at, base_size)?;
-        let extents = number(iloc, &mut at, 2)?;
-        let mut first = None;
-        for _ in 0..extents {
-            number(iloc, &mut at, index_size)?;
-            let off = number(iloc, &mut at, off_size)?;
-            let len = number(iloc, &mut at, len_size)?;
-            first.get_or_insert((base.checked_add(off)?, len));
-        }
-        // Only an item kept in the file itself is read; method 0 says so.
-        if item == id {
-            return first.filter(|_| method == 0);
-        }
-    }
-    None
-}
-
-/// A HEIC Exif item without what HEIF puts before its TIFF data: the 4-byte offset to it, and
-/// "Exif\0\0".
-fn heif_tiff(item: &[u8]) -> &[u8] {
-    let skip = item.first_chunk::<4>().map_or(0, |n| {
-        usize::try_from(u32::from_be_bytes(*n)).unwrap_or(usize::MAX)
-    });
-    let tiff = skip
-        .checked_add(4)
-        .and_then(|from| item.get(from..))
-        .unwrap_or_default();
-    tiff.strip_prefix(b"Exif\0\0").unwrap_or(tiff)
-}
-
-/// Year and month the photo was taken, from its Exif: DateTimeOriginal, else DateTime. Looks
-/// for the Exif block of a JPG or HEIC, or reads a DNG or TIFF as one.
-fn exif_month(bytes: &[u8]) -> Option<(u16, u16)> {
-    let tiff = if bytes.starts_with(b"II*\0") || bytes.starts_with(b"MM\0*") {
-        bytes
-    } else {
-        let at = bytes.windows(6).position(|w| w == b"Exif\0\0")?;
-        bytes.get(at.checked_add(6)?..)?
-    };
-    let le = match tiff.get(..2)? {
-        b"II" => true,
-        b"MM" => false,
-        _ => return None,
-    };
-    let u16_at = |i: usize| {
-        let b = [*tiff.get(i)?, *tiff.get(i.checked_add(1)?)?];
-        Some(if le {
-            u16::from_le_bytes(b)
-        } else {
-            u16::from_be_bytes(b)
-        })
-    };
-    let u32_at = |i: usize| {
-        let b = tiff.get(i..i.checked_add(4)?)?.try_into().ok()?;
-        let n = if le {
-            u32::from_le_bytes(b)
-        } else {
-            u32::from_be_bytes(b)
-        };
-        usize::try_from(n).ok()
-    };
-    // The value of `tag` in the folder (IFD) at `ifd`: its offset in `tiff`.
-    let find = |ifd: usize, tag: u16| -> Option<usize> {
-        let n = usize::from(u16_at(ifd)?);
-        (0..n.min(512))
-            .map_while(|k| k.checked_mul(12)?.checked_add(2)?.checked_add(ifd))
-            .find(|&e| u16_at(e) == Some(tag))?
-            .checked_add(8)
-    };
-    let text_at = |entry: Option<usize>| -> Option<(u16, u16)> {
-        let at = u32_at(entry?)?;
-        let text = std::str::from_utf8(tiff.get(at..at.checked_add(7)?)?).ok()?;
-        let (year, month) = text.split_once(':')?;
-        let year: u16 = year.parse().ok().filter(|y| (1..=9999).contains(y))?;
-        let month: u16 = month.parse().ok().filter(|m| (1..=12).contains(m))?;
-        Some((year, month))
-    };
-    let ifd0 = u32_at(4)?;
-    let exif = find(ifd0, 0x8769).and_then(u32_at);
-    text_at(exif.and_then(|e| find(e, 0x9003))).or_else(|| text_at(find(ifd0, 0x0132)))
-}
-
-/// For the fuzz targets in fuzz/: reads any bytes as the start of a photo, as sorting photos by
-/// month does: its Exif date, and for a HEIC the Exif item where the file says it is.
-#[cfg(feature = "fuzzing")]
-pub fn fuzz_heif(head: &[u8]) {
-    let _ = exif_month(head);
-    if let Some((at, len)) = heif_exif_at(head) {
-        let start = usize::try_from(at).unwrap_or(usize::MAX);
-        let len = usize::try_from(len.min(EXIF_ITEM_MAX)).unwrap_or(usize::MAX);
-        let item = head.get(start..).unwrap_or_default();
-        let _ = exif_month(heif_tiff(item.get(..len).unwrap_or(item)));
-    }
-}
-
 /// `sort_photos` for tests in other modules.
 #[cfg(test)]
 pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {
@@ -476,6 +253,7 @@ pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::photo_date::tests::jpg_with_exif;
     use super::*;
     use crate::password;
 
@@ -499,156 +277,9 @@ mod tests {
         let photo = camera.join("Camera").join("a.jpg");
         let inside = crate::disk::Inside::new(dir.path());
 
-        assert!(photo_month(&inside, &photo).is_none());
+        assert!(own_date(&inside, &photo).is_none());
         assert!(copy_out(&inside, &photo, &to.path().join("a.jpg"), None, None).is_err());
         assert!(!to.path().join("a.jpg").exists());
-    }
-
-    /// A little-endian TIFF with DateTimeOriginal `date` in its Exif folder.
-    fn exif(date: &str) -> Vec<u8> {
-        let mut t = b"II*\0\x08\0\0\0".to_vec();
-        // IFD0 at 8: one entry, the Exif folder at 26.
-        t.extend([1, 0, 0x69, 0x87, 4, 0, 1, 0, 0, 0, 26, 0, 0, 0, 0, 0, 0, 0]);
-        // Exif folder at 26: one entry, DateTimeOriginal (ASCII, 20) at 44.
-        t.extend([1, 0, 0x03, 0x90, 2, 0, 20, 0, 0, 0, 44, 0, 0, 0, 0, 0, 0, 0]);
-        t.extend(date.as_bytes());
-        t.push(0);
-        t
-    }
-
-    fn jpg_with_exif(date: &str) -> Vec<u8> {
-        let mut jpg = b"\xff\xd8\xff\xe1\0\0Exif\0\0".to_vec();
-        jpg.extend(exif(date));
-        jpg
-    }
-
-    /// An ISO media box of `kind` holding `body`.
-    fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
-        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
-        b.extend(kind);
-        b.extend(body);
-        b
-    }
-
-    #[test]
-    fn a_box_bigger_than_the_file_ends_the_list() {
-        let mut b = mp4_box(b"ftyp", b"heic");
-        // A 64-bit size near the largest number, then a few bytes.
-        b.extend([0, 0, 0, 1]);
-        b.extend(b"mdat");
-        b.extend(u64::MAX.to_be_bytes());
-        b.extend([1, 2, 3]);
-        let found = boxes(&b);
-        assert_eq!(found.len(), 1);
-        assert_eq!(found.first().map(|f| f.0), Some(*b"ftyp"));
-        // A box whose size is smaller than its own header ends it too.
-        assert!(boxes(&[0, 0, 0, 4, b'f', b'r', b'e', b'e']).is_empty());
-    }
-
-    /// A HEIC file whose Exif item, dated `date`, comes after `gap` bytes of picture: its
-    /// `meta` box lists the item and where it is, as a phone writes it.
-    fn heic_with_exif_after(gap: usize, date: &str) -> Vec<u8> {
-        let mut item = vec![0, 0, 0, 6];
-        item.extend(b"Exif\0\0");
-        item.extend(exif(date));
-        // infe version 2: item 1 of type Exif.
-        let infe = mp4_box(
-            b"infe",
-            &[2, 0, 0, 0, 0, 1, 0, 0, b'E', b'x', b'i', b'f', 0],
-        );
-        let mut iinf_body = vec![0, 0, 0, 0, 0, 1];
-        iinf_body.extend(&infe);
-        let iinf = mp4_box(b"iinf", &iinf_body);
-        let ftyp = mp4_box(b"ftyp", b"heicmif1heic");
-        let iloc_len = 8 + 4 + 2 + 2 + 2 + 2 + 2 + 4 + 4;
-        let meta_len = 8 + 4 + iinf.len() + iloc_len;
-        let at = (ftyp.len() + meta_len + 8 + gap) as u32;
-        // iloc version 0: offsets and lengths of 4 bytes, no base offset; one item, one extent.
-        let mut iloc_body = vec![0, 0, 0, 0, 0x44, 0x00, 0, 1, 0, 1, 0, 0, 0, 1];
-        iloc_body.extend(at.to_be_bytes());
-        iloc_body.extend((item.len() as u32).to_be_bytes());
-        let mut meta_body = vec![0, 0, 0, 0];
-        meta_body.extend(iinf);
-        meta_body.extend(mp4_box(b"iloc", &iloc_body));
-        let mut mdat = vec![0x55; gap];
-        mdat.extend(&item);
-        let mut file = ftyp;
-        file.extend(mp4_box(b"meta", &meta_body));
-        file.extend(mp4_box(b"mdat", &mdat));
-        assert_eq!(&file[at as usize..at as usize + 4], [0, 0, 0, 6]);
-        file
-    }
-
-    /// The `meta` box of a HEIC file holding `inside`, the boxes a phone puts there.
-    fn heic_meta(inside: &[Vec<u8>]) -> Vec<u8> {
-        let mut meta_body = vec![0, 0, 0, 0];
-        for b in inside {
-            meta_body.extend(b);
-        }
-        let mut file = mp4_box(b"ftyp", b"heicmif1heic");
-        file.extend(mp4_box(b"meta", &meta_body));
-        file
-    }
-
-    #[test]
-    fn a_heic_with_an_empty_item_list_has_no_date_and_no_crash() {
-        let file = heic_meta(&[mp4_box(b"iinf", &[])]);
-
-        assert_eq!(heif_exif_at(&file), None);
-    }
-
-    #[test]
-    fn a_heic_whose_item_places_take_no_bytes_is_refused_at_once() {
-        // Item 1 is the Exif one; iloc gives every field 0 bytes and 65,535 items, each with
-        // 65,535 extents that would read nothing.
-        let infe = mp4_box(
-            b"infe",
-            &[2, 0, 0, 0, 0, 1, 0, 0, b'E', b'x', b'i', b'f', 0],
-        );
-        let mut iinf_body = vec![0, 0, 0, 0, 0, 1];
-        iinf_body.extend(&infe);
-        let mut iloc_body = vec![1, 0, 0, 0, 0x00, 0x00, 0xff, 0xff];
-        for _ in 0..1000 {
-            iloc_body.extend([0, 2, 0, 0, 0, 0, 0xff, 0xff]);
-        }
-        let file = heic_meta(&[mp4_box(b"iinf", &iinf_body), mp4_box(b"iloc", &iloc_body)]);
-
-        assert_eq!(heif_exif_at(&file), None);
-    }
-
-    #[test]
-    fn a_heic_field_size_heif_does_not_allow_is_refused() {
-        let mut file = heic_with_exif_after(0, "2021:06:01 10:00:00");
-        // The iloc sizes byte, 0x44 (4-byte offsets and lengths), made 0x94: 9-byte offsets.
-        let at = file.windows(4).position(|w| w == b"iloc").unwrap() + 8;
-        assert_eq!(file[at], 0x44);
-        file[at] = 0x94;
-
-        assert_eq!(heif_exif_at(&file), None);
-    }
-
-    #[test]
-    fn a_heic_date_kept_past_the_first_bytes_is_found_where_the_file_says() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        let heic = heic_with_exif_after(200_000, "2018:07:09 10:00:00");
-        let plain = root.join("files/DCIM/far.heic");
-        fs::create_dir_all(plain.parent().unwrap()).unwrap();
-        fs::write(&plain, &heic).unwrap();
-        assert_eq!(exif_month(&heic[..HEAD as usize]), None);
-
-        let inside = crate::disk::Inside::new(root);
-        assert_eq!(photo_month(&inside, &plain), Some((2018, 7)));
-
-        // A sealed one is opened only as far as the Exif item.
-        password::set_password(root, "pw", password::Scope::All).unwrap();
-        let sealed = store::write_file(root, &root.join("files/DCIM/sealed.heic"), &heic).unwrap();
-        assert_eq!(photo_month(&inside, &sealed), Some((2018, 7)));
-        password::forget(root);
-
-        // A file whose boxes say nothing sensible has no date.
-        assert_eq!(heif_exif_at(b"\0\0\0\x01meta"), None);
-        assert_eq!(heif_exif_at(&heic[..40]), None);
     }
 
     fn set_time(path: &Path, secs: u64) {
@@ -1000,22 +631,5 @@ mod tests {
         let copy = fs::read(to.join("2020/02/a.jpg")).unwrap();
         assert_eq!(copy, jpg_with_exif("2020:02:03 00:00:00"));
         password::forget(root);
-    }
-
-    #[test]
-    fn reads_the_date_a_photo_was_taken() {
-        assert_eq!(exif_month(&exif("2019:05:01 10:00:00")), Some((2019, 5)));
-        assert_eq!(
-            exif_month(&jpg_with_exif("2001:12:31 23:59:59")),
-            Some((2001, 12))
-        );
-        assert_eq!(exif_month(&exif("0000:00:00 00:00:00")), None);
-        assert_eq!(exif_month(b"no exif here"), None);
-        assert_eq!(exif_month(b"Exif\0\0II*\0\xff\xff\xff\xff"), None);
-        // Cut short anywhere, it reads nothing rather than fail.
-        let whole = exif("2019:05:01 10:00:00");
-        for end in 0..whole.len() - 1 {
-            let _ = exif_month(&whole[..end]);
-        }
     }
 }
