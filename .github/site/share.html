@@ -1,0 +1,31 @@
+<!doctype html>
+<!-- The picture a link to the website shows in chats and on social sites (docs/share.png), made from
+     the site's own look, so it needs no other tool. Not part of the site. After a change to the app's
+     window or its name, take it again: open this file in a browser window of 1200 x 630 with reduced
+     motion on, and save a picture of it as docs/share.png. -->
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<title>Share picture</title>
+<link rel="stylesheet" href="../../docs/site.css">
+<style>
+  body { display: block; width: 1200px; height: 630px; min-height: 0; overflow: hidden; background: var(--hero); }
+  .brand { gap: 14px; padding: 44px 64px 0; font-size: 1.7rem; }
+  h1 { padding: 22px 64px 0; font-size: 5rem; }
+  .stage { width: 1072px; margin: 14px auto 0; }
+</style>
+<script src="../../docs/site.js" defer></script>
+</head>
+<body>
+<div class="brand"><img src="../../docs/logo.svg" width="52" height="52" alt="">Phone Backup</div>
+<h1>Back up your Android phone to your own PC</h1>
+<div class="stage">
+  <div class="ledge">
+    <span class="phone" data-px="phone"></span>
+    <button class="walker" type="button" aria-label="The courier"><span data-px="courier"></span></button>
+    <span class="stack"></span>
+  </div>
+  <div class="window"><img src="../../docs/pictures/hero-light.webp" width="1920" height="737" alt=""></div>
+</div>
+</body>
+</html>

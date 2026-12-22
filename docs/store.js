@@ -1,6 +1,6 @@
 // The Microsoft Store switch. Paste the app's Store ID below (Partner Center, Product identity,
-// "Store ID", such as 9NBLGGH4NNS1) and every Store button on the site appears and becomes the
-// main download. While it is empty, the Store buttons stay hidden and GitHub is the only download.
+// "Store ID", such as 9NBLGGH4NNS1) and every Store button on the site appears.
+// While it is empty, the Store buttons stay hidden and GitHub is the only download.
 const STORE_ID = "9P7VJDB8QS36";
 
 (() => {
@@ -14,12 +14,10 @@ const STORE_ID = "9P7VJDB8QS36";
     // Microsoft's own badge, unchanged (docs/store/badge-light.svg and badge-dark.svg). Until those
     // files are added, or if one cannot load, a plain button says the same thing.
     a.innerHTML = '<picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark>' +
-      '<img src="store/badge-light.svg" width="161" height="44" alt="Get it from Microsoft Store"></picture>';
+      '<img src="store/badge-light.svg" width="190" height="52" alt="Download from the Microsoft Store"></picture>';
     a.querySelector("img").addEventListener("error", () => {
-      a.className = "btn primary";
-      a.textContent = "Get it from Microsoft Store";
+      a.className = "btn";
+      a.textContent = "Download from the Microsoft Store";
     }, { once: true });
   }
-  // GitHub stays, as the second way.
-  for (const b of document.querySelectorAll("[data-github].primary")) b.classList.remove("primary");
 })();

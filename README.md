@@ -28,8 +28,6 @@ Back up, restore and move your Android phone on Windows, and on Linux as a test 
   <img src="docs/app-light.png" width="1100" alt="Phone Backup copying a phone to the PC: a small pixel courier carries boxes along the cable from the phone to shelves in the PC, above tiles for each kind of file.">
 </picture>
 
-<sub>Backing up a phone. A small courier carries each file along the cable; the tiles below show progress by type.</sub>
-
 </div>
 
 <table>
@@ -41,32 +39,38 @@ Back up, restore and move your Android phone on Windows, and on Linux as a test 
   </tr>
 </table>
 
+<div align="center">
+
+<a href="https://phonebackup.oddlybuilt.in/promo.mp4"><img src="docs/promo.gif" width="800" alt="A short film: Phone Backup copies photos, videos and messages from an Android phone to a folder on the PC, keeps earlier versions and checks every file."></a>
+
+<sub><a href="https://phonebackup.oddlybuilt.in/promo.mp4">Watch it with sound</a> (18 seconds)</sub>
+
+</div>
+
 I wanted to back up my phone without paying a subscription or trusting a cloud I can't see into. Nothing free did all of it, so I built this.
 
 ## What it does
 
-- **Back up** photos, videos, files, SD cards and apps, plus contacts, call history, messages and the calendar. Later backups copy only what changed, and keep the copies they replace, so earlier backups are never lost.
-- **Restore** files, apps, contacts, call history, calendar and messages to any Android phone. Nothing the phone already has is replaced or added twice. Pick **Version** to restore the backup as it was after any earlier backup.
-- **Phone to phone (beta):** copy one phone straight to another, contacts and messages included, after seeing what will change and which accounts to sign in to again.
-- **Read (beta) and export** messages, contacts, calls and calendar as spreadsheets, printable pages, `.vcf` and `.ics`.
-- **Password:** Lock encrypts a backup with your password (AES-256-GCM, Argon2id), and a recovery key opens it if the password is forgotten. Verify still works without the password.
-- **Tools (beta)** to find duplicates, turn HEIC photos into JPG, merge duplicate contacts, free up phone space once files are safely backed up, and save a backup as one `.zip` and open it again.
+- **Back up** photos, videos, files, apps, contacts, call history, messages and the calendar, over USB or Wi-Fi. Later backups copy only what changed and keep the earlier copies.
+- **Restore** to any Android phone. Nothing the phone already has is replaced or added twice.
+- **Phone to phone (beta):** copy one phone straight to another.
+- **Read (beta) and export** messages, contacts, calls and calendar, without the phone.
+- **Lock** a backup with a password (AES-256), with a recovery key in case you forget it.
+- **Tools (beta):** find duplicates, turn HEIC photos into JPG, free up space on the phone.
 
-Beta parts work in our tests but have run on fewer phones. Back up first, and [tell us what breaks](https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml).
-
-Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your phone's brand.
+Beta parts have run on fewer phones. Back up first, and [tell us what breaks](https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml).
 
 ## How it compares
 
-| | Phone Backup | MobileTrans | Dr.Fone |
-|---|---|---|---|
-| Price | Free | $39.99 a year | $99.95 a year (Full Toolkit) |
-| Back up an Android phone for free | Yes | No, needs a paid license | Not clear from their site |
-| Open the backup without the app | Yes, it's a plain folder | No, a `.bak` file | Not documented |
-| Checksum for every file | Yes, SHA-256 | Not documented | Not documented |
-| Open source | Yes | No | No |
+| | Price | Free Android backup | Opens without the app | Open source |
+|---|---|---|---|---|
+| **Phone Backup** | Free | Yes | Yes, a plain folder | Yes |
+| MobileTrans | $39.99 a year | No, needs a paid license | No, a `.bak` file | No |
+| Dr.Fone | $99.95 a year (Full Toolkit) | Not clear from their site | Not documented | No |
+| Swift Backup | Free, with a paid Premium | Yes, on the phone itself | Encrypted backups: no | No |
+| Open Android Backup | Free | Yes | Yes, with 7-Zip and the password | Yes |
 
-<sub>Prices and limits from Wondershare's own pages for Windows, checked November 2026. More apps and features are compared in the [feature map](docs/feature-map.md). MobileTrans and Dr.Fone do more in some areas, such as iPhone and WhatsApp transfer.</sub>
+<sub>From each maker's own pages, checked November and December 2026. Some do more in other areas, such as iPhone transfer or app data on rooted phones. [Compare more apps, feature by feature](docs/feature-map.md#at-a-glance).</sub>
 
 ## Get started
 
@@ -74,34 +78,54 @@ Connect over USB or Wi-Fi (scan a QR code). The app shows the steps for your pho
 2. Plug in your phone, unlock it, and choose **File transfer** in its USB notification.
 3. Press **Back up now**.
 
-On Linux (test version), download `phone-backup_<version>_amd64.deb` (Ubuntu, Debian, Linux Mint) or `phone-backup-<version>-1.x86_64.rpm` (Fedora) from the [latest release](https://github.com/mitunmanav/phone-backup/releases/latest) and install it with `sudo apt install ./phone-backup_<version>_amd64.deb` or `sudo dnf install ./phone-backup-<version>-1.x86_64.rpm`. The package adds the USB rule Linux needs to reach a phone, and a menu entry. Linux is a test version: it passes the automatic tests but has not yet been tried on many real computers and phones.
+Needs Windows 10 or 11 (64-bit) and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
 
-Needs Windows 10 or 11 (64-bit), or Linux (test version) on a 64-bit Intel or AMD computer with Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer, and an Android phone. For apps, contacts and messages, turn on USB debugging; the app shows how. The [guide](https://phonebackup.oddlybuilt.in/guide) covers Wi-Fi, restoring and moving to a new phone.
+<details>
+<summary><b>Linux (test version)</b></summary>
 
-To check that a download was built by this repository's release workflow, run `gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup` (the same works for the helper APK, the Linux `.deb` and `.rpm`, `SHA256SUMS.txt` and `SHA256SUMS-linux.txt`).
+For a 64-bit Intel or AMD computer with Ubuntu 24.04, Linux Mint 22, Debian 13, Fedora 40 or newer. Download the `.deb` (Ubuntu, Debian, Linux Mint) or `.rpm` (Fedora) from the [latest release](https://github.com/mitunmanav/phone-backup/releases/latest) and install it:
+
+```sh
+sudo apt install ./phone-backup_<version>_amd64.deb
+sudo dnf install ./phone-backup-<version>-1.x86_64.rpm
+```
+
+The package adds the USB rule Linux needs to reach a phone, and a menu entry. It passes the automatic tests but has not yet been tried on many real computers and phones.
+
+</details>
+
+<details>
+<summary><b>Check a download</b></summary>
+
+To check that a file was built by this repository's release workflow, run this. It works the same for the helper APK, the Linux packages and the checksum files.
+
+```sh
+gh attestation verify PhoneBackup-<version>-windows-x64.exe --repo mitunmanav/phone-backup
+```
+
+</details>
 
 ## Privacy
 
 - No account, ads or tracking. Your data is never sent anywhere.
 - The app only goes online when you click **Get adb** (downloads it from Google) or **Check for updates** (asks GitHub).
 - To read contacts, calls, messages and the calendar, it installs a small open-source helper on the phone and removes it afterwards.
-- Backups are plain files unless you give one a password with **Lock**. The password is never saved; only the recovery key can stand in for it.
 
-The full [privacy policy](https://phonebackup.oddlybuilt.in/privacy) covers both the GitHub download and the Microsoft Store version.
+Read the full [privacy policy](https://phonebackup.oddlybuilt.in/privacy).
 
 ## Roadmap
 
-Work after 1.0 is split into small groups. The plan for every group is in [docs/plans](docs/plans/README.md). How to build, test and check a change is in [AGENTS.md](AGENTS.md).
+| Version | What it brings | Status |
+|---|---|---|
+| [![2.1.3](https://img.shields.io/badge/2.1.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/1) | **It works on real phones.** Fixes for what testers find in 2.1.2 | ![Next](https://img.shields.io/badge/next-2EA043) |
+| [![2.2](https://img.shields.io/badge/2.2-202731)](https://github.com/mitunmanav/phone-backup/milestone/2) | **Backs up by itself, and proves it works.** Backup when you plug in, test restore, restore preview, size and time estimate, contact photos and groups | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) |
+| [![2.3](https://img.shields.io/badge/2.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/3) | **Keep your WhatsApp.** Read your chats on the PC with your own key, and move them to a new Android phone | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) |
 
-Not planned: scheduled or cloud backups, app private data (Android blocks it without root), moving WhatsApp between Android and iPhone (WhatsApp has its own transfer for this), and anything that needs an account. Never: starting with Windows, reminder pop-ups, ads or telemetry. [docs/feature-map.md](docs/feature-map.md) compares Phone Backup with other backup apps, feature by feature.
+[**See the full roadmap**](docs/ROADMAP.md), up to iPhone to Android in 3.0, and what is not planned.
 
 ## Help and contributing
 
 Found a bug or stuck? [Open an issue](https://github.com/mitunmanav/phone-backup/issues). To build from source or send a pull request, see [CONTRIBUTING.md](CONTRIBUTING.md). Report security problems privately as described in [SECURITY.md](SECURITY.md).
-
-## Branches
-
-`main` is the released app, with a tag for each release. Work for the next version happens on `dev/X.Y.Z` (now `dev/2.1.1`) and merges to `main` when it is released, about every two weeks. Details: [Branches and releases](CONTRIBUTING.md#branches-and-releases).
 
 ## License
 

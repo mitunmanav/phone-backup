@@ -2,11 +2,11 @@
 
 This is a list of every feature we could find in Android backup, transfer and phone-manager
 apps. For each feature it shows which apps have it and where Phone Backup stands. Use it to
-spot gaps and to check ideas against the Not planned list in [README](../README.md#roadmap) before
+spot gaps and to check ideas against the Not planned list in the [roadmap](ROADMAP.md#not-planned) before
 building them. The work
 it leads to is split into groups in [plans/README.md](plans/README.md).
 
-Researched November 2026 from vendor pages, user guides, store listings, release notes and
+Researched November 2026, with five apps added and prices checked again in December 2026, from vendor pages, user guides, store listings, release notes and
 reviews. Vendors rename modules, move features between price tiers and inflate claims, and
 many review sites are paid affiliates. A cell here means "someone credible says so", not
 "we tested it". Check the vendor's current page before relying on any one cell.
@@ -14,8 +14,9 @@ many review sites are paid affiliates. A cell here means "someone credible says 
 ## Contents
 
 1. [How to read this](#how-to-read-this)
-2. [The apps](#the-apps)
-3. [Feature catalog](#feature-catalog)
+2. [At a glance](#at-a-glance)
+3. [The apps](#the-apps)
+4. [Feature catalog](#feature-catalog)
    - [A. What can be backed up](#a-what-can-be-backed-up)
    - [B. Choosing what to back up](#b-choosing-what-to-back-up)
    - [C. How a backup is made](#c-how-a-backup-is-made)
@@ -38,8 +39,8 @@ many review sites are paid affiliates. A cell here means "someone credible says 
    - [T. Safety, privacy and trust](#t-safety-privacy-and-trust)
    - [U. Ease of use and app comfort](#u-ease-of-use-and-app-comfort)
    - [V. Platforms, price and licence](#v-platforms-price-and-licence)
-4. [What this means for Phone Backup](#what-this-means-for-phone-backup)
-5. [Sources](#sources)
+5. [What this means for Phone Backup](#what-this-means-for-phone-backup)
+6. [Sources](#sources)
 
 ## How to read this
 
@@ -52,16 +53,36 @@ below), and **Phone Backup's status**:
 | ~ | Partly, or a workaround exists |
 | Planned | Listed in the 1.0 plan under "After 1.0"; now groups in [plans/README.md](plans/README.md) |
 | Idea | Listed in the 1.0 plan under "Ideas after 1.0" |
-| Out of scope | README's Not planned list says no for now |
+| Out of scope | The [roadmap](ROADMAP.md#not-planned)'s Not planned list says no for now |
 | Never | Clashes with the app's promises; do not build |
 | — | Not done and not planned yet; free to consider |
 
 "R" after an app code means the feature needs root on that app. "Paid" means only in the
 paid tier.
 
+## At a glance
+
+The apps people ask about most, from each maker's own pages, checked November and December 2026.
+Sale prices change. "Not documented" means we did not find it on their pages.
+
+| | Price | Free Android backup | Opens without the app | Checksum for every file | Open source |
+|---|---|---|---|---|---|
+| **Phone Backup** | Free | Yes | Yes, a plain folder | Yes, SHA-256 | Yes |
+| [MobileTrans](https://mobiletrans.wondershare.com/buy/pricing-for-individuals-windows.html) | $39.99 a year | No, needs a paid license | No, a `.bak` file | Not documented | No |
+| [Dr.Fone](https://drfone.wondershare.com/) | $99.95 a year (Full Toolkit) | Not clear from their site | Not documented | Not documented | No |
+| [Droid Transfer](https://www.wideanglesoftware.com/droidtransfer/) | $30 | Trial, with limits | Messages, as PDF, HTML, CSV or text | Not documented | No |
+| [Syncios Ultimate](https://www.syncios.com/mobile-manager-ultimate/version-compare.html) | $44.95 | Not clear from their site | Not documented | Not documented | No |
+| [MyPhoneExplorer](https://www.fjsoft.at/en/) | Free | Yes | Not documented | Not documented | No, freeware |
+| [Swift Backup](https://www.swiftbackup.app/) | Free, with a paid Premium | Yes, on the phone itself. Contacts are not covered | Encrypted backups: no | Not documented | No |
+| [Open Android Backup](https://github.com/mrrfv/open-android-backup) | Free | Yes | Yes, with 7-Zip and the password | Not documented | Yes |
+
+Others do more in some areas. MobileTrans and Dr.Fone move WhatsApp and iPhone data. Swift Backup
+saves app data on a rooted phone, runs on a schedule and sends backups to a cloud.
+MyPhoneExplorer syncs with Outlook. Open Android Backup also runs on Mac.
+
 ## The apps
 
-About 35 apps in nine groups. Codes are used in the catalog.
+About 40 apps in ten groups. Codes are used in the catalog.
 
 **Paid desktop suites (Windows and Mac)**
 
@@ -72,11 +93,11 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | CM | Coolmuster Android Assistant / Android Backup Manager | Coolmuster | Manager plus one-click backup. ~$30. |
 | MK | MobiKin Assistant for Android / Backup Manager | MobiKin | Manager plus one-click backup. |
 | AD | AnyDroid / AnyTrans for Android | iMobie | Manager, transfers, iTunes and iCloud to Android, media downloader. |
-| SY | Syncios Mobile Manager | Syncios | Manager with free tools (ringtone maker, converters, photo compressor). Free and Ultimate tiers. |
+| SY | Syncios Mobile Manager | Syncios | Manager with free tools (ringtone maker, converters, photo compressor). Free and Ultimate tiers; Ultimate $44.95 (checked December 2026). |
 | AP | Apeaksoft Android Data Backup & Restore / Aiseesoft FoneLab for Android | Apeaksoft, Aiseesoft | Backup with optional password encryption; sister recovery tools. |
 | EM | MobiMover | EaseUS | Mostly iPhone; Android to PC, Android to Android, Android to iPhone. |
 | IC | iCareFone Transfer | Tenorshare | WhatsApp backup and transfer, both platforms. |
-| DT | Droid Transfer | Wide Angle Software | Windows manager over USB or Wi-Fi with a phone companion. ~$30. |
+| DT | Droid Transfer | Wide Angle Software | Windows manager over USB or Wi-Fi with a phone companion. $30 (checked December 2026). The trial copies the first 5 messages of a conversation and up to 100 photos and songs. |
 
 **Recovery tools**
 
@@ -108,7 +129,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 
 | Code | App | Notes |
 |---|---|---|
-| SB | Swift Backup | Apps, SMS, calls, Wi-Fi, wallpapers; app data with root or Shizuku; many clouds. |
+| SB | Swift Backup | Free with a paid Premium, not open source. Apps, SMS, calls, Wi-Fi, wallpapers; app data with root or Shizuku; many clouds. |
 | NB | Neo Backup (was OAndBackupX) | Open source, root. Apps and data, special backups, schedules, encryption, zstd. |
 | TB | Titanium Backup | Classic root tool: batch backup, freeze, schedules, Dropbox sync. Unmaintained. |
 | SBR | SMS Backup & Restore | SyncTech. SMS, MMS, call logs to XML; schedules; clouds; Wi-Fi transfer. |
@@ -121,13 +142,25 @@ About 35 apps in nine groups. Codes are used in the catalog.
 | AIR | AirDroid Personal | Wireless files, remote control, remote camera, SMS, notifications, find phone. Freemium. |
 | PL | Phone Link | Microsoft. Messages, calls, photos, notifications, apps, clipboard on Windows. |
 | KC | KDE Connect | Open source. Files, clipboard, notifications, SMS, remote input, run commands, ring phone. |
-| MPE | MyPhoneExplorer | Free Windows manager. Outlook and Google sync, SMS, calls, file browser, screen mirror. |
+| MPE | MyPhoneExplorer | Free Windows manager, not open source. Backup wizard, Outlook and Google sync, SMS, calls, file browser, screen mirror. |
 | SCR | scrcpy | Open-source screen mirror and control. Phone Backup opens it. |
+
+**Open-source backup to a PC**
+
+These are new since the catalog was made, so the catalog's rows do not name them.
+
+| Code | App | Notes |
+|---|---|---|
+| OAB | Open Android Backup | GPL-3.0, for Windows (through WSL), Mac and Linux. Puts apps (without their data), files and contacts back; SMS and call history can only be read. The backup is an encrypted 7-Zip archive. |
+| OPB | Open Phone Backup | GPL-3.0, Windows, early beta. Copies photos, videos and contacts from Android and iPhone. |
+| ARS | Android Rescue | PowerShell script. Copies media, apps, contacts, SMS and calls over adb, with no restore. |
+| LAB | android-backup (louij2) | For a home server (Docker). Backs phones up over adb. |
 
 **Sync and plain file transfer**
 
 | Code | App | Notes |
 |---|---|---|
+| QS | Quick Share for Windows | Google. Since Play services 26.43 (November 2026) it can back up photos and videos to a Windows PC by itself. Nothing else is covered. |
 | FS | FolderSync | One-way or two-way folder sync to SMB, SFTP, WebDAV and clouds on a schedule. |
 | ST | Syncthing | Open-source peer-to-peer folder sync with file versioning. |
 | OM | OpenMTP, MacDroid | USB file transfer on Mac (MTP; MacDroid also over adb). |
@@ -137,7 +170,7 @@ About 35 apps in nine groups. Codes are used in the catalog.
 
 | Code | App |
 |---|---|
-| **PB** | **Phone Backup**: free, GPL-3.0, Windows. |
+| **PB** | **Phone Backup**: free, GPL-3.0, Windows, and Linux as a test version. |
 
 ## Feature catalog
 
@@ -580,7 +613,7 @@ before selling a phone; iPhone to Android; translations; Mac and Linux builds.
 **Leave alone:** screen-lock and FRP removal, fake GPS, password readers and media
 downloaders clash with the trust promise. Deleted-data "recovery" mostly needs root and
 over-promises. App private data without root is blocked by Android. Reminder pop-ups are
-ruled out in README. Scheduled backups stay out of scope as README says, though Google
+ruled out in the roadmap. Scheduled backups stay out of scope as it says, though Google
 One, Swift Backup, Neo Backup and SMS Backup & Restore show users like them; a phone-side
 app would be the natural home if that changes.
 
@@ -632,7 +665,8 @@ app would be the natural home if that changes.
 [UltData for Android](https://www.androidcentral.com/tenorshare-ultdata-android-recover-data-without-root),
 [recovery tools roundup](https://www.softwaretestinghelp.com/android-data-recovery-software)
 
-**Droid Transfer**: [Capterra](https://www.capterra.com/p/276094/Droid-Transfer/),
+**Droid Transfer**: [official site](https://www.wideanglesoftware.com/droidtransfer/),
+[Capterra](https://www.capterra.com/p/276094/Droid-Transfer/),
 [AndroidGuys](https://androidguys.com/reviews/app-reviews/droid-transfer-review/)
 
 **Samsung**: [Smart Switch PC backup](https://www.samsung.com/au/support/mobile-devices/backup-with-smart-switch-pc/),
@@ -655,7 +689,8 @@ app would be the natural home if that changes.
 **Seedvault**: [CalyxOS docs](https://calyxos.org/docs/guide/apps/seedvault/),
 [GitHub](https://github.com/seedvault-app/seedvault)
 
-**Swift Backup**: [official site](https://www.swiftapps.org/),
+**Swift Backup**: [official site](https://www.swiftbackup.app/),
+[FAQ](https://www.swiftbackup.app/faq),
 [Google Play](https://play.google.com/store/apps/details?id=org.swiftapps.swiftbackup),
 [Shizuku file backups](https://androidcommunity.com/swift-backup-brings-rootless-file-backups-for-android-using-shizuku-20211102/)
 
@@ -683,6 +718,14 @@ app would be the natural home if that changes.
 
 **MyPhoneExplorer**: [official site](https://www.fjsoft.at/de/),
 [FossHub](https://www.fosshub.com/MyPhoneExplorer.html)
+
+**Open-source backup to a PC**: [Open Android Backup](https://github.com/mrrfv/open-android-backup),
+[Open Phone Backup](https://github.com/eDoctor-Dungarvan/Open-Phone-Backup),
+[Android Rescue](https://github.com/TanimowoObaloluwaDavid/android-rescue),
+[android-backup](https://github.com/louij2/android-backup)
+
+**Quick Share**: [Google's release notes](https://support.google.com/product-documentation/answer/14343500),
+[Android Authority](https://www.androidauthority.com/quick-share-automatic-photo-backup-windows-google-play-services-3730922/)
 
 **FolderSync, OpenMTP, MacDroid, InClowdz**: [FolderSync](https://foldersync.io),
 [FolderSync concepts](https://foldersync.io/docs/help/concept),

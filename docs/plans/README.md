@@ -20,7 +20,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
   commit that builds, passes `cargo fmt`, `cargo clippy -D warnings` and `cargo test`, and
   leaves the app usable.
 - **Respect the Not planned list.** Nothing here overrides the "Not planned" and "Never" lists in
-  [README](../../README.md#roadmap). Where a group touches one of those lines it says so.
+  the [roadmap](../ROADMAP.md#not-planned). Where a group touches one of those lines it says so.
 
 ## Order and dependencies
 
@@ -48,7 +48,8 @@ group is done and CI passes. A release with a feature group raises the minor ver
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 
-Suggested working order: **00 → 01 → 02 → 03 → 04 → 07 → 05 → 06 → 09 → 08 → 10 → 11 → 12 →
+Which version each group is planned for is in the [roadmap](../ROADMAP.md).
+The first order, from before 2.0: **00 → 01 → 02 → 03 → 04 → 07 → 05 → 06 → 09 → 08 → 10 → 11 → 12 →
 15 → 14 → 13 → 16.** 01 and 02 close the biggest gap against every paid suite. 03 must
 settle the folder layout before 04 encrypts it. 07 is the most-asked-for feature after
 those. 13 and 16 are the largest and least certain, so they come last.
@@ -60,8 +61,8 @@ in parallel without touching the same files much.
 
 | From the catalog | Why not |
 |---|---|
-| Scheduled and automatic backups | Out of scope for a PC app; would need a resident phone app. |
-| Cloud destinations (Drive, Dropbox, WebDAV, SFTP) | Breaks "no cloud"; users can point the backup folder at a synced or network drive. |
+| Backups at set times | Out of scope for a PC app; would need a resident phone app. A backup when the phone is plugged in, with the app open, is planned for 2.2 ([#167](https://github.com/mitunmanav/phone-backup/issues/167)). |
+| WebDAV and SFTP | Users can point the backup folder at a synced or network drive. An optional copy in the user's own Google Drive, OneDrive or Dropbox is planned for 2.5 ([#171](https://github.com/mitunmanav/phone-backup/issues/171)). |
 | App private data | Android blocks it without root. |
 | WhatsApp between Android and iPhone | WhatsApp has its own official transfer. |
 | Phone-to-phone without a PC | Every phone maker already ships this; ours is a PC app. |
@@ -69,4 +70,4 @@ in parallel without touching the same files much.
 | Deleted-data recovery | Needs root to work and over-promises without it. |
 | Screen-lock or FRP removal, fake GPS, password readers | Never: clashes with the trust promise. |
 | Media downloader, storage-saver recompression | Legal risk; we keep originals. |
-| Reminder pop-ups, accounts, telemetry, ads | Never (README's Not planned list). |
+| Reminder pop-ups, accounts, telemetry, ads | Never (the roadmap's Never list). |
