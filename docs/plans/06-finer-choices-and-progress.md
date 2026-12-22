@@ -71,6 +71,21 @@ Back up, Restore and Transfer pages.
   page and exports must say "partial backup: 3 conversations".
 - Large app lists on slow phones: load lazily.
 
+## Built for 2.6.0
+
+Where the build differs from the design above:
+
+- **Patterns:** `Pick.skip` in `src/backup/skip.rs`, a set of patterns with four ready
+  ticks; the always-skipped caches (`is_junk`) are shown but cannot be turned off, since
+  apps make them again and a restore of them can confuse an app.
+- **Single apps:** `Pick.only_apps`, read with the Phone manager's app list; package names,
+  not labels or icons. The restore installs every saved app as before.
+- **Presets:** kept in the settings file as `saved_picks`, not `presets.json`.
+- **Speed:** from the last 20 seconds of copying, shown after the time left.
+- **Not built yet:** single conversations, for backup and restore. Messages are saved as one
+  list each run, so leaving conversations out needs a change to how that list is saved and
+  checked.
+
 ## Not in this group
 
 Scheduled runs (out of scope), size limits per type (enough with "skip files over").

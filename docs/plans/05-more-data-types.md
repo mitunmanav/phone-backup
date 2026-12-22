@@ -76,6 +76,22 @@ one by one).
 - `pm grant` fails for permissions the target app no longer declares; report, do not stop.
 - Wallpaper access tightened in Android 13+; test on a Pixel and a Samsung.
 
+## Built for 2.6.0
+
+Built as `src/setup/` (`read.rs`, `put_back.rs`), kept in `data/setup.json`. Where the build
+differs from the design above:
+
+- **Settings:** a fixed safe list of 16 keys and dark mode (`cmd uimode night`), not
+  `settings list` filtered; values are only numbers and plain words.
+- **Sounds:** the file is not pushed by this step; a restore of files puts it back, and the
+  sound is set when the phone's media store has a file at the same path.
+- **App details:** in the report only, not on the Read page.
+- **Wi-Fi names:** listed in the restore's result, not in a QR share.
+- **Not built yet:** blocked numbers (the helper must hold the messages role during a
+  backup) and wallpapers (the helper's `WallpaperManager`). The app does not list them as
+  impossible.
+- Contact photos and groups were built in 2.2.0.
+
 ## Not in this group
 
 App private data (out of scope), WhatsApp chats (07), alarms (no API).

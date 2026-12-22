@@ -817,3 +817,23 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      and deleting it there signs the app out; with the keyring locked, Connect shows the
      keyring's password box and carries on once it is typed; on a phone's hotspot that
      NetworkManager calls metered, a send asks first; the screens say "this computer".
+
+## Version 2.6.0
+
+187. [manual] Back up a phone with 2 GB of photos. Look for: after a few seconds the time left
+     ends with the speed, such as "· 25 MB/s", and the speed changes when the cable is
+     swapped for Wi-Fi.
+188. [manual] In Choose what to back up, tick Screenshots under Leave out, add *.tmp, tick
+     "Only the apps I choose" and leave two apps unticked, then save these choices as
+     "Test". Back up. Look for: no screenshots or .tmp files are in the backup, the two apps
+     are not in apps/, apps saved earlier are still there, the report names the choices,
+     and picking "Test" again later brings back every tick.
+189. [manual] On a phone with font size raised, dark mode on, a ringtone of your own in
+     Ringtones, a browser other than Chrome as default, two saved Wi-Fi networks and an app
+     given the camera, back up with personal data and apps. Look for: the result says what
+     phone setup was saved, report.txt lists each app with its version, store and date, and
+     no setting holds the phone's ID.
+190. [manual] Restore the backup of step 189 to a second phone, or move phone to phone. Look
+     for: font size, dark mode and the ringtone are as on the first phone, the app has the
+     camera without asking, and the result lists the default browser to pick and the Wi-Fi
+     networks to join. Do it once on a Samsung phone.
