@@ -52,7 +52,11 @@ fn backup_card(
         (
             "\u{E777}",
             "Test",
-            "Restores a sample of this backup to a temporary folder on this PC and checks that it came back whole. Nothing goes to the phone, and the backup is not changed.",
+            concat!(
+                "Restores a sample of this backup to a temporary folder on ",
+                phone_backup::this_pc!(),
+                " and checks that it came back whole. Nothing goes to the phone, and the backup is not changed."
+            ),
         ),
         (
             "\u{EDE1}",
