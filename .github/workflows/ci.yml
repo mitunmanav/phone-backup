@@ -309,6 +309,8 @@ jobs:
   real-drives:
     name: Linux drive (${{ matrix.drive }})
     runs-on: ubuntu-latest
+    # They take about 5 minutes. A drive that hangs must not hold a runner for hours.
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -480,9 +482,13 @@ jobs:
               --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
               --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
               --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
+          # One test at a time: on the runners' newer kernels its NTFS driver stops for good when
+          # many threads write at once, and every test on the drive hangs with it.
           - drive: ntfs
             fs: ntfs
+            skip: --test-threads=1
             lib-skip: >-
+              --test-threads=1
               --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
           - drive: ntfs-3g
             fs: ntfs-3g
