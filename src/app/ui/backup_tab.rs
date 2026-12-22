@@ -177,7 +177,9 @@ type Row<'a> = &'a dyn Fn(&mut egui::Ui, &mut bool, bool, String, Option<u64>) -
 /// The phone's apps for the choose dialog: None while they are read.
 pub(crate) type AppList = Option<Result<Vec<phone_backup::manage::AppInfo>, String>>;
 
-const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, the wallpaper (Android 12 and older), default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+
+const BLOCKED_NOTE: &str = "With personal data. The phone asks to make Phone Backup Helper the messages app for a moment, then to switch back, as only the messages app may read and add blocked numbers.";
 
 const APPS_OFF: &str = "Apps are not backed up: Apps is turned off on the Backup page.";
 const APPS_NEED_DEBUGGING: &str = "Turn on USB debugging to choose apps.";
@@ -1898,6 +1900,11 @@ impl App {
             ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
             heading(ui, "Phone setup");
             ui.add(egui::Label::new(RichText::new(SETUP_NOTE).color(t.muted)).wrap());
+            ui.add_enabled(
+                pick.saves_personal(),
+                egui::Checkbox::new(&mut pick.blocked, "Blocked numbers"),
+            );
+            ui.add(egui::Label::new(RichText::new(BLOCKED_NOTE).color(t.muted)).wrap());
             ui.add(
                 egui::Label::new(RichText::new(phone_backup::setup::NOT_POSSIBLE).color(t.muted))
                     .wrap(),

@@ -66,6 +66,7 @@ pub(crate) fn pick_json(p: &Pick) -> serde_json::Value {
         "keep_helper": p.keep_helper,
         "skip": p.skip,
         "only_apps": p.only_apps,
+        "blocked": p.blocked,
     })
 }
 
@@ -114,6 +115,7 @@ fn pick_from_json(v: &serde_json::Value) -> Option<Pick> {
         personal: flags(v.get("personal"), base.personal)?,
         keep_helper: flag("keep_helper", base.keep_helper)?,
         skip: names("skip")?,
+        blocked: flag("blocked", base.blocked)?,
         only_apps: match v.get("only_apps") {
             None | Some(serde_json::Value::Null) => None,
             Some(_) => Some(names("only_apps")?),
@@ -213,6 +215,7 @@ impl Prefs {
             skip: lines_of(&text("skip")),
             // "1" when only some apps are saved, then those apps one per line.
             only_apps: (text("only_apps_on") == "1").then(|| lines_of(&text("only_apps"))),
+            blocked: text("blocked") == "1",
             ..Pick::default()
         };
         Prefs {
@@ -313,6 +316,7 @@ impl Prefs {
             ("only", as_lines(&p.only)),
             ("skip", as_lines(&p.skip)),
             ("only_apps_on", bit(p.only_apps.is_some()).to_string()),
+            ("blocked", bit(p.blocked).to_string()),
             (
                 "only_apps",
                 as_lines(&p.only_apps.clone().unwrap_or_default()),
@@ -440,6 +444,7 @@ mod tests {
                 keep_helper: true,
                 skip: ["**/Screenshots/**".into(), "*.tmp".into()].into(),
                 only_apps: Some(["com.whatsapp".into()].into()),
+                blocked: true,
                 ..Pick::default()
             },
             pair_addr: "192.168.1.5:37145".into(),
