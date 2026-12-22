@@ -245,7 +245,7 @@ impl App {
         let tx = r.left() + 38.0;
         let max = r.width() - 38.0;
         let small = |at: Pos2, s: &str| {
-            put(ui, at, Align2::LEFT_TOP, txt(s, 12.0, 400.0, t.muted), max);
+            put_said(ui, at, Align2::LEFT_TOP, txt(s, 12.0, 400.0, t.muted), max);
         };
         small(egui::pos2(tx, top.y - 19.0), "Copy from");
         small(egui::pos2(tx, bot.y - 19.0), "Copy to");
@@ -254,7 +254,7 @@ impl App {
         if !ready && !matches!(phase, Phase::Running | Phase::Done(_)) {
             let first = names.first().map_or("First phone", |n| n.as_str());
             let big = |y: f32, s: &str| {
-                put(ui, at(y), Align2::LEFT_TOP, txt(s, 15.0, 600.0, t.ink), max);
+                put_said(ui, at(y), Align2::LEFT_TOP, txt(s, 15.0, 600.0, t.ink), max);
             };
             big(top.y, first);
             big(bot.y, "Second phone");
@@ -370,7 +370,7 @@ impl App {
         }
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, HIT), egui::Sense::hover());
-        put(
+        put_said(
             ui,
             egui::pos2(r.left(), r.center().y),
             Align2::LEFT_CENTER,

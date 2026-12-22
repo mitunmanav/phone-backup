@@ -661,6 +661,7 @@ pub(super) fn pick_row(
 ) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, title));
+    described(&r, note);
     if !ui.is_rect_visible(rect) {
         return r;
     }
@@ -741,7 +742,7 @@ impl App {
             });
         }
         let search = egui::TextEdit::singleline(&mut r.query)
-            .id(egui::Id::new(FIND_BOX))
+            .id(egui::Id::unique(FIND_BOX))
             .hint_text("Search")
             .desired_width(f32::INFINITY);
         if ui.add(search).changed() || r.searching() {

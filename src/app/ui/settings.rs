@@ -227,13 +227,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_min_height(36.0);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    egui::ComboBox::from_id_salt("keep")
+                    let r = egui::ComboBox::from_id_salt("keep")
                         .selected_text(KEEP[self.keep].0)
                         .show_ui(ui, |ui| {
                             for (i, (name, ..)) in KEEP.iter().enumerate() {
                                 ui.selectable_value(&mut self.keep, i, *name);
                             }
                         });
+                    named(&r.response, "Older versions to keep");
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(txt("Older versions to keep", 13.0, 600.0, t.ink));
                     });

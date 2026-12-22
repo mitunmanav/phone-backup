@@ -1271,6 +1271,42 @@ impl eframe::App for App {
             eprintln!("PB_FIXTURE: frame {at}");
         }
 
+        self.window(ui);
+    }
+
+    fn on_exit(&mut self) {
+        // Unlocked backup keys are wiped from memory, and opened copies of sealed files deleted.
+        // A copy a viewer still holds after a few tries goes at the next start.
+        password::forget_keys();
+        store::remove_open_copies();
+        // A recovery key still on the clipboard goes too, unless something was copied since.
+        clip::clear_secret_now();
+        #[cfg(target_os = "linux")]
+        stop_following_desktop_theme();
+        // An adb server the Store version started can keep its package "in use", so a Store
+        // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
+        if disk::is_packaged() {
+            phone::stop_server();
+        }
+    }
+
+    fn persist_egui_memory(&self) -> bool {
+        !test_run()
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if test_run() {
+            return;
+        }
+        for (key, value) in self.prefs().to_kv() {
+            storage.set_string(key, value);
+        }
+    }
+}
+
+impl App {
+    /// Everything in the window: the dialogs, the page list and the page.
+    fn window(&mut self, ui: &mut egui::Ui) {
         // Esc that closes a dialog must not also leave the page under it.
         let dialog_was_open = self.dialog_open();
         self.closing_window(ui.ctx());
@@ -1316,35 +1352,6 @@ impl eframe::App for App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             self.page(ui, &t, pad);
         });
-    }
-
-    fn on_exit(&mut self) {
-        // Unlocked backup keys are wiped from memory, and opened copies of sealed files deleted.
-        // A copy a viewer still holds after a few tries goes at the next start.
-        password::forget_keys();
-        store::remove_open_copies();
-        // A recovery key still on the clipboard goes too, unless something was copied since.
-        clip::clear_secret_now();
-        #[cfg(target_os = "linux")]
-        stop_following_desktop_theme();
-        // An adb server the Store version started can keep its package "in use", so a Store
-        // update or uninstall waits or fails. The GitHub exe leaves adb running for other tools.
-        if disk::is_packaged() {
-            phone::stop_server();
-        }
-    }
-
-    fn persist_egui_memory(&self) -> bool {
-        !test_run()
-    }
-
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if test_run() {
-            return;
-        }
-        for (key, value) in self.prefs().to_kv() {
-            storage.set_string(key, value);
-        }
     }
 }
 

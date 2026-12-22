@@ -99,7 +99,7 @@ impl App {
             _ => false,
         };
         if has_box {
-            ctx.memory_mut(|m| m.request_focus(egui::Id::new(FIND_BOX)));
+            ctx.memory_mut(|m| m.request_focus(egui::Id::unique(FIND_BOX)));
         } else if !self.running() {
             self.go(Tab::Tools);
             self.open_search();
@@ -146,7 +146,7 @@ pub(crate) fn keys_list(ui: &mut egui::Ui, t: &Tokens) {
     for (keys, what) in LIST {
         ui.horizontal_top(|ui| {
             let (r, _) = ui.allocate_exact_size(vec2(160.0, 20.0), egui::Sense::hover());
-            put(
+            put_said(
                 ui,
                 r.min,
                 Align2::LEFT_TOP,

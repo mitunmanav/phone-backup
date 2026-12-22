@@ -173,7 +173,7 @@ impl Photos {
             ui.add_space(12.0);
             match self.day {
                 None => {
-                    egui::ComboBox::from_id_salt("photo month")
+                    let r = egui::ComboBox::from_id_salt("photo month")
                         .selected_text("Go to a month")
                         .show_ui(ui, |ui| {
                             for (i, m) in self.months.iter().enumerate() {
@@ -182,6 +182,7 @@ impl Photos {
                                 }
                             }
                         });
+                    named(&r.response, "Go to a month");
                 }
                 Some(day) => {
                     let mut to = None;
@@ -197,7 +198,7 @@ impl Photos {
                     if quiet(ui, t, "Day after", true).clicked() {
                         to = Some(neighbour(day, true));
                     }
-                    egui::ComboBox::from_id_salt("photo day month")
+                    let r = egui::ComboBox::from_id_salt("photo day month")
                         .selected_text("Another month")
                         .show_ui(ui, |ui| {
                             for (name, month) in MONTHS.iter().zip(1..) {
@@ -215,6 +216,7 @@ impl Photos {
                                 }
                             }
                         });
+                    named(&r.response, "Another month");
                     if (day.month, day.day) != (self.today.month, self.today.day)
                         && quiet(ui, t, "Today", true).clicked()
                     {

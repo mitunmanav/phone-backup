@@ -778,7 +778,7 @@ fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], by: Sort) {
 /// they cannot go by date.
 fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
     let before = p.sort;
-    egui::ComboBox::from_id_salt("picker sort")
+    let r = egui::ComboBox::from_id_salt("picker sort")
         .selected_text(format!("Sort: {}", p.sort.words()))
         .show_ui(ui, |ui| {
             for by in [Sort::Name, Sort::Date, Sort::Size, Sort::Type] {
@@ -787,6 +787,7 @@ fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
                 }
             }
         });
+    named(&r.response, "Order of the files");
     if p.sort != before {
         sort_rows(&mut p.rows, list, p.sort);
         p.anchor = None;
@@ -856,7 +857,7 @@ fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
         Some(dir) => dir_name(dir, &p.folder),
         None => format!("All files ({})", count(list.len())),
     };
-    egui::ComboBox::from_id_salt("picker folder")
+    let r = egui::ComboBox::from_id_salt("picker folder")
         .selected_text(shown)
         .width(width)
         .truncate()
@@ -865,6 +866,7 @@ fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
             let to = folder_rows(ui, p, list, 0..1 + p.dirs.len());
             show_folder(p, list, to);
         });
+    named(&r.response, "Folder");
 }
 
 /// The files shown, as tiles in rows, in a box `size` large; or the one chosen to be shown large.

@@ -11,6 +11,8 @@ mod photos_page;
 mod picker;
 mod progress;
 mod read_page;
+#[cfg(test)]
+mod reader_tests;
 mod recovery_key;
 mod restore_preview;
 mod restore_tab;

@@ -350,7 +350,7 @@ impl App {
         icon(ui, pos2(rx, y), k.output.0, size, out);
         let label_w = r.width() * 0.44;
         for (x, word) in [(lx, k.input.1), (rx, k.output.1)] {
-            put(
+            put_said(
                 ui,
                 pos2(x, y + size * 0.5 + 12.0),
                 Align2::CENTER_TOP,
@@ -415,7 +415,7 @@ impl App {
             "import" => "Goes to",
             _ => "Backup",
         };
-        put(
+        put_said(
             ui,
             pos2(row.left(), y),
             Align2::LEFT_CENTER,
@@ -425,7 +425,7 @@ impl App {
         let at = pos2(row.left() + 64.0, y - 10.0);
         if matches!(k.id, "scrcpy" | "manage" | "sell") {
             let name = self.adb_phone().map_or("No phone yet".into(), |p| p.1);
-            put(
+            put_said(
                 ui,
                 at,
                 Align2::LEFT_TOP,
@@ -440,7 +440,7 @@ impl App {
                 600.0,
                 full - 64.0,
             );
-            put(
+            put_said(
                 ui,
                 at,
                 Align2::LEFT_TOP,
@@ -1449,6 +1449,7 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
     };
     let (rect, r) = ui.allocate_exact_size(vec2(w, 64.0), sense);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, on, k.name));
+    described(&r, k.short);
     let edge = if on {
         Stroke::new(2.0, t.accent)
     } else if r.hovered() && !locked {

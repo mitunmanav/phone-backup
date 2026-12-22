@@ -698,7 +698,7 @@ impl App {
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.manage.filter)
-                .id(egui::Id::new(FIND_BOX))
+                .id(egui::Id::unique(FIND_BOX))
                 .hint_text("Search apps")
                 .desired_width(f32::INFINITY),
         );

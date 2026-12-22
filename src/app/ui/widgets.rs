@@ -303,7 +303,7 @@ pub(crate) fn steps(ui: &mut egui::Ui, t: &Tokens, list: &[&str]) {
         ui.horizontal_top(|ui| {
             // Fixed-width number column so every line of a step starts at the same x.
             let (r, _) = ui.allocate_exact_size(vec2(22.0, 20.0), egui::Sense::hover());
-            put(
+            put_said(
                 ui,
                 r.min,
                 Align2::LEFT_TOP,
@@ -422,6 +422,7 @@ pub(crate) fn tabular(
         .map(|(digit, g)| if *digit { slot } else { g.size().x })
         .sum();
     let r = align.anchor_size(at, vec2(width, run("0").size().y));
+    read_out(ui, r, s);
     let mut x = r.left();
     for (digit, g) in cells {
         let w = if digit { slot } else { g.size().x };
@@ -538,6 +539,40 @@ pub(crate) fn logo_pixels(small: bool) -> (Vec<u8>, usize) {
         .into_rgba8();
     let n = img.width() as usize;
     (img.into_raw(), n)
+}
+
+/// Names a drop-down or a text box for screen readers, where the words beside it are only near it
+/// on the screen.
+pub(crate) fn named(r: &egui::Response, name: &str) {
+    r.ctx
+        .accesskit_node_builder(r.id, |node| node.set_label(name));
+}
+
+/// Adds what a control says under its name, such as a tile's second line, for screen readers.
+pub(crate) fn described(r: &egui::Response, words: &str) {
+    r.ctx
+        .accesskit_node_builder(r.id, |node| node.set_description(words));
+}
+
+/// Gives screen readers words that are only painted, at `rect`. Words inside a control are said
+/// by the control instead.
+pub(crate) fn read_out(ui: &egui::Ui, rect: Rect, words: &str) {
+    // The same words may stand twice on a page: where they are, in the part of the page they
+    // scroll with, tells them apart.
+    let at = (rect.min - ui.max_rect().min).round();
+    let id = ui
+        .scope_id()
+        .with(("read out", words, at.x as i32, at.y as i32));
+    ui.interact(rect, id, egui::Sense::hover())
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words));
+}
+
+/// [`put`] for words that belong to no control, so that a screen reader finds them too.
+pub(crate) fn put_said(ui: &egui::Ui, at: Pos2, align: Align2, text: RichText, max_w: f32) -> Rect {
+    let words = text.text().to_string();
+    let r = put(ui, at, align, text, max_w);
+    read_out(ui, r, &words);
+    r
 }
 
 /// egui draws no focus for a hand-made widget.
@@ -720,6 +755,7 @@ pub(crate) fn info_cards(ui: &mut egui::Ui, t: &Tokens, parts: &[(&str, &str, &s
             for (p, g) in row.iter().zip(bodies) {
                 let (r, _) = ui.allocate_exact_size(vec2(card, h), egui::Sense::hover());
                 let edge = Stroke::new(1.0, t.line);
+                read_out(ui, r, &format!("{}. {}", p.1, p.2));
                 ui.painter()
                     .rect(r, RADIUS, t.surface, edge, StrokeKind::Inside);
                 icon(ui, r.min + vec2(28.0, 28.0), p.0, 22.0, t.accent);
@@ -781,6 +817,7 @@ pub(crate) fn tile(
     };
     let (rect, r) = ui.allocate_exact_size(size, sense);
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, !locked, on, name));
+    described(&r, line);
     let ctx = ui.ctx();
     let v = ctx.animate_bool_with_easing(r.id.with("on"), on, egui::emath::easing::cubic_out);
     let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered() && !locked, quick(ui, 0.1));

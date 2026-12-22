@@ -349,12 +349,10 @@ impl App {
         );
         let mut hover = false;
         if motion {
+            // Only for the mouse: neither Tab nor a screen reader stops at a decoration.
             let r = ui
-                .interact(hit, id.with("hit"), egui::Sense::click())
+                .interact(hit, id.with("hit"), egui::Sense::CLICK)
                 .on_hover_cursor(egui::CursorIcon::PointingHand);
-            r.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::Role::Button, true, "Wave to the courier")
-            });
             hover = r.hovered();
             if r.clicked() {
                 s.clicks.retain(|c| now - c < 1.2);

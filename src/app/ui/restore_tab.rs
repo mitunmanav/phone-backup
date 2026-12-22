@@ -149,6 +149,7 @@ fn backup_card(
         }
     });
     let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
+    described(&r, &format!("{line}. {bytes}"));
     let line_at = egui::pos2(tx, top.top() + 30.0);
     put(
         ui,
@@ -399,14 +400,14 @@ impl App {
         let max = right.width() - if phase == Phase::Idle { 36.0 } else { 136.0 };
         let (name, note) = self.restore_phone_words();
         let at = |dy: f32| egui::pos2(tx, area.top() + dy);
-        put(
+        put_said(
             ui,
             at(4.0),
             Align2::LEFT_TOP,
             txt(&name, 15.0, 600.0, t.ink),
             max,
         );
-        put(
+        put_said(
             ui,
             at(25.0),
             Align2::LEFT_TOP,
@@ -485,7 +486,7 @@ impl App {
         let sub = |s: &str| txt(s, 12.0, 400.0, t.muted);
         if narrow {
             let max = full - 118.0;
-            put(
+            put_said(
                 ui,
                 egui::pos2(lx, by + 2.0),
                 Align2::LEFT_TOP,
@@ -497,32 +498,32 @@ impl App {
             } else {
                 format!("To {phone_name}")
             };
-            put(ui, egui::pos2(lx, sub_y), Align2::LEFT_TOP, sub(&to), full);
+            put_said(ui, egui::pos2(lx, sub_y), Align2::LEFT_TOP, sub(&to), full);
             let words = (egui::pos2(rx, by), None, Align2::RIGHT_TOP);
             self.mid_words(ui, t, words, 15.0, phase, "Restored", !connected);
         } else {
-            put(
+            put_said(
                 ui,
                 egui::pos2(lx, by + 2.0),
                 Align2::LEFT_TOP,
                 title(&name),
                 left,
             );
-            put(
+            put_said(
                 ui,
                 egui::pos2(lx, sub_y),
                 Align2::LEFT_TOP,
                 sub(&when),
                 left,
             );
-            put(
+            put_said(
                 ui,
                 egui::pos2(rx, by + 2.0),
                 Align2::RIGHT_TOP,
                 title(&phone_name),
                 left,
             );
-            put(
+            put_said(
                 ui,
                 egui::pos2(rx, sub_y),
                 Align2::RIGHT_TOP,
@@ -583,7 +584,7 @@ impl App {
         let w = ui.available_width();
         let (r, _) = ui.allocate_exact_size(vec2(w, HIT), egui::Sense::hover());
         let at = egui::pos2(r.left(), r.center().y);
-        put(
+        put_said(
             ui,
             at,
             Align2::LEFT_CENTER,
@@ -823,7 +824,7 @@ impl App {
             t.muted,
         );
         let full = self.scanned.display().to_string();
-        let shown = put(
+        let shown = put_said(
             ui,
             egui::pos2(line.left() + 24.0, y),
             Align2::LEFT_CENTER,
@@ -1281,6 +1282,7 @@ impl App {
                 let mut entered = false;
                 confirm(ctx, "Rename backup", "Rename", "Cancel", true, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    named(&r, "The backup's name");
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1311,6 +1313,14 @@ impl App {
                         .password(!*recovery)
                         .desired_width(f32::INFINITY);
                     let r = ui.add_enabled(!busy, edit);
+                    named(
+                        &r,
+                        if *recovery {
+                            "Recovery key"
+                        } else {
+                            "Password"
+                        },
+                    );
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1360,6 +1370,7 @@ impl App {
                             .password(true)
                             .desired_width(f32::INFINITY);
                         let r = ui.add(edit);
+                        named(&r, "Password");
                         entered = typed_in(ui, &r);
                         ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
                     },
@@ -1964,6 +1975,7 @@ fn archive_dialog(
                         .password(true)
                         .desired_width(f32::INFINITY),
                 );
+                named(&r, label);
                 entered |= typed_in(ui, &r);
             }
             if let Some(e) = err {
@@ -1993,6 +2005,7 @@ fn password_dialog(
                 .password(true)
                 .desired_width(f32::INFINITY),
         );
+        named(&r, label);
         if typed_in(ui, &r) {
             entered.set(true);
         }

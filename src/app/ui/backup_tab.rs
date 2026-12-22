@@ -290,7 +290,7 @@ fn saved_choices(
             (None, false) => "Pick saved choices".into(),
         };
         ui.add_enabled_ui(!saved.is_empty(), |ui| {
-            egui::ComboBox::from_id_salt("saved_picks")
+            let r = egui::ComboBox::from_id_salt("saved_picks")
                 .selected_text(shown)
                 .show_ui(ui, |ui| {
                     for (name, p) in saved.iter() {
@@ -302,6 +302,7 @@ fn saved_choices(
                         }
                     }
                 });
+            named(&r.response, "Saved choices");
         });
         if let Some(name) = &current
             && ui.small_button("Delete").clicked()
@@ -662,7 +663,7 @@ impl App {
     ) {
         let note = |text: &str| {
             if let Some(at) = sub {
-                put(ui, at, align, txt(text, 12.0, 400.0, t.muted), 160.0);
+                put_said(ui, at, align, txt(text, 12.0, 400.0, t.muted), 160.0);
             }
         };
         match phase {
@@ -673,13 +674,13 @@ impl App {
                 note(&self.time_left_now().unwrap_or_default());
             }
             Phase::Stopped => {
-                put(ui, mid, align, txt("Stopped", size, 600.0, t.ink), 150.0);
+                put_said(ui, mid, align, txt("Stopped", size, 600.0, t.ink), 150.0);
                 if unplugged {
                     note("Phone unplugged");
                 }
             }
             Phase::Done(_) => {
-                put(ui, mid, align, txt(done_word, size, 600.0, t.accent), 150.0);
+                put_said(ui, mid, align, txt(done_word, size, 600.0, t.accent), 150.0);
             }
         }
     }
@@ -828,8 +829,8 @@ impl App {
                 _ => word_note.clone(),
             };
             let name_max = if word.is_some() { full - 118.0 } else { full };
-            put(ui, pos2(lx, by), left_top, title(&name), name_max);
-            put(ui, pos2(lx, sub_y), left_top, sub(&line), full);
+            put_said(ui, pos2(lx, by), left_top, title(&name), name_max);
+            put_said(ui, pos2(lx, sub_y), left_top, sub(&line), full);
         } else {
             let right_max = full / 2.0 - 80.0;
             let left_max = if word.is_some() {
@@ -837,13 +838,13 @@ impl App {
             } else {
                 full * 0.6
             };
-            put(ui, pos2(lx, by), left_top, title(&name), left_max);
-            put(ui, pos2(lx, sub_y), left_top, sub(&how), left_max);
+            put_said(ui, pos2(lx, by), left_top, title(&name), left_max);
+            put_said(ui, pos2(lx, sub_y), left_top, sub(&how), left_max);
             // The whole path, so where backups go is plain without opening Settings; cut in the
             // middle when long. Dropped 4 points so its baseline meets the larger name.
             let path = self.dest.display().to_string();
             let path = short_path_in(ui, &path, 13.0, 600.0, right_max);
-            let shown = put(
+            let shown = put_said(
                 ui,
                 pos2(rx, by + 4.0),
                 Align2::RIGHT_TOP,
@@ -852,7 +853,7 @@ impl App {
             );
             ui.interact(shown, ui.scope_id().with("dest"), egui::Sense::hover())
                 .on_hover_text(self.dest.display().to_string());
-            put(
+            put_said(
                 ui,
                 pos2(rx, sub_y),
                 Align2::RIGHT_TOP,
@@ -872,7 +873,7 @@ impl App {
             });
         }
         if !narrow {
-            put(ui, pos2(mid, sub_y), mid_align, sub(&word_note), 160.0);
+            put_said(ui, pos2(mid, sub_y), mid_align, sub(&word_note), 160.0);
         }
     }
 
@@ -898,11 +899,9 @@ impl App {
             .show(&mut ui, |ui| {
                 ui.set_width(width - 48.0);
                 ui.vertical_centered(|ui| {
-                    ui.label(
-                        RichText::new(glyph)
-                            .font(FontId::new(size, FontFamily::Name("icons".into())))
-                            .color(t.accent),
-                    );
+                    let (r, _) =
+                        ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
+                    icon(ui, r.center(), glyph, size, t.accent);
                     ui.add_space(8.0);
                     ui.label(txt(INSTALL_CARD.0, 22.0, 600.0, t.ink));
                     ui.add_space(6.0);
@@ -1917,7 +1916,7 @@ impl App {
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Skip files over");
                     let label = |m: Option<u64>| m.map_or("No limit".into(), size);
-                    egui::ComboBox::from_id_salt("max_size")
+                    let r = egui::ComboBox::from_id_salt("max_size")
                         .selected_text(label(pick.max_size))
                         .show_ui(ui, |ui| {
                             for m in [
@@ -1930,6 +1929,7 @@ impl App {
                                 ui.selectable_value(&mut pick.max_size, m, label(m));
                             }
                         });
+                    named(&r.response, "Skip files over");
                 });
                 heading(ui, "Leave out");
                 for (label, pattern) in backup::skip::READY {
