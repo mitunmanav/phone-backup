@@ -9,6 +9,6 @@ pub use apps::{
     save_apk, set_on, uninstall,
 };
 pub use files::{
-    Copied, Item, Tree, check_name, copy_to_pc, copy_to_phone, delete, move_into, new_folder,
-    rename,
+    Copied, Item, Tree, check_name, copy_to_pc, copy_to_phone, dates, delete, move_into,
+    new_folder, rename,
 };

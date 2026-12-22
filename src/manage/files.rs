@@ -210,6 +210,19 @@ impl Tree {
     }
 }
 
+/// Each of `times` (seconds since 1970) as a date and time on this computer's clock, for the
+/// list.
+pub fn dates(times: &[i64]) -> Vec<String> {
+    let _zone = crate::export::time::hold_zone();
+    times
+        .iter()
+        .map(|&t| match t {
+            0 => String::new(),
+            t => crate::export::time::when_ms(t.saturating_mul(1000)),
+        })
+        .collect()
+}
+
 const OUTSIDE: &str = "Only the phone's own storage and its SD card can be changed from here.";
 const BAD_NAME: &str = "That name cannot be used on the phone.";
 const APP_FOLDER: &str = "Apps keep their own files in Android, and only they may change them.";
@@ -614,6 +627,14 @@ mod tests {
                 file("/sdcard/Android/data/com.app/cache.bin", 9, 1),
             ],
         )
+    }
+
+    #[test]
+    fn a_file_with_no_time_has_no_date_beside_it() {
+        let dates = dates(&[0, 1_765_000_000]);
+
+        assert_eq!(dates[0], "");
+        assert!(dates[1].starts_with("2025-12-0"), "{}", dates[1]);
     }
 
     #[test]
