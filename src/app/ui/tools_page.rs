@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 11] = [
+const TOOLS: [Tool; 12] = [
     Tool {
         id: "read",
         short: "Read",
@@ -35,10 +35,20 @@ const TOOLS: [Tool; 11] = [
         short: "Photos",
         name: "Look at its photos",
         note: "Shows the backup's photos and videos by month, and the photos taken on this day in earlier years.",
-        glyph: "\u{E8B9}",
+        glyph: "\u{E91B}",
         safe: "Photos a password protects are opened only here. No copy of them is written.",
         input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E8B9}", "Its photos by month"),
+        output: ("\u{E91B}", "Its photos by month"),
+    },
+    Tool {
+        id: "search",
+        short: "Search",
+        name: "Search every backup",
+        note: "One search box over all your backups and the earlier versions they keep: messages, contacts, calls, the calendar and file names.",
+        glyph: "\u{E9D5}",
+        safe: "Only reads. No list of what your backups hold is kept.",
+        input: ("\u{E8B7}", "All your backups"),
+        output: ("\u{E9D5}", "What you look for"),
     },
     Tool {
         id: "manage",
@@ -578,6 +588,11 @@ impl App {
                         && !self.ask_password(&f, true)
                     {
                         self.open_photos(f, today);
+                    }
+                }
+                "search" => {
+                    if primary(ui, t, "Open", !running && !self.backups.is_empty()) {
+                        self.open_search();
                     }
                 }
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),

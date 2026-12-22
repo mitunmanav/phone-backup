@@ -148,6 +148,13 @@ impl Reading {
         r
     }
 
+    /// Opens on `part` with `words` in the search box, as a search over every backup left off.
+    pub(crate) fn look_for(&mut self, part: Part, words: String) {
+        self.part = part;
+        self.query = words;
+        self.refilter();
+    }
+
     fn rows(&self) -> &[[String; 2]] {
         match self.part {
             Part::Contacts => &self.book.contacts,
@@ -645,7 +652,13 @@ fn show_plain(path: &Path) -> Result<(), String> {
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.
-fn pick_row(ui: &mut egui::Ui, t: &Tokens, title: &str, note: &str, on: bool) -> egui::Response {
+pub(super) fn pick_row(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    title: &str,
+    note: &str,
+    on: bool,
+) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, on, title));
     if !ui.is_rect_visible(rect) {
@@ -682,11 +695,16 @@ fn pick_row(ui: &mut egui::Ui, t: &Tokens, title: &str, note: &str, on: bool) ->
 impl App {
     /// A saved backup's messages, contacts, calls and calendar, opened from Tools.
     pub(crate) fn read_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        // Opened from a search result, the way back is to the results.
+        let (from, to) = match self.search {
+            Some(_) => ("Search every backup", Tab::Search),
+            None => ("Tools", Tab::Tools),
+        };
         let Some(r) = &mut self.reading else { return };
         let mut back = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            back = ui.link("Tools").clicked();
+            back = ui.link(from).clicked();
             ui.label(RichText::new("›").color(t.muted));
             ui.add(egui::Label::new(&r.name).truncate());
         });
@@ -697,7 +715,7 @@ impl App {
                 None => {}
             }
             if back {
-                self.go(Tab::Tools);
+                self.go(to);
             }
             return;
         }
@@ -756,7 +774,7 @@ impl App {
         }
         let save = r.save.take();
         if back {
-            self.go(Tab::Tools);
+            self.go(to);
         } else if let Some(path) = save {
             self.save_opened(path);
         }

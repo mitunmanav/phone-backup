@@ -477,6 +477,21 @@ impl App {
                         self.tab = Tab::Photos;
                     }
                 }
+                // search=<folder of backups>|<words, joined with +>
+                _ if word.starts_with("search=") => {
+                    let (folder, typed) = word[7..].split_once('|').unwrap_or((&word[7..], ""));
+                    let typed = typed.replace('+', " ");
+                    let words = phone_backup::search::Words::of(&typed);
+                    self.backups = library::saved_backups(Path::new(folder));
+                    let backups: Vec<_> = self
+                        .backups
+                        .iter()
+                        .map(|b| (b.path.clone(), b.name.clone()))
+                        .collect();
+                    let found = phone_backup::search::search(&backups, &words, &|_| {});
+                    self.tab = Tab::Search;
+                    self.search = Some(Search::found(typed, words, found));
+                }
                 "onthisday" => {
                     if let Some(p) = &mut self.photos {
                         p.look_back(phone_backup::gallery::today());

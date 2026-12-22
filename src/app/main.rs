@@ -203,6 +203,8 @@ enum Tab {
     Phone,
     /// A backup's photos and videos by month, opened from Tools.
     Photos,
+    /// One search over every backup, opened from Tools.
+    Search,
     /// Pages opened from Settings.
     Privacy,
     License,
@@ -659,6 +661,11 @@ struct App {
     reading: Option<Reading>,
     /// The backup open on the Photos page.
     photos: Option<Photos>,
+    /// The Search page's words and results.
+    search: Option<Search>,
+    /// Where the Read page opens when a search result was clicked: its part, the words and
+    /// the version read.
+    read_at: Option<(Part, String, Option<String>)>,
     /// The Phone page: what was read of the phone, and what is chosen there.
     manage: Manage,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
@@ -1072,6 +1079,8 @@ impl App {
             scrcpy: None,
             reading: None,
             photos: None,
+            search: None,
+            read_at: None,
             manage: Manage::default(),
             fixture: Fixture::Real,
             scroll: None,
@@ -1130,8 +1139,14 @@ impl App {
             // Privacy and License open from Settings.
             Tab::Privacy | Tab::License => self.go(Tab::Settings),
             Tab::Help => self.go(self.help_from),
+            // Opened from a search result: back to the results.
+            Tab::Read if self.search.is_some() && ctx.memory(|m| m.focused().is_none()) => {
+                self.go(Tab::Search)
+            }
             // With the search box focused, Esc only leaves the box.
-            Tab::Read | Tab::Phone | Tab::Photos if ctx.memory(|m| m.focused().is_none()) => {
+            Tab::Read | Tab::Phone | Tab::Photos | Tab::Search
+                if ctx.memory(|m| m.focused().is_none()) =>
+            {
                 self.go(Tab::Tools)
             }
             _ => {}

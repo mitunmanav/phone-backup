@@ -393,6 +393,11 @@ impl App {
             | tools::Done::Matched(_, _, Err(e))
             | tools::Done::Book(Err(e))
             | tools::Done::Photos(_, Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
+            tools::Done::Searched(found) => {
+                if let Some(search) = &mut self.search {
+                    search.show(found);
+                }
+            }
             tools::Done::Photos(on_this_day, Ok(gallery)) => {
                 let name = self.chosen_name();
                 self.go(Tab::Photos);
@@ -406,7 +411,17 @@ impl App {
                 self.reading = Some(if which == "whatsapp" {
                     Reading::chats(format!("{} chats in {name}", self.wa_app.name()), book)
                 } else {
-                    Reading::new(name, book)
+                    match self.read_at.take() {
+                        Some((part, words, version)) => {
+                            let name = version.map_or(name.clone(), |run| {
+                                format!("{name}, as of {}", version_words(&run))
+                            });
+                            let mut reading = Reading::new(name, book);
+                            reading.look_for(part, words);
+                            reading
+                        }
+                        None => Reading::new(name, book),
+                    }
                 });
             }
             tools::Done::Matched(_, _, Ok((list, left))) if list.is_empty() => {
@@ -485,6 +500,7 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         tools::Done::Status(_)
         | tools::Done::Book(Ok(_))
         | tools::Done::Photos(_, Ok(_))
+        | tools::Done::Searched(_)
         | tools::Done::Listed
         | tools::Done::Apps(Ok(_)) => None,
         tools::Done::Apps(Err(_)) => Some(false),
