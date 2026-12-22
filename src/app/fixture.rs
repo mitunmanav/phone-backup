@@ -468,6 +468,20 @@ impl App {
                         self.tab = Tab::Read;
                     }
                 }
+                _ if word.starts_with("photos=") => {
+                    let found =
+                        phone_backup::gallery::gallery(Path::new(&word[7..]), None, &|_| {});
+                    if let (Ok(found), Some(today)) = (found, phone_backup::gallery::today()) {
+                        self.photos =
+                            Some(Photos::new(ctx, "Test backup".into(), found, today, false));
+                        self.tab = Tab::Photos;
+                    }
+                }
+                "onthisday" => {
+                    if let Some(p) = &mut self.photos {
+                        p.look_back(phone_backup::gallery::today());
+                    }
+                }
                 "contacts" | "calls" | "calendar" => {
                     if let Some(r) = &mut self.reading {
                         r.part = match word {

@@ -80,6 +80,13 @@ fn month(photo: &Photo) -> Option<(u16, u16)> {
     photo.taken.map(|t| (t.year, t.month))
 }
 
+/// Today, by this computer's clock and time zone.
+pub fn today() -> Option<Taken> {
+    let now = std::time::SystemTime::now();
+    let secs = now.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    file_date(i64::try_from(secs).ok()?)
+}
+
 /// The photos and videos of the backup at `root`, as of run `version` (None: the latest). Their
 /// dates are read once and remembered, so opening the same backup again is quick; of a backup
 /// with a password nothing is remembered past this session. `say` hears how far it is.

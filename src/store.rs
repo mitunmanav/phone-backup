@@ -900,6 +900,15 @@ pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::R
     })
 }
 
+/// Where another program can open the file at `path` (named plain or sealed): a plain file as it
+/// is, None for a sealed one, which only this app can read.
+pub fn openable(path: &Path) -> Option<PathBuf> {
+    match StoredFile::at(path) {
+        StoredFile::Plain(at) => Some(at),
+        StoredFile::Sealed(_) | StoredFile::SealedAside { .. } => None,
+    }
+}
+
 /// Where a page in the exports folder finds the file at `path` (named plain or sealed): a plain
 /// file where it is, a sealed one as an opened copy in `folder`, made if it is not there. A copy
 /// made before is written again.

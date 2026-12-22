@@ -358,6 +358,14 @@ impl App {
         }
     }
 
+    /// The name of the backup chosen on Restore and Tools.
+    pub(crate) fn chosen_name(&self) -> String {
+        self.backups
+            .iter()
+            .find(|b| Some(&b.path) == self.chosen.as_ref())
+            .map_or(String::new(), |b| b.name.clone())
+    }
+
     /// A Tools job's news.
     pub(crate) fn on_tool(&mut self, done: tools::Done) {
         let which = if matches!(done, tools::Done::Status(_)) {
@@ -383,13 +391,17 @@ impl App {
             tools::Done::Dupes(Ok((groups, unread))) => self.show_dupes(groups, unread),
             tools::Done::Dupes(Err(e))
             | tools::Done::Matched(_, _, Err(e))
-            | tools::Done::Book(Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
+            | tools::Done::Book(Err(e))
+            | tools::Done::Photos(_, Err(e)) => self.tool_msg = Some((which, Err(e.into()))),
+            tools::Done::Photos(on_this_day, Ok(gallery)) => {
+                let name = self.chosen_name();
+                self.go(Tab::Photos);
+                let ctx = self.ctx.clone();
+                self.photos = phone_backup::gallery::today()
+                    .map(|today| Photos::new(&ctx, name, gallery, today, on_this_day));
+            }
             tools::Done::Book(Ok(book)) => {
-                let name = self
-                    .backups
-                    .iter()
-                    .find(|b| Some(&b.path) == self.chosen.as_ref())
-                    .map_or(String::new(), |b| b.name.clone());
+                let name = self.chosen_name();
                 self.go(Tab::Read);
                 self.reading = Some(if which == "whatsapp" {
                     Reading::chats(format!("{} chats in {name}", self.wa_app.name()), book)
@@ -458,6 +470,7 @@ fn locked_out(done: &tools::Done) -> bool {
     match done {
         tools::Done::Text(Err(e))
         | tools::Done::Book(Err(e))
+        | tools::Done::Photos(_, Err(e))
         | tools::Done::Dupes(Err(e))
         | tools::Done::Matched(_, _, Err(e)) => *e == job::JobError::Locked,
         _ => false,
@@ -471,6 +484,7 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         // Reading for a page that shows what was read needs no sound.
         tools::Done::Status(_)
         | tools::Done::Book(Ok(_))
+        | tools::Done::Photos(_, Ok(_))
         | tools::Done::Listed
         | tools::Done::Apps(Ok(_)) => None,
         tools::Done::Apps(Err(_)) => Some(false),
@@ -478,7 +492,9 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         tools::Done::Matched(_, _, Ok((list, _))) if !list.is_empty() => None,
         tools::Done::Matched(_, _, Ok(_)) => Some(false),
         tools::Done::Dupes(r) => Some(r.is_ok()),
-        tools::Done::Matched(_, _, Err(_)) | tools::Done::Book(Err(_)) => Some(false),
+        tools::Done::Matched(_, _, Err(_))
+        | tools::Done::Book(Err(_))
+        | tools::Done::Photos(_, Err(_)) => Some(false),
         tools::Done::Text(r) => Some(r.is_ok()),
         tools::Done::Opened(r) => Some(r.is_ok()),
         // The map and the phone's read show on the tool itself.

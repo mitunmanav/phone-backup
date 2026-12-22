@@ -28,10 +28,10 @@ use phone_backup::{
     auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
     whatsapp, words,
 };
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 use std::{env, fs, thread};
@@ -201,6 +201,8 @@ enum Tab {
     Read,
     /// The connected phone's files and apps, opened from Tools.
     Phone,
+    /// A backup's photos and videos by month, opened from Tools.
+    Photos,
     /// Pages opened from Settings.
     Privacy,
     License,
@@ -655,6 +657,8 @@ struct App {
     scrcpy: Option<PathBuf>,
     /// The backup open on the Read page.
     reading: Option<Reading>,
+    /// The backup open on the Photos page.
+    photos: Option<Photos>,
     /// The Phone page: what was read of the phone, and what is chosen there.
     manage: Manage,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
@@ -1067,6 +1071,7 @@ impl App {
             confirm: None,
             scrcpy: None,
             reading: None,
+            photos: None,
             manage: Manage::default(),
             fixture: Fixture::Real,
             scroll: None,
@@ -1126,7 +1131,9 @@ impl App {
             Tab::Privacy | Tab::License => self.go(Tab::Settings),
             Tab::Help => self.go(self.help_from),
             // With the search box focused, Esc only leaves the box.
-            Tab::Read | Tab::Phone if ctx.memory(|m| m.focused().is_none()) => self.go(Tab::Tools),
+            Tab::Read | Tab::Phone | Tab::Photos if ctx.memory(|m| m.focused().is_none()) => {
+                self.go(Tab::Tools)
+            }
             _ => {}
         }
     }

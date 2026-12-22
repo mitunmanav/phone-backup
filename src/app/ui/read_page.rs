@@ -1,3 +1,5 @@
+use super::picker::{Media, media};
+use super::viewer::{Viewer, ViewerAct, show_in_folder};
 use crate::export::Book;
 use crate::*;
 
@@ -64,6 +66,12 @@ pub(crate) struct Reading {
     /// Where `lower` comes from: a worker starts making it when the backup opens, so the first
     /// key press of a search finds it made instead of freezing the window on a big backup.
     lower_made: Option<mpsc::Receiver<Lower>>,
+    /// The picture opened from a message, shown in place of the page.
+    pub(crate) viewer: Option<Viewer>,
+    /// What came of the attachment last clicked, said under it until the next click.
+    pub(crate) said: Option<(PathBuf, Result<String, String>)>,
+    /// A protected attachment to save an opened copy of, when asked where.
+    save: Option<PathBuf>,
 }
 
 /// Lower-case copies of what search compares, in the same order as the book.
@@ -125,6 +133,9 @@ impl Reading {
             preview_ask: None,
             lower: None,
             lower_made: Some(lower_made),
+            viewer: None,
+            said: None,
+            save: None,
         };
         r.refilter();
         r
@@ -258,6 +269,7 @@ impl Reading {
         let rows = &self.open_shown[from..];
         let gap = ui.spacing().item_spacing.y;
         let (heights, in_view) = (&mut self.heights, &mut self.in_view);
+        let mut clicked: Option<PathBuf> = None;
         egui::ScrollArea::vertical()
             .id_salt(("thread", index))
             .auto_shrink(false)
@@ -318,7 +330,20 @@ impl Reading {
                                         ui.add(text.wrap().halign(Align::Min));
                                     }
                                     for (name, path) in &said.files {
-                                        attachment(ui, t, &self.previews, name, path.as_deref());
+                                        let path = path.as_deref();
+                                        if attachment(ui, t, &self.previews, name, path) {
+                                            clicked = path.map(Path::to_path_buf);
+                                        }
+                                        if let Some((of, said)) = &self.said
+                                            && Some(of.as_path()) == path
+                                        {
+                                            let (said, color) = match said {
+                                                Ok(m) => (m, t.accent),
+                                                Err(e) => (e, t.error),
+                                            };
+                                            let said = txt(said, 13.0, 400.0, color);
+                                            ui.add(egui::Label::new(said).wrap());
+                                        }
                                     }
                                 });
                         },
@@ -326,6 +351,30 @@ impl Reading {
                     heights.insert(i, drew.response.rect.height());
                 }
             });
+        if let Some(path) = clicked {
+            self.click(ui.ctx(), index, path);
+        }
+    }
+
+    /// Opens the attachment clicked in conversation `index`, as far as it may be.
+    fn click(&mut self, ctx: &egui::Context, index: usize, path: PathBuf) {
+        self.said = None;
+        match Click::on(&path) {
+            Click::Look => {
+                let messages = &self.book.threads[index].messages;
+                let photos: Vec<PathBuf> = self
+                    .open_shown
+                    .iter()
+                    .flat_map(|&m| &messages[m].files)
+                    .filter_map(|(_, at)| at.clone())
+                    .filter(|at| Click::on(at) == Click::Look)
+                    .collect();
+                let at = photos.iter().position(|p| *p == path).unwrap_or(0);
+                self.viewer = Some(Viewer::open(ctx, photos, at));
+            }
+            Click::Folder => self.said = show_plain(&path).err().map(|why| (path, Err(why))),
+            Click::Save => self.save = Some(path),
+        }
     }
 
     /// Takes in finished previews, and asks for those of the messages on screen whenever they
@@ -482,7 +531,7 @@ fn make_previews(
 }
 
 /// Where each row starts, from the rows' heights, and where the last ends.
-fn row_tops(heights: impl Iterator<Item = f32>) -> Vec<f32> {
+pub(super) fn row_tops(heights: impl Iterator<Item = f32>) -> Vec<f32> {
     let mut tops = vec![0.0];
     let mut y = 0.0;
     for h in heights {
@@ -493,7 +542,7 @@ fn row_tops(heights: impl Iterator<Item = f32>) -> Vec<f32> {
 }
 
 /// The rows that reach into `view`, given where each starts (`tops`, as `row_tops` makes it).
-fn rows_in_view(tops: &[f32], view: egui::Rangef) -> std::ops::Range<usize> {
+pub(super) fn rows_in_view(tops: &[f32], view: egui::Rangef) -> std::ops::Range<usize> {
     let rows = tops.len().saturating_sub(1);
     let first = tops[1..].partition_point(|&end| end <= view.min);
     let last = tops[..rows].partition_point(|&start| start < view.max);
@@ -528,21 +577,51 @@ fn preview_paths<T>(
     paths
 }
 
-/// A picture message's attachment: a preview if it is a picture, and its name. Clicking shows the
-/// file in its folder rather than opening it: the sender chose its type and name.
+/// What a click on an attachment does.
+#[derive(Debug, PartialEq)]
+enum Click {
+    /// Shows the picture in the window, opened in memory when it is protected.
+    Look,
+    /// Shows a file of the backup in its folder.
+    Folder,
+    /// Asks where to save an opened copy: only this app reads the protected one.
+    Save,
+}
+
+impl Click {
+    fn on(path: &Path) -> Click {
+        match (media(path), store::openable(path)) {
+            (Some(Media::Photo), _) => Click::Look,
+            (_, Some(_)) => Click::Folder,
+            (_, None) => Click::Save,
+        }
+    }
+
+    fn hint(&self) -> &'static str {
+        match self {
+            Click::Look => "Look at it",
+            Click::Folder => "Show in folder",
+            Click::Save => "Save an unprotected copy",
+        }
+    }
+}
+
+/// A picture message's attachment: a preview if it is a picture, and its name; true when it was
+/// clicked. Nothing but a picture is ever opened: the sender chose its type and name, and opening
+/// a file named "photo.bat" would run it.
 fn attachment(
     ui: &mut egui::Ui,
     t: &Tokens,
     previews: &HashMap<PathBuf, Option<egui::TextureHandle>>,
     name: &str,
     path: Option<&Path>,
-) {
+) -> bool {
     let Some(path) = path else {
         ui.add(egui::Label::new(name).wrap());
-        return;
+        return false;
     };
     let mut clicked = false;
-    let hint = "Show in folder";
+    let hint = Click::on(path).hint();
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
             .corner_radius(4)
@@ -555,101 +634,14 @@ fn attachment(
             .on_hover_text(hint)
             .clicked();
     }
-    clicked |= ui.link(name).on_hover_text(hint).clicked();
-    let failed = NOT_SHOWN.lock().ok().and_then(|n| match n.as_ref() {
-        Some((p, why)) if p == path => Some(why.clone()),
-        _ => None,
-    });
-    if let Some(why) = failed {
-        ui.add(egui::Label::new(RichText::new(why).color(ui.visuals().error_fg_color)).wrap());
-    }
-    // A sealed file means nothing in Explorer, so a plain copy is made and shown instead, never
-    // opened: opening a file named "photo.bat" would run it.
-    // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
-    if clicked {
-        static OPENING: AtomicBool = AtomicBool::new(false);
-        if !OPENING.swap(true, Ordering::Relaxed) {
-            let path = path.to_path_buf();
-            let ctx = ui.ctx().clone();
-            thread::spawn(move || {
-                // Cleared however the thread ends, so a failure never blocks the next click.
-                struct Opened;
-                impl Drop for Opened {
-                    fn drop(&mut self) {
-                        OPENING.store(false, Ordering::Relaxed);
-                    }
-                }
-                let _opened = Opened;
-                let shown = show_copy(&path);
-                if let Ok(mut n) = NOT_SHOWN.lock() {
-                    *n = shown.err().map(|why| (path, why));
-                }
-                ctx.request_repaint();
-            });
-        }
-    }
+    clicked | ui.link(name).on_hover_text(hint).clicked()
 }
 
-/// The attachment last clicked that could not be shown, and why: said under it until a click on
-/// any attachment works.
-static NOT_SHOWN: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
-
-/// Shows the file at `path` in its folder: a plain copy of it when it is sealed.
-fn show_copy(path: &Path) -> Result<(), String> {
-    let copy = store::open_copy(path, |_| Ok(())).map_err(|e| not_shown(&e))?;
-    show_in_folder(&copy.path).map_err(|e| not_shown(&e))
-}
-
-/// Why an attachment could not be shown, in the words under it.
-fn not_shown(e: &std::io::Error) -> String {
-    match e.kind() {
-        std::io::ErrorKind::NotFound => "This file is missing from the backup.".into(),
-        _ => format!("This file could not be shown: {e}"),
-    }
-}
-
-/// Opens the folder of `path` in Explorer with the file selected, without opening the file.
-#[cfg(not(target_os = "linux"))]
-fn show_in_folder(path: &Path) -> std::io::Result<()> {
-    let mut explorer = phone::explorer();
-    // Explorer reads this argument itself and does not accept it quoted as a whole.
-    #[cfg(windows)]
-    std::os::windows::process::CommandExt::raw_arg(
-        &mut explorer,
-        format!("/select,\"{}\"", path.display()),
-    );
-    #[cfg(not(windows))]
-    let _ = path;
-    phone::start_alone(&mut explorer)
-}
-
-/// Opens the folder of `path` in the file manager with the file selected, without opening the
-/// file: the desktop's standard request (`org.freedesktop.FileManager1.ShowItems`), which Files,
-/// Dolphin, Nemo, Caja and Thunar answer. A desktop with no such file manager gets the folder
-/// alone, through xdg-open.
-#[cfg(target_os = "linux")]
-fn show_in_folder(path: &Path) -> std::io::Result<()> {
-    let shown = std::process::Command::new("/usr/bin/dbus-send")
-        .args(["--session", "--print-reply", "--reply-timeout=5000"])
-        .arg("--dest=org.freedesktop.FileManager1")
-        .args([
-            "/org/freedesktop/FileManager1",
-            "org.freedesktop.FileManager1.ShowItems",
-        ])
-        .arg(format!(
-            "array:string:{}",
-            phone_backup::disk::file_url(path)
-        ))
-        .arg("string:")
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
-    if shown {
-        return Ok(());
-    }
-    let folder = path.parent().unwrap_or(path);
-    phone::start_alone(phone::explorer().arg(folder))
+/// Shows a file of the backup that is not protected in its folder.
+fn show_plain(path: &Path) -> Result<(), String> {
+    let at = store::openable(path).filter(|at| at.is_file());
+    let at = at.ok_or("This file is missing from the backup.")?;
+    show_in_folder(&at).map_err(|e| format!("This file could not be shown: {e}"))
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.
@@ -698,6 +690,17 @@ impl App {
             ui.label(RichText::new("›").color(t.muted));
             ui.add(egui::Label::new(&r.name).truncate());
         });
+        if let Some(viewer) = &mut r.viewer {
+            match viewer.ui(ui, t) {
+                Some(ViewerAct::Close) => r.viewer = None,
+                Some(ViewerAct::Save(path)) => self.save_opened(path),
+                None => {}
+            }
+            if back {
+                self.go(Tab::Tools);
+            }
+            return;
+        }
         if !r.chats_only {
             ui.horizontal_wrapped(|ui| {
                 let parts = [
@@ -751,8 +754,11 @@ impl App {
         } else {
             r.list(ui, t);
         }
+        let save = r.save.take();
         if back {
             self.go(Tab::Tools);
+        } else if let Some(path) = save {
+            self.save_opened(path);
         }
     }
 }
@@ -930,18 +936,28 @@ mod tests {
     }
 
     #[test]
-    fn an_attachment_that_cannot_be_copied_out_says_why() {
-        let dir = std::env::temp_dir().join(format!("pb-attach-{}", std::process::id()));
-        let gone = dir.join("photo.jpg.pbenc");
+    fn a_click_never_opens_a_file_the_sender_named_as_a_program() {
+        let dir = tempfile::tempdir().unwrap();
+        for (name, does) in [
+            ("photo.jpg", Click::Look),
+            ("photo.heic.pbenc", Click::Look),
+            ("photo.jpg.bat", Click::Folder),
+            ("clip.mp4", Click::Folder),
+            ("clip.mp4.pbenc", Click::Save),
+            ("page.html.pbenc", Click::Save),
+        ] {
+            let path = dir.path().join(name);
+            fs::write(&path, "").unwrap();
+            assert_eq!(Click::on(&path), does, "{name}");
+        }
+    }
 
+    #[test]
+    fn an_attachment_gone_from_the_backup_says_so() {
+        let dir = tempfile::tempdir().unwrap();
         assert_eq!(
-            show_copy(&gone),
+            show_plain(&dir.path().join("clip.mp4")),
             Err("This file is missing from the backup.".to_string())
-        );
-        let other = std::io::Error::other("the disk is full");
-        assert_eq!(
-            not_shown(&other),
-            "This file could not be shown: the disk is full"
         );
     }
 

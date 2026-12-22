@@ -88,6 +88,7 @@ impl App {
         }
         // Messages stay in memory only while they are on screen.
         self.reading = None;
+        self.photos = None;
         if matches!(tab, Tab::Restore | Tab::Tools) {
             // The folder last looked in, which "Find another…" may have changed: going to another
             // page and back must not lose it.
@@ -127,6 +128,7 @@ impl App {
                     | Tab::Tools
                     | Tab::Read
                     | Tab::Phone
+                    | Tab::Photos
                     | Tab::Privacy
                     | Tab::License
                     | Tab::Help
@@ -141,13 +143,14 @@ impl App {
             .scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 ui.multiply_opacity(fade);
                 // Its lists scroll by themselves, inside the height of the window.
-                if matches!(self.tab, Tab::Read | Tab::Phone) {
+                if matches!(self.tab, Tab::Read | Tab::Phone | Tab::Photos) {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(pad, 14))
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(1040.0));
                             match self.tab {
                                 Tab::Read => self.read_page(ui, t),
+                                Tab::Photos => self.photos_page(ui, t),
                                 _ => self.phone_page(ui, t),
                             }
                         });
@@ -284,7 +287,7 @@ impl App {
             };
             let on = self.tab == *tab
                 || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
-                || (*tab == Tab::Tools && matches!(self.tab, Tab::Read | Tab::Phone))
+                || (*tab == Tab::Tools && matches!(self.tab, Tab::Read | Tab::Phone | Tab::Photos))
                 || (*tab == self.help_from && self.tab == Tab::Help);
             // While a job runs, only Help, Settings and the job's own page open.
             let shut = locked && !nav_open(self.tab, *tab, self.job_page);

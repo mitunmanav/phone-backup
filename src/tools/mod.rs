@@ -67,6 +67,8 @@ pub enum Done {
     Text(Result<String, JobError>),
     /// A backup read for the Read page.
     Book(Result<crate::export::Book, JobError>),
+    /// A backup's photos and videos for the Photos page, opened on "On this day" when true.
+    Photos(bool, Result<crate::gallery::Gallery, JobError>),
     /// An archive unpacked into a new backup.
     Opened(Result<library::Opened, String>),
     /// The phone's files read for the Phone page, which shows them.

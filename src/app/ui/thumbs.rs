@@ -13,6 +13,104 @@ pub(crate) fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBu
     }
 }
 
+/// How many pictures are made at once: more would slow a spinning drive down.
+const WORKERS: usize = 3;
+
+/// The files waiting for their picture, and whether the page is gone.
+type Waiting = std::sync::Mutex<(VecDeque<PathBuf>, bool)>;
+
+/// The small pictures of a page of photos: made off the window's thread for the photos in view
+/// only, kept in memory while they are few enough, and never written anywhere.
+pub(super) struct Previews {
+    made: HashMap<PathBuf, Option<egui::TextureHandle>>,
+    in_view: Vec<PathBuf>,
+    waiting: Arc<(Waiting, std::sync::Condvar)>,
+    rx: mpsc::Receiver<(PathBuf, Option<egui::ColorImage>)>,
+}
+
+/// Pictures kept loaded, about 64 KB each, beyond those in view.
+const KEPT: usize = 600;
+
+impl Previews {
+    /// `picture` makes the small picture of one file; None when it has none.
+    pub(super) fn new(ctx: &egui::Context, picture: fn(&Path) -> Option<egui::ColorImage>) -> Self {
+        let waiting: Arc<(Waiting, std::sync::Condvar)> = Arc::default();
+        let (tx, rx) = mpsc::channel();
+        for _ in 0..WORKERS {
+            let (waiting, tx, ctx) = (waiting.clone(), tx.clone(), ctx.clone());
+            thread::spawn(move || {
+                while let Some(path) = next(&waiting) {
+                    // A picture that makes the decoder fail inside has none, and the rest do.
+                    let made = crate::jobs::caught(|| picture(&path)).ok().flatten();
+                    if tx.send((path, made)).is_err() {
+                        return;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+        }
+        Previews {
+            made: HashMap::new(),
+            in_view: Vec::new(),
+            waiting,
+            rx,
+        }
+    }
+
+    /// Takes in the pictures made since the last frame, and asks for those of `in_view` that
+    /// are not made. Photos scrolled past before their turn are not made at all.
+    pub(super) fn show(&mut self, ctx: &egui::Context, in_view: Vec<PathBuf>) {
+        while let Ok((path, image)) = self.rx.try_recv() {
+            let texture = image.map(|image| {
+                ctx.load_texture(path.to_string_lossy(), image, egui::TextureOptions::LINEAR)
+            });
+            self.made.insert(path, texture);
+        }
+        if self.in_view == in_view {
+            return;
+        }
+        forget_thumbs(&mut self.made, &in_view, KEPT);
+        let (waiting, more) = &*self.waiting;
+        if let Ok(mut waiting) = waiting.lock() {
+            waiting.0 = in_view
+                .iter()
+                .filter(|p| !self.made.contains_key(*p))
+                .cloned()
+                .collect();
+        }
+        more.notify_all();
+        self.in_view = in_view;
+    }
+
+    /// The picture of `path`: None until it is made, Some(None) when it has none.
+    pub(super) fn get(&self, path: &Path) -> Option<Option<&egui::TextureHandle>> {
+        self.made.get(path).map(Option::as_ref)
+    }
+}
+
+impl Drop for Previews {
+    fn drop(&mut self) {
+        if let Ok(mut waiting) = self.waiting.0.lock() {
+            *waiting = (VecDeque::new(), true);
+        }
+        self.waiting.1.notify_all();
+    }
+}
+
+/// The next file to make a picture of, waiting for one; None once the page is gone.
+fn next((waiting, more): &(Waiting, std::sync::Condvar)) -> Option<PathBuf> {
+    let mut waiting = waiting.lock().ok()?;
+    loop {
+        if waiting.1 {
+            return None;
+        }
+        if let Some(path) = waiting.0.pop_front() {
+            return Some(path);
+        }
+        waiting = more.wait(waiting).ok()?;
+    }
+}
+
 /// An 80 px square preview of a picture, turned the way the camera held it.
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
     picture(
@@ -203,6 +301,9 @@ fn picture(
         return None;
     }
     let bytes = store::read_file(path).ok()?;
+    if heic {
+        return Some(on_screen(&shape(tools::heic_picture(&bytes)?)));
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
     match preview_min_side {
         Some(min_side) => small_pictured(reader, shape, MAX_PREVIEW_PIXELS, Some(min_side)),
@@ -267,6 +368,11 @@ fn small_pictured<R: std::io::BufRead + std::io::Seek>(
     };
     let mut img = shape(before);
     img.apply_orientation(turn);
+    Some(on_screen(&img))
+}
+
+/// A picture as the window draws it.
+fn on_screen(img: &image::DynamicImage) -> egui::ColorImage {
     let rgba = img.to_rgba8();
     egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
 }
@@ -298,9 +404,6 @@ fn embedded_picture(jpeg: &[u8], main: (u32, u32), min_side: u32) -> Option<imag
 /// True when two picture sizes have the same width-to-height ratio within a small tolerance.
 /// A 16:9 photo with a 4:3 preview padded with black bars does not match.
 fn same_shape((aw, ah): (u32, u32), (bw, bh): (u32, u32)) -> bool {
-    if heic {
-        return Some(on_screen(&shape(tools::heic_picture(&bytes)?)));
-    }
     if aw == 0 || ah == 0 || bw == 0 || bh == 0 {
         return false;
     }
@@ -365,11 +468,6 @@ fn ifd_header(exif: &[u8], offset: usize, little: bool) -> Option<(usize, usize,
 }
 
 fn read_u16(bytes: &[u8], at: usize, little: bool) -> Option<u16> {
-    Some(on_screen(&img))
-}
-
-/// A picture as the window draws it.
-fn on_screen(img: &image::DynamicImage) -> egui::ColorImage {
     let raw: [u8; 2] = bytes.get(at..at.checked_add(2)?)?.try_into().ok()?;
     Some(if little {
         u16::from_le_bytes(raw)
@@ -411,6 +509,39 @@ mod tests {
         fs::write(&text, "not a picture").unwrap();
         assert_eq!(thumbnail(&pic).unwrap().size, [80, 80]);
         assert!(thumbnail(&text).is_none());
+    }
+
+    #[test]
+    fn a_heic_photo_has_a_preview_and_shows_large() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("two-colors.heic");
+        let bytes = include_bytes!("../../../tests/it/data/two-colors.heic");
+        fs::write(&photo, bytes).unwrap();
+
+        assert_eq!(thumbnail(&photo).unwrap().size, [80, 80]);
+        assert!(large(&photo).is_some());
+
+        fs::write(&photo, &bytes[..bytes.len() / 2]).unwrap();
+        assert!(thumbnail(&photo).is_none(), "cut short, it has none");
+    }
+
+    #[test]
+    fn pictures_are_made_for_the_photos_in_view_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: usize| dir.path().join(format!("{n}.png"));
+        for n in 0..3 {
+            image::RgbImage::new(20, 20).save(path(n)).unwrap();
+        }
+        let ctx = egui::Context::default();
+        let mut previews = Previews::new(&ctx, thumbnail);
+        previews.show(&ctx, vec![path(1)]);
+        let (made, image) = previews.rx.recv().unwrap();
+        assert_eq!(made, path(1));
+        assert!(image.is_some());
+        assert!(
+            previews.rx.try_recv().is_err(),
+            "nothing else was asked for"
+        );
     }
 
     #[test]

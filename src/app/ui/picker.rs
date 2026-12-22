@@ -396,7 +396,7 @@ const EXPAND: &str = "\u{E740}";
 const PLAY: &str = "\u{E768}";
 
 /// A round button centred on `c`, `r` points across its middle, drawn over whatever is there.
-fn round_button(
+pub(super) fn round_button(
     ui: &mut egui::Ui,
     t: &Tokens,
     id: egui::Id,
@@ -442,8 +442,8 @@ fn open_button(
 }
 
 /// Segoe Fluent's arrows.
-const BEFORE: &str = "\u{E76B}";
-const AFTER: &str = "\u{E76C}";
+pub(super) const BEFORE: &str = "\u{E76B}";
+pub(super) const AFTER: &str = "\u{E76C}";
 
 /// The photo before (or with `forward`, after) `at` among the files shown, skipping the files
 /// that are not photos.

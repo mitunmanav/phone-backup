@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 10] = [
+const TOOLS: [Tool; 11] = [
     Tool {
         id: "read",
         short: "Read",
@@ -29,6 +29,16 @@ const TOOLS: [Tool; 10] = [
         safe: "",
         input: ("\u{E8B7}", "Your backup"),
         output: ("\u{E736}", "Read it here"),
+    },
+    Tool {
+        id: "photos",
+        short: "Photos",
+        name: "Look at its photos",
+        note: "Shows the backup's photos and videos by month, and the photos taken on this day in earlier years.",
+        glyph: "\u{E8B9}",
+        safe: "Photos a password protects are opened only here. No copy of them is written.",
+        input: ("\u{E8B7}", "Your backup"),
+        output: ("\u{E8B9}", "Its photos by month"),
     },
     Tool {
         id: "manage",
@@ -223,9 +233,9 @@ impl App {
     pub(crate) fn tools_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let width = ui.available_width();
         let locked = self.running();
-        // One row when it fits, else rows of four; very narrow windows get three.
+        // Two rows when they fit, else rows of four; very narrow windows get three.
         let cols: f32 = match width {
-            w if w >= 760.0 => TOOLS.len() as f32,
+            w if w >= 760.0 => TOOLS.len().div_ceil(2).max(8) as f32,
             w if w >= 440.0 => 4.0,
             _ => 3.0,
         };
@@ -558,6 +568,16 @@ impl App {
                             say("Reading the backup…".into());
                             tools::Done::Book(export::book_as_of(&f, version.as_deref()))
                         });
+                    }
+                }
+                "photos" => {
+                    let open = primary(ui, t, "Open", can);
+                    let today = quiet(ui, t, "On this day", can).clicked();
+                    if (open || today)
+                        && let Some(f) = folder.clone()
+                        && !self.ask_password(&f, true)
+                    {
+                        self.open_photos(f, today);
                     }
                 }
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
