@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 12] = [
+const TOOLS: [Tool; 13] = [
     Tool {
         id: "read",
         short: "Read",
@@ -122,6 +122,16 @@ const TOOLS: [Tool; 12] = [
         safe: "This changes the phone. Nothing goes until you confirm.",
         input: (ICON_PHONE, "Files on the phone"),
         output: ("\u{E74D}", "Space back"),
+    },
+    Tool {
+        id: "import",
+        short: "Import",
+        name: "Import from other apps",
+        note: "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other.",
+        glyph: "\u{E896}",
+        safe: "It always makes a new backup. Your files and your other backups stay as they are.",
+        input: ("\u{E8A5}", "Other apps' files"),
+        output: ("\u{E8B7}", "A new backup"),
     },
     Tool {
         id: "zip",
@@ -378,10 +388,11 @@ impl App {
         let serial = self.adb_serial();
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
-        let word = if matches!(k.id, "scrcpy" | "manage") {
-            "Phone"
-        } else {
-            "Backup"
+        let word = match k.id {
+            "scrcpy" | "manage" => "Phone",
+            "search" => "Backups",
+            "import" => "Goes to",
+            _ => "Backup",
         };
         put(
             ui,
@@ -398,6 +409,21 @@ impl App {
                 at,
                 Align2::LEFT_TOP,
                 txt(&name, 13.0, 600.0, t.ink),
+                full - 64.0,
+            );
+        } else if matches!(k.id, "search" | "import") {
+            let folder = short_path_in(
+                ui,
+                &self.scanned.display().to_string(),
+                13.0,
+                600.0,
+                full - 64.0,
+            );
+            put(
+                ui,
+                at,
+                Align2::LEFT_TOP,
+                txt(&folder, 13.0, 600.0, t.ink),
                 full - 64.0,
             );
         } else {
@@ -520,6 +546,13 @@ impl App {
                     "Unplug the others, so only the phone to manage is connected.",
                 ),
                 "manage" => hint(ui, "Opens on its own page", ""),
+                "search" if self.backups.is_empty() => hint(ui, "There are no backups yet", ""),
+                "search" => hint(ui, "Opens on its own page", ""),
+                "import" => hint(
+                    ui,
+                    "Choose files, or a folder",
+                    "For Google Takeout, unpack the .zip first, then choose the folder.",
+                ),
                 _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
                 "phone" if chosen.is_empty() => hint(ui, "Choose what to delete", ""),
                 "phone" if serial.is_none() => hint(
@@ -595,6 +628,7 @@ impl App {
                         self.open_search();
                     }
                 }
+                "import" => self.import_buttons(ui, t, !running),
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
                 "home" => {
                     let ready = serial.clone().filter(|_| !many);
@@ -883,6 +917,46 @@ impl App {
                 tools::Done::Dupes(tools::duplicates(&f, say).map_err(Into::into))
             });
         }
+    }
+
+    fn import_buttons(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) {
+        if primary(ui, t, "Choose files…", can) {
+            // The dialog gives many files; the first stands for them all below.
+            let chosen = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let keep = chosen.clone();
+            self.choose_path(
+                move || {
+                    let files = rfd::FileDialog::new()
+                        .add_filter(
+                            "Texts, calls, contacts and calendars",
+                            &phone_backup::import::TAKES,
+                        )
+                        .pick_files()?;
+                    let first = files.first().cloned();
+                    *keep.lock().unwrap_or_else(|e| e.into_inner()) = files;
+                    first
+                },
+                move |app, _| {
+                    let files =
+                        std::mem::take(&mut *chosen.lock().unwrap_or_else(|e| e.into_inner()));
+                    app.import(files);
+                },
+            );
+        }
+        if quiet(ui, t, "Choose a folder…", can).clicked() {
+            self.choose_path(
+                || rfd::FileDialog::new().pick_folder(),
+                |app, folder| app.import(vec![folder]),
+            );
+        }
+    }
+
+    /// Makes a new backup of `chosen`, other apps' files or a folder of them, as a Tools job.
+    fn import(&mut self, chosen: Vec<PathBuf>) {
+        let into = self.scanned.clone();
+        self.run_tool("import", move |say| {
+            tools::Done::Imported(phone_backup::import::import(&chosen, &into, say))
+        });
     }
 
     /// Saves backup `folder` as a zip the user names, encrypted when `password` is given.

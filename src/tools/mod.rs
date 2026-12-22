@@ -73,6 +73,8 @@ pub enum Done {
     Searched(crate::search::Found),
     /// An archive unpacked into a new backup.
     Opened(Result<library::Opened, String>),
+    /// Other apps' files made into a new backup.
+    Imported(Result<crate::import::Imported, String>),
     /// The phone's files read for the Phone page, which shows them.
     Listed,
     /// The phone's apps, read for the Phone page.

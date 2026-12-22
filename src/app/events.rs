@@ -447,6 +447,16 @@ impl App {
                 self.tool_msg = Some((which, Ok(said)));
                 self.manage.apps = apps.ok();
             }
+            tools::Done::Imported(r) => {
+                let made = r.as_ref().ok().map(|i| i.folder.clone());
+                let dir = self.scanned.clone();
+                self.scan(&dir);
+                // The new backup is the one the other tools now work on.
+                if made.is_some() {
+                    self.choose(made);
+                }
+                self.tool_msg = Some((which, r.map(|i| i.said)));
+            }
             tools::Done::Opened(r) => {
                 let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
                 self.tool_msg = Some((which, said));
@@ -513,6 +523,7 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         | tools::Done::Photos(_, Err(_)) => Some(false),
         tools::Done::Text(r) => Some(r.is_ok()),
         tools::Done::Opened(r) => Some(r.is_ok()),
+        tools::Done::Imported(r) => Some(r.is_ok()),
         // The map and the phone's read show on the tool itself.
         tools::Done::HomeShown(Ok(_)) | tools::Done::HomePhone(Ok(_)) => None,
         tools::Done::HomeShown(Err(_)) | tools::Done::HomePhone(Err(_)) => Some(false),
