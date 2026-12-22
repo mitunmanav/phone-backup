@@ -138,6 +138,15 @@ class TranscriptTest {
         else -> a == b
     }
 
+    private companion object {
+        const val NAME = "vnd.android.cursor.item/name"
+        val ACCOUNT_COLUMNS = listOf("account_type", "account_name")
+        /** What every detail row of a contact says of the contact itself. */
+        val CONTACT_COLUMNS = listOf("contact_id", "raw_contact_id", "display_name", "read_only") + ACCOUNT_COLUMNS
+        /** What only `people` lists. */
+        val OWN_COLUMNS = setOf("_id", "read_only") + ACCOUNT_COLUMNS
+    }
+
     /** The PC's lines. At their end the PC waits, unless the transcript says the helper closes. */
     private class PcLines(text: String, private val endsWithClose: Boolean, private val name: String) : Reader() {
         private val inner = text.reader()
@@ -155,6 +164,7 @@ class TranscriptTest {
     private class MemoryPhone(val state: JSONObject) : Phone {
         private val kept = mutableMapOf<String, MutableList<JSONObject>>()
         private var contacts = 0
+        private var details = 0
 
         init {
             for (kind in listOf("contacts", "calllog", "calendar", "sms", "mms")) {
@@ -171,9 +181,58 @@ class TranscriptTest {
             .put("perms", state.get("perms"))
 
         override fun list(kind: String, each: (JSONObject) -> Unit): Boolean {
-            val items = kept[kind] ?: return false
-            items.forEach(each)
+            when (kind) {
+                "contacts" -> kept.getValue(kind).forEach { each(without(it, OWN_COLUMNS)) }
+                "people" -> {
+                    for (row in kept.getValue("contacts")) {
+                        details++
+                        if (!row.has("_id")) row.put("_id", "$details")
+                        // A copy: a later change must not rewrite what was said.
+                        each(without(row, emptySet()))
+                    }
+                }
+                else -> (kept[kind] ?: return false).forEach(each)
+            }
             return true
+        }
+
+        /** As the helper changes contacts (BridgeService.updateContact, deleteContact and joinContacts). */
+        override fun change(op: String, kind: String, item: JSONObject): Boolean {
+            val rows = kept.getValue("contacts")
+            val raw = item.optString("raw_contact_id")
+            return when (op) {
+                "update" -> updateContact(rows, raw, item)
+                "delete" -> rows.removeAll { it.optString("raw_contact_id") == raw }
+                "join" -> joinContacts(rows, item)
+                else -> throw UnsupportedOperationException("no $op in transcripts")
+            }
+        }
+
+        private fun updateContact(rows: MutableList<JSONObject>, raw: String, item: JSONObject): Boolean {
+            val mine = rows.filter { it.optString("raw_contact_id") == raw }
+            val remove = (idsIn(item, "remove") ?: return false).map { "$it" }
+            val add = contactRows(item).orEmpty()
+            if (mine.isEmpty() || remove.size + add.size == 0) return false
+            if (!mine.map { it.optString("_id") }.containsAll(remove)) return false
+            rows.removeAll { it.optString("raw_contact_id") == raw && it.optString("_id") in remove }
+            val about = CONTACT_COLUMNS.filter { mine.first().has(it) }.associateWith { mine.first().get(it) }
+            rows += add.map { text(about + it) }
+            add.firstOrNull { it["mimetype"] == NAME }?.get("data1")?.let { name ->
+                rows.filter { it.optString("raw_contact_id") == raw }.forEach { it.put("display_name", name.toString()) }
+            }
+            return true
+        }
+
+        private fun joinContacts(rows: List<JSONObject>, item: JSONObject): Boolean {
+            val ids = idsIn(item, "raw_contact_ids")?.takeIf { it.size in 2..MAX_JOINED } ?: return false
+            val raws = ids.map { id -> rows.filter { it.optString("raw_contact_id") == "$id" }.ifEmpty { return false } }
+            val shown = raws.first().first().optString("contact_id")
+            for (row in raws.flatten()) row.put("contact_id", if (item.optBoolean("apart")) row.optString("raw_contact_id") else shown)
+            return true
+        }
+
+        private fun without(row: JSONObject, columns: Set<String>) = JSONObject().apply {
+            for (key in row.keys()) if (key !in columns) put(key, row.get(key))
         }
 
         override fun isMessagesApp() = smsApp == "org.phonebackup.companion"
@@ -199,9 +258,10 @@ class TranscriptTest {
         private fun addContact(item: JSONObject): Boolean {
             val rows = contactRows(item) ?: return false
             contacts++
-            val name = (rows.firstOrNull { it["mimetype"] == "vnd.android.cursor.item/name" } ?: rows.firstOrNull())?.get("data1") ?: ""
+            val name = (rows.firstOrNull { it["mimetype"] == NAME } ?: rows.firstOrNull())?.get("data1") ?: ""
             for (row in rows) {
-                val ids = mapOf("contact_id" to "$contacts", "raw_contact_id" to "$contacts", "display_name" to name)
+                val ids = mapOf("contact_id" to "$contacts", "raw_contact_id" to "$contacts", "display_name" to name) +
+                    ACCOUNT_COLUMNS.filter { item.optString(it).isNotEmpty() }.associateWith { item.optString(it) }
                 kept.getValue("contacts") += text(ids + row)
             }
             return true

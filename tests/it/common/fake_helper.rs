@@ -86,6 +86,8 @@ pub struct Personal {
     pub sms: Vec<Value>,
     pub mms: Vec<Mms>,
     next_contact: u64,
+    /// The `_id` last given to a contact's detail row, as `people` lists them.
+    next_detail: u64,
     /// The titles of the phone's contact groups; a group's id is its place here plus 100.
     groups: Vec<String>,
     /// What hello says besides the proof: `app`, `sdk` and `perms`. A recent phone that has
@@ -267,23 +269,37 @@ impl Personal {
     /// taken from its name row, else its first detail, as Android shows it. Only the columns the
     /// helper writes are kept, and a row that is not an object is left out, as the helper does.
     pub fn add_contact(&mut self, rows: &[Value]) {
+        self.add_contact_in(rows, ("", ""));
+    }
+
+    /// [`Personal::add_contact`], kept in the account of this type and name, such as Google's.
+    pub fn add_contact_in(&mut self, rows: &[Value], account: (&str, &str)) {
         self.next_contact += 1;
         let id = self.next_contact.to_string();
-        let rows: Vec<&Map<String, Value>> = rows.iter().filter_map(Value::as_object).collect();
-        let name = rows
-            .iter()
-            .find(|r| {
-                r.get("mimetype").and_then(Value::as_str) == Some("vnd.android.cursor.item/name")
-            })
-            .or(rows.first())
-            .and_then(|r| r.get("data1"))
-            .map(text)
+        let objects = || rows.iter().filter(|r| r.is_object());
+        let name = objects()
+            .find(|r| r["mimetype"] == NAME)
+            .or(objects().next())
+            .map(|r| field(r, "data1"))
             .unwrap_or_default();
-        for row in rows {
+        let mut about = json!({"contact_id": id, "raw_contact_id": id, "display_name": name});
+        for (key, value) in [("account_type", account.0), ("account_name", account.1)] {
+            if !value.is_empty() {
+                about[key] = value.into();
+            }
+        }
+        self.add_rows(rows, &about);
+    }
+
+    /// Adds `rows` to the contact that `about`, one of its rows, belongs to.
+    fn add_rows(&mut self, rows: &[Value], about: &Value) {
+        for row in rows.iter().filter_map(Value::as_object) {
             let mut data = Map::new();
-            data.insert("contact_id".into(), id.clone().into());
-            data.insert("raw_contact_id".into(), id.clone().into());
-            data.insert("display_name".into(), name.clone().into());
+            for key in CONTACT_COLUMNS {
+                if let Some(value) = about.get(key) {
+                    data.insert(key.into(), value.clone());
+                }
+            }
             let mimetype = row.get("mimetype").map(text).unwrap_or_default();
             if mimetype == PHOTO {
                 // The thumbnail's bytes, which the helper lists as Base64 again.
@@ -420,10 +436,97 @@ impl Personal {
             .map(|(n, (mid, p))| (n + 1, mid, p))
     }
 
+    /// The contacts' detail rows as `people` lists them, each with its own `_id`.
+    pub fn people(&mut self) -> Vec<Value> {
+        for row in &mut self.contacts {
+            self.next_detail += 1;
+            if row["_id"].is_null() {
+                row["_id"] = self.next_detail.to_string().into();
+            }
+        }
+        self.contacts.clone()
+    }
+
+    /// Changes one item of `kind` already on the phone, as the helper does; false when it would
+    /// count it failed.
+    fn change(&mut self, op: &str, item: &Value) -> bool {
+        let raw = field(item, "raw_contact_id");
+        match op {
+            "update" => self.update_contact(&raw, item),
+            "delete" => {
+                let before = self.contacts.len();
+                self.contacts.retain(|c| c["raw_contact_id"] != raw);
+                self.contacts.len() < before
+            }
+            "join" => self.join_contacts(item),
+            _ => false,
+        }
+    }
+
+    fn update_contact(&mut self, raw: &str, item: &Value) -> bool {
+        let Some(remove) = ids(item, "remove") else {
+            return false;
+        };
+        let mine: Vec<Value> = self
+            .contacts
+            .iter()
+            .filter(|c| c["raw_contact_id"] == raw)
+            .cloned()
+            .collect();
+        let new = item["rows"].as_array().cloned().unwrap_or_default();
+        let known = |id: &String| mine.iter().any(|c| c["_id"] == *id);
+        let Some(first) = mine.first().filter(|_| remove.iter().all(known)) else {
+            return false;
+        };
+        let before = self.contacts.len();
+        self.add_rows(&new, first);
+        if remove.is_empty() && self.contacts.len() == before {
+            return false;
+        }
+        self.contacts
+            .retain(|c| c["raw_contact_id"] != raw || !remove.iter().any(|id| c["_id"] == *id));
+        if let Some(name) = new.iter().find(|r| r["mimetype"] == NAME) {
+            for row in &mut self.contacts {
+                if row["raw_contact_id"] == raw {
+                    row["display_name"] = field(name, "data1").into();
+                }
+            }
+        }
+        true
+    }
+
+    fn join_contacts(&mut self, item: &Value) -> bool {
+        let Some(raws) = ids(item, "raw_contact_ids").filter(|i| (2..=30).contains(&i.len()))
+        else {
+            return false;
+        };
+        let of = |raw: &String| self.contacts.iter().find(|c| c["raw_contact_id"] == *raw);
+        if raws.iter().any(|raw| of(raw).is_none()) {
+            return false;
+        }
+        let shown = of(&raws[0]).map(|c| c["contact_id"].clone());
+        for row in &mut self.contacts {
+            if raws.iter().any(|raw| row["raw_contact_id"] == *raw) {
+                row["contact_id"] = match item["apart"] == true {
+                    true => row["raw_contact_id"].clone(),
+                    false => shown.clone().unwrap_or_default(),
+                };
+            }
+        }
+        true
+    }
+
     /// The helper's list of one kind, or None for a kind it does not know.
-    fn list(&self, kind: &str) -> Option<Vec<Value>> {
+    fn list(&mut self, kind: &str) -> Option<Vec<Value>> {
         Some(match kind {
-            "contacts" => self.contacts.clone(),
+            "contacts" => {
+                let mut rows = self.contacts.clone();
+                for row in rows.iter_mut().filter_map(Value::as_object_mut) {
+                    row.retain(|k, _| !OWN_COLUMNS.contains(&k.as_str()));
+                }
+                rows
+            }
+            "people" => self.people(),
             "calllog" => self.calls.clone(),
             "calendar" => self.events.clone(),
             "sms" => self.sms.clone(),
@@ -458,7 +561,10 @@ impl Personal {
         match kind {
             "contacts" => match item["rows"].as_array() {
                 Some(rows) => {
-                    self.add_contact(rows);
+                    self.add_contact_in(
+                        rows,
+                        (&field(item, "account_type"), &field(item, "account_name")),
+                    );
                     true
                 }
                 None => false,
@@ -566,6 +672,35 @@ const PHOTO_BYTES: &str = "data15_base64";
 /// A contact's group row, which the helper lists with its group's title.
 const GROUP: &str = "vnd.android.cursor.item/group_membership";
 const GROUP_TITLE: &str = "group_title";
+
+const NAME: &str = "vnd.android.cursor.item/name";
+/// What every detail row of a contact says of the contact itself.
+const CONTACT_COLUMNS: [&str; 6] = [
+    "contact_id",
+    "raw_contact_id",
+    "display_name",
+    "account_type",
+    "account_name",
+    "read_only",
+];
+/// What only `people` lists.
+const OWN_COLUMNS: [&str; 4] = ["_id", "account_type", "account_name", "read_only"];
+
+/// The ids in the list `key` of an item, each once, or None when one is not a number above 0.
+fn ids(item: &Value, key: &str) -> Option<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for id in item[key].as_array().into_iter().flatten() {
+        let id = text(id)
+            .parse::<i64>()
+            .ok()
+            .filter(|id| *id > 0)?
+            .to_string();
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    Some(out)
+}
 
 /// Whether `text` is standard Base64 with its padding, as the helper reads it.
 fn is_base64(text: &str) -> bool {
@@ -900,6 +1035,18 @@ fn answers(
             vec![with_id(
                 id,
                 json!({"ok": true, "inserted": inserted, "failed": failed}),
+            )]
+        }
+        op @ ("update" | "delete" | "join") => {
+            if request["kind"] != "contacts" {
+                return error("unknown_kind");
+            }
+            let items = request["items"].as_array().cloned().unwrap_or_default();
+            let done = items.iter().filter(|i| personal.change(op, i)).count();
+            let failed = items.len() - done;
+            vec![with_id(
+                id,
+                json!({"ok": true, "done": done, "failed": failed}),
             )]
         }
         "sms_role" => vec![personal.role.answer(id)],

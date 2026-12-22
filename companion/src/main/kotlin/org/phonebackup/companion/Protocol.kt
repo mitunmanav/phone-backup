@@ -95,9 +95,19 @@ internal interface Phone {
     /** Adds one item of `kind`; false when the phone did not take it. */
     fun add(kind: String, item: JSONObject): Boolean
 
+    /** Does `op` (see [CHANGES]) to one item of `kind` already on the phone; false when nothing changed. */
+    fun change(op: String, kind: String, item: JSONObject): Boolean
+
     /** `default`, `package`, `name` and `request`, for `sms_role`. */
     fun messagesApp(): JSONObject
 }
+
+/** The operations that change what the phone already has, each with the kinds it takes. */
+private val CHANGES = mapOf(
+    "update" to setOf("contacts"),
+    "delete" to setOf("contacts"),
+    "join" to setOf("contacts"),
+)
 
 /** The kinds `insert` adds. */
 private val INSERT_KINDS = setOf("contacts", "calllog", "calendar", "sms", "mms", "blocked", "wallpaper")
@@ -162,9 +172,10 @@ internal class Protocol(
     private fun answer(request: JSONObject) {
         val id = request.opt("id")
         try {
-            when (request.optString("op")) {
+            when (val op = request.optString("op")) {
                 "list" -> list(id, request.optString("kind"))
                 "insert" -> insert(id, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
+                in CHANGES -> change(id, op, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
                 "sms_role" -> {
                     val answer = JSONObject().put("id", id).put("ok", true)
                     val role = phone.messagesApp()
@@ -221,6 +232,23 @@ internal class Protocol(
             if (ok) inserted++
         }
         send(JSONObject().put("id", id).put("ok", true).put("inserted", inserted).put("failed", items.length() - inserted), true)
+    }
+
+    /** Changes each item on its own, so one the phone refuses fails alone. A missing permission ends them all. */
+    private fun change(id: Any?, op: String, kind: String, items: JSONArray) {
+        if (kind !in CHANGES.getValue(op)) return send(failure(id, "unknown_kind"), true)
+        var done = 0
+        for (i in 0 until items.length()) {
+            val ok = try {
+                items.optJSONObject(i)?.let { phone.change(op, kind, it) } ?: false
+            } catch (e: SecurityException) {
+                throw e
+            } catch (_: Exception) {
+                false
+            }
+            if (ok) done++
+        }
+        send(JSONObject().put("id", id).put("ok", true).put("done", done).put("failed", items.length() - done), true)
     }
 }
 
@@ -333,6 +361,23 @@ internal fun contactRows(item: JSONObject): List<Map<String, Any>>? {
         kept
     }
 }
+
+/**
+ * The ids in the list `key` of an item: whole numbers above 0, each once. Null when one is not
+ * such a number, so a request with a damaged id changes nothing.
+ */
+internal fun idsIn(item: JSONObject, key: String): List<Long>? {
+    val list = item.optJSONArray(key) ?: return emptyList()
+    val ids = (0 until list.length()).map { list.optString(it).toLongOrNull()?.takeIf { id -> id > 0 } ?: return null }
+    return ids.distinct()
+}
+
+/** Every two of `ids`: Android joins contacts, or keeps them apart, two at a time. */
+internal fun pairs(ids: List<Long>): List<Pair<Long, Long>> =
+    ids.flatMapIndexed { i, a -> ids.drop(i + 1).map { b -> a to b } }
+
+/** The most contacts joined at once: more than any person has, and few enough for one request. */
+internal const val MAX_JOINED = 30
 
 /** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */
 internal fun smsType(type: Int) = if (type == 4 || type == 6) 5 else type

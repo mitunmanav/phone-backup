@@ -8,6 +8,8 @@ import android.app.NotificationManager
 import android.app.Service
 import android.app.WallpaperManager
 import android.content.ContentProviderOperation
+import android.content.ContentResolver
+import android.content.ContentUris
 import android.content.ContentValues
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -38,6 +40,9 @@ import kotlin.concurrent.thread
 
 private const val PORT = 47621
 private const val IDLE_MS = 10 * 60 * 1000
+/** The columns of a contact's detail row the helper lists. */
+private val CONTACT_LIST_COLUMNS =
+    arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") + (1..15).map { "data$it" }
 /** The columns of a picture message's part the helper lists. */
 private val PART_COLUMNS = arrayOf("ct", "cl", "text")
 /** Marks a picture message this app is still adding; the mark goes once all its parts are in. */
@@ -206,12 +211,12 @@ class BridgeService : Service() {
                     val groups = userGroups()
                     rows(
                         ContactsContract.Data.CONTENT_URI,
-                        arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") +
-                            (1..15).map { "data$it" },
+                        CONTACT_LIST_COLUMNS,
                         // A photo row's thumbnail.
                         bytes = setOf("data15"),
                     ) { each(withGroupTitle(it, groups)) }
                 }
+                "people" -> listPeople(each)
                 "sms" -> listSms(each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each = each)
                 "calendar" -> {
@@ -257,6 +262,13 @@ class BridgeService : Service() {
             "mms" -> addMms(item)
             "blocked" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && addBlocked(item)
             "wallpaper" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && setWallpaper(item)
+            else -> false
+        }
+
+        override fun change(op: String, kind: String, item: JSONObject): Boolean = when (op) {
+            "update" -> updateContact(item)
+            "delete" -> deleteContact(item)
+            "join" -> joinContacts(item)
             else -> false
         }
 
@@ -412,50 +424,161 @@ class BridgeService : Service() {
         }
     }
 
-    /** One raw contact in the phone's own (local) account, with every detail the PC sends. */
+    /** The account a contact is kept in, such as a Google account; none is the phone's own (local) one. */
+    private data class Account(val type: String, val name: String)
+
+    /** The account an item names, or null for the phone's own. */
+    private fun accountOf(item: JSONObject): Account? {
+        val account = Account(item.optString("account_type"), item.optString("account_name"))
+        return account.takeIf { it.type.isNotEmpty() && it.name.isNotEmpty() }
+    }
+
+    /**
+     * The contacts as `contacts` lists them, with what changing one needs: each detail's own
+     * `_id`, the account the contact is kept in, and `read_only` for an account whose app does
+     * not take changes made elsewhere.
+     */
+    private fun listPeople(each: (JSONObject) -> Unit) {
+        val groups = userGroups()
+        val accounts = contactAccounts()
+        val readOnly = readOnlyAccounts()
+        rows(ContactsContract.Data.CONTENT_URI, arrayOf("_id") + CONTACT_LIST_COLUMNS, bytes = setOf("data15")) { row ->
+            accounts[row.optString("raw_contact_id")]?.let {
+                row.put("account_type", it.type).put("account_name", it.name)
+                if (it.type in readOnly) row.put("read_only", "1")
+            }
+            each(withGroupTitle(row, groups))
+        }
+    }
+
+    /** The account of each contact that is in one, by the contact's raw id. */
+    private fun contactAccounts(): Map<String, Account> =
+        rowsOf(ContactsContract.RawContacts.CONTENT_URI, arrayOf("_id", "account_type", "account_name")).use { rows ->
+            val accounts = HashMap<String, Account>()
+            while (rows.moveToNext()) {
+                val type = rows.getString(1) ?: continue
+                accounts[rows.getString(0)] = Account(type, rows.getString(2) ?: "")
+            }
+            accounts
+        }
+
+    /** The kinds of account whose app keeps its contacts to itself, such as a chat app's. */
+    private fun readOnlyAccounts(): Set<String> = ContentResolver.getSyncAdapterTypes()
+        .filter { it.authority == ContactsContract.AUTHORITY && !it.supportsUploading() }
+        .map { it.accountType }
+        .toSet()
+
+    /** One raw contact with every detail the PC sends, in the account it names, else the phone's own. */
     private fun addContact(item: JSONObject): Boolean {
         val rows = contactRows(item) ?: return false
+        val account = accountOf(item)
         val ops = arrayListOf(
             ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
-                .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
-                .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
+                .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, account?.type)
+                .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, account?.name)
                 .build(),
         )
         for (row in rows) {
-            val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
-                .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-            val title = row[GROUP_TITLE] as? String
-            if (title != null) {
-                // A group the phone will not make leaves the contact out of it, not off the phone.
-                val group = try { groupId(title) } catch (_: Exception) { null } ?: continue
-                op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
-            } else {
-                for ((key, value) in row) op.withValue(key, value)
-            }
-            ops += op.build()
+            val op = newDetail(row, account) ?: continue
+            ops += op.withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0).build()
+        }
+        contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+        return true
+    }
+
+    /** A new detail row for a contact in `account`, or null for a group the phone will not make. */
+    private fun newDetail(row: Map<String, Any>, account: Account?): ContentProviderOperation.Builder? {
+        val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
+        val title = row[GROUP_TITLE] as? String
+        if (title != null) {
+            // A group the phone will not make leaves the contact out of it, not off the phone.
+            val group = try { groupId(title, account) } catch (_: Exception) { null } ?: return null
+            return op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
+        }
+        for ((key, value) in row) op.withValue(key, value)
+        return op
+    }
+
+    /**
+     * Changes one contact: takes away the details in `remove`, by their `_id`, and adds those in
+     * `rows`, all or none. A contact or detail that is not there any more changes nothing, so
+     * what the user did on the phone meanwhile is never undone.
+     */
+    private fun updateContact(item: JSONObject): Boolean {
+        val raw = item.optString("raw_contact_id").toLongOrNull() ?: return false
+        val remove = idsIn(item, "remove") ?: return false
+        val account = accountOf(item)
+        val ops = arrayListOf(
+            ContentProviderOperation.newAssertQuery(ContactsContract.RawContacts.CONTENT_URI)
+                .withSelection("_id=? AND deleted=0", arrayOf("$raw"))
+                .withExpectedCount(1)
+                .build(),
+        )
+        for (id in remove) {
+            ops += ContentProviderOperation.newDelete(ContactsContract.Data.CONTENT_URI)
+                .withSelection("_id=? AND raw_contact_id=?", arrayOf("$id", "$raw"))
+                .withExpectedCount(1)
+                .build()
+        }
+        for (row in contactRows(item).orEmpty()) {
+            val op = newDetail(row, account) ?: continue
+            ops += op.withValue(ContactsContract.Data.RAW_CONTACT_ID, raw).build()
+        }
+        if (ops.size == 1) return false
+        contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
+        return true
+    }
+
+    /** Deletes one raw contact. One in a synced account goes from that account too. */
+    private fun deleteContact(item: JSONObject): Boolean {
+        val raw = item.optString("raw_contact_id").toLongOrNull() ?: return false
+        return contentResolver.delete(ContentUris.withAppendedId(ContactsContract.RawContacts.CONTENT_URI, raw), null, null) > 0
+    }
+
+    /**
+     * Makes the phone show several raw contacts as one person, or, with `apart`, each on its own.
+     * Nothing is deleted and each stays in its account.
+     */
+    private fun joinContacts(item: JSONObject): Boolean {
+        val ids = idsIn(item, "raw_contact_ids")?.takeIf { it.size in 2..MAX_JOINED } ?: return false
+        val type = if (item.optBoolean("apart")) {
+            ContactsContract.AggregationExceptions.TYPE_KEEP_SEPARATE
+        } else {
+            ContactsContract.AggregationExceptions.TYPE_KEEP_TOGETHER
+        }
+        val ops = pairs(ids).mapTo(ArrayList()) { (a, b) ->
+            ContentProviderOperation.newUpdate(ContactsContract.AggregationExceptions.CONTENT_URI)
+                .withValue(ContactsContract.AggregationExceptions.TYPE, type)
+                .withValue(ContactsContract.AggregationExceptions.RAW_CONTACT_ID1, a)
+                .withValue(ContactsContract.AggregationExceptions.RAW_CONTACT_ID2, b)
+                .build()
         }
         contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
         return true
     }
 
     /**
-     * The id of the group called `title` in the phone's own (local) account, where restored
-     * contacts go: Android puts a contact only in a group of its own account. Made when missing.
+     * The id of the group called `title` in `account` (null for the phone's own): Android puts a
+     * contact only in a group of its own account. Made when missing.
      */
-    private fun groupId(title: String): Long? {
+    private fun groupId(title: String, account: Account?): Long? {
+        val (where, of) = when (account) {
+            null -> "account_type IS NULL AND account_name IS NULL" to emptyArray<String>()
+            else -> "account_type=? AND account_name=?" to arrayOf(account.type, account.name)
+        }
         val found = contentResolver.query(
             ContactsContract.Groups.CONTENT_URI,
             arrayOf("_id"),
-            "title=? AND account_type IS NULL AND account_name IS NULL AND deleted=0",
-            arrayOf(title),
+            "title=? AND $where AND deleted=0",
+            arrayOf(title) + of,
             null,
         )?.use { if (it.moveToFirst()) it.getLong(0) else null }
         return found ?: contentResolver.insert(
             ContactsContract.Groups.CONTENT_URI,
             ContentValues().apply {
                 put("title", title)
-                putNull("account_type")
-                putNull("account_name")
+                put("account_type", account?.type)
+                put("account_name", account?.name)
                 put("group_visible", 1)
             },
         )?.lastPathSegment?.toLongOrNull()

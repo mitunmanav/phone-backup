@@ -1,0 +1,46 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "contacts": [{"_id": "11", "contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada", "account_type": "com.google", "account_name": "ada@example.com"}, {"_id": "12", "contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ada", "data1": "+15550100", "data2": "2", "account_type": "com.google", "account_name": "ada@example.com"}, {"_id": "21", "contact_id": "2", "raw_contact_id": "2", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}, {"_id": "31", "contact_id": "3", "raw_contact_id": "3", "mimetype": "vnd.android.cursor.item/name", "display_name": "Bob", "data1": "Bob", "account_type": "com.example.chat", "account_name": "Chat", "read_only": "1"}]}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "list-contacts", "op": "list", "kind": "contacts"}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ada", "data1": "+15550100", "data2": "2"}}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "2", "raw_contact_id": "2", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-contacts", "item": {"contact_id": "3", "raw_contact_id": "3", "mimetype": "vnd.android.cursor.item/name", "display_name": "Bob", "data1": "Bob"}}}
+{"get": {"id": "list-contacts", "end": true, "count": 4}}
+{"send": {"id": "list-people", "op": "list", "kind": "people"}}
+{"get": {"id": "list-people", "item": {"_id": "11", "contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada", "account_type": "com.google", "account_name": "ada@example.com"}}}
+{"get": {"id": "list-people", "item": {"_id": "12", "contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ada", "data1": "+15550100", "data2": "2", "account_type": "com.google", "account_name": "ada@example.com"}}}
+{"get": {"id": "list-people", "item": {"_id": "21", "contact_id": "2", "raw_contact_id": "2", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-people", "item": {"_id": "31", "contact_id": "3", "raw_contact_id": "3", "mimetype": "vnd.android.cursor.item/name", "display_name": "Bob", "data1": "Bob", "account_type": "com.example.chat", "account_name": "Chat", "read_only": "1"}}}
+{"get": {"id": "list-people", "end": true, "count": 4}}
+{"send": {"id": "update-0", "op": "update", "kind": "contacts", "items": [{"raw_contact_id": "1", "remove": ["11"], "rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data3": "Lovelace"}, {"mimetype": "vnd.android.cursor.item/email_v2", "data1": "ada@example.com", "data2": "1", "_id": "999"}], "account_type": "com.google", "account_name": "ada@example.com"}, {"raw_contact_id": "1", "remove": ["21"], "rows": []}, {"raw_contact_id": "9", "remove": [], "rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data3": "Lovelace"}, {"mimetype": "vnd.android.cursor.item/email_v2", "data1": "ada@example.com", "data2": "1", "_id": "999"}]}, {"raw_contact_id": "2", "remove": ["x"], "rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data3": "Lovelace"}, {"mimetype": "vnd.android.cursor.item/email_v2", "data1": "ada@example.com", "data2": "1", "_id": "999"}]}, {"raw_contact_id": "2", "remove": [], "rows": []}, {}]}}
+{"get": {"id": "update-0", "ok": true, "done": 1, "failed": 5}}
+{"send": {"id": "join-0", "op": "join", "kind": "contacts", "items": [{"raw_contact_ids": ["1", "2"]}, {"raw_contact_ids": ["1"]}, {"raw_contact_ids": ["1", "9"]}]}}
+{"get": {"id": "join-0", "ok": true, "done": 1, "failed": 2}}
+{"send": {"id": "delete-0", "op": "delete", "kind": "contacts", "items": [{"raw_contact_id": "3"}, {"raw_contact_id": "3"}]}}
+{"get": {"id": "delete-0", "ok": true, "done": 1, "failed": 1}}
+{"send": {"id": "list-1", "op": "list", "kind": "contacts"}}
+{"get": {"id": "list-1", "item": {"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ada Lovelace", "data1": "+15550100", "data2": "2"}}}
+{"get": {"id": "list-1", "item": {"contact_id": "1", "raw_contact_id": "2", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-1", "item": {"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data3": "Lovelace", "contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace"}}}
+{"get": {"id": "list-1", "item": {"mimetype": "vnd.android.cursor.item/email_v2", "data1": "ada@example.com", "data2": "1", "contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace"}}}
+{"get": {"id": "list-1", "end": true, "count": 4}}
+{"send": {"id": "join-1", "op": "join", "kind": "contacts", "items": [{"raw_contact_ids": ["1", "2"], "apart": true}]}}
+{"get": {"id": "join-1", "ok": true, "done": 1, "failed": 0}}
+{"send": {"id": "list-2", "op": "list", "kind": "contacts"}}
+{"get": {"id": "list-2", "item": {"contact_id": "1", "raw_contact_id": "1", "mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ada Lovelace", "data1": "+15550100", "data2": "2"}}}
+{"get": {"id": "list-2", "item": {"contact_id": "2", "raw_contact_id": "2", "mimetype": "vnd.android.cursor.item/name", "display_name": "Ada", "data1": "Ada"}}}
+{"get": {"id": "list-2", "item": {"mimetype": "vnd.android.cursor.item/name", "data1": "Ada Lovelace", "data2": "Ada", "data3": "Lovelace", "contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace"}}}
+{"get": {"id": "list-2", "item": {"mimetype": "vnd.android.cursor.item/email_v2", "data1": "ada@example.com", "data2": "1", "contact_id": "1", "raw_contact_id": "1", "display_name": "Ada Lovelace"}}}
+{"get": {"id": "list-2", "end": true, "count": 4}}
+{"send": {"id": "insert-0", "op": "insert", "kind": "contacts", "items": [{"name": "Cy", "rows": [{"mimetype": "vnd.android.cursor.item/name", "data1": "Cy"}], "account_type": "com.google", "account_name": "ada@example.com"}]}}
+{"get": {"id": "insert-0", "ok": true, "inserted": 1, "failed": 0}}
+{"send": {"id": "update-x", "op": "update", "kind": "calendar", "items": []}}
+{"get": {"id": "update-x", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": "join-x", "op": "join", "kind": "calendar", "items": []}}
+{"get": {"id": "join-x", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": "delete-x", "op": "delete", "kind": "calendar", "items": []}}
+{"get": {"id": "delete-x", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": "bye-0", "op": "bye"}}
+{"get": {"id": "bye-0", "ok": true}}
+{"closed": true}

@@ -866,6 +866,58 @@ pub fn kind_of(file: &str) -> Option<(&'static str, &'static [&'static str])> {
     })
 }
 
+/// What [`Helper::change`] does to items the phone already has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    /// Takes details off a contact and gives it others: {"raw_contact_id", "remove": [ids of
+    /// details], "rows": [details]}, with the contact's "account_type" and "account_name".
+    Update,
+    /// Deletes a contact, by its "raw_contact_id".
+    Delete,
+    /// Shows contacts as one person, or with "apart" as several again: {"raw_contact_ids"}.
+    Join,
+}
+
+impl Change {
+    fn op(self) -> &'static str {
+        match self {
+            Change::Update => "update",
+            Change::Delete => "delete",
+            Change::Join => "join",
+        }
+    }
+}
+
+/// Sends `items` with `op` and returns how many the phone did (which it gives as `done`) and how
+/// many failed. Timed for the PB_LOG log: the phone does each item on its own, and a phone run
+/// tells whether doing them together would be worth it (plan 17).
+fn items_done(
+    conn: &mut Conn,
+    op: &str,
+    kind: &str,
+    items: &[&Value],
+    done: &str,
+) -> Result<(usize, usize), Failure> {
+    let id = next_id(op);
+    let started = Instant::now();
+    let answer = conn
+        .reply(&items_request(op, &id, kind, items), &id, op == "insert")
+        .and_then(|reply| {
+            let n = |key: &str| {
+                field(&reply, key)
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+            };
+            n(done).zip(n("failed")).ok_or(Failure::Lost)
+        });
+    let said = match &answer {
+        Ok((done, failed)) => format!("{done} done, {failed} failed"),
+        Err(why) => format!("{why:?}"),
+    };
+    log_helper(&[op, kind, &items.len().to_string()], &said, started);
+    answer
+}
+
 impl Helper {
     /// Every item that goes in this data file, with all its fields. None when the helper does
     /// not read that file, or unless the whole list arrived: a part must never replace the last
@@ -891,26 +943,24 @@ impl Helper {
         let mut conn = self.conn.borrow_mut();
         // Adding a batch of contacts, or picture messages with videos, can take the phone a while.
         conn.timeout(600);
-        let id = next_id("insert");
-        // Timed for the PB_LOG log: the phone adds each item on its own, and a phone run tells
-        // whether adding them together would be worth it (plan 17).
-        let started = Instant::now();
-        let added = conn
-            .reply(&insert_request(&id, kind, items), &id, true)
-            .and_then(|reply| {
-                let n = |key: &str| {
-                    field(&reply, key)
-                        .as_u64()
-                        .and_then(|n| usize::try_from(n).ok())
-                };
-                n("inserted").zip(n("failed")).ok_or(Failure::Lost)
-            });
-        let said = match &added {
-            Ok((inserted, failed)) => format!("{inserted} added, {failed} failed"),
-            Err(why) => format!("{why:?}"),
-        };
-        log_helper(&["insert", kind, &items.len().to_string()], &said, started);
-        added
+        items_done(&mut conn, "insert", kind, items, "inserted")
+    }
+
+    /// Changes one batch of items of `kind` that are already on the phone (see [`Change`]).
+    /// Returns how many were changed and how many were not, as the helper counts them. Once sent,
+    /// Stop does not cut it short: the caller must say what became of them.
+    pub fn change(
+        &self,
+        what: Change,
+        kind: &str,
+        items: &[&Value],
+    ) -> Result<(usize, usize), Failure> {
+        if stopped() {
+            return Err(Failure::Stopped);
+        }
+        let mut conn = self.conn.borrow_mut();
+        conn.timeout(120);
+        items_done(&mut conn, what.op(), kind, items, "done")
     }
 
     /// The phone's messages app now; None when the phone did not answer. Not cut short by
@@ -977,8 +1027,12 @@ fn sms_role_screen(key: &str, ask: &str) -> String {
 const MAX_REQUEST: usize = 60_000;
 
 fn insert_request(id: &str, kind: &str, items: &[&Value]) -> String {
+    items_request("insert", id, kind, items)
+}
+
+fn items_request(op: &str, id: &str, kind: &str, items: &[&Value]) -> String {
     use std::fmt::Write as _;
-    let mut out = format!(r#"{{"id":"{id}","op":"insert","kind":"{kind}","items":["#);
+    let mut out = format!(r#"{{"id":"{id}","op":"{op}","kind":"{kind}","items":["#);
     for (i, item) in items.iter().enumerate() {
         if i > 0 {
             out.push(',');
