@@ -717,7 +717,7 @@ mod tests {
         fn what_fills_the_phone_is_read_and_cleaned_up() {
             let phone = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
             let make = format!(
-                "rm -rf {DIR}; mkdir -p {DIR}/empty/inner {DIR}/kept {DIR}/.cache; head -c 9000000 /dev/zero > {DIR}/kept/big.mp4; echo x > {DIR}/.cache/x.bin"
+                "rm -rf {DIR}; mkdir -p {DIR}/empty/inner {DIR}/kept {DIR}/.cache; dd if=/dev/zero of={DIR}/kept/big.mp4 bs=1000000 count=9 2>/dev/null; echo x > {DIR}/.cache/x.bin"
             );
             phone.shell(&make).unwrap();
             let mut tree = Tree::read(&phone).unwrap();
@@ -731,16 +731,16 @@ mod tests {
                     .iter()
                     .any(|(kind, n)| *kind == "Videos" && *n >= 9_000_000)
             );
-            // Older phones print no use percentage and do not count their apps.
+            // Older phones print no use percentage.
             if sdk >= 28 {
                 let (used, free) = filled.total.expect("the phone's room");
                 assert!(used > 0 && free > 0);
-                assert!(
-                    filled
-                        .shares
-                        .iter()
-                        .any(|(kind, _)| *kind == "Apps and their data")
-                );
+            }
+            // A phone counts its apps once a day, so a fresh emulator may not have yet.
+            let counted = phone.shell("dumpsys diskstats").unwrap();
+            if counted.contains("App Size:") {
+                let apps = filled.shares.iter().map(|(kind, _)| *kind);
+                assert!(apps.into_iter().any(|kind| kind == "Apps and their data"));
             }
 
             let empty = format!("{DIR}/empty");
