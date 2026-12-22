@@ -10,6 +10,6 @@ mod moving;
 
 pub use crypt15::{Key, Refused, lock_for_test, open};
 pub use db::{Chat, Line, Media, make_for_test, read};
-pub use export::save_chats;
+pub use export::{chats_book, save_chats};
 pub use find::{App, Chats, Lock, folder_in, in_backup, newest, on_phone};
 pub use moving::{after_restore, apps_among, before_restore};

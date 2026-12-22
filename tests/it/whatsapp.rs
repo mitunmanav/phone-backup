@@ -4,7 +4,7 @@
 use crate::common::{FakePhone, back_up, folder};
 use phone_backup::restore::restore_files;
 use phone_backup::whatsapp::{
-    App, Key, Lock, in_backup, lock_for_test, make_for_test, on_phone, save_chats,
+    App, Key, Lock, chats_book, in_backup, lock_for_test, make_for_test, on_phone, save_chats,
 };
 
 fn quiet(_: phone_backup::job::Msg) {}
@@ -178,6 +178,41 @@ fn chats_in_a_backup_are_saved_as_web_pages_with_the_users_key() {
     ));
     let family_page = std::fs::read_to_string(out.join("chat-0001.html")).unwrap();
     assert!(family_page.contains("+919800000002"));
+}
+
+#[test]
+fn chats_open_for_the_read_page_with_the_users_key_and_write_nothing() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+
+    let book = chats_book(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap();
+
+    let who: Vec<&str> = book.threads.iter().map(|t| t.who.as_str()).collect();
+    assert_eq!(who, ["Family", "+919800000001"]);
+    assert_eq!(
+        book.threads[0].messages[0].text,
+        "+919800000002: Lunch at 1?"
+    );
+    let anu = &book.threads[1].messages;
+    assert_eq!(anu.len(), 3);
+    assert_eq!(anu[0].text, "Photos from Sunday");
+    assert!(anu[2].me);
+    let (name, at) = &anu[1].files[0];
+    assert_eq!(name, "IMG-20261206-WA0001.jpg");
+    assert_eq!(std::fs::read(at.as_ref().unwrap()).unwrap(), b"jpeg");
+    assert!(book.contacts.is_empty() && book.calls.is_empty() && book.events.is_empty());
+    assert!(!root.join("exports").exists(), "reading saves no pages");
+}
+
+#[test]
+fn a_wrong_key_opens_no_chats_on_the_read_page() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+    let wrong = Key::parse(&KEY.replace('0', "9")).unwrap();
+
+    let err = chats_book(&root, App::WhatsApp, &wrong).err().unwrap();
+
+    assert!(String::from(err).contains("Check the 64 digits"));
 }
 
 #[test]

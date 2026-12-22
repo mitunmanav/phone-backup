@@ -5,7 +5,9 @@
 use super::crypt15::{self, Key};
 use super::db::{self, Chat, Line};
 use super::find::{App, folder_in, in_backup};
-use crate::export::{EXPORTS, html_escape, names, number_key, page, people, read_data, time};
+use crate::export::{
+    Book, EXPORTS, Said, Thread, html_escape, names, number_key, page, people, read_data, time,
+};
 use crate::job::JobError;
 use crate::{disk, password, store};
 use std::collections::BTreeMap;
@@ -31,13 +33,19 @@ fn title(chat: &Chat, names: &BTreeMap<String, String>) -> String {
     }
 }
 
+/// True when `path`, a file's place as WhatsApp's database gives it, names a file below the
+/// app's folder: not empty, not absolute and never going up.
+fn stays_inside(path: &str) -> bool {
+    !path.is_empty()
+        && Path::new(path)
+            .components()
+            .all(|c| matches!(c, Component::Normal(_)))
+}
+
 /// `path`, from the app's folder, as a link from `exports/<app>/`; None when it would point
 /// outside the backup.
 fn link(app: App, path: &str) -> Option<String> {
-    let safe = Path::new(path)
-        .components()
-        .all(|c| matches!(c, Component::Normal(_)));
-    if !safe || path.is_empty() {
+    if !stays_inside(path) {
         return None;
     }
     let whole = format!("../../files/{}/{path}", app.folder());
@@ -103,9 +111,13 @@ fn line_html(
     )
 }
 
-/// Saves the chats of `app` in the backup at `root` as web pages in `exports/<app>/`, opened
-/// with `key`, and says what it saved. Nothing is written unless the chats open.
-pub fn save_chats(root: &Path, app: App, key: &Key) -> Result<String, JobError> {
+/// The chats of `app` in the backup at `root`, opened with `key` in memory only, newest chat
+/// first, with the names the backup's contacts give phone numbers.
+fn opened(
+    root: &Path,
+    app: App,
+    key: &Key,
+) -> Result<(Vec<Chat>, BTreeMap<String, String>), JobError> {
     let Some((found, file)) = in_backup(root).into_iter().find(|(c, _)| c.app == app) else {
         return Err(format!(
             "This backup has no {} chat backup. In WhatsApp, open Settings, Chats, Chat backup \
@@ -133,7 +145,79 @@ pub fn save_chats(root: &Path, app: App, key: &Key) -> Result<String, JobError> 
     // Newest chat first, as WhatsApp lists them.
     chats.sort_by_key(|c| std::cmp::Reverse(c.lines.last().map_or(0, |l| l.ms)));
     let contacts = read_data(root, &root.join("data").join("contacts.txt"))?.unwrap_or_default();
-    let names = names(&people(&contacts));
+    Ok((chats, names(&people(&contacts))))
+}
+
+/// The chats of `app` in the backup at `root`, opened with `key`, for the Read page: newest
+/// chat first, each with its messages oldest first. A file WhatsApp kept in the backup opens from
+/// its message, and in a group each message says who sent it. Only reads: nothing is written,
+/// and the chats stay in memory.
+pub fn chats_book(root: &Path, app: App, key: &Key) -> Result<Book, JobError> {
+    let (chats, names) = opened(root, app, key)?;
+    let _zone = time::hold_zone();
+    let folder = folder_in(root, app);
+    let threads = chats
+        .iter()
+        .filter(|chat| !chat.lines.is_empty())
+        .map(|chat| Thread {
+            who: title(chat, &names),
+            messages: chat
+                .lines
+                .iter()
+                .map(|line| said(&folder, line, chat.is_group(), &names))
+                .collect(),
+        })
+        .collect();
+    Ok(Book {
+        threads,
+        contacts: Vec::new(),
+        calls: Vec::new(),
+        events: Vec::new(),
+        note: None,
+    })
+}
+
+/// One message for the Read page. `folder` is the app's folder in the backup.
+fn said(folder: &Path, line: &Line, group: bool, names: &BTreeMap<String, String>) -> Said {
+    let mut text = String::new();
+    if group
+        && !line.me
+        && let Some(from) = &line.from
+    {
+        let who = names
+            .get(&number_key(from))
+            .cloned()
+            .unwrap_or_else(|| format!("+{from}"));
+        text += &format!("{who}: ");
+    }
+    text += &line.text;
+    let files = line
+        .media
+        .iter()
+        .map(|media| {
+            let kept = media
+                .path
+                .as_deref()
+                .filter(|p| stays_inside(p))
+                .and_then(|p| Some((p, store::stored(&folder.join(p))?)));
+            match kept {
+                Some((p, at)) => (p.rsplit('/').next().unwrap_or(p).to_string(), Some(at)),
+                None => (format!("{} (not in the backup)", media.kind), None),
+            }
+        })
+        .collect();
+    Said {
+        when: time::when_ms(line.ms),
+        me: line.me,
+        text,
+        files,
+    }
+}
+
+/// Saves the chats of `app` in the backup at `root` as web pages in `exports/<app>/`, opened
+/// with `key`, and says what it saved. Nothing is written unless the chats open.
+pub fn save_chats(root: &Path, app: App, key: &Key) -> Result<String, JobError> {
+    let (chats, names) = opened(root, app, key)?;
     let _zone = time::hold_zone();
 
     let out = root.join(EXPORTS).join(app.slug());
@@ -226,6 +310,30 @@ mod tests {
         assert_eq!(
             title(&chat("919800000009@s.whatsapp.net", None), &names),
             "+919800000009"
+        );
+    }
+
+    #[test]
+    fn a_file_named_outside_the_apps_folder_is_never_opened_from_the_read_page() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("secret.txt"), "not WhatsApp's").unwrap();
+        let folder = dir.path().join("WhatsApp");
+        let line = Line {
+            ms: 0,
+            me: false,
+            from: None,
+            text: String::new(),
+            media: Some(db::Media {
+                kind: "document",
+                path: Some("../secret.txt".into()),
+            }),
+        };
+
+        let said = said(&folder, &line, false, &BTreeMap::new());
+
+        assert_eq!(
+            said.files,
+            [("document (not in the backup)".to_string(), None)]
         );
     }
 
