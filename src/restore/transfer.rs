@@ -2,7 +2,7 @@
 
 use crate::backup::{Kept, Pick, Summary, adb_backup, adb_backup_run};
 use crate::job::Msg;
-use crate::phone::Device;
+use crate::phone::{Device, accounts};
 use crate::restore::files::restore_in;
 use crate::restore::personal::PERSONAL;
 use crate::words::{count, files};
@@ -78,7 +78,11 @@ pub fn transfer_check(
     }
     let found = restore_in(to, &s.root, pick, Some(&ran), None, true, true, report);
     // On screen only: the check is not saved, and names of accounts stay off disk.
-    let accounts = accounts(&from.0.shell("dumpsys account").unwrap_or_default());
+    let accounts: Vec<String> = accounts(from.0)
+        .unwrap_or_default()
+        .iter()
+        .map(ToString::to_string)
+        .collect();
     let sign_in = match accounts.is_empty() {
         true => String::new(),
         false => format!("\nSign in again on {}: {}.", to.1, accounts.join(", ")),
@@ -165,46 +169,6 @@ fn transfer_scope(s: &Summary, mut pick: Pick, from: &str) -> (Pick, Vec<String>
         said.extend(line);
     }
     (pick, said)
-}
-
-/// The accounts in `dumpsys account`, as "Google (a…@gmail.com)": each once, names masked.
-fn accounts(dumpsys: &str) -> Vec<String> {
-    const NAMES: [(&str, &str); 8] = [
-        ("com.google", "Google"),
-        ("com.whatsapp", "WhatsApp"),
-        ("com.whatsapp.w4b", "WhatsApp Business"),
-        ("org.telegram.messenger", "Telegram"),
-        ("com.facebook.auth.login", "Facebook"),
-        ("com.osp.app.signin", "Samsung account"),
-        ("com.xiaomi", "Xiaomi account"),
-        ("com.microsoft.workaccount", "Microsoft"),
-    ];
-    let mut out: Vec<String> = Vec::new();
-    for line in dumpsys.lines() {
-        let Some(rest) = line.trim().strip_prefix("Account {name=") else {
-            continue;
-        };
-        let Some((name, kind)) = rest
-            .strip_suffix('}')
-            .and_then(|r| r.rsplit_once(", type="))
-        else {
-            continue;
-        };
-        let kind = NAMES
-            .iter()
-            .find(|(t, _)| *t == kind)
-            .map_or(kind, |(_, n)| *n);
-        let first: String = name.chars().take(1).collect();
-        let masked = match name.split_once('@') {
-            Some((_, domain)) => format!("{first}…@{domain}"),
-            None => format!("{first}…"),
-        };
-        let said = format!("{kind} ({masked})");
-        if !out.contains(&said) {
-            out.push(said);
-        }
-    }
-    out
 }
 
 /// The restore's words as the Transfer page says them: a transfer ends in a restore.
@@ -483,20 +447,6 @@ mod tests {
         pick.personal[2] = false;
         let (_, said) = transfer_scope(&s, pick, "Old");
         assert!(said.is_empty());
-    }
-
-    #[test]
-    fn accounts_are_listed_once_and_masked() {
-        let dumpsys = "Accounts: 3\n    Account {name=ann.lee@gmail.com, type=com.google}\n    Account {name=+919876543210, type=com.whatsapp}\n    Account {name=x, type=org.example.sync}\n\nAccount visibility:\n    Account {name=ann.lee@gmail.com, type=com.google}\n";
-        assert_eq!(
-            accounts(dumpsys),
-            [
-                "Google (a…@gmail.com)",
-                "WhatsApp (+…)",
-                "org.example.sync (x…)"
-            ]
-        );
-        assert!(accounts("Accounts: 0\n").is_empty());
     }
 
     #[test]

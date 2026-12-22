@@ -29,6 +29,7 @@ mod password;
 mod phone;
 mod restore;
 mod search;
+mod sell;
 mod setup;
 mod tools;
 mod whatsapp;

@@ -49,6 +49,10 @@ struct State {
     free: Option<u64>,
     /// What `dumpsys diskstats` prints: the phone's own count of its apps.
     diskstats: String,
+    /// What `dumpsys account` prints.
+    accounts: String,
+    /// What `getprop` gives for these names.
+    props: BTreeMap<String, String>,
     /// Every file on the phone: path to (contents, modified time).
     files: BTreeMap<String, (Vec<u8>, i64)>,
     /// Apps installed by the user, whose installers sit in `/data/app/<package>/`.
@@ -1088,6 +1092,20 @@ impl FakePhone {
         self.state().free = Some(bytes);
     }
 
+    /// Each of `accounts`, by its name and type, is signed in on the phone, and no other.
+    pub fn sign_in(&self, accounts: &[(&str, &str)]) {
+        let list: String = accounts
+            .iter()
+            .map(|(name, kind)| format!("    Account {{name={name}, type={kind}}}\n"))
+            .collect();
+        self.state().accounts = format!("  Accounts: {}\n{list}", accounts.len());
+    }
+
+    /// `getprop name` gives `value`.
+    pub fn say_prop(&self, name: &str, value: &str) {
+        self.state().props.insert(name.into(), value.into());
+    }
+
     /// The phone counts its apps to `app`, their data to `data` and their caches to `cache` bytes.
     pub fn apps_take(&self, app: u64, data: u64, cache: u64) {
         self.state().diskstats = format!(
@@ -1935,6 +1953,8 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             String::new()
         }
         ("dumpsys", "diskstats") => s.diskstats.clone(),
+        ("dumpsys", "account") => s.accounts.clone(),
+        ("getprop", name) if s.props.contains_key(name) => format!("{}\n", s.props[name]),
         ("mv", _) => {
             let no_clobber = w.iter().any(|a| a == "-n");
             if let [from, to] = &w[1..]

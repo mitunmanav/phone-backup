@@ -1,5 +1,6 @@
 //! The connected phone: finding adb, spotting devices, Wi-Fi pairing, updates and the helper app.
 
+mod accounts;
 mod adb;
 mod awake;
 mod cable;
@@ -15,6 +16,7 @@ mod track;
 mod wifi;
 pub(crate) mod wire;
 
+pub use accounts::{Account, accounts};
 #[cfg(test)]
 pub(crate) use adb::adb_started;
 pub use adb::{
