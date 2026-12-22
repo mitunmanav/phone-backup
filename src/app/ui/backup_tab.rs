@@ -60,15 +60,14 @@ pub(crate) struct Cord<'a> {
 /// word; some ask first, and wait for a tap.
 const INSTALL_CARD: (&str, &str) = (
     "Installing the helper app",
-    "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
+    "Most phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
 );
 
 /// Under "Ready to back up" while contacts and messages are picked.
 /// Under the backup button while two phones are in File transfer mode.
 const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
-const HELPER_NOTE: &str =
-    "To save personal data, a helper app goes on the phone and is removed after.";
+const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
 
 /// The bottom bar with nothing picked, and with nothing to copy.
 const NOTHING_PICKED: &str = "Tick at least one tile above.";
@@ -1902,6 +1901,23 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Tap Install on your phone"), "{text}");
+    }
+
+    #[test]
+    fn androids_warning_about_the_helper_is_said_before_and_while_it_installs() {
+        let (before, _) = bar(|pick| {
+            pick.files = false;
+            pick.apps = false;
+        });
+        let during = page_text("pixel busy install");
+
+        assert!(
+            before.note.contains("Android may warn about it"),
+            "{}",
+            before.note
+        );
+        assert!(during.contains("not from the Play Store"), "{during}");
+        assert!(during.contains("Install anyway"), "{during}");
     }
 
     #[test]

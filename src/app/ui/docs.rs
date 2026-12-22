@@ -105,6 +105,18 @@ impl App {
             ],
         );
         ui.add_space(10.0);
+        ui.label(txt("Android calls the helper harmful?", 15.0, 600.0, t.ink));
+        ui.add_space(8.0);
+        info_cards(
+            ui,
+            t,
+            &[(
+                "\u{E7BA}",
+                "Why, and what to tap",
+                "Play Protect may warn about Phone Backup Helper because it does not come from the Play Store and reads contacts, calls, messages and the calendar, which is its whole job. It sends them only to this app, over the USB debugging connection. To go on, tap More details, then Install anyway. To go without it, leave Contacts, Call history, Messages and Calendar unticked.",
+            )],
+        );
+        ui.add_space(10.0);
         ui.label(txt("While a job runs", 15.0, 600.0, t.ink));
         ui.add_space(8.0);
         info_cards(
