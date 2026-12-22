@@ -145,6 +145,11 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
     if s.pick.files && !limits.is_empty() {
         body += &format!("Files chosen: {limits}\n");
     }
+    if s.pick.apps
+        && let Some(apps) = s.pick.apps_line()
+    {
+        body += &format!("Apps chosen: {apps}\n");
+    }
     let list = |head: &str, items: Vec<String>| match items.len() {
         0 => String::new(),
         n => format!("\n{head} ({}):\n{}\n", count(n), items.join("\n")),

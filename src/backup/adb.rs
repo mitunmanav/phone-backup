@@ -729,7 +729,14 @@ pub fn adb_backup_run(
         // readable without root on Android 12+, so this restores the apps, not their logins.
         status("Reading the list of installed apps…".into());
         match parse_apps(&phone.shell(APPS).unwrap_or_default()) {
-            Some(apks) => plan_apps(&root, apks, &mut plan),
+            Some((mut apks, failed)) => {
+                apks.retain(|(_, _, pkg, _)| pick.wants_app(pkg));
+                plan_apps(&root, (apks, failed), &mut plan);
+                // Apps left out by the choice are not gone from the phone: their copies stay.
+                if pick.only_apps.is_some() {
+                    plan.whole.retain(|top| top != "apps");
+                }
+            }
             None => {
                 if let Some(why) = phone.interrupted() {
                     return Err(why.into());

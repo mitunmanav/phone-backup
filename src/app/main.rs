@@ -485,6 +485,10 @@ struct App {
     /// Choices saved under a name of the user's own, and a name being typed for the current ones.
     saved_picks: BTreeMap<String, Pick>,
     naming_pick: String,
+    /// The connected phone's apps for the choose dialog, by its serial: None inside while they
+    /// are read. And the words typed to find one.
+    app_list: Option<(String, AppList)>,
+    app_filter: String,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -954,6 +958,8 @@ impl App {
             auto_picks: prefs.auto_picks,
             saved_picks: prefs.saved_picks,
             naming_pick: String::new(),
+            app_list: None,
+            app_filter: String::new(),
             progress_from: Instant::now(),
             timed: false,
             speed: Speed::default(),

@@ -171,6 +171,64 @@ fn folders_line(pick: &Pick) -> String {
     }
 }
 
+/// A choice's row: a tick, its words and its size; true when the tick changed.
+type Row<'a> = &'a dyn Fn(&mut egui::Ui, &mut bool, bool, String, Option<u64>) -> bool;
+
+/// The phone's apps for the choose dialog: None while they are read.
+pub(crate) type AppList = Option<Result<Vec<phone_backup::manage::AppInfo>, String>>;
+
+const APPS_OFF: &str = "Apps are not backed up: Apps is turned off on the Backup page.";
+const APPS_NEED_DEBUGGING: &str = "Turn on USB debugging to choose apps.";
+
+/// The user's apps, each with a tick and its size, found by the words typed above them. Only
+/// the apps the user installed: the system's come with the phone and are never saved.
+fn app_choice(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    chosen: &mut BTreeSet<String>,
+    list: &[phone_backup::manage::AppInfo],
+    filter: &mut String,
+    row: Row,
+) {
+    let own: Vec<&phone_backup::manage::AppInfo> = list.iter().filter(|a| !a.system).collect();
+    ui.horizontal(|ui| {
+        ui.add(
+            egui::TextEdit::singleline(filter)
+                .hint_text("Find an app")
+                .desired_width(180.0),
+        );
+        if ui.small_button("All").clicked() {
+            chosen.extend(own.iter().map(|a| a.package.clone()));
+        }
+        if ui.small_button("None").clicked() {
+            chosen.clear();
+        }
+    });
+    let words = filter.trim().to_lowercase();
+    egui::ScrollArea::vertical()
+        .id_salt("choose_apps")
+        .max_height(180.0)
+        .show(ui, |ui| {
+            for app in own
+                .iter()
+                .filter(|a| a.package.to_lowercase().contains(&words))
+            {
+                let mut on = chosen.contains(&app.package);
+                let size = (app.size > 0).then_some(app.size);
+                if row(ui, &mut on, true, app.package.clone(), size) {
+                    if on {
+                        chosen.insert(app.package.clone());
+                    } else {
+                        chosen.remove(&app.package);
+                    }
+                }
+            }
+        });
+    ui.label(
+        RichText::new(format!("{} of {} apps chosen.", chosen.len(), own.len())).color(t.muted),
+    );
+}
+
 /// The choices a saved set holds: what to back up and how, not the restore's own settings.
 fn same_choices(a: &Pick, b: &Pick) -> bool {
     crate::prefs::pick_json(a) == crate::prefs::pick_json(b)
@@ -1565,7 +1623,17 @@ impl App {
         if self.tally.as_ref().is_none_or(|(p, _)| *p != self.pick) {
             self.tally = Some((self.pick.clone(), backup::tally(list, &self.pick)));
         }
-        Some((*apps, &self.tally.as_ref()?.1))
+        // Only some apps chosen: their own sizes, once the app list is read.
+        let apps = match (&self.pick.only_apps, &self.app_list) {
+            (Some(chosen), Some((listed, Some(Ok(list))))) if Some(listed) == serial.as_ref() => {
+                list.iter()
+                    .filter(|a| chosen.contains(&a.package))
+                    .map(|a| a.size)
+                    .sum()
+            }
+            _ => *apps,
+        };
+        Some((apps, &self.tally.as_ref()?.1))
     }
 
     /// Folders, types and the size limit for photos, videos and files, with the size of each.
@@ -1611,6 +1679,13 @@ impl App {
         let pick = &mut self.pick;
         let typed = &mut self.skip_typed;
         let (saved, naming) = (&mut self.saved_picks, &mut self.naming_pick);
+        let apps_read = self
+            .app_list
+            .as_ref()
+            .filter(|(s, _)| Some(s) == serial.as_ref())
+            .map(|(_, list)| list.as_ref());
+        let app_filter = &mut self.app_filter;
+        let mut read_apps = false;
         // A tick box on the left and the size of that choice on the right; long names are cut.
         let row =
             |ui: &mut egui::Ui, on: &mut bool, enabled: bool, label: String, bytes: Option<u64>| {
@@ -1782,6 +1857,40 @@ impl App {
                         .wrap(),
                 );
             });
+            heading(ui, "Apps");
+            if !pick.apps {
+                ui.label(RichText::new(APPS_OFF).color(t.muted));
+            } else {
+                let mut some = pick.only_apps.is_some();
+                if ui.checkbox(&mut some, "Only the apps I choose").changed() {
+                    pick.only_apps = some.then(BTreeSet::new);
+                    // Every app ticked at first, so one can be left out.
+                    if let (Some(chosen), Some(Some(Ok(list)))) = (&mut pick.only_apps, apps_read) {
+                        chosen.extend(list.iter().filter(|a| !a.system).map(|a| a.package.clone()));
+                    }
+                    read_apps = some && apps_read.is_none();
+                }
+                if let Some(chosen) = &mut pick.only_apps {
+                    match apps_read {
+                        _ if serial.is_none() => {
+                            ui.label(RichText::new(APPS_NEED_DEBUGGING).color(t.muted));
+                        }
+                        None => read_apps = true,
+                        Some(None) => {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label("Reading the phone's apps…");
+                            });
+                        }
+                        Some(Some(Err(e))) => {
+                            ui.label(RichText::new(e).color(t.warning));
+                        }
+                        Some(Some(Ok(list))) => {
+                            app_choice(ui, t, chosen, list, app_filter, &row);
+                        }
+                    }
+                }
+            }
             heading(ui, "Checking");
             ui.checkbox(&mut pick.check_contents, "Check file contents");
             ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
@@ -1797,11 +1906,38 @@ impl App {
         if open_files {
             self.open_phone_picker();
         }
+        if read_apps && let Some(serial) = serial {
+            self.read_app_list(serial);
+        }
         self.choosing = !close;
         if close {
             // Read again at the next open: the phone's folders may have changed.
             self.mtp_folders = None;
         }
+    }
+
+    /// Reads the apps of the phone `serial` for the choose dialog, unless a job uses the phone.
+    fn read_app_list(&mut self, serial: String) {
+        if self.busy.load(Ordering::Relaxed) || self.tool_busy.is_some() {
+            return;
+        }
+        self.app_list = Some((serial.clone(), None));
+        self.later(
+            move || {
+                phone_backup::manage::list_apps(&phone::AdbDevice::new(serial.as_str()))
+                    .map(|apps| (serial, apps))
+            },
+            |app, r| {
+                let (serial, list) = match r.and_then(|r| r) {
+                    Ok((serial, apps)) => (serial, Ok(apps)),
+                    Err(e) => match &app.app_list {
+                        Some((serial, _)) => (serial.clone(), Err(e)),
+                        None => return,
+                    },
+                };
+                app.app_list = Some((serial, Some(list)));
+            },
+        );
     }
 
     /// Reads the top folders of the phone `name` in File transfer mode, unless they are read or

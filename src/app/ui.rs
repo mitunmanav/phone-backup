@@ -19,6 +19,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
+pub(crate) use backup_tab::AppList;
 pub(crate) use cloud::*;
 pub(crate) use phone_page::Manage;
 pub(crate) use picker::*;

@@ -138,6 +138,9 @@ pub struct Pick {
     /// Backup only: patterns of files to leave out, such as `**/Screenshots/**` (see
     /// [`skip`]). Single files picked by hand are copied whatever these say.
     pub skip: BTreeSet<String>,
+    /// Backup only: the apps (by package) whose installers to save, or None for every app the
+    /// user installed.
+    pub only_apps: Option<BTreeSet<String>>,
 }
 
 impl Default for Pick {
@@ -157,6 +160,7 @@ impl Default for Pick {
             check_after_restore: true,
             keep_helper: false,
             skip: BTreeSet::new(),
+            only_apps: None,
         }
     }
 }
@@ -190,6 +194,23 @@ impl Pick {
             && self.max_size.is_none_or(|m| size <= m)
             && self.in_folders(rel)
             && !self.skips(rel)
+    }
+
+    /// True when the installers of the app `package` are to be saved.
+    pub fn wants_app(&self, package: &str) -> bool {
+        self.only_apps
+            .as_ref()
+            .is_none_or(|chosen| chosen.contains(package))
+    }
+
+    /// The app choice in words, or None when every app is saved.
+    pub fn apps_line(&self) -> Option<String> {
+        let chosen = self.only_apps.as_ref()?;
+        Some(match chosen.len() {
+            0 => "No apps chosen.".into(),
+            1 => "Only 1 chosen app.".into(),
+            n => format!("Only {n} chosen apps."),
+        })
     }
 
     /// True when one of the `skip` patterns leaves the file at `rel` out.

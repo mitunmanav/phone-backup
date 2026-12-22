@@ -134,6 +134,36 @@ fn a_first_backup_copies_every_file_and_app_of_the_phone() {
 }
 
 #[test]
+fn only_the_chosen_apps_are_saved_and_the_others_already_saved_stay() {
+    let phone = FakePhone::new();
+    phone.add_app("com.whatsapp", &[("base.apk", "chats")]);
+    phone.add_app("com.game", &[("base.apk", "game")]);
+    let dest = folder();
+    let apps_only = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let first = adb_backup(&phone, "Pixel", dest.path(), apps_only.clone(), &quiet).unwrap();
+    let pick = Pick {
+        only_apps: Some(["com.whatsapp".into()].into()),
+        ..apps_only
+    };
+    phone.add_app("com.maps", &[("base.apk", "maps")]);
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    assert_eq!(text(&s.root, "apps/com.whatsapp/base.apk"), "chats");
+    assert!(!s.root.join("apps/com.maps").exists(), "not chosen");
+    assert_eq!(
+        text(&first.root, "apps/com.game/base.apk"),
+        "game",
+        "saved before, not gone from the phone"
+    );
+    assert!(text(&s.root, "report.txt").contains("Apps chosen: Only 1 chosen app."));
+}
+
+#[test]
 fn a_pick_of_two_single_files_backs_up_only_those_two() {
     let phone = phone_with_photos();
     let dest = folder();
