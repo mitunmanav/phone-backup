@@ -2,7 +2,8 @@
 //! such as a phone's hotspot, so a send can ask first.
 
 /// True when Windows says the connection costs by the amount sent, is roaming, or is near or
-/// over its data limit. False when it is not, or when Windows cannot tell.
+/// over its data limit, or when NetworkManager on Linux says or guesses the connection is
+/// metered. False when it is not, or when the system cannot tell.
 pub fn metered() -> bool {
     #[cfg(windows)]
     {
@@ -24,8 +25,45 @@ pub fn metered() -> bool {
             hint.ApproachingDataLimit || hint.OverDataLimit,
         )
     }
-    #[cfg(not(windows))]
+    #[cfg(all(target_os = "linux", feature = "gui"))]
+    {
+        network_manager().is_some_and(nm_metered)
+    }
+    #[cfg(not(any(windows, all(target_os = "linux", feature = "gui"))))]
     false
+}
+
+/// What NetworkManager says of the connection in use (its `Metered` property), over the system's
+/// D-Bus. None without NetworkManager, as on a computer that sets up its network another way.
+/// Asked as a send starts, on the window's thread, so it waits a second at most.
+#[cfg(all(target_os = "linux", feature = "gui"))]
+fn network_manager() -> Option<u32> {
+    use futures_executor::block_on;
+    use zbus::zvariant::OwnedValue;
+    let builder = zbus::connection::Builder::system().ok()?;
+    let bus = block_on(
+        builder
+            .method_timeout(std::time::Duration::from_secs(1))
+            .build(),
+    )
+    .ok()?;
+    let reply = block_on(bus.call_method(
+        Some("org.freedesktop.NetworkManager"),
+        "/org/freedesktop/NetworkManager",
+        Some("org.freedesktop.DBus.Properties"),
+        "Get",
+        &("org.freedesktop.NetworkManager", "Metered"),
+    ))
+    .ok()?;
+    let value: OwnedValue = reply.body().deserialize().ok()?;
+    u32::try_from(value).ok()
+}
+
+/// NetworkManager's `Metered` number: 1 is yes and 3 is a guess of yes (a phone's hotspot, say);
+/// 0 unknown, 2 no and 4 a guess of no.
+#[cfg_attr(not(all(target_os = "linux", feature = "gui")), allow(dead_code))]
+fn nm_metered(value: u32) -> bool {
+    matches!(value, 1 | 3)
 }
 
 /// The rule [`metered`] applies to what Windows says.
@@ -47,7 +85,16 @@ mod tests {
     }
 
     #[test]
-    fn asking_windows_never_fails() {
+    fn network_manager_says_metered_when_it_knows_or_guesses() {
+        assert!(nm_metered(1));
+        assert!(nm_metered(3));
+        assert!(!nm_metered(0));
+        assert!(!nm_metered(2));
+        assert!(!nm_metered(4));
+    }
+
+    #[test]
+    fn asking_the_system_never_fails() {
         let _ = metered();
     }
 }
