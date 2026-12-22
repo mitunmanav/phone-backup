@@ -764,3 +764,7 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      texting app in use offer neither turning off nor removing, even one you installed; Show the system's apps lists them with "(system)".
 172. [manual] Do steps 167, 169 and 171 once over Wi-Fi. Look for: the same results, and
      unplugging or switching Wi-Fi off mid-copy ends the job with what did and did not arrive.
+173. [manual] On Linux, do steps 167 to 171 once on GNOME and once on KDE, dropping files from
+     the file manager onto the Phone page. Look for: the file dialogs open, dropped files and
+     folders arrive, and copying a video of 4 GB or more to a FAT32 USB stick names it at
+     once as too big for that drive while the other files still copy.
