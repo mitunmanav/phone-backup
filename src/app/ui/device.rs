@@ -6,7 +6,7 @@ pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
         "Samsung",
         &[
             "Settings, About phone, Software information: tap Build number 7 times.",
-            "Settings, Developer options: turn on USB debugging.",
+            "Settings, Developer options: turn on USB debugging. Greyed out? Settings, Security and privacy, Auto Blocker: turn it off, and on again after the backup.",
         ],
     ),
     (
@@ -38,6 +38,21 @@ pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
         ],
     ),
 ];
+
+/// After "Check again" with no usable adb in the folders looked in.
+const NOT_FOUND_YET: &str = "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it.";
+
+/// How to add adb by hand once it is downloaded: `beside` this app, or in the folder shown.
+fn by_hand(beside: bool) -> [&'static str; 2] {
+    [
+        "Open the downloaded zip.",
+        if beside {
+            "Copy the whole platform-tools folder from it next to this app, then press Check again."
+        } else {
+            "Copy the whole platform-tools folder from it into the folder below, then press Check again."
+        },
+    ]
+}
 
 impl App {
     /// (model, Wi-Fi?) of each ADB phone, and the name of a phone in File transfer mode.
@@ -253,22 +268,27 @@ impl App {
         }
         if let Some(e) = &self.adb_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
-            if disk::is_packaged() || cfg!(target_os = "linux") {
-                // The Store version cannot change its own folder, and Linux never looks beside
-                // the program: name the folder that is looked in.
-                ui.add(
-                    egui::Label::new("Or put Google's platform-tools folder here yourself:").wrap(),
-                );
-                if let Some(dir) = disk::tools_dir() {
-                    ui.add(egui::Label::new(dir.display().to_string()).selectable(true));
-                }
-            } else {
-                ui.add(egui::Label::new("Or put adb.exe next to this app yourself:").wrap());
-            }
+            ui.label("Or add it yourself, with no installer:");
             ui.hyperlink_to(
                 "Download Platform Tools",
                 "https://developer.android.com/tools/releases/platform-tools",
             );
+            // The Store version cannot change its own folder, and Linux never looks beside the
+            // program: both are told the folder that is looked in.
+            let beside = !disk::is_packaged() && !cfg!(target_os = "linux");
+            steps(ui, t, &by_hand(beside));
+            if !beside && let Some(dir) = disk::tools_dir() {
+                ui.add(egui::Label::new(dir.display().to_string()).selectable(true));
+            }
+            if quiet(ui, t, "Check again", true).clicked() {
+                self.adb_ok = phone::adb_installed();
+                if self.adb_ok {
+                    self.adb_err = None;
+                } else {
+                    self.adb_err = Some(NOT_FOUND_YET.into());
+                }
+                self.lookout.look_again();
+            }
         }
     }
 
@@ -307,5 +327,13 @@ mod tests {
 
         assert!(two.two_in_file_transfer());
         assert!(!one.two_in_file_transfer());
+    }
+
+    #[test]
+    fn adding_adb_by_hand_asks_for_the_whole_folder() {
+        for beside in [true, false] {
+            assert!(by_hand(beside)[1].contains("whole platform-tools folder"));
+        }
+        assert!(by_hand(true)[1].contains("next to this app"));
     }
 }

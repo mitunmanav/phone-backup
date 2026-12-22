@@ -7,8 +7,8 @@ use crate::common::{
 };
 use phone_backup::backup::{
     CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, Summary,
-    adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
-    update_sums, verify, write_sums,
+    adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_folders,
+    read_sizes, sha256, update_sums, verify, write_sums,
 };
 use phone_backup::disk::{FAT32_MOST, is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
@@ -865,6 +865,20 @@ fn the_sizes_on_the_phone_come_from_its_listing() {
 
     assert!(files.contains(&("DCIM/a.jpg".to_string(), 5)), "{files:?}");
     assert!(files.contains(&("notes.txt".to_string(), 6)), "{files:?}");
+}
+
+/// The folders can be chosen before the whole phone is listed for their sizes.
+#[test]
+fn the_folders_to_choose_from_come_without_listing_every_file() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "photo");
+    phone.put("/sdcard/Download/b.pdf", "paper");
+    phone.put("/sdcard/notes.txt", "notes!");
+
+    let folders = read_folders(&phone).unwrap();
+
+    assert_eq!(folders, ["", "DCIM", "Download"]);
+    assert!(!phone.shell_lines().iter().any(|l| l.contains("find ")));
 }
 
 /// A job that starts presses Stop on the reading of the sizes: it ends at once and asks the

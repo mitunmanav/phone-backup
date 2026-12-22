@@ -604,6 +604,35 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      stays in the temp folder, and the other app's file is left as it was. The test sets this
      up on the phone directly.
 
+## Release 2.1.3
+
+Numbers 205 to 216 belong to the branch of version 3.0.
+
+217. [manual] Play Protect: on a phone with Play Protect on, best a Samsung, back up contacts with
+     the helper not installed yet. Look for: the bottom bar says before the start that Android may
+     warn, the card while it installs says why and what to tap, and More details, Install anyway
+     lets the backup go on. If the phone's buttons are named otherwise, write down their names.
+218. [manual] Blocked cable: on a Samsung, turn on Auto Blocker (Settings, Security and privacy) and
+     plug it in with File transfer chosen. Look for: the Backup page names Auto Blocker and its
+     switch. With it off and USB debugging on, the phone shows up. On a phone with Android 16 and
+     Advanced Protection, plug it in locked. Look for: the steps say to unlock it and plug it in
+     again, and doing so works.
+219. [manual] Slow cable: plug a phone with USB 3 in with a USB 2 cable, then with a USB 3 cable into a
+     USB 3 port. Look for: the first says a faster cable or port helps, the second says nothing. A
+     phone that only has USB 2 says nothing with either.
+220. [manual] adb download blocked: on a computer with no adb, block `dl.google.com` in the firewall
+     and press Get adb. Look for: the message says what is in the way. Then follow the steps under
+     it to add platform-tools by hand and press Check again. Look for: the phone shows up.
+221. [manual] Folders before sizes: on a phone with over 50,000 files, open Choose folders and files
+     right after plugging it in. Look for: the folders can be ticked within a few seconds, and
+     their sizes come later.
+
+222. [manual] Linux, drive health: in GNOME Disks, compare "Assessment" of the backup drive with the app.
+     Look for: a drive Disks calls OK gives no warning on the Backup page. If you have one it calls
+     failing, the Backup page says so.
+223. [manual] Linux: steps 217 to 221 again, with the package installed. For step 220, the way by hand
+     names the folder in the home folder where platform-tools goes.
+
 ## Linux
 
 On a real Linux computer (Ubuntu 24.04 or 26.04, Linux Mint 22, Debian 13 or Fedora), with the

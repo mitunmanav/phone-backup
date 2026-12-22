@@ -3,9 +3,9 @@
   const root = document.documentElement;
   const order = ["auto", "light", "dark"];
   const names = { auto: "Auto (follows your device)", light: "Light", dark: "Dark" };
-  const bg = { light: "#F5F5F5", dark: "#000000" };
+  const bg = { light: "#FFC997", dark: "#151A21" };
   let theme = "auto";
-  let wipes = 0;
+  let fades = 0;
   try { theme = order.includes(localStorage.getItem("theme")) ? localStorage.getItem("theme") : "auto"; } catch {}
 
   function apply() {
@@ -14,11 +14,18 @@
     document.querySelectorAll('meta[name="theme-color"]').forEach(m => { m.dataset.auto ??= m.content; m.content = bg[theme] || m.dataset.auto; });
     document.querySelectorAll("picture source[data-dark]").forEach(s => {
       s.dataset.media ??= s.media;
-      s.media = theme === "auto" ? s.dataset.media : theme === "dark" ? "all" : "not all";
+      // Only the device's part of the condition changes; a width in it, for a phone's smaller picture, stays.
+      s.media = theme === "auto" ? s.dataset.media : s.dataset.media.replace("(prefers-color-scheme: dark)", theme === "dark" ? "(min-width: 0px)" : "(max-width: 0px)");
     });
     const b = document.querySelector(".theme");
     if (b) b.setAttribute("aria-label", "Theme: " + names[theme]), b.title = "Theme: " + names[theme];
   }
+  // The pictures on screen in the new theme, loaded and ready to paint, so none of them changes after the
+  // fade has begun. A slow connection does not hold the button up for longer than a third of a second.
+  const pictures = () => {
+    const seen = [...document.querySelectorAll("picture img")].filter(i => { const r = i.getBoundingClientRect(); return r.bottom > 0 && r.top < innerHeight; });
+    return Promise.race([Promise.allSettled(seen.map(i => i.decode())), new Promise(r => setTimeout(r, 330))]);
+  };
 
   apply();
   document.addEventListener("DOMContentLoaded", apply);
@@ -32,14 +39,14 @@
       apply();
       requestAnimationFrame(() => requestAnimationFrame(() => root.classList.remove("switching")));
     };
-    // The new colors wipe across as one page where the browser can (site.css, "Motion"); elsewhere they just change.
+    // The old colors melt into the new ones as one page where the browser can (site.css, "Motion"); elsewhere they just change.
     if (!document.startViewTransition || document.hidden || matchMedia("(prefers-reduced-motion: reduce)").matches) return instant();
-    // A quick second click starts a new wipe: only the newest one takes the classes off when it ends.
-    const run = ++wipes;
-    root.classList.add("wipe", "switching");
-    document.startViewTransition(apply).finished.finally(() => {
-      if (run !== wipes) return;
-      root.classList.remove("wipe", "switching");
+    // A quick second click starts a new fade: only the newest one takes the classes off when it ends.
+    const run = ++fades;
+    root.classList.add("fade", "switching");
+    document.startViewTransition(async () => { apply(); await pictures(); }).finished.finally(() => {
+      if (run !== fades) return;
+      root.classList.remove("fade", "switching");
     });
   });
 })();

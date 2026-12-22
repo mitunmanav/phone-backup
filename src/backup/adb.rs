@@ -11,6 +11,7 @@ use crate::backup::local::{
     CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, app_too_big_for_fat32, backup_sum, checked_here,
     contents_differ, kept_bytes, phone_sums, remove_stale_pulling, too_big_for_fat32,
 };
+use crate::backup::mtp::add_tops;
 use crate::backup::mtp::shared_serial;
 use crate::backup::names::{Names, file_name, natural_on, unclashed};
 use crate::backup::pull::{Arrived, Keep, pull};
@@ -278,6 +279,42 @@ pub fn phone_files(phone: &dyn Device) -> Result<(Vec<String>, Vec<PhoneFile>), 
 
 const NOT_LISTED: &str =
     "The phone's files could not be listed. Unlock the phone and keep it unlocked, then try again.";
+
+/// Lists what the top of the storage at `root` holds, folders with a `/` after their name, then
+/// an end line with the exit code.
+fn tops_command(root: &str) -> String {
+    format!(
+        "echo; ls -1Ap {}; echo {DATA_END}$?",
+        sh_quote(&format!("{root}/"))
+    )
+}
+
+/// The top folders of the phone, on all its storages, for the folder choice; "" stands for files
+/// not in any folder, as in `Pick::folders`. It takes a moment, where [`read_sizes`] reads the
+/// whole phone and can take minutes, so the folders can be chosen before their sizes are known.
+pub fn read_folders(phone: &dyn Device) -> Result<Vec<String>, String> {
+    let (found, checked) = storages(&|cmd| phone.shell(cmd).unwrap_or_default());
+    let mut tops = BTreeSet::new();
+    for (root, _) in found.iter().filter(|_| checked) {
+        let said = phone.shell(&tops_command(root)).unwrap_or_default();
+        let names = complete(&said).ok_or(NOT_MEASURED)?;
+        add_tops(
+            &mut tops,
+            names
+                .lines()
+                .map(|l| l.trim_end_matches('\r'))
+                .filter(|l| !l.is_empty())
+                .map(|l| {
+                    l.strip_suffix('/')
+                        .map_or((l, false), |folder| (folder, true))
+                }),
+        );
+    }
+    if tops.is_empty() {
+        return Err(NOT_MEASURED.into());
+    }
+    Ok(tops.into_iter().collect())
+}
 
 /// The size of all the app installers `apks`.
 fn apps_size(apks: &[Apk]) -> u64 {

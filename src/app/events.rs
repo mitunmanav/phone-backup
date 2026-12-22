@@ -96,6 +96,10 @@ impl App {
                     self.auto_said = None;
                 }
                 self.phones = Some(p);
+                // Unplugged: the next cable is looked at afresh.
+                if self.adb_phone().is_none() {
+                    self.cable = None;
+                }
                 self.adb_ok = phone::adb_installed();
                 self.airplane_left_on();
                 self.awake_left_on();

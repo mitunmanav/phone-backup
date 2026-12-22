@@ -61,7 +61,7 @@ pub(crate) struct Cord<'a> {
 /// word; some ask first, and wait for a tap.
 const INSTALL_CARD: (&str, &str) = (
     "Installing the helper app",
-    "Most phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
+    "Most phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
 );
 
 /// After the line about WhatsApp's chat backups on the phone.
@@ -80,8 +80,26 @@ fn whatsapp_line(found: &[whatsapp::Chats]) -> Option<String> {
 /// Under the backup button while two phones are in File transfer mode.
 const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
-const HELPER_NOTE: &str =
-    "To save personal data, a helper app goes on the phone and is removed after.";
+const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
+
+/// Above the tiles when the drive the backups go to says it is failing.
+const DRIVE_FAILING: &str = "The drive your backups go to says it may fail soon. Choose a folder on another drive in Settings, and copy your older backups there too.";
+
+/// Under the steps while no phone shows up. Phones with Android 16's Advanced Protection, and
+/// many others, take no new USB connection while they are locked.
+const NOTHING_SHOWS: &str = "Plugged in and still nothing? Newer phones block USB while they are locked: unlock it, unplug it and plug it in again. Some cables only charge: try another one.";
+
+/// Under a Samsung phone that is in File transfer mode alone: its Auto Blocker stops USB
+/// debugging without a word on the computer.
+const AUTO_BLOCKER: &str = "Is USB debugging on already, or greyed out? Samsung's Auto Blocker stops it: turn it off in Settings, Security and privacy, and on again after the backup.";
+
+/// True for the name a Samsung phone in File transfer mode gives itself.
+fn is_samsung(name: &str) -> bool {
+    let name = name.to_lowercase();
+    ["samsung", "galaxy", "sm-"]
+        .iter()
+        .any(|own| name.starts_with(own))
+}
 
 /// The bottom bar with nothing picked, and with nothing to copy.
 const NOTHING_PICKED: &str = "Tick at least one tile above.";
@@ -907,6 +925,11 @@ impl App {
         if !adb.is_empty() && !busy {
             self.measure();
         }
+        let slow_cable = if adb.len() == 1 && !busy {
+            self.slow_cable()
+        } else {
+            None
+        };
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
             self.measured()
@@ -919,6 +942,7 @@ impl App {
         } else {
             None
         };
+        let drive_failing = self.drive_failing();
         let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
         let lock_warning = self.lock_warning(ready, mtp_only, busy);
         // What the next backup copies, how long that takes and the room after it, for one phone.
@@ -961,7 +985,9 @@ impl App {
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
             + f32::from(u8::from(room_warning.is_some()))
-            + f32::from(u8::from(whatsapp.is_some()));
+            + f32::from(u8::from(whatsapp.is_some()))
+            + f32::from(u8::from(slow_cable.is_some()))
+            + 2.0 * f32::from(u8::from(drive_failing));
         let limits_row = 24.0
             * f32::from(
                 u8::from(!folders_line(&self.pick).is_empty())
@@ -1002,6 +1028,16 @@ impl App {
         if let Some(said) = &self.auto_said {
             ui.add(egui::Label::new(muted(said)).wrap());
         }
+        if drive_failing {
+            ui.add(egui::Label::new(RichText::new(DRIVE_FAILING).color(t.error)).wrap());
+        }
+        if let Some(slow) = slow_cable {
+            let ink = match slow {
+                phone::SlowCable::Crawls => t.warning,
+                phone::SlowCable::CouldBeFaster => t.muted,
+            };
+            ui.add(egui::Label::new(RichText::new(slow.advice()).color(ink)).wrap());
+        }
 
         let phase = self.phase();
         if ready {
@@ -1011,7 +1047,7 @@ impl App {
                     Phase::Running => "Backing up",
                     Phase::Done(_) => "What was backed up",
                     Phase::Stopped => "What was copied",
-                    Phase::Idle => "What to back up",
+                    Phase::Idle => "Click what to back up",
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1062,6 +1098,9 @@ impl App {
                     } else {
                         "USB debugging also needs adb, Google's free tool."
                     }));
+                    if mtp.as_deref().is_some_and(is_samsung) {
+                        ui.add(egui::Label::new(muted(AUTO_BLOCKER)).wrap());
+                    }
                 }
                 self.connect_help(ui, t, false);
             }
@@ -1113,11 +1152,12 @@ impl App {
                     ui,
                     t,
                     &[
-                        "Plug it into this computer with a USB cable.",
-                        "Unlock it, tap the USB notification and choose File transfer.",
+                        "Unlock the phone, then plug it into this computer with a USB cable.",
+                        "Tap the USB notification on it and choose File transfer.",
                         "For apps, contacts and messages, also turn on USB debugging.",
                     ],
                 );
+                ui.add(egui::Label::new(muted(NOTHING_SHOWS)).wrap());
                 if !self.adb_ok {
                     ui.label(muted("USB debugging also needs adb, Google's free tool."));
                 }
@@ -1398,6 +1438,56 @@ impl App {
         );
     }
 
+    /// What slows the cable to the USB-debugging phone, read in the background each time a phone
+    /// is plugged in; None until it is known, and on test data unless the data says one.
+    fn slow_cable(&mut self) -> Option<phone::SlowCable> {
+        let (serial, _) = self.adb_phone()?;
+        match &self.cable {
+            Some((of, slow)) if *of == serial => return *slow,
+            _ => self.cable = Some((serial.clone(), None)),
+        }
+        if self.fixture == Fixture::Real && !phone::is_wifi(&serial) {
+            let asked = serial.clone();
+            self.later(
+                move || phone::slow_cable(&asked),
+                move |app, slow| {
+                    if let Some((of, now)) = &mut app.cable
+                        && *of == serial
+                    {
+                        *now = slow.ok().flatten();
+                    }
+                },
+            );
+        }
+        None
+    }
+
+    /// Whether the drive the backups go to says it may fail, asked in the background once for
+    /// each backup folder.
+    fn drive_failing(&mut self) -> bool {
+        match &self.drive_failing {
+            Some((of, failing)) if *of == self.dest => return *failing,
+            _ => self.drive_failing = Some((self.dest.clone(), false)),
+        }
+        if self.fixture == Fixture::Real {
+            let dest = self.dest.clone();
+            self.later(
+                {
+                    let dest = dest.clone();
+                    move || disk::drive_failing(&dest)
+                },
+                move |app, failing| {
+                    if let Some((of, now)) = &mut app.drive_failing
+                        && *of == dest
+                    {
+                        *now = failing.unwrap_or(false);
+                    }
+                },
+            );
+        }
+        false
+    }
+
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;
     /// before one, when nothing can keep the phone awake (File transfer mode, or a phone no
     /// charger powers, where "stay awake while charging" does nothing).
@@ -1662,6 +1752,14 @@ impl App {
                 t.count,
             )
         });
+        if let Some(serial) = serial.as_ref().filter(|_| tally.is_none()) {
+            self.read_adb_folders(serial);
+        }
+        let adb_list = self
+            .adb_folders
+            .as_ref()
+            .filter(|(s, _)| Some(s) == serial.as_ref())
+            .and_then(|(_, list)| list.as_ref());
         let mtp_list = self
             .mtp_folders
             .as_ref()
@@ -1671,11 +1769,11 @@ impl App {
             || matches!(mtp_list, Some(None));
         // Each folder the choice can name, with its size when it is known.
         let known: Option<std::collections::BTreeMap<String, Option<u64>>> =
-            match (&tally, mtp_list) {
-                (Some((sizes, ..)), _) => {
+            match (&tally, adb_list, mtp_list) {
+                (Some((sizes, ..)), ..) => {
                     Some(sizes.iter().map(|(n, b)| (n.clone(), Some(b.0))).collect())
                 }
-                (None, Some(Some(Ok(names)))) => {
+                (None, Some(names), _) | (None, None, Some(Some(Ok(names)))) => {
                     Some(names.iter().map(|n| (n.clone(), None)).collect())
                 }
                 _ => None,
@@ -1762,6 +1860,17 @@ impl App {
                             } else {
                                 sizes.keys().cloned().collect()
                             };
+                        }
+                        // With many folders and only one wanted, unticking each is slow.
+                        if !all && pick.files && quiet(ui, t, "Untick all", true).clicked() {
+                            pick.files = false;
+                            pick.folders.clear();
+                        }
+                        if reading {
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(RichText::new("Adding up the sizes…").color(t.muted));
+                            });
                         }
                         if !pick.files {
                             ui.add(
@@ -1971,6 +2080,7 @@ impl App {
         if close {
             // Read again at the next open: the phone's folders may have changed.
             self.mtp_folders = None;
+            self.adb_folders = None;
         }
     }
 
@@ -1994,6 +2104,29 @@ impl App {
                     },
                 };
                 app.app_list = Some((serial, Some(list)));
+            },
+        );
+    }
+
+    /// Reads the top folders of the USB-debugging phone, unless they are read or being read. Not
+    /// on test data, and not while a job reads the phone.
+    fn read_adb_folders(&mut self, serial: &str) {
+        let have = self.adb_folders.as_ref().is_some_and(|(s, _)| s == serial);
+        if have || self.running() || self.fixture != Fixture::Real {
+            return;
+        }
+        self.adb_folders = Some((serial.to_string(), None));
+        let serial = serial.to_string();
+        let asked = serial.clone();
+        self.later(
+            move || backup::read_folders(&phone::AdbDevice::new(asked)),
+            move |app, r| {
+                // On a phone that did not answer, the folders come with the sizes.
+                if let Some((s, list @ None)) = &mut app.adb_folders
+                    && *s == serial
+                {
+                    *list = r.ok().and_then(Result::ok);
+                }
             },
         );
     }
@@ -2673,6 +2806,68 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_backup_drive_is_said_only_for_its_own_folder() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        let mut page = |of: PathBuf| {
+            app.drive_failing = Some((of, true));
+            drawn_text(&mut app, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+        let dest = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        )
+        .dest;
+
+        assert!(!page(PathBuf::from("another folder")).contains("may fail soon"));
+        assert!(page(dest).contains("may fail soon"));
+    }
+
+    #[test]
+    fn a_slow_cable_is_said_beside_the_phone_it_belongs_to() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        let mut page = |of: &str| {
+            app.cable = Some((of.to_string(), Some(phone::SlowCable::Crawls)));
+            drawn_text(&mut app, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+
+        assert!(page(&serial).contains("USB connection is very slow"));
+        assert!(!page("another phone").contains("USB connection is very slow"));
+    }
+
+    #[test]
+    fn a_phone_that_blocks_the_cable_is_explained() {
+        let nothing = page_text("empty");
+        let mut samsung = after(backed_up(true));
+        samsung.result = None;
+        samsung.adb_ok = true;
+        let mut with_phone = |name: &str| {
+            samsung.phones = Some(vec![Phone::Mtp { name: name.into() }]);
+            drawn_text(&mut samsung, |app, ui, t| {
+                app.backup_tab(ui, t);
+            })
+        };
+
+        assert!(
+            nothing.contains("block USB while they are locked"),
+            "{nothing}"
+        );
+        assert!(with_phone("SAMSUNG_Android").contains("Auto Blocker"));
+        assert!(with_phone("Galaxy S24").contains("Auto Blocker"));
+        assert!(!with_phone("Pixel 8").contains("Auto Blocker"));
+    }
+
+    #[test]
     fn two_phones_in_file_transfer_mode_keep_back_up_now_off() {
         let mut app = after(backed_up(true));
         app.result = None;
@@ -2703,6 +2898,23 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("Tap Install on your phone"), "{text}");
+    }
+
+    #[test]
+    fn androids_warning_about_the_helper_is_said_before_and_while_it_installs() {
+        let (before, _) = bar(|pick| {
+            pick.files = false;
+            pick.apps = false;
+        });
+        let during = page_text("pixel busy install");
+
+        assert!(
+            before.note.contains("Android may warn about it"),
+            "{}",
+            before.note
+        );
+        assert!(during.contains("not from the Play Store"), "{during}");
+        assert!(during.contains("Install anyway"), "{during}");
     }
 
     #[test]
@@ -2773,6 +2985,26 @@ mod tests {
         });
 
         assert!(text.contains(NO_FOLDERS), "{text}");
+    }
+
+    #[test]
+    fn folders_can_be_chosen_while_their_sizes_are_still_added_up() {
+        let mut app = after(backed_up(true));
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
+        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        app.sizes = Some((serial.clone(), None));
+        app.adb_folders = Some((serial, Some(vec!["".into(), "Voice memos".into()])));
+        app.pick.folders = ["Voice memos".to_string()].into();
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            app.choose_dialog(&ui.ctx().clone(), t)
+        });
+
+        assert!(text.contains("Voice memos"), "{text}");
+        assert!(text.contains("Files not in a folder"), "{text}");
+        assert!(text.contains("Adding up the sizes"), "{text}");
+        assert!(text.contains("Untick all"), "{text}");
     }
 
     #[test]

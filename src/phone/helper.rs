@@ -158,7 +158,7 @@ fn still_installed(listed: Option<&str>) -> bool {
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
 /// them. A first line, then a second one under it (see `running_words` in the app).
-pub const INSTALLING: &str = "Installing the helper app…\nMost phones show nothing. If yours asks, tap Install. On some phones the button says Install anyway. It is removed again at the end, unless Settings keeps it between backups.";
+pub const INSTALLING: &str = "Installing the helper app…\nMost phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups.";
 pub const STARTING: &str = "Starting Phone Backup Helper on the phone…\nKeep the phone unlocked.";
 pub const REMOVING: &str = "Removing Phone Backup Helper from the phone…";
 
@@ -670,7 +670,7 @@ fn install_error(said: &str) -> String {
     } else if said.contains("INSUFFICIENT_STORAGE") {
         "The phone is too full to take the helper app. Free up some space on the phone, then try again.".into()
     } else {
-        "The phone refused the helper app. Tap Install when the phone asks. On some phones, first turn on \"Install via USB\" in Developer options, then try again.".into()
+        "The phone refused the helper app. Tap Install when the phone asks. If Android calls it harmful, tap More details, then Install anyway. On some phones, first turn on \"Install via USB\" in Developer options, then try again.".into()
     }
 }
 

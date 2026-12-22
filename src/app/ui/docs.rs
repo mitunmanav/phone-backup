@@ -82,7 +82,7 @@ impl App {
                 (
                     "\u{E72E}",
                     "Unlock the phone",
-                    "Keep the screen on while it connects.",
+                    "Newer phones block USB while they are locked. Unlock it, then unplug it and plug it in again.",
                 ),
                 (
                     "\u{E8B7}",
@@ -95,6 +95,11 @@ impl App {
                     "In Developer options, tap Revoke USB debugging authorizations, then plug it in again.",
                 ),
                 (
+                    "\u{EA18}",
+                    "Samsung with Auto Blocker?",
+                    "It stops commands over USB, so USB debugging does not work. Turn it off in Settings, Security and privacy, Auto Blocker, and on again after the backup.",
+                ),
+                (
                     "\u{E896}",
                     phone_backup::by_system!("USB driver", "USB access"),
                     phone_backup::by_system!(
@@ -103,6 +108,18 @@ impl App {
                     ),
                 ),
             ],
+        );
+        ui.add_space(10.0);
+        ui.label(txt("Android calls the helper harmful?", 15.0, 600.0, t.ink));
+        ui.add_space(8.0);
+        info_cards(
+            ui,
+            t,
+            &[(
+                "\u{E7BA}",
+                "Why, and what to tap",
+                "Play Protect may warn about Phone Backup Helper because it does not come from the Play Store and reads contacts, calls, messages and the calendar, which is its whole job. It sends them only to this app, over the USB debugging connection. To go on, tap More details, then Install anyway. To go without it, leave Contacts, Call history, Messages and Calendar unticked.",
+            )],
         );
         ui.add_space(10.0);
         ui.label(txt("While a job runs", 15.0, 600.0, t.ink));

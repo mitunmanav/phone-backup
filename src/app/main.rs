@@ -435,6 +435,10 @@ struct App {
     /// The phone report is being read and saved.
     report_working: bool,
     report_err: Option<String>,
+    /// What slows the cable to the phone with this serial, read once each time it is plugged in.
+    cable: Option<(String, Option<phone::SlowCable>)>,
+    /// Whether the drive holding this backup folder says it is failing, asked once per folder.
+    drive_failing: Option<(PathBuf, bool)>,
     dest: PathBuf,
     pick: Pick,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
@@ -446,6 +450,9 @@ struct App {
     /// A pattern being typed in the choose dialog's Leave out list, and why the last one typed
     /// was refused.
     skip_typed: (String, Option<&'static str>),
+    /// The top folders `backup::read_folders` found on the phone with this serial, for the
+    /// folder choice while the sizes are still being read; None inside while they are read.
+    adb_folders: Option<(String, Option<Vec<String>>)>,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
     mtp_folders: Option<(String, Option<TopFolders>)>,
@@ -944,12 +951,15 @@ impl App {
             update: None,
             report_working: false,
             report_err: None,
+            cable: None,
+            drive_failing: None,
             dest: prefs.dest,
             pick: prefs.pick,
             sizes: None,
             tally: None,
             choosing: false,
             skip_typed: (String::new(), None),
+            adb_folders: None,
             mtp_folders: None,
             mtp_reading: false,
             again: false,

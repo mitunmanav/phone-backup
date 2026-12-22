@@ -17,68 +17,76 @@
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A pixel courier carries a box along a cable from a phone to a PC, under the words Phone Backup.">
+<meta property="og:image:alt" content="The words Back up your Android phone to your own PC, above the app's window. The courier waves from the top of it, beside his boxes.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F5F5">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
-<link rel="preload" href="fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFC997">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151A21">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css">
 <script src="theme.js"></script>
-<script src="pixel.js" defer></script>
+<script src="site.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
-<header>
+<header class="top">
   <div class="wrap">
-    <a class="brand" href="./">
-      <span class="logo" aria-hidden="true"><img src="logo.svg" width="28" height="28" alt=""></span>
-      Phone Backup
-    </a>
+    <a class="brand" href="./"><img src="logo.svg" width="36" height="36" alt="">Phone Backup</a>
     <nav aria-label="Pages">
-      <a class="nav-link" href="guide">Guide</a>
-      <a class="nav-link" href="faq">FAQ</a>
-      <a class="nav-link" href="download">Download</a>
-      <a class="nav-link" href="https://github.com/mitunmanav/phone-backup">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.1c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.2.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.1 0 4.7-2.8 5.7-5.5 6 .4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
-      GitHub
-      </a>
+      <a href="features">Features</a>
+      <a href="guide">Guide</a>
+      <a href="faq">FAQ</a>
+      <a href="features#next">Coming next</a>
     </nav>
+    <a class="gh" href="https://github.com/mitunmanav/phone-backup" aria-label="Phone Backup on GitHub"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a>
+    <a class="get" href="download">Download</a>
     <button class="theme" type="button" aria-label="Theme">
-      <span class="auto" data-px="auto"></span><span class="sun" data-px="sun"></span><span class="moon" data-px="moon"></span>
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg>
     </button>
   </div>
 </header>
 
 <main id="main">
-  <div class="page-world">
-  <span class="cloud at-14-10" data-px="cloud"></span><span class="cloud at-58-18" data-px="cloud"></span>
-  <div class="wrap page-head">
-    <div>
-      <h1>What's new</h1>
-      <p class="lead">What changed in each version. The newest is at the top.</p>
+  <div class="band">
+    <div class="wrap page-head">
+      <div>
+        <h1>What's new</h1>
+        <p class="lead">Each version comes in its own box. The newest one is open.</p>
+      </div>
+      <div class="scene" aria-hidden="true"><span class="carry" data-px="courier"></span><span class="pile"><span data-px="box"></span><span data-px="box"></span></span></div>
     </div>
-    <div class="scene" aria-hidden="true"><span class="courier front carry" data-px="courier"></span><span class="pc" data-px="pc"></span></div>
-  </div>
   </div>
 
-  <section class="after" id="v2-1-2">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="box"></span>Version 2.1.2</h2>
-        <p class="section-lead">The Backup page says what will be saved, and shows what it is doing.</p>
+  <section id="v2-1-2" data-say="Four tiles where there was one. I needed the exercise.">
+    <div class="wrap fresh">
+      <div class="fresh-top">
+        <p class="stamp">Newest, 21 December 2026</p>
+        <h2>Version 2.1.2</h2>
+        <p class="lead">You see what will be saved before you start, and what the app is doing while you wait.</p>
       </div>
-      <div class="qa">
+      <picture class="shot tiles">
+        <source srcset="pictures/hero-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+        <img src="pictures/hero-light.webp" width="1920" height="737" alt="The Back up page. Contacts, Call history, Messages and Calendar each have their own tile.">
+      </picture>
+      <ul class="goods">
+          <li><strong>Pick exactly what to save</strong><span>Contacts, calls, messages and calendar are now four tiles, not one.</span></li>
+          <li><strong>Less waiting in the dark</strong><span>The app counts the files as it checks them. Your personal data is saved first.</span></li>
+          <li><strong>The helper can stay</strong><span>A new setting keeps the helper app on your phone between backups. It is off by default.</span></li>
+          <li><strong>Hello, Linux</strong><span>The first version for Linux is here, as a test version. <a href="download#linux">Get it for Linux</a></span></li>
+      </ul>
+      <details class="every">
+          <summary><h3>All 7 changes in 2.1.2</h3></summary>
+          <div class="qa">
         <div>
-          <h3>Pick exactly what to back up</h3>
+          <h4>Pick exactly what to back up</h4>
           <ul class="ticks">
             <li><strong>Contacts, Call history, Messages and Calendar are four tiles.</strong> Before, the Contacts tile also saved calls, texts, picture messages and calendar. Pick only the kinds you want; a kind you leave out keeps its last copy in the backup.</li>
             <li><strong>The bottom bar says what will happen</strong>, with the size and the kinds of personal data, for example "About 12.4 GB and contacts." With nothing picked, Back up now is off and the bar says why.</li>
           </ul>
         </div>
         <div>
-          <h3>Less waiting</h3>
+          <h4>Less waiting</h4>
           <ul class="ticks">
             <li><strong>Getting ready shows counts</strong> of the files it checks and reads, instead of a long "Starting…".</li>
             <li><strong>Personal data is saved first</strong>, so contacts, calls, messages and calendar are safe even if the file part stalls or the phone locks.</li>
@@ -86,30 +94,40 @@
           </ul>
         </div>
         <div>
-          <h3>New setting</h3>
+          <h4>New setting</h4>
           <ul class="ticks">
             <li><strong>Keep the helper app on the phone between backups.</strong> Off by default: the helper is installed for each backup and removed after. Turned on, it stays, and the next backup installs it only when this version of Phone Backup carries a newer helper. Restore and phone to phone still install it fresh and remove it after.</li>
           </ul>
         </div>
         <div>
-          <h3>First version for Linux</h3>
+          <h4>First version for Linux</h4>
           <ul class="ticks">
             <li><strong>Phone Backup runs on Linux, as a <span class="test">Test version</span>.</strong> There is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the <a href="download#linux">download page</a>. It passes the automatic tests, but has not yet been tried on many real computers and phones. <a href="faq#test-version">What test version means</a></li>
           </ul>
         </div>
-      </div>
+          </div>
+        </details>
     </div>
   </section>
 
-  <section class="after" id="v2-1-1">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="box"></span>Version 2.1.1</h2>
-        <p class="section-lead">Faster backups of many small files, a lighter window, and many fixes.</p>
-      </div>
-      <div class="qa">
+  <section data-say="My whole career, in boxes.">
+    <div class="wrap">
+      <h2>Earlier versions</h2>
+      <p>Press a box to open it.</p>
+      <div class="parcels">
+      <details class="parcel" id="v2-1-1" data-say="Small files, eight times faster. My feet hurt.">
+        <summary><span class="tag">2.1.1</span><h3>Much faster with small files</h3><span class="when">19 December 2026</span></summary>
+        <div class="inside">
+        <ul class="goods">
+          <li><strong>About 8 times faster</strong><span>For many small files, over USB debugging on a real phone. Big photos and videos gain much less, because the cable sets the pace.</span></li>
+          <li><strong>Verify is 3 to 4 times faster</strong><span>Checking that a backup is whole is done much sooner.</span></li>
+          <li><strong>A lighter window</strong><span>It uses far less memory while it waits. Minimized, it draws nothing at all.</span></li>
+        </ul>
+        <details class="every">
+          <summary><h3>All 11 changes in 2.1.1</h3></summary>
+          <div class="qa">
         <div>
-          <h3>Faster and lighter</h3>
+          <h4>Faster and lighter</h4>
           <ul class="ticks">
             <li><strong>Many small files back up about 8 times faster</strong> over USB debugging on a real phone. Big photos and videos are limited by the cable, so they gain much less.</li>
             <li><strong>Verify is 3 to 4 times faster.</strong></li>
@@ -118,7 +136,7 @@
           </ul>
         </div>
         <div>
-          <h3>Safer</h3>
+          <h4>Safer</h4>
           <ul class="ticks">
             <li>If a backup with a password loses its signature file, it now counts as changed: Verify says so, and a restore asks before copying anything.</li>
             <li>A copied recovery key is cleared from the clipboard after a minute.</li>
@@ -127,26 +145,30 @@
           </ul>
         </div>
         <div>
-          <h3>Fixed</h3>
+          <h4>Fixed</h4>
           <ul class="ticks">
             <li>A phone with very many files is listed in full over USB debugging, so the whole phone is backed up.</li>
             <li>The time left is right for each phone and each step.</li>
             <li>The window no longer freezes while renaming a backup or searching a large one.</li>
           </ul>
         </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="after" id="v2-1-0">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="box"></span>Version 2.1</h2>
-        <p class="section-lead">Back up only what you want, and trust it more.</p>
-      </div>
-      <div class="qa">
+          </div>
+        </details>
+        </div>
+      </details>
+      <details class="parcel" id="v2-1-0" data-say="The phone stays awake now. So do I.">
+        <summary><span class="tag">2.1</span><h3>Back up only what you want</h3><span class="when">11 December 2026</span></summary>
+        <div class="inside">
+        <ul class="goods">
+          <li><strong>Choose folders and files</strong><span>Pick only some of the phone's folders, or single files over USB debugging.</span></li>
+          <li><strong>A bigger file picker</strong><span>Large pictures, sorting, and a full-size view. Play videos and music in it too.</span></li>
+          <li><strong>The phone stays awake</strong><span>During a job over USB debugging. After it, the phone goes back to its own setting.</span></li>
+        </ul>
+        <details class="every">
+          <summary><h3>All 14 changes in 2.1</h3></summary>
+          <div class="qa">
         <div>
-          <h3>New</h3>
+          <h4>New</h4>
           <ul class="ticks">
             <li><strong>Choose folders in File transfer mode.</strong> With USB debugging off, you can now back up only some of the phone's folders.</li>
             <li><strong>Pick single files to back up</strong> over USB debugging.</li>
@@ -158,7 +180,7 @@
           </ul>
         </div>
         <div>
-          <h3>Safer</h3>
+          <h4>Safer</h4>
           <ul class="ticks">
             <li>Check file contents compares with the copy on your computer, so a copy damaged on the drive is copied again.</li>
             <li>A File transfer backup stops before it fills the computer's drive.</li>
@@ -167,26 +189,30 @@
           </ul>
         </div>
         <div>
-          <h3>Fixed</h3>
+          <h4>Fixed</h4>
           <ul class="ticks">
             <li>A backup kept inside OneDrive is no longer refused.</li>
             <li>A phone that is plugged in but not answering says to replug it.</li>
             <li>Contact merge joins only cards of the same person.</li>
           </ul>
         </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="after" id="v2-0-1">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="box"></span>Version 2.0.1</h2>
-        <p class="section-lead">A clearer, more reliable phone helper, and two fixes.</p>
-      </div>
-      <div class="qa">
+          </div>
+        </details>
+        </div>
+      </details>
+      <details class="parcel" id="v2-0-1" data-say="I learned to explain myself. It took one version.">
+        <summary><span class="tag">2.0.1</span><h3>The phone helper says what it is doing</h3><span class="when">8 December 2026</span></summary>
+        <div class="inside">
+        <ul class="goods">
+          <li><strong>You see each step</strong><span>Installing the helper, what to tap on the phone, starting it, and removing it at the end.</span></li>
+          <li><strong>Problems name their cause</strong><span>You read what really went wrong, instead of "Unlock the phone".</span></li>
+          <li><strong>App restore says why</strong><span>If an app did not install, you are told the reason, such as too little space.</span></li>
+        </ul>
+        <details class="every">
+          <summary><h3>All 8 changes in 2.0.1</h3></summary>
+          <div class="qa">
         <div>
-          <h3>Clearer</h3>
+          <h4>Clearer</h4>
           <ul class="ticks">
             <li><strong>The helper says what it is doing.</strong> Contacts, calls, calendar and messages need a small helper app on the phone. The app now shows each step: installing it, what to tap on the phone, starting it, and removing it at the end.</li>
             <li><strong>The helper has its own icon</strong> on the phone.</li>
@@ -195,7 +221,7 @@
           </ul>
         </div>
         <div>
-          <h3>Fixed</h3>
+          <h4>Fixed</h4>
           <ul class="ticks">
             <li>The helper install no longer fails while the phone waits for you to tap Install, or runs a Play Protect check.</li>
             <li>Wi-Fi pairing no longer calls adb missing when it is there but would not start.</li>
@@ -203,19 +229,23 @@
             <li>If a messages restore was cut short, the next one asks you to choose your own messages app again at the end.</li>
           </ul>
         </div>
-      </div>
-    </div>
-  </section>
-
-  <section class="after" id="v2-0-0">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="box"></span>Version 2.0</h2>
-        <p class="section-lead">Puts everything back, not just files. Contacts, calls, calendar and messages now restore too.</p>
-      </div>
-      <div class="qa">
+          </div>
+        </details>
+        </div>
+      </details>
+      <details class="parcel" id="v2-0-0" data-say="My first round trip. I was so young.">
+        <summary><span class="tag">2.0</span><h3>Puts everything back, not just files</h3><span class="when">8 December 2026</span></summary>
+        <div class="inside">
+        <ul class="goods">
+          <li><strong>Restore your personal data</strong><span>Contacts, calls, calendar and messages go back to any Android phone. Nothing is added twice.</span></li>
+          <li><strong>Go back in time</strong><span>Use a backup as it was on an earlier day. The old copy of a changed file is kept.</span></li>
+          <li><strong>Lock a backup</strong><span>Set a password. A recovery key opens the backup if you forget it.</span></li>
+        </ul>
+        <details class="every">
+          <summary><h3>All 17 changes in 2.0</h3></summary>
+          <div class="qa">
         <div>
-          <h3>New</h3>
+          <h4>New</h4>
           <ul class="ticks">
             <li><strong>Restore contacts, calls, calendar and messages</strong> to any Android phone. Nothing the phone already has is added twice. Picture messages come back with their photos.</li>
             <li><strong>Phone to phone</strong> <span class="beta">Beta</span> now moves contacts, calls, calendar and messages too. It shows what will change first.</li>
@@ -229,7 +259,7 @@
           </ul>
         </div>
         <div>
-          <h3>Safer</h3>
+          <h4>Safer</h4>
           <ul class="ticks">
             <li>A job cut short by Stop, an unplugged cable or a crash never leaves half files. The next run finishes the job.</li>
             <li>A restore never replaces or deletes a file already on the phone.</li>
@@ -240,33 +270,38 @@
           </ul>
         </div>
         <div>
-          <h3>Good to know</h3>
+          <h4>Good to know</h4>
           <ul class="ticks">
             <li>Phone to phone and the Tools page are in beta. They work in our tests but have run on fewer phones. <a href="faq#beta">What beta means</a></li>
             <li>Contact photos, app logins and app data are not included. Android does not let other apps read them.</li>
           </ul>
         </div>
+          </div>
+        </details>
+        </div>
+      </details>
       </div>
     </div>
   </section>
-
 </main>
 
-
 <footer>
-  <div class="wrap">
-    <nav class="foot-links" aria-label="More">
+  <div class="wrap legal">
+    <nav aria-label="More">
       <a href="support">Support</a>
       <a href="whats-new">What's new</a>
+      <a href="promo">The film</a>
       <a href="privacy">Privacy policy</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/LICENSE">License (GPL-3.0)</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md">Security</a>
       <a href="https://github.com/mitunmanav/phone-backup">Source code</a>
+      <button class="call" type="button" hidden>Send the courier away</button>
     </nav>
-    <p class="legal">© 2026 Mitun Manav. Phone Backup is free software under the GPL-3.0 license.</p>
-    <p class="legal">Android is a trademark of Google LLC. Microsoft Store and Windows are trademarks of the Microsoft group of companies. Not affiliated with Google or Microsoft.</p>
+    <div class="small">
+      <p>© 2026 Mitun Manav. An independent project, not made or endorsed by the companies named on this site.</p>
+      <p>Android is a trademark of Google LLC. Microsoft and Windows are trademarks of the Microsoft group of companies. Linux is the registered trademark of Linus Torvalds in the U.S. and other countries.</p>
+    </div>
   </div>
 </footer>
-
 </body>
 </html>

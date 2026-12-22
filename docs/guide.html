@@ -17,188 +17,396 @@
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="A pixel courier carries a box along a cable from a phone to a PC, under the words Phone Backup.">
+<meta property="og:image:alt" content="The words Back up your Android phone to your own PC, above the app's window. The courier waves from the top of it, beside his boxes.">
 <meta name="twitter:card" content="summary_large_image">
 <meta name="color-scheme" content="light dark">
-<meta name="theme-color" media="(prefers-color-scheme: light)" content="#F5F5F5">
-<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#000000">
-<link rel="preload" href="fonts/pixelify-sans.woff2" as="font" type="font/woff2" crossorigin>
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFC997">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151A21">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="site.css">
 <script src="theme.js"></script>
-<script src="pixel.js" defer></script>
+<script src="site.js" defer></script>
 </head>
 <body>
 <a class="skip" href="#main">Skip to content</a>
 
-<header>
+<header class="top">
   <div class="wrap">
-    <a class="brand" href="./">
-      <span class="logo" aria-hidden="true"><img src="logo.svg" width="28" height="28" alt=""></span>
-      Phone Backup
-    </a>
+    <a class="brand" href="./"><img src="logo.svg" width="36" height="36" alt="">Phone Backup</a>
     <nav aria-label="Pages">
-      <a class="nav-link" href="guide" aria-current="page">Guide</a>
-      <a class="nav-link" href="faq">FAQ</a>
-      <a class="nav-link" href="download">Download</a>
-      <a class="nav-link" href="https://github.com/mitunmanav/phone-backup">
-      <svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .5a12 12 0 0 0-3.8 23.4c.6.1.8-.3.8-.6v-2.1c-3.3.7-4-1.6-4-1.6-.6-1.4-1.4-1.8-1.4-1.8-1-.7.1-.7.1-.7 1.2.1 1.8 1.2 1.8 1.2 1 1.8 2.8 1.3 3.5 1 .1-.8.4-1.3.7-1.6-2.7-.3-5.5-1.3-5.5-6 0-1.2.5-2.3 1.2-3.1-.1-.3-.5-1.5.1-3.2 0 0 1-.3 3.3 1.2a11.5 11.5 0 0 1 6 0C17.3 4.7 18.3 5 18.3 5c.7 1.7.2 2.9.1 3.2.8.8 1.2 1.9 1.2 3.1 0 4.7-2.8 5.7-5.5 6 .4.4.8 1.1.8 2.2v3.3c0 .3.2.7.8.6A12 12 0 0 0 12 .5Z"/></svg>
-      GitHub
-      </a>
+      <a href="features">Features</a>
+      <a href="guide" aria-current="page">Guide</a>
+      <a href="faq">FAQ</a>
+      <a href="features#next">Coming next</a>
     </nav>
+    <a class="gh" href="https://github.com/mitunmanav/phone-backup" aria-label="Phone Backup on GitHub"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a>
+    <a class="get" href="download">Download</a>
     <button class="theme" type="button" aria-label="Theme">
-      <span class="auto" data-px="auto"></span><span class="sun" data-px="sun"></span><span class="moon" data-px="moon"></span>
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg>
     </button>
   </div>
 </header>
 
 <main id="main">
-  <div class="page-world">
-  <span class="cloud at-8-12" data-px="cloud"></span><span class="cloud at-58-20" data-px="cloud"></span>
-  <div class="wrap page-head">
-    <div>
-      <h1>Guide</h1>
-      <p class="lead">From download to your first backup, then putting it back on a phone or moving to a new one.</p>
+  <div class="band">
+    <div class="wrap page-head">
+      <div>
+        <h1>Guide</h1>
+        <p class="lead">Scroll, and the phone follows along. Press anything with an orange dot.</p>
+      </div>
+      <div class="scene" aria-hidden="true"><span class="wave" data-px="courier"></span><span data-px="flag"></span></div>
     </div>
-    <div class="scene" aria-hidden="true"><span class="courier front wave" data-px="courier"></span><span class="flag" data-px="flag"></span></div>
-  </div>
   </div>
 
-  <nav class="wrap map" aria-label="On this page">
-    <a href="#backup"><span data-px="flag"></span>First backup</a>
-    <a href="#connect"><span data-px="plug"></span>Connect</a>
-    <a href="#restore"><span data-px="back"></span>Restore</a>
-    <a href="#move"><span data-px="swap"></span>New phone</a>
-    <a href="#offline"><span data-px="book"></span>Without a phone</a>
+  <nav class="maps" aria-label="On this page">
+    <div class="wrap map">
+      <a href="#backup">First backup</a>
+      <a href="#connect">Connect</a>
+      <a href="#restore">Restore</a>
+      <a href="#move">New phone</a>
+      <a href="#offline">Without a phone</a>
+    </div>
   </nav>
 
-  <section id="backup">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="flag"></span>Your first backup</h2>
-        <p class="section-lead">About 5 minutes, plus the time to copy.</p>
-      </div>
-      <ol class="steps">
-        <li>
-          <h3>Download the app</h3>
-          <p>Get it from the <a href="https://apps.microsoft.com/detail/9P7VJDB8QS36">Microsoft Store</a>, which installs and updates it for you. Or get the file from the <a href="download">download page</a> and double-click it; there is nothing to install. If Windows says it protected your PC, choose More info, then Run anyway. Windows asks because the app has no paid code signature yet.</p>
-          <p>On Linux, a <a href="faq#test-version">test version</a>, get the package for your system from the <a href="download#linux">download page</a>. In the folder you saved it to, run <code>sudo apt install ./phone-backup_*_amd64.deb</code>, or <code>sudo dnf install ./phone-backup-*.x86_64.rpm</code> on Fedora. Phone Backup is then in your app menu.</p>
+  <!-- Every step has its own phone. site.js puts them in one place on a wide window, so it looks like one phone. -->
+  <section id="backup" class="along" data-say="Step one is getting me. Good choice.">
+    <div class="wrap">
+      <h2>Your first backup</h2>
+      <p class="section-lead">About 5 minutes, plus the time to copy.</p>
+      <div class="run">
+      <ol class="stops">
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">1</span>
+            <h3>Download the app</h3>
+            <p>Get it from the <a href="https://apps.microsoft.com/detail/9P7VJDB8QS36">Microsoft Store</a>, which installs and updates it for you.</p>
+            <p>Or get the file from the <a href="download">download page</a> and double-click it. There is nothing to install. If Windows says it protected your PC, choose More info, then Run anyway.</p>
+            <details>
+              <summary><h4>On Linux <span class="test">Test version</span></h4></summary>
+              <p>Get the package for your system from the <a href="download#linux">download page</a>. In the folder you saved it to, run <code>sudo apt install ./phone-backup_*_amd64.deb</code>, or <code>sudo dnf install ./phone-backup-*.x86_64.rpm</code> on Fedora. Phone Backup is then in your app menu.</p>
+            </details>
+          </div>
+          <div class="handset" role="group" aria-label="Your phone: nothing to do yet" data-cable="out">
+            <div class="screen home">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <p class="clock">9:41<small>Tuesday 22 December</small></p>
+              <div class="card"><span class="face" data-px="face"></span><span><b>Phone Backup</b>Nothing to do here yet. Get the app on your PC first.</span></div>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Connect your phone</h3>
-          <p>Plug it in with a USB cable and unlock it. For photos and files, choose File transfer in the phone's USB notification. For apps, contacts and messages, turn on USB debugging, a setting that lets your PC talk to the phone. All three ways are <a href="#connect">below</a>.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">2</span>
+            <h3>Connect your phone</h3>
+            <p>Plug it in with a USB cable and unlock it.</p>
+            <p>For photos and files, choose File transfer in the phone's USB notification. For apps, contacts and messages, turn on USB debugging. Both are <a href="#connect">shown below</a>, and you can practise them.</p>
+          </div>
+          <div class="handset" role="group" aria-label="Your phone: plugged in and charging" data-cable="in">
+            <div class="screen home">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <p class="clock">9:41<small>Tuesday 22 December</small></p>
+              <div class="card"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#usb"/></svg><span><b>Charging</b>82%. USB is set to File transfer.</span></div>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Pick what to copy</h3>
-          <p>On Back up, your phone appears with a tile for each kind of file, with its size. Turn tiles on or off. Or press Choose folders and files to pick single folders, such as only your camera photos.</p>
-          <p>Apps and files in a work profile, Secure Folder or dual apps are not saved.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">3</span>
+            <h3>Pick what to copy</h3>
+            <p>On Back up, your phone appears with a tile for each kind of file, with its size. Turn tiles on or off.</p>
+            <p>Or press Choose folders and files to pick single folders, such as only your camera photos.</p>
+            <p class="note">Apps and files in a work profile, Secure Folder or dual apps are not saved.</p>
+          </div>
+          <div class="handset" role="group" aria-label="Your phone: its photos" data-cable="in">
+            <div class="screen photos">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">Photos</b>
+              <img src="pictures/gallery.svg" width="312" height="418" alt="">
+              <p class="chips-row"><span class="lit">Photos</span><span>Albums</span><span>Search</span></p>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Press Back up now</h3>
-          <p>Keep the phone plugged in and unlocked. You can pause and carry on later. Stop keeps what has already been copied.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">4</span>
+            <h3>Press Back up now</h3>
+            <p>Keep the phone plugged in and unlocked.</p>
+            <p>You can pause and carry on later. Stop keeps what has already been copied.</p>
+          </div>
+          <div class="handset" role="group" aria-label="Your phone: the courier carries your files out" data-cable="in">
+            <div class="screen home busy">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <p class="clock">9:41<small>Tuesday 22 December</small></p>
+              <div class="card"><span class="face" data-px="face"></span><span><b>Leave me plugged in</b>And unlocked, please. I am lifting.</span></div>
+              <div class="walkway" aria-hidden="true"><span class="carry walk" data-px="courier"></span><span class="carry walk" data-px="courier"></span></div>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Open your backup</h3>
-          <p>It is a normal folder named after your phone. <code>report.txt</code> lists what was copied and anything that failed. Next time, only new or changed files are copied.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">5</span>
+            <h3>Open your backup</h3>
+            <p>It is a normal folder named after your phone. <code>report.txt</code> lists what was copied and anything that failed.</p>
+            <p>Your phone keeps its files, and the PC has a copy. Next time, only new or changed files are copied.</p>
+          </div>
+          <div class="handset" role="group" aria-label="Your phone: everything is still there" data-cable="out">
+            <div class="screen home">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <p class="clock">9:41<small>Tuesday 22 December</small></p>
+              <div class="card"><span class="face" data-px="face"></span><span><b>All done</b>Everything is still on this phone. Now it is on your PC too.</span></div>
+              <div class="apps" aria-hidden="true"><i><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#call"/></svg></i><i><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#message"/></svg></i><i><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#photo"/></svg></i><i><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#camera"/></svg></i></div>
+            </div>
+          </div>
         </li>
       </ol>
-    </div>
-  </section>
-
-  <section id="connect">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="plug"></span>Three ways to connect</h2>
-        <p class="section-lead">Use whichever suits you. The app shows what to tap on your phone's brand.</p>
-      </div>
-      <div class="cols">
-        <div>
-          <h3><span data-px="box"></span>File transfer</h3>
-          <p>Plug in, unlock, tap the USB notification and choose File transfer. Copies photos, videos and files. No setup.</p>
-        </div>
-        <div>
-          <h3><span data-px="plug"></span>USB debugging</h3>
-          <p>Adds apps, contacts, calls, messages and the calendar. In Settings, open About phone and tap Build number 7 times, then turn on USB debugging in Developer options. In the app, click Get adb to fetch Google's free tool for talking to phones. Then tap Allow on the phone.</p>
-        </div>
-        <div>
-          <h3><span data-px="wifi"></span>Wi-Fi</h3>
-          <p>No cable after setup. On the phone, open Developer options, then Wireless debugging, tap Pair device with QR code and scan the code the app shows.</p>
-        </div>
       </div>
     </div>
   </section>
 
-  <section id="restore">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="back"></span>Put a backup back on a phone</h2>
-        <p class="section-lead">Works with any Android phone, not only the one you backed up.</p>
+  <section id="connect" class="along warm" data-say="Practise on this one. You cannot break it.">
+    <div class="wrap" id="practise">
+      <h2>Three ways to connect</h2>
+      <p class="section-lead">Use whichever suits you, and practise it here first. The names differ a little from brand to brand. The app shows what to tap on yours.</p>
+      <div class="run">
+      <ul class="stops">
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">A</span>
+            <h3>File transfer</h3>
+            <p class="gets">Photos, videos and files</p>
+            <p>The easiest way. No setup.</p>
+            <ol class="path"><li>Plug in and unlock.</li><li>Pull down from the top and tap the USB line.</li><li>Choose File transfer.</li></ol>
+          </div>
+          <div class="handset" role="group" aria-label="Practice phone: File transfer" data-cable="in">
+            <div class="screen night">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <div class="quick"><span class="lit"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#wifi"/></svg>Internet</span><span><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#bluetooth"/></svg>Bluetooth</span><span><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#torch"/></svg>Torch</span><span><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#moon"/></svg>Do not disturb</span></div>
+              <button class="row tap" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#usb"/></svg><span>Charging this device via USB<small>Tap for other USB options</small></span></button>
+              <span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#battery"/></svg><span>Battery 82%<small>Full by 10:30</small></span></span>
+              <p class="hint" aria-live="polite">Tap the USB line</p>
+            </div>
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>USB preferences</b>
+              <p class="head">Use USB for</p>
+              <div class="group"><button class="row tap" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#file"/></svg><span>File transfer</span></button><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#tether"/></svg><span>USB tethering</span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#music"/></svg><span>MIDI</span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#photo"/></svg><span>PTP</span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#none"/></svg><span>No data transfer</span></span></div>
+              <p class="hint" aria-live="polite">Choose File transfer</p>
+            </div>
+            <div class="screen night done">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <div class="end"><span data-px="courier" class="wave"></span><b>That is all</b><p>Your PC can now see your photos and files.</p></div>
+              <button class="again" type="button" disabled>Practise again</button>
+            </div>
+          </div>
+        </li>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">B</span>
+            <h3>USB debugging</h3>
+            <p class="gets">All of that, plus apps, contacts, calls, messages and the calendar</p>
+            <p>You set it up once.</p>
+            <ol class="path"><li>In Settings, open About phone and tap Build number 7 times.</li><li>Open Developer options and turn on USB debugging.</li><li>In the app on your PC, click Get adb. It fetches Google's free tool for talking to phones.</li><li>Plug in, and tap Allow on the phone.</li></ol>
+          </div>
+          <div class="handset" role="group" aria-label="Practice phone: USB debugging" data-cable="in">
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>About phone</b>
+              <div class="group"><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#phone"/></svg><span>Model<small>Your phone</small></span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#info"/></svg><span>Android version<small>16</small></span></span><button class="row tap" type="button" disabled data-taps="7"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#code"/></svg><span>Build number<small>Tap it 7 times</small></span></button></div>
+              <p class="hint" aria-live="polite">Tap Build number 7 times</p>
+            </div>
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Developer options</b>
+              <div class="group"><span class="row off"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#sun"/></svg><span>Stay awake</span></span><button class="row tap off" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#usb"/></svg><span>USB debugging<small>When USB is connected</small></span></button><span class="row off"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#wifi"/></svg><span>Wireless debugging</span></span></div>
+              <p class="hint" aria-live="polite">You unlocked a new page. Turn on USB debugging</p>
+            </div>
+            <div class="screen asks">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Settings</b>
+              <div class="ask"><b>Allow USB debugging?</b><p>The phone asks this when you plug it into your PC with the app open.</p><span class="buttons"><span>Cancel</span><button class="tap" type="button" disabled>Allow</button></span></div>
+              <p class="hint" aria-live="polite">Tap Allow</p>
+            </div>
+            <div class="screen night done">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <div class="end"><span data-px="courier" class="wave"></span><b>The PC may come in</b><p>Apps, contacts, calls, messages and the calendar can now be saved too.</p></div>
+              <button class="again" type="button" disabled>Practise again</button>
+            </div>
+          </div>
+        </li>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">C</span>
+            <h3>Wi-Fi</h3>
+            <p class="gets">The same as USB debugging, with no cable</p>
+            <p>You pair once. After that the cable can stay in the drawer.</p>
+            <ol class="path"><li>On the phone, open Developer options, then Wireless debugging.</li><li>Tap Pair device with QR code.</li><li>Scan the code the app shows on your PC.</li></ol>
+          </div>
+          <div class="handset" role="group" aria-label="Practice phone: Wi-Fi" data-cable="out">
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Developer options</b>
+              <div class="group"><span class="row off"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#sun"/></svg><span>Stay awake</span></span><span class="row on"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#usb"/></svg><span>USB debugging</span></span><button class="row tap on" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#wifi"/></svg><span>Wireless debugging</span></button></div>
+              <p class="hint" aria-live="polite">Open Wireless debugging</p>
+            </div>
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Wireless debugging</b>
+              <div class="group"><span class="row on"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#wifi"/></svg><span>Use wireless debugging</span></span></div>
+              <div class="group"><button class="row tap" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#qr"/></svg><span>Pair device with QR code<small>Uses the camera</small></span></button><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#pin"/></svg><span>Pair with pairing code</span></span></div>
+              <p class="hint" aria-live="polite">Choose the QR code</p>
+            </div>
+            <div class="screen lens">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Scan the QR code</b>
+              <button class="finder" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#qr"/></svg><span class="sr">Scan the code on your PC</span></button>
+              <p class="hint" aria-live="polite">Tap the code to scan it</p>
+            </div>
+            <div class="screen night done">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <div class="end"><span data-px="courier" class="wave"></span><b>Paired</b><p>From now on, the cable can stay in the drawer.</p></div>
+              <button class="again" type="button" disabled>Practise again</button>
+            </div>
+          </div>
+        </li>
+      </ul>
       </div>
-      <ol class="steps">
-        <li>
-          <h3>Choose a backup</h3>
-          <p>Open Restore and pick the backup. Its size and date are shown.</p>
+    </div>
+  </section>
+
+  <section id="restore" class="along" data-say="Round trips are my speciality.">
+    <div class="wrap">
+      <h2>Put a backup back on a phone</h2>
+      <p class="section-lead">Works with any Android phone, not only the one you backed up.</p>
+      <div class="run">
+      <ol class="stops">
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">1</span>
+            <h3>Choose a backup</h3>
+            <p>Open Restore and pick the backup. Its size and date are shown.</p>
+            <p>Press Version to use the backup as it was on an earlier day.</p>
+          </div>
+          <div class="handset" role="group" aria-label="A new phone, still empty" data-cable="in">
+            <div class="screen home">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <p class="clock">9:41<small>Tuesday 22 December</small></p>
+              <div class="card"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#phone"/></svg><span><b>Hello</b>I am new here. And very empty.</span></div>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Choose what comes back</h3>
-          <p>Photos and files, apps, contacts, call history, calendar and messages. Press Choose files to pick files from a list with previews. Large files, duplicates and old files are marked, so they are easy to leave out. Press Version to use the backup as it was on an earlier day.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">2</span>
+            <h3>Choose what comes back</h3>
+            <p>Photos and files, apps, contacts, call history, calendar and messages.</p>
+            <p>Press Choose files to pick files from a list with previews. Large files, duplicates and old files are marked, so they are easy to leave out.</p>
+          </div>
+          <div class="handset" role="group" aria-label="The new phone: no contacts yet" data-cable="in">
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">Contacts</b>
+              <div class="end empty"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#person"/></svg><b>No contacts yet</b><p>It is quiet in here.</p></div>
+            </div>
+          </div>
         </li>
-        <li>
-          <h3>Press Restore now</h3>
-          <p>Plug in the phone with USB debugging on. Anything the phone already has is skipped, never replaced. So restoring twice adds nothing twice. Apps come back without their logins and data. Events go into a new calendar, "Restored by Phone Backup". For messages, the phone asks to make Phone Backup Helper its messages app for a few minutes; switch back when the app says.</p>
+        <li class="stop">
+          <div>
+            <span class="num" aria-hidden="true">3</span>
+            <h3>Press Restore now</h3>
+            <p>Plug in the phone with USB debugging on. Anything the phone already has is skipped, never replaced. So restoring twice adds nothing twice.</p>
+            <p>For messages, the phone asks to make Phone Backup Helper its messages app for a few minutes. Switch back when the app says.</p>
+            <p class="note">Apps come back without their logins and data. Events go into a new calendar, "Restored by Phone Backup".</p>
+          </div>
+          <div class="handset" role="group" aria-label="Practice phone: put your messages back" data-cable="in">
+            <div class="screen asks">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">Messages</b>
+              <div class="ask"><b>Set Phone Backup Helper as your default messages app?</b><span class="buttons"><span>Cancel</span><button class="tap" type="button" disabled>Set as default</button></span></div>
+              <p class="hint" aria-live="polite">Tap Set as default</p>
+            </div>
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#back"/></svg>Default messages app</b>
+              <div class="group"><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#shield"/></svg><span>Phone Backup Helper<small>Finished. It can go now</small></span></span><button class="row tap" type="button" disabled><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#message"/></svg><span>Messages<small>Your own app</small></span></button></div>
+              <p class="hint" aria-live="polite">When it is done, choose your own app again</p>
+            </div>
+            <div class="screen">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">Messages</b>
+              <div class="group"><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#person"/></svg><span>Mum<small>Did you back up your phone?</small></span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#person"/></svg><span>Sam<small>Look what I found from 2019</small></span></span><span class="row"><svg class="ic" aria-hidden="true"><use href="pictures/phone.svg#person"/></svg><span>Dentist<small>See you on Monday at 9</small></span></span></div>
+              <button class="again" type="button" disabled>Practise again</button>
+            </div>
+          </div>
         </li>
       </ol>
+      </div>
     </div>
   </section>
 
-  <section id="move">
-    <div class="wrap aside">
-      <div class="side">
-        <h2><span data-px="swap"></span>Move to a new phone <span class="beta">Beta</span></h2>
-        <p class="section-lead">Copy one phone straight to another. Both need USB debugging.</p>
-        <p class="note">Beta: works in our tests, tried on fewer phones so far. Leave "Back up the second phone first" on, and nothing on it can be lost. <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">Report a problem</a></p>
+  <section id="move" class="moving" data-say="New phone? Look at you.">
+    <div class="wrap">
+      <h2>Move to a new phone <span class="beta">Beta</span></h2>
+      <p class="section-lead">Copy one phone straight to another. Both need USB debugging.</p>
+      <div class="pair-up">
+          <div class="handset from" role="img" aria-label="The old phone, full of photos">
+            <div class="screen photos">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">Old phone</b>
+              <img src="pictures/gallery.svg" width="312" height="418" loading="lazy" alt="">
+            </div>
+          </div>
+          <div class="road" aria-hidden="true"><span class="carry walk" data-px="courier"></span></div>
+          <div class="handset to" role="img" aria-label="The new phone, with the same photos">
+            <div class="screen photos">
+              <span class="bar" aria-hidden="true">9:41<svg><use href="pictures/phone.svg#status"/></svg></span>
+              <b class="title">New phone</b>
+              <img src="pictures/gallery.svg" width="312" height="418" loading="lazy" alt="">
+            </div>
+          </div>
       </div>
-      <ol class="steps">
+      <ol class="steps three">
         <li>
           <h3>Connect both phones</h3>
           <p>Open Transfer. Check which phone is Copy from and which is Copy to. Press Swap if they are the wrong way round.</p>
         </li>
         <li>
           <h3>Press Check transfer</h3>
-          <p>The app backs up the first phone and shows what will move: files, apps, contacts, call history, calendar and messages. It also shows what the second phone already has. It also lists the accounts to sign in to again. Nothing changes on either phone yet.</p>
+          <p>The app backs up the first phone. Then it shows what will move, what the second phone already has, and the accounts to sign in to again. Nothing changes on either phone yet.</p>
         </li>
         <li>
           <h3>Press Transfer now</h3>
-          <p>Keep both phones plugged in and unlocked until it finishes. For messages, the second phone asks to make Phone Backup Helper its messages app for a few minutes; switch back when the app says. App data, alarms, settings and Wi-Fi passwords do not move.</p>
+          <p>Keep both phones plugged in and unlocked until it finishes. For messages, the second phone asks to make Phone Backup Helper its messages app for a few minutes. Switch back when the app says.</p>
         </li>
       </ol>
+      <p class="note">Beta: works in our tests, tried on fewer phones so far. Leave "Back up the second phone first" on, and nothing on it can be lost. App data, alarms, settings and Wi-Fi passwords do not move. <a href="https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml">Report a problem</a></p>
     </div>
   </section>
 
-  <section id="offline">
+  <section id="offline" data-say="No phone needed. I will just stand here, then.">
     <div class="wrap aside">
       <div class="side">
-        <h2><span data-px="book"></span>Use a backup without a phone</h2>
+        <h2>Use a backup without a phone</h2>
         <p class="section-lead">Everything here works on the PC alone.</p>
       </div>
       <div class="cols">
         <div>
-          <h3><span data-px="book"></span>Read it <span class="beta">Beta</span></h3>
+          <h3>Read it <span class="beta">Beta</span></h3>
           <p>On Tools, read messages, contacts, calls and the calendar, with search.</p>
         </div>
         <div>
-          <h3><span data-px="down"></span>Export it</h3>
+          <h3>Export it</h3>
           <p>On Restore, Export saves contacts, calls and messages as spreadsheets and pages you can print. It saves the calendar for Google Calendar or Outlook, and sorts photos into year and month folders.</p>
         </div>
         <div>
-          <h3><span data-px="check"></span>Check it</h3>
+          <h3>Check it</h3>
           <p><strong>Verify</strong> on Restore makes sure every saved file is still exactly the same.</p>
         </div>
         <div>
-          <h3><span data-px="check"></span>Protect it</h3>
+          <h3>Protect it</h3>
           <p><strong>Lock</strong> on Restore gives a backup a password: for its personal data, or for everything. Keep the recovery key it shows. It is the only way back in if you forget the password.</p>
         </div>
         <div>
-          <h3><span data-px="down"></span>Move it <span class="beta">Beta</span></h3>
+          <h3>Move it <span class="beta">Beta</span></h3>
           <p>On Tools, <strong>Save as one file</strong> puts a backup in one .zip file, with a password if you like. It also opens such a file as a backup again.</p>
         </div>
       </div>
@@ -206,21 +414,23 @@
   </section>
 </main>
 
-
 <footer>
-  <div class="wrap">
-    <nav class="foot-links" aria-label="More">
+  <div class="wrap legal">
+    <nav aria-label="More">
       <a href="support">Support</a>
       <a href="whats-new">What's new</a>
+      <a href="promo">The film</a>
       <a href="privacy">Privacy policy</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/LICENSE">License (GPL-3.0)</a>
       <a href="https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md">Security</a>
       <a href="https://github.com/mitunmanav/phone-backup">Source code</a>
+      <button class="call" type="button" hidden>Send the courier away</button>
     </nav>
-    <p class="legal">© 2026 Mitun Manav. Phone Backup is free software under the GPL-3.0 license.</p>
-    <p class="legal">Android is a trademark of Google LLC. Microsoft Store and Windows are trademarks of the Microsoft group of companies. Not affiliated with Google or Microsoft.</p>
+    <div class="small">
+      <p>© 2026 Mitun Manav. An independent project, not made or endorsed by the companies named on this site.</p>
+      <p>Android is a trademark of Google LLC. Microsoft and Windows are trademarks of the Microsoft group of companies. Linux is the registered trademark of Linus Torvalds in the U.S. and other countries.</p>
+    </div>
   </div>
 </footer>
-
 </body>
 </html>

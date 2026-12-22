@@ -10,4 +10,4 @@ https://learn.microsoft.com/windows/apps/publish/microsoft-store-app-badge
 (English, SVG). Do not change their colors, words or shape.
 
 Then set `STORE_ID` in `docs/store.js`. Until the files are here, the site shows a plain
-"Get it from Microsoft Store" button instead of the badge.
+"Download from the Microsoft Store" button instead of the badge.

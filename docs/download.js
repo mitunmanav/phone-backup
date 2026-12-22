@@ -40,6 +40,13 @@
     const date = new Date(rel.published_at);
     if (!isNaN(date)) $("date").textContent = date.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });
     $("notes").href = rel.html_url;
+    // The Linux packages: a button goes straight to its file, and says how big it is.
+    for (const kind of ["deb", "rpm"]) {
+      const pack = file(name => name.endsWith("." + kind));
+      if (!pack) continue;
+      $(kind).href = pack.browser_download_url;
+      if (Number.isFinite(pack.size)) $(kind + "-size").textContent = "." + kind + " " + (pack.size / 1048576).toFixed(1) + " MB";
+    }
     if (sums) $("sums").href = sums.browser_download_url;
     if (exe) {
       $("get").href = exe.browser_download_url;

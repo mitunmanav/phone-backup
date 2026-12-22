@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="favicon.ico" sizes="any">
+<link rel="icon" href="favicon.svg" type="image/svg+xml">
+<title>Phone Backup features: back up, restore, move and read</title>
+<meta name="description" content="What Phone Backup does: back up an Android phone to your PC, restore it, copy phone to phone, read and export messages, lock a backup and tidy up.">
+<link rel="canonical" href="https://phonebackup.oddlybuilt.in/features">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="Phone Backup">
+<meta property="og:title" content="Phone Backup features: back up, restore, move and read">
+<meta property="og:description" content="What Phone Backup does: back up an Android phone to your PC, restore it, copy phone to phone, read and export messages, lock a backup and tidy up.">
+<meta property="og:url" content="https://phonebackup.oddlybuilt.in/features">
+<meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="The words Back up your Android phone to your own PC, above the app's window. The courier waves from the top of it, beside his boxes.">
+<meta name="twitter:card" content="summary_large_image">
+<meta name="color-scheme" content="light dark">
+<meta name="theme-color" media="(prefers-color-scheme: light)" content="#FFC997">
+<meta name="theme-color" media="(prefers-color-scheme: dark)" content="#151A21">
+<link rel="preload" href="fonts/inter.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="stylesheet" href="site.css">
+<script src="theme.js"></script>
+<script src="site.js" defer></script>
+<script src="store.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top">
+  <div class="wrap">
+    <a class="brand" href="./"><img src="logo.svg" width="36" height="36" alt="">Phone Backup</a>
+    <nav aria-label="Pages">
+      <a href="features" aria-current="page">Features</a>
+      <a href="guide">Guide</a>
+      <a href="faq">FAQ</a>
+      <a href="features#next">Coming next</a>
+    </nav>
+    <a class="gh" href="https://github.com/mitunmanav/phone-backup" aria-label="Phone Backup on GitHub"><svg width="24" height="24" viewBox="0 0 24 24" aria-hidden="true"><path d="M10.226 17.284c-2.965-.36-5.054-2.493-5.054-5.256 0-1.123.404-2.336 1.078-3.144-.292-.741-.247-2.314.09-2.965.898-.112 2.111.36 2.83 1.01.853-.269 1.752-.404 2.853-.404 1.1 0 1.999.135 2.807.382.696-.629 1.932-1.1 2.83-.988.315.606.36 2.179.067 2.942.72.854 1.101 2 1.101 3.167 0 2.763-2.089 4.852-5.098 5.234.763.494 1.28 1.572 1.28 2.807v2.336c0 .674.561 1.056 1.235.786 4.066-1.55 7.255-5.615 7.255-10.646C23.5 6.188 18.334 1 11.978 1 5.62 1 .5 6.188.5 12.545c0 4.986 3.167 9.12 7.435 10.669.606.225 1.19-.18 1.19-.786V20.63a2.9 2.9 0 0 1-1.078.224c-1.483 0-2.359-.808-2.987-2.313-.247-.607-.517-.966-1.034-1.033-.27-.023-.359-.135-.359-.27 0-.27.45-.471.898-.471.652 0 1.213.404 1.797 1.235.45.651.921.943 1.483.943.561 0 .92-.202 1.437-.719.382-.381.674-.718.944-.943"/></svg></a>
+    <a class="get" href="download">Download</a>
+    <button class="theme" type="button" aria-label="Theme">
+      <svg width="20" height="20" viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8" fill="none" stroke="currentColor" stroke-width="2"/><path d="M10 2a8 8 0 0 1 0 16Z" fill="currentColor"/></svg>
+    </button>
+  </div>
+</header>
+
+<main id="main">
+  <div class="band">
+    <div class="wrap page-head">
+      <div>
+        <h1>Features</h1>
+        <p class="lead">Everything the app does, in six parts. All of it is free.</p>
+      </div>
+      <div class="scene" aria-hidden="true"><span class="carry" data-px="courier"></span><span class="pile"><span data-px="box"></span><span data-px="box"></span></span></div>
+    </div>
+  </div>
+
+  <div class="sheets">
+    <section id="back-up" class="tall" data-say="Ten tiles, and I carry them all.">
+      <div class="wrap">
+        <div>
+        <h2>Back up what you want</h2>
+        <p>Photos, videos, music, documents and other files. Apps, contacts, call history, messages and the calendar too, after a one-time setup.</p>
+        <ul class="ticks">
+          <li>Pick whole kinds, single folders or single files.</li>
+          <li>Later backups copy only what is new or changed.</li>
+          <li>Use a USB cable, or Wi-Fi.</li>
+          <li>You can pause, and carry on later.</li>
+          <li>Some phones block contacts and messages over USB. If yours does, the app tells you.</li>
+        </ul>
+        </div>
+        <picture class="shot">
+          <source srcset="pictures/hero-small-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/hero-small-light.webp" width="1044" height="737" loading="lazy" alt="The Back up page, with the courier carrying a box from the phone and tiles for each kind of file.">
+        </picture>
+      </div>
+    </section>
+    <section id="restore" class="warm tall" data-say="If it is already on the phone, I leave it alone.">
+      <div class="wrap">
+        <div>
+        <h2>Put it back on any phone</h2>
+        <p>It does not have to be the phone you backed up. Any Android phone will do.</p>
+        <ul class="ticks">
+          <li>You see what will happen before it starts.</li>
+          <li>Take all of it, or pick files from a list with previews.</li>
+          <li>Files already on the phone are never replaced.</li>
+          <li>Contacts and calls are not added twice.</li>
+          <li>Each file is checked again once it is on the phone.</li>
+        </ul>
+        </div>
+        <picture class="shot">
+          <source srcset="pictures/restore-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/restore-light.webp" width="1000" height="1008" loading="lazy" alt="The Restore page, with tiles to choose from and a box that says what will happen.">
+        </picture>
+      </div>
+    </section>
+    <section id="transfer" class="dark wide" data-say="Two phones, one of me. I manage.">
+      <div class="wrap">
+        <div>
+        <h2>Phone to phone <span class="beta">Beta</span></h2>
+        <p>Got a new phone? Copy the old one straight to it.</p>
+        </div>
+        <ul class="ticks">
+          <li>Check transfer shows what will move before anything changes.</li>
+          <li>The second phone is backed up first, unless you turn that off.</li>
+          <li>It lists the accounts to sign in to again.</li>
+          <li>App data, alarms, settings and Wi-Fi passwords do not move.</li>
+        </ul>
+        <picture class="shot zoom">
+          <source srcset="pictures/transfer-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/transfer-light.webp" width="1600" height="614" loading="lazy" alt="The Transfer page: copy from a Pixel 8 Pro to a second phone, with tiles for what to copy.">
+        </picture>
+      </div>
+    </section>
+    <section id="read" class="wide" data-say="You do the reading. I only do the carrying.">
+      <div class="wrap">
+        <div>
+        <h2>Read it and save it</h2>
+        <p>Open a backup's messages, contacts, calls and calendar on the PC, with search. No phone needed. <span class="beta">Beta</span></p>
+        </div>
+        <ul class="ticks">
+          <li>Save them as spreadsheets, or as pages you can print.</li>
+          <li>Contacts go into one file that any phone can open.</li>
+          <li>The calendar opens in Google Calendar or Outlook.</li>
+          <li>Photos can be sorted into year and month folders.</li>
+        </ul>
+        <picture class="shot zoom">
+          <source srcset="pictures/read-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/read-light.webp" width="1500" height="547" loading="lazy" alt="Messages from a backup: people on the left, one conversation on the right.">
+        </picture>
+      </div>
+    </section>
+    <section id="safe" class="warm" data-say="I keep the old copies too. I am sentimental.">
+      <div class="wrap">
+        <div>
+        <h2>Check it, lock it, go back</h2>
+        <p>A backup should still be good years from now. These three help.</p>
+        <ul class="ticks">
+          <li><strong>Verify</strong> makes sure every saved file is still exactly the same.</li>
+          <li><strong>Lock</strong> puts a password on a backup. A recovery key opens it if you forget.</li>
+          <li><strong>Version</strong> shows a backup as it was on an earlier day. When a file changes, the old copy is kept.</li>
+        </ul>
+        </div>
+        <picture class="shot">
+          <source srcset="pictures/keep-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/keep-light.webp" width="1000" height="404" loading="lazy" alt="A list of backups. The first one has buttons to open, rename, verify, export, copy, lock and delete it.">
+        </picture>
+      </div>
+    </section>
+    <section id="tools" class="dark wide" data-say="HEIC to JPG. Even I had to look that one up.">
+      <div class="wrap">
+        <div>
+        <h2>Tools <span class="beta">Beta</span></h2>
+        <p>Small jobs for your backups and your phone.</p>
+        </div>
+        <ul class="ticks">
+          <li>Find duplicate files.</li>
+          <li>Turn HEIC photos into JPG.</li>
+          <li>Merge duplicate contacts.</li>
+          <li>Free up phone space. A file goes only when the backup holds an exact, checked copy.</li>
+          <li>Save a whole backup as one .zip file.</li>
+          <li>Show the phone's screen on your PC, with <a href="https://github.com/Genymobile/scrcpy">scrcpy</a>.</li>
+        </ul>
+        <picture class="shot zoom">
+          <source srcset="pictures/tools-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img src="pictures/tools-light.webp" width="1500" height="643" loading="lazy" alt="The Tools page, with seven tools: Read, Find copies, HEIC to JPG, Fix contacts, Free up space, One file and See screen.">
+        </picture>
+      </div>
+    </section>
+    <section id="next" class="next" data-say="Three are packed. I am still shaking them to hear if they rattle.">
+      <div class="wrap">
+        <h2>Coming next</h2>
+        <p>None of this is in the app yet. There are no dates, and the order can change.</p>
+        <ul class="line-up">
+          <li>
+            <span class="pack" aria-hidden="true"></span>
+            <h3>Backups that start by themselves</h3>
+            <p>Plug in the phone and the backup starts. A test restore shows that it works.</p>
+            <p class="state">Built, in testing</p>
+          </li>
+          <li>
+            <span class="pack" aria-hidden="true"></span>
+            <h3>Your WhatsApp chats</h3>
+            <p>Read them on the PC with your own key, and move them to a new Android phone.</p>
+            <p class="state">Built, in testing</p>
+          </li>
+          <li>
+            <span class="pack" aria-hidden="true"></span>
+            <h3>A copy in your own cloud</h3>
+            <p>A second copy in your Google Drive, OneDrive or Dropbox. It stays off until you want it.</p>
+            <p class="state">Built, in testing</p>
+          </li>
+          <li class="later">
+            <span class="pack" aria-hidden="true"></span>
+            <h3>iPhone to Android</h3>
+            <p>Move photos, contacts, messages, calls and the calendar. This one is further away.</p>
+            <p class="state">Planned</p>
+          </li>
+        </ul>
+        <p class="more"><a href="https://github.com/mitunmanav/phone-backup/blob/main/docs/ROADMAP.md">See the full roadmap</a>, or <a href="https://github.com/mitunmanav/phone-backup/issues/new/choose">ask for a feature</a>.</p>
+      </div>
+    </section>
+  </div>
+
+  <section data-say="And that is my whole job.">
+    <div class="wrap split">
+      <div>
+        <h2>What beta means</h2>
+        <p>Beta parts work in our tests, but have run on fewer real phones. <a href="faq#beta">More about beta</a></p>
+      </div>
+      <div>
+        <h2>What it can't do yet</h2>
+        <p>No iPhone, no Mac, no app logins, no WhatsApp chats and no contact photos. <a href="./#limits">The full list</a></p>
+      </div>
+    </div>
+  </section>
+</main>
+
+<footer>
+  <div class="wrap last">
+    <h2>Back up your phone today</h2>
+    <div class="actions">
+      <a class="store-badge" data-store data-store-link href="https://apps.microsoft.com/detail/9P7VJDB8QS36"><picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark><img src="store/badge-light.svg" width="190" height="52" alt="Download from the Microsoft Store"></picture></a>
+      <a class="btn" data-github href="download">Download for Windows</a>
+    </div>
+  </div>
+  <div class="wrap legal">
+    <nav aria-label="More">
+      <a href="support">Support</a>
+      <a href="whats-new">What's new</a>
+      <a href="promo">The film</a>
+      <a href="privacy">Privacy policy</a>
+      <a href="https://github.com/mitunmanav/phone-backup/blob/main/LICENSE">License (GPL-3.0)</a>
+      <a href="https://github.com/mitunmanav/phone-backup/blob/main/SECURITY.md">Security</a>
+      <a href="https://github.com/mitunmanav/phone-backup">Source code</a>
+      <button class="call" type="button" hidden>Send the courier away</button>
+    </nav>
+    <div class="small">
+      <p>© 2026 Mitun Manav. An independent project, not made or endorsed by the companies named on this site.</p>
+      <p>Android is a trademark of Google LLC. Microsoft and Windows are trademarks of the Microsoft group of companies. Linux is the registered trademark of Linus Torvalds in the U.S. and other countries.</p>
+    </div>
+  </div>
+</footer>
+</body>
+</html>
