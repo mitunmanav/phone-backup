@@ -305,11 +305,11 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Rename a backup | Give it a friendly name | PB | ✓ |
 | Delete a backup | Remove from disk safely | most | ✓ (to Recycle Bin) |
 | Merge two backups | Copy one backup's files into another | none found | ✓ |
-| Search across backups | Find a message or file in any backup | none found | Idea |
+| Search across backups | Find a message or file in any backup | none found | ✓ (and the versions they keep) |
 | Backup history and timeline | When each backup ran, what changed | SB (Paid) | Idea |
 | Open a backup folder | Jump to it in Explorer | PB, SS | ✓ |
 | Drop a folder on the window to open it | Drag and drop | — | Planned |
-| Import other formats | Google Takeout, SMS Backup & Restore XML, iPhone backup | AD (iTunes), MT (iTunes, iCloud), SS (iPhone) | Idea |
+| Import other formats | Google Takeout, SMS Backup & Restore XML, iPhone backup | AD (iTunes), MT (iTunes, iCloud), SS (iPhone) | ✓ (Takeout, SMS Backup & Restore, vCard, iCalendar) |
 
 ### G. Restore
 
@@ -391,14 +391,14 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Export messages to CSV / spreadsheet | | CM, MK, SY, PB | ✓ |
 | Export messages to HTML or printable page | | CM, MK, SY, DT, PB | ✓ |
 | Export messages to text | | CM, PB | ✓ |
-| Export messages to PDF | | DT, DF (WhatsApp) | ~ (print the page to PDF) |
+| Export messages to PDF | | DT, DF (WhatsApp) | ✓ (one page per conversation, with a print or PDF button) |
 | Export contacts to vCard | | CM, MK, SY, DF, AD, PB | ✓ |
 | Export contacts to CSV, Excel | | CM, MK, SY, PB | ✓ |
 | Export contacts to Outlook / sync with Outlook | | CM, MPE, MK (some) | — |
 | Export calendar to .ics | | PB | ✓ |
 | Export call history to CSV or HTML | | SY, CM, PB | ✓ |
 | Sort photos into month folders | | PB | ✓ |
-| Photo gallery view of a backup | Browse pictures by date | DF, AD, SY, GP | Idea |
+| Photo gallery view of a backup | Browse pictures by date | DF, AD, SY, GP | ✓ (by month, and on this day) |
 | Open the XML of a backup | Readable by other tools | SBR | — |
 
 ### L. Phone manager: files and media
@@ -456,7 +456,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 |---|---|---|---|
 | HEIC to JPG | Convert iPhone-style photos | SY, DF, AD, EM, PB | ✓ (keeps EXIF, turns upright) |
 | Find duplicate files | Same content, any name | SY, AD, DF, PB | ✓ |
-| Photo compressor | Smaller copies | SY | — |
+| Photo compressor | Smaller copies | SY | ✓ (small copies for sharing) |
 | Ringtone maker | Cut songs into ringtones | SY, AD, DF | — |
 | Audio converter | Convert music formats | SY | — |
 | Video converter | Convert video formats | SY | — |
@@ -472,7 +472,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Free up space after backup | Delete from the phone what is safely backed up | GP, PB | ✓ (only files whose checksum matches) |
 | Delete duplicates from a backup | | PB | ✓ |
 | Junk and cache cleaner | | AD, SY (older), CP | — |
-| Large file finder | | AD | — |
+| Large file finder | | AD | ✓ (with a checked move to the PC) |
 | AI clean before restore | Drop unneeded items | MT | — |
 | Locked or hidden folder | Passcode-protected photos | GP | — |
 
@@ -497,7 +497,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Recover deleted files from the phone | Scan for deleted photos, messages | DF, UD, DB, AP, CM (Lab.Fone), MK (Doctor) | — (needs root to work well; over-promises) |
 | Recover from a broken phone | Read a phone with a dead screen | DF | ~ (Wi-Fi and scrcpy help if adb was on) |
 | Recover from Google Drive backups | | UD, DF | — |
-| Secure data eraser | Wipe a phone before selling | DF, MT, SY, CM, MK | — |
+| Secure data eraser | Wipe a phone before selling | DF, MT, SY, CM, MK | ~ (Ready to sell: a guide to the phone's own reset, which is the real wipe) |
 | Screen lock and FRP removal | Bypass locks | DF, IC (4uKey) | Never |
 | System repair / reflash firmware | Fix boot loops | DF, HS (system update) | — |
 | System updates and rollback | Install firmware | HS | — |

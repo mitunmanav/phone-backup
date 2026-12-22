@@ -71,3 +71,19 @@ ideas.
 ## Not in this group
 
 iPhone backups (13), WhatsApp chats (07).
+
+## What was built (2.8.0)
+
+- One page per conversation and a list of them in `exports/messages/`, with a button that prints
+  a page or saves it as PDF (`src/export/pages.rs`).
+- One rule for the day a photo was taken: its Exif, then its file name, then its file time
+  (`src/export/photo_date.rs`). The export, the gallery and small copies all follow it.
+- The gallery is a page of its own (`src/gallery/`, `src/app/ui/photos_page.rs`), by month, with
+  On this day. Screenshots and videos are left out of On this day; photos of 29 February show on
+  the 28th in other years. The dates found are kept in the app's own folder as numbers without
+  names, and only in memory for a backup with a password.
+- A photo a password protects opens in the window (`src/app/ui/viewer.rs`). An unprotected copy is
+  written only when the user asks for one.
+- Search reads every backup and the versions it keeps each time (`src/search/`). It keeps no
+  index, and names the backups it could not open.
+- Import (`src/import/`) always makes a new backup. A Takeout is unpacked by the user first.
