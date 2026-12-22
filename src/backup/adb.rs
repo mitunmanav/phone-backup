@@ -3223,12 +3223,11 @@ mod tests {
                 first.files, first.copied, first.errors, first.data
             );
             // Only the note that the ID file was saved, on a phone backed up for the first time,
-            // and what of the phone's setup was saved with the personal data.
+            // and what of the phone's setup and home screen was saved with the personal data.
             assert!(
-                first
-                    .notes
-                    .iter()
-                    .all(|n| n == tag::SAVED_ON_PHONE || n.starts_with("Phone setup saved: ")),
+                first.notes.iter().all(|n| n == tag::SAVED_ON_PHONE
+                    || n.starts_with("Phone setup saved: ")
+                    || n.starts_with("Home screen layout saved: ")),
                 "{:?}",
                 first.notes
             );

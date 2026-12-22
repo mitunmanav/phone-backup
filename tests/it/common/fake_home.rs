@@ -27,13 +27,13 @@ impl FakeHome {
     pub fn read_answer(&self) -> String {
         let mut out = format!("__pb_home {}\n", self.package);
         out += &format!(
-            "Provider {}/com.android.launcher3.LauncherProvider\n",
+            "ACTIVITY MANAGER ACTIVITIES (dumpsys activity {})\n",
             self.package
         );
-        if self.shares {
-            out += &self.dump();
+        if !self.shares {
+            return out + "__pb_end\n";
         }
-        out += "__pb_grid\n";
+        out += &self.dump();
         if let Some(grid) = self.layout.grid {
             out += &format!(
                 "\tinv.numRows: {}\n\tinv.numColumns: {}\n",

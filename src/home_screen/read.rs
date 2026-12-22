@@ -44,14 +44,14 @@ impl Read {
     }
 }
 
-/// Reads the home screen of `phone`. An empty answer from a Launcher3 home screen means it has
-/// not shown since the phone started, so the read presses Home once and tries again. Err, in
-/// words for the user, when the phone did not answer or named no home screen app.
+/// Reads the home screen of `phone`. A Launcher3 home screen that prints its screen's sizes but
+/// no item has not shown since the phone started, so the read presses Home once and tries
+/// again. Err, in words for the user, when the phone did not answer or named no home screen app.
 pub fn read_home_screen(phone: &dyn Device) -> Result<Read, String> {
     let first = ask(phone)?;
     let read = parse_answer(&first)?;
     if let Read::NotShared { home_app } = &read
-        && first.contains("LauncherProvider")
+        && first.contains("inv.numRows")
         && phone.shell(SHOW_HOME).is_ok()
     {
         // The data store is there but empty: shown once, it loads.
@@ -80,14 +80,15 @@ fn ask(phone: &dyn Device) -> Result<String, String> {
     }
 }
 
-/// The one shell line that asks for the home screen app, its data store and its grid. Android 9
-/// and older have no `cmd role`, so the app that opens on Home is asked for instead.
+/// The one shell line that asks for the home screen app and its screen's own report, which holds
+/// its data model (every item) and its grid. Android 9 and older have no `cmd role`, so the app
+/// that opens on Home is asked for instead.
 pub(super) fn command() -> String {
     [
         "p=$(cmd role get-role-holders android.app.role.HOME 2>/dev/null | head -n 1)",
         "[ -z \"$p\" ] && p=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1 | cut -d/ -f1)",
         "echo \"__pb_home $p\"",
-        "case \"$p\" in *[!A-Za-z0-9._]*|'') ;; *) dumpsys activity provider \"$p\" 2>/dev/null; echo __pb_grid; dumpsys activity \"$p\" 2>/dev/null | grep -E 'inv\\.num(Rows|Columns)|numShownHotseatIcons' ;; esac",
+        "case \"$p\" in *[!A-Za-z0-9._]*|'') ;; *) dumpsys activity \"$p\" 2>/dev/null ;; esac",
         &format!("echo {END}"),
     ]
     .join("; ")
@@ -102,12 +103,11 @@ pub(super) fn parse_answer(said: &str) -> Result<Read, String> {
         .filter(|p| super::plain_package(p) && *p != "android")
         .ok_or_else(|| NO_HOME_APP.to_string())?
         .to_string();
-    let (data, grid) = said.split_once("__pb_grid").unwrap_or((said, ""));
-    let items = parse_items(data);
+    let items = parse_items(said);
     if !items.iter().any(|i| i.page().is_some()) {
         return Ok(Read::NotShared { home_app });
     }
-    let (grid, dock) = parse_grid(grid);
+    let (grid, dock) = parse_grid(said);
     Ok(Read::Saved(Layout {
         home_app,
         grid,
@@ -186,6 +186,14 @@ fn parse_items(said: &str) -> Vec<Item> {
         {
             last.push(' ');
             last.push_str(t);
+        }
+        // A record ends with its title's line. The rest of the home screen's report after it
+        // (its grid, its other parts) is not part of the record.
+        if records
+            .last()
+            .is_some_and(|r| r.contains(" title=") && r.ends_with(')'))
+        {
+            records.push(String::new());
         }
     }
     let mut seen = BTreeSet::new();
@@ -473,7 +481,7 @@ predicted_hotseat {
 ";
 
     fn answer(home: &str, data: &str, grid: &str) -> String {
-        format!("__pb_home {home}\n{data}\n__pb_grid\n{grid}\n{END}\n")
+        format!("__pb_home {home}\n{data}\n{grid}\n{END}\n")
     }
 
     fn saved(said: &str) -> Layout {
@@ -643,6 +651,21 @@ workspace {
         assert_eq!(
             parse_answer(&answer("com.x; rm -rf /", "", "")).unwrap_err(),
             NO_HOME_APP
+        );
+    }
+
+    #[test]
+    fn the_report_after_the_last_item_is_not_read_as_its_title() {
+        let data = ANDROID_15.replace(
+            "title=Maps)",
+            "title=Maps)\n\tinv.numRows: 5\nDeviceProfile:\n\tisTablet:false",
+        );
+        let layout = saved(&answer("com.android.launcher3", &data, ""));
+
+        assert_eq!(named(&layout, "Maps").title, "Maps");
+        assert_eq!(
+            layout,
+            saved(&answer("com.android.launcher3", ANDROID_15, ""))
         );
     }
 
