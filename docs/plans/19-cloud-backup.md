@@ -42,4 +42,4 @@ The app's IDs with each company come from the release workflow's secrets; see
 
 ## Hand checks
 
-Steps 151-161 in [PHONE-CHECKLIST.md](../PHONE-CHECKLIST.md).
+Steps 174 to 185 in [PHONE-CHECKLIST.md](../PHONE-CHECKLIST.md).
