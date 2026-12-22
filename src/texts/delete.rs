@@ -24,8 +24,8 @@ pub struct Deleted {
 const NO_BACKUP: &str = "Back up this phone first: a copy of each message is kept in the phone's backup before it is deleted.";
 
 /// The messages of `chats` from before `ms`, milliseconds since 1970.
-pub fn older_than(chats: &[Chat], ms: i64) -> Vec<Message> {
-    let all = chats.iter().flat_map(|c| &c.messages);
+pub fn older_than<'a>(chats: impl IntoIterator<Item = &'a Chat>, ms: i64) -> Vec<Message> {
+    let all = chats.into_iter().flat_map(|c| &c.messages);
     // One with no time of its own is not known to be old.
     all.filter(|m| m.ms > 0 && m.ms < ms).cloned().collect()
 }

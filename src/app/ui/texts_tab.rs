@@ -176,12 +176,11 @@ impl TextsTab {
     }
 
     /// The conversations the choice of an age is about: the open one, those ticked, or all.
-    fn in_question(&self) -> Vec<Chat> {
-        let about = |c: &&Chat| match &self.open {
+    fn in_question(&self) -> impl Iterator<Item = &Chat> {
+        self.chats().iter().filter(|c| match &self.open {
             Some(open) => c.key == *open,
             None => self.chosen.is_empty() || self.chosen.contains(&c.key),
-        };
-        self.chats().iter().filter(about).cloned().collect()
+        })
     }
 
     #[cfg(any(debug_assertions, test))]
@@ -405,6 +404,10 @@ impl App {
                 }
             }
             return;
+        }
+        // A box the phone gave no answer for, as after a crash of the job, would stay empty.
+        if can && self.manage.texts.writing.as_ref().is_some_and(|w| !w.ready) {
+            self.manage.texts.writing = None;
         }
         let mut show = std::mem::take(&mut self.manage.texts.show);
         let asked = match &mut show {
@@ -689,10 +692,11 @@ impl App {
 
     /// The ages to choose from.
     fn older_texts(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) -> Option<Show> {
-        let chats = self.manage.texts.in_question();
-        let about = match (&chats[..], self.manage.texts.chosen.is_empty()) {
-            ([chat], _) => tf!("Delete messages with {} older than:", chat.who()),
-            (_, true) => tr("Delete messages of every conversation older than:").to_string(),
+        let tab = &self.manage.texts;
+        let mut chats = tab.in_question();
+        let about = match (chats.next(), chats.next(), tab.chosen.is_empty()) {
+            (Some(chat), None, _) => tf!("Delete messages with {} older than:", chat.who()),
+            (.., true) => tr("Delete messages of every conversation older than:").to_string(),
             _ => tr("Delete messages of the chosen conversations older than:").to_string(),
         };
         ui.add(egui::Label::new(txt(&about, 13.0, 600.0, t.ink)).wrap());
@@ -700,8 +704,10 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (months, label) in AGES {
                 if quiet(ui, t, tr(label), can).clicked() {
-                    let messages = texts::older_than(&chats, texts::months_ago(months));
-                    let what = names_of(chats.iter().map(Chat::who));
+                    let chats: Vec<&Chat> = self.manage.texts.in_question().collect();
+                    let before = texts::months_ago(months);
+                    let messages = texts::older_than(chats.iter().copied(), before);
+                    let what = names_of(chats.iter().map(|c| c.who()));
                     next = Some(Show::Delete(Going { messages, what }));
                 }
             }
