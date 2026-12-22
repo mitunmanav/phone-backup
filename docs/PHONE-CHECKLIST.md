@@ -739,3 +739,28 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 166. [manual] On Linux, do steps 162 and 165 with the same backup, once on the home drive and once
      on a FAT32 or exFAT USB stick. Look for: Open chats opens index.html in the browser, Read
      here shows the same chats as on Windows, and a sent photo opens in the picture viewer.
+
+## Version 2.4.0
+
+167. [manual] With a phone plugged in, open Tools, then Manage the phone, then Open. Look for:
+     the Phone page shows the phone's storage and, with an SD card in, "SD card 1"; folders
+     open with a click and show their sizes, files show sizes and dates that match the
+     phone's Files app; Android/data and Android/obb can be looked at but not changed.
+168. [manual] On the Files tab, tick two photos in DCIM/Camera and press Copy to this computer,
+     pick a folder that already holds a file of the same name. Look for: both arrive whole,
+     the clash gets a new name and the old file is untouched. Then drop a folder with a
+     subfolder from Explorer onto the page. Look for: it arrives with its subfolder, a photo in
+     it shows in Gallery within a minute, and nothing on the phone was replaced.
+169. [manual] On the Files tab, rename a file, make a new folder, move two files into it, then
+     delete the folder with its second click. Look for: each change shows on the phone's Files
+     app; a name with / is refused; the delete names what it removes before it does.
+170. [manual] On the Apps tab, install an .apk, a folder of split installers and an .xapk game
+     with extra data. Look for: each installs; the game's data is in
+     Android/obb/<its package>/ and the game starts without downloading it; when the phone
+     asks to confirm or Play Protect warns, the page says to tap Install on the phone.
+171. [manual] On the Apps tab, turn an app off and on, save its installers to this computer, open
+     its settings on the phone, then remove it once keeping its data and once without. Look
+     for: each change shows on the phone; System UI, the home screen app, the keyboard and the
+     texting app in use offer neither turning off nor removing, even one you installed; Show the system's apps lists them with "(system)".
+172. [manual] Do steps 167, 169 and 171 once over Wi-Fi. Look for: the same results, and
+     unplugging or switching Wi-Fi off mid-copy ends the job with what did and did not arrive.

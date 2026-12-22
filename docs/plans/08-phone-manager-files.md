@@ -71,6 +71,23 @@ thumbnails.
 - Some phones list `/sdcard` slowly with thousands of files in one folder; page the list.
 - Drag and drop out of the app into Explorer needs Windows OLE work; start with buttons.
 
+## Built for 2.4.0
+
+Where the build differs from the design above:
+
+- **Feature folder:** `src/manage/files.rs`, with the page in `src/app/ui/phone_page.rs`,
+  opened from a Manage the phone tool on the Tools page rather than its own navigation item.
+- **Listing:** the phone is read once with the same listing a backup uses, into a tree of
+  folders with sizes, times and file counts, and read again after each change; not folder by
+  folder. Long folders are shown in pages as they scroll.
+- **Thumbnails:** not built. The phone's pictures would have to be copied to this computer one
+  by one to make them, while a Tools job holds the phone; names, sizes and dates show instead.
+- **Clashes:** a copy never replaces a file. On this computer a clash gets a new name; on the
+  phone the file is skipped and named in the result. There is no Keep both / Replace / Skip
+  question.
+- **MTP:** not built; the page needs adb, over USB or Wi-Fi.
+- **Drag out to Explorer:** not built; Copy to this computer instead.
+
 ## Not in this group
 
 App management (09), contacts and messages editing (10), mounting the phone as a drive

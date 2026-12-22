@@ -57,6 +57,22 @@ this is mostly a screen on top of existing code.
   install-existing`; offer that as "Put back" and test it.
 - Play Protect may warn on installs from the PC; explain in the UI.
 
+## Built for 2.4.0
+
+Where the build differs from the design above:
+
+- **Feature folder:** `src/manage/apps.rs`, as the Apps tab of the Phone page from 08.
+- **List:** `pm list packages` for the user's, the system's and turned-off apps, versions from
+  `dumpsys package`, sizes and dates from the installers. Names are package names; the
+  helper's labels are not read.
+- **System apps:** shown on request, and only turned off or on, never removed, so no Put back
+  is needed. A list of apps the phone needs (System UI, settings, launchers, keyboards and
+  more), and the keyboard, home screen, texting and phone app in use, offer neither.
+- **Bundles:** `.apks`, `.xapk` and `.apkm` are opened into a temporary folder, only their
+  installers sent, and an `.xapk`'s extra data put in `Android/obb/<package>/` and checked.
+- **Play Protect and install prompts:** a refused install says to tap Install on the phone or
+  turn on Install via USB.
+
 ## Not in this group
 
 App data backup (out of scope), app store or downloader (not planned).
