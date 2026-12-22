@@ -39,7 +39,7 @@ pub(crate) fn still_stopping_words(stoppable: bool, messages_app: bool) -> (&'st
 
 /// Tools that look at their Stop button and so can stop early; the others always run to the end.
 pub(crate) fn tool_can_stop(tool: &str) -> bool {
-    matches!(tool, "dupes" | "heic" | "phone" | "zip")
+    matches!(tool, "dupes" | "heic" | "phone" | "zip" | "manage")
 }
 
 /// The name that lets only one Phone Backup window run at a time.

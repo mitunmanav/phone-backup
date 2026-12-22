@@ -123,7 +123,13 @@ impl App {
         let bar = if self.intro.is_some()
             || matches!(
                 self.tab,
-                Tab::Settings | Tab::Tools | Tab::Read | Tab::Privacy | Tab::License | Tab::Help
+                Tab::Settings
+                    | Tab::Tools
+                    | Tab::Read
+                    | Tab::Phone
+                    | Tab::Privacy
+                    | Tab::License
+                    | Tab::Help
             ) {
             0.0
         } else {
@@ -135,12 +141,15 @@ impl App {
             .scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 ui.multiply_opacity(fade);
                 // Its lists scroll by themselves, inside the height of the window.
-                if self.tab == Tab::Read {
+                if matches!(self.tab, Tab::Read | Tab::Phone) {
                     egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(pad, 14))
                         .show(ui, |ui| {
                             ui.set_max_width(ui.available_width().min(1040.0));
-                            self.read_page(ui, t);
+                            match self.tab {
+                                Tab::Read => self.read_page(ui, t),
+                                _ => self.phone_page(ui, t),
+                            }
                         });
                     return None;
                 }
@@ -275,7 +284,7 @@ impl App {
             };
             let on = self.tab == *tab
                 || (*tab == Tab::Settings && matches!(self.tab, Tab::Privacy | Tab::License))
-                || (*tab == Tab::Tools && self.tab == Tab::Read)
+                || (*tab == Tab::Tools && matches!(self.tab, Tab::Read | Tab::Phone))
                 || (*tab == self.help_from && self.tab == Tab::Help);
             // While a job runs, only Help, Settings and the job's own page open.
             let shut = locked && !nav_open(self.tab, *tab, self.job_page);

@@ -199,6 +199,8 @@ enum Tab {
     Settings,
     /// A backup's messages, contacts, calls and calendar, opened from Tools.
     Read,
+    /// The connected phone's files and apps, opened from Tools.
+    Phone,
     /// Pages opened from Settings.
     Privacy,
     License,
@@ -622,6 +624,8 @@ struct App {
     scrcpy: Option<PathBuf>,
     /// The backup open on the Read page.
     reading: Option<Reading>,
+    /// The Phone page: what was read of the phone, and what is chosen there.
+    manage: Manage,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
     fixture: Fixture,
     /// Debug builds only: scroll position to open at, for screenshots.
@@ -1013,6 +1017,7 @@ impl App {
             confirm: None,
             scrcpy: None,
             reading: None,
+            manage: Manage::default(),
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
@@ -1067,7 +1072,7 @@ impl App {
             Tab::Privacy | Tab::License => self.go(Tab::Settings),
             Tab::Help => self.go(self.help_from),
             // With the search box focused, Esc only leaves the box.
-            Tab::Read if ctx.memory(|m| m.focused().is_none()) => self.go(Tab::Tools),
+            Tab::Read | Tab::Phone if ctx.memory(|m| m.focused().is_none()) => self.go(Tab::Tools),
             _ => {}
         }
     }

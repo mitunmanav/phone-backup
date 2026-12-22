@@ -69,6 +69,12 @@ pub enum Done {
     Book(Result<crate::export::Book, JobError>),
     /// An archive unpacked into a new backup.
     Opened(Result<library::Opened, String>),
+    /// The phone's files read for the Phone page, which shows them.
+    Listed,
+    /// The phone's apps, read for the Phone page.
+    Apps(Result<Vec<crate::manage::AppInfo>, String>),
+    /// What a change to an app did, and the phone's apps read again after it.
+    AppsSaid(String, Result<Vec<crate::manage::AppInfo>, String>),
 }
 
 /// scrcpy.exe in this app's tools folders (or a `scrcpy` folder in one), then on PATH.

@@ -2,6 +2,7 @@ mod backup_tab;
 mod courier;
 mod device;
 mod docs;
+mod phone_page;
 mod picker;
 mod progress;
 mod read_page;
@@ -17,6 +18,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
+pub(crate) use phone_page::Manage;
 pub(crate) use picker::*;
 pub(crate) use progress::problems;
 pub(crate) use read_page::*;

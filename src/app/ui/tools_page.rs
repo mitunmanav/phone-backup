@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 9] = [
     Tool {
         id: "read",
         short: "Read",
@@ -29,6 +29,16 @@ const TOOLS: [Tool; 8] = [
         safe: "",
         input: ("\u{E8B7}", "Your backup"),
         output: ("\u{E736}", "Read it here"),
+    },
+    Tool {
+        id: "manage",
+        short: "Phone",
+        name: "Manage the phone",
+        note: "See the phone's files and apps from here: copy files both ways, rename, move and delete them, and install, remove, turn off or save apps.",
+        glyph: ICON_PHONE,
+        safe: "Only the phone's own storage and SD card change, never an app's own data, and a delete is listed first and asked again.",
+        input: (ICON_PHONE, "Your phone"),
+        output: ("\u{E8B7}", "Files and apps"),
     },
     Tool {
         id: "whatsapp",
@@ -147,7 +157,7 @@ impl App {
         self.end_sizes_reading();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
-        self.lookout.set_busy(which == "phone");
+        self.lookout.set_busy(matches!(which, "phone" | "manage"));
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
@@ -192,7 +202,7 @@ impl App {
     }
 
     /// What this tool's last job said, while it stands for the chosen backup.
-    fn tool_result(&self, id: &str) -> Option<&Result<String, String>> {
+    pub(crate) fn tool_result(&self, id: &str) -> Option<&Result<String, String>> {
         self.tool_msg
             .as_ref()
             .filter(|(w, _)| *w == id)
@@ -337,7 +347,11 @@ impl App {
         let serial = self.adb_serial();
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
-        let word = if k.id == "scrcpy" { "Phone" } else { "Backup" };
+        let word = if matches!(k.id, "scrcpy" | "manage") {
+            "Phone"
+        } else {
+            "Backup"
+        };
         put(
             ui,
             pos2(row.left(), y),
@@ -466,6 +480,15 @@ impl App {
                     hint(ui, "Connect the phone with USB debugging on", "")
                 }
                 "scrcpy" => hint(ui, "Opens in its own window", ""),
+                "manage" if serial.is_none() => {
+                    hint(ui, "Connect the phone with USB debugging on", "")
+                }
+                "manage" if many => hint(
+                    ui,
+                    "More than one phone is connected",
+                    "Unplug the others, so only the phone to manage is connected.",
+                ),
+                "manage" => hint(ui, "Opens on its own page", ""),
                 _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
                 "phone" if chosen.is_empty() => hint(ui, "Choose what to delete", ""),
                 "phone" if serial.is_none() => hint(
@@ -524,6 +547,11 @@ impl App {
                     }
                 }
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
+                "manage" => {
+                    if primary(ui, t, "Open", !running && serial.is_some() && !many) {
+                        self.open_phone_page();
+                    }
+                }
                 "whatsapp" => self.whatsapp_buttons(ui, t, folder.clone(), can),
                 "zip" => {
                     if primary(ui, t, "Save as .zip…", can)

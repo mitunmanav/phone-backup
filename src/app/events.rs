@@ -402,6 +402,13 @@ impl App {
                 self.confirm = Some(Confirm::Phone(serial, folder, list, left));
             }
             tools::Done::Text(r) => self.tool_msg = Some((which, r.map_err(String::from))),
+            tools::Done::Listed => {}
+            tools::Done::Apps(Ok(apps)) => self.manage.apps = Some(apps),
+            tools::Done::Apps(Err(e)) => self.tool_msg = Some((which, Err(e))),
+            tools::Done::AppsSaid(said, apps) => {
+                self.tool_msg = Some((which, Ok(said)));
+                self.manage.apps = apps.ok();
+            }
             tools::Done::Opened(r) => {
                 let said = r.as_ref().map(|o| o.said.clone()).map_err(Clone::clone);
                 self.tool_msg = Some((which, said));
@@ -450,7 +457,13 @@ fn locked_out(done: &tools::Done) -> bool {
 /// what comes next is a question or a page of its own rather than a result.
 fn tool_ended(done: &tools::Done) -> Option<bool> {
     match done {
-        tools::Done::Status(_) | tools::Done::Book(Ok(_)) => None,
+        // Reading for a page that shows what was read needs no sound.
+        tools::Done::Status(_)
+        | tools::Done::Book(Ok(_))
+        | tools::Done::Listed
+        | tools::Done::Apps(Ok(_)) => None,
+        tools::Done::Apps(Err(_)) => Some(false),
+        tools::Done::AppsSaid(..) => Some(true),
         tools::Done::Matched(_, _, Ok((list, _))) if !list.is_empty() => None,
         tools::Done::Matched(_, _, Ok(_)) => Some(false),
         tools::Done::Dupes(r) => Some(r.is_ok()),
@@ -936,6 +949,56 @@ mod tests {
         assert_eq!(tool_ended(&nothing_matched), Some(false));
         // Still going.
         assert_eq!(tool_ended(&Done::Status("1 of 3".into())), None);
+    }
+
+    #[test]
+    fn reading_the_phone_for_its_page_makes_no_sound_but_a_change_to_an_app_does() {
+        use tools::Done;
+        assert_eq!(tool_ended(&Done::Listed), None);
+        assert_eq!(tool_ended(&Done::Apps(Ok(Vec::new()))), None);
+        assert_eq!(tool_ended(&Done::Apps(Err("No".into()))), Some(false));
+        let removed = Done::AppsSaid("Removed Maps.".into(), Ok(Vec::new()));
+        assert_eq!(tool_ended(&removed), Some(true));
+    }
+
+    fn app_named(package: &str) -> phone_backup::manage::AppInfo {
+        phone_backup::manage::AppInfo {
+            package: package.into(),
+            version: Some("1.0".into()),
+            size: 1_000,
+            updated: None,
+            system: false,
+            off: false,
+        }
+    }
+
+    #[test]
+    fn the_phones_apps_fill_the_phone_page_and_a_change_says_what_it_did() {
+        let mut app = app();
+        app.tool_busy = Some("manage");
+
+        app.on_tool(tools::Done::Apps(Ok(vec![app_named("com.maps")])));
+        assert_eq!(app.manage.apps.as_ref().map(Vec::len), Some(1));
+        assert!(app.tool_msg.is_none());
+
+        app.tool_busy = Some("manage");
+        app.on_tool(tools::Done::AppsSaid(
+            "Removed com.maps.".into(),
+            Ok(Vec::new()),
+        ));
+        assert_eq!(app.manage.apps.as_ref().map(Vec::len), Some(0));
+        assert!(matches!(&app.tool_msg, Some(("manage", Ok(said))) if said == "Removed com.maps."));
+    }
+
+    #[test]
+    fn apps_that_could_not_be_read_are_said_not_shown_as_none() {
+        let mut app = app();
+        app.tool_busy = Some("manage");
+
+        app.on_tool(tools::Done::Apps(Err("The phone did not answer.".into())));
+
+        assert!(app.manage.apps.is_none());
+        assert!(matches!(&app.tool_msg, Some(("manage", Err(_)))));
     }
 
     #[test]
