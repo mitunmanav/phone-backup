@@ -95,6 +95,11 @@ pub(super) fn saved_items(
     Some((items, json_unused))
 }
 
+/// The contacts of the backup in `root`, as the helper adds them; none when they cannot be read.
+pub(crate) fn saved_contacts(root: &Path) -> Vec<Value> {
+    saved_items(root, None, "contacts").map_or_else(Vec::new, |(items, _)| items)
+}
+
 /// True when the saved text of data file `name` has rows. Reads only the start of the file; a
 /// sealed copy whose backup is still locked counts, since its password opens it.
 pub(super) fn has_rows(root: &Path, name: &str) -> bool {
@@ -182,7 +187,7 @@ fn kept_fields(kind: &str) -> Option<&'static [&'static str]> {
 
 /// Contact data rows, one per detail, as one item per contact: {"name", "rows": [{"mimetype",
 /// "data1"…}]}. Linked copies of a contact become one, each detail once.
-pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
+pub(crate) fn contacts(data_rows: &[Value]) -> Vec<Value> {
     type Details = Vec<Map<String, Value>>;
     let mut order = Vec::new();
     let mut by_id: HashMap<&str, (String, Details)> = HashMap::new();
@@ -476,7 +481,7 @@ impl Contact {
 
 /// What makes an item the same as one already on the phone. The phone's own items give the same
 /// key, so restoring twice adds nothing twice.
-pub(super) fn record_key(kind: &str, item: &Value) -> String {
+pub(crate) fn record_key(kind: &str, item: &Value) -> String {
     let s = |k| str_of(item, k);
     match kind {
         "contacts" => {
@@ -623,7 +628,7 @@ fn saved_keys(kind: &str, item: &Value) -> (Vec<String>, bool) {
 /// the phone's contacts already hold, each saved contact once. Every other item needs a phone
 /// item of its own: two alike in the backup and one on the phone add one, so items that are
 /// truly alike all come back and a second restore adds nothing.
-pub(super) fn missing<'a>(
+pub(crate) fn missing<'a>(
     kind: &str,
     saved: &'a [Value],
     on_phone: &[Value],

@@ -176,7 +176,7 @@ const TOOLS: [Tool; 15] = [
         short: msg!("Import"),
         name: msg!("Import from other apps"),
         note: msg!(
-            "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
+            "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
         ),
         glyph: "\u{E896}",
         safe: msg!(

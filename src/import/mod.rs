@@ -15,11 +15,14 @@
 )]
 
 mod base64;
+mod csv;
 mod ics;
 mod photos;
 mod texts;
 mod vcard;
 mod xml;
+
+pub(crate) use vcard::small_photo;
 
 use crate::backup::{PARTS, parts_text, save_report, update_sums_with, vcard as contact_file};
 use crate::disk::{self, BackupRel, BackupRoot, walk};
@@ -36,7 +39,38 @@ use std::path::{Path, PathBuf};
 use texts::PictureMessages;
 
 /// The kinds of file the import takes, by their names' endings.
-pub const TAKES: [&str; 4] = ["xml", "vcf", "ics", "ical"];
+pub const TAKES: [&str; 5] = ["xml", "vcf", "csv", "ics", "ical"];
+
+/// The kinds of file contacts are read from, by their names' endings.
+pub const CONTACT_FILES: [&str; 2] = ["vcf", "csv"];
+
+/// The detail rows of every contact in `files`, .vcf cards or .csv tables, each contact once, and
+/// the names of files that hold none or cannot be read.
+pub(crate) fn contacts_in(files: &[PathBuf]) -> (Vec<Value>, Vec<String>) {
+    let mut gathered = Gathered::default();
+    let mut none = Vec::new();
+    for file in files {
+        let found = fs::read(file).map_or(0, |bytes| read_contacts(file, &bytes, &mut gathered));
+        if found == 0 {
+            none.push(
+                file.file_name()
+                    .unwrap_or_default()
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+    }
+    (gathered.contacts, none)
+}
+
+/// Reads the contacts of `file`, which holds `bytes`, by its name's ending. Returns how many.
+fn read_contacts(file: &Path, bytes: &[u8], gathered: &mut Gathered) -> usize {
+    let text = vcard::text_of(bytes);
+    match ending(file).as_str() {
+        "csv" => csv::read(&text, gathered),
+        _ => vcard::read(&text, gathered),
+    }
+}
 
 /// What an import made.
 #[derive(Debug)]
@@ -173,6 +207,7 @@ pub fn fuzz_import(text: &str) {
     while let Ok(Some(_)) = tags.next() {}
     vcard::read(text, &mut gathered);
     ics::read(text, &mut gathered);
+    csv::read(text, &mut gathered);
 }
 
 /// "Imported 2026-12-22", by this computer's clock.
@@ -207,7 +242,11 @@ impl Found {
                 if let Some((dir, e)) = all.errors.first() {
                     return Err(format!("Cannot open {}: {e}", dir.display()));
                 }
-                let all: Vec<PathBuf> = all.files.into_iter().map(|f| f.path).collect();
+                let mut all: Vec<PathBuf> = all.files.into_iter().map(|f| f.path).collect();
+                // A table beside cards holds the same contacts, with fewer details.
+                if all.iter().any(|f| ending(f) == "vcf") {
+                    all.retain(|f| ending(f) != "csv");
+                }
                 found.photos.extend(photos::found(path, &all));
                 found.sort(all);
             } else {
@@ -222,7 +261,7 @@ impl Found {
             let zip = chosen.iter().any(|p| ending(p) == "zip");
             return Err(match zip {
                 true => "Unpack the .zip first, then choose the folder it makes.".into(),
-                false => "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or the folder of an unpacked Google Takeout.".into(),
+                false => "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or the folder of an unpacked Google Takeout.".into(),
             });
         }
         Ok(found)
@@ -232,7 +271,7 @@ impl Found {
         for file in files {
             match ending(&file).as_str() {
                 "xml" => self.texts.push(file),
-                "vcf" => self.contacts.push(file),
+                "vcf" | "csv" => self.contacts.push(file),
                 "ics" | "ical" => self.calendars.push(file),
                 _ => {}
             }
@@ -265,18 +304,21 @@ fn fill(found: &Found, into: &Into, say: &dyn Fn(String)) -> Result<(Vec<String>
             Err(e) => not_read.push(format!("{}: {e}", name(path))),
         }
     }
+    let calendar = |_: &Path, bytes: &[u8], gathered: &mut Gathered| {
+        ics::read(&vcard::text_of(bytes), gathered)
+    };
     for (paths, read) in [
         (
             &found.contacts,
-            vcard::read as fn(&str, &mut Gathered) -> usize,
+            read_contacts as fn(&Path, &[u8], &mut Gathered) -> usize,
         ),
-        (&found.calendars, ics::read),
+        (&found.calendars, calendar),
     ] {
         for path in paths {
             say(format!("Reading {}…", name(path)));
             match fs::read(path) {
                 Ok(bytes) => {
-                    if read(&vcard::text_of(&bytes), &mut gathered) > 0 {
+                    if read(path, &bytes, &mut gathered) > 0 {
                         from.push(name(path));
                     }
                 }

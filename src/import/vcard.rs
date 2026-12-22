@@ -13,12 +13,14 @@ const PHOTO: u32 = 256;
 
 /// One property of a card: `item1.TEL;TYPE=CELL:+1 555`.
 #[derive(Default)]
-struct Line {
+pub(super) struct Line {
     group: String,
     name: String,
     /// Every parameter in upper case, `TYPE=` left out: "CELL", "ENCODING=B".
     about: Vec<String>,
     value: String,
+    /// What the user called it, for a line read from a table; a card says it on a line of its own.
+    label: String,
 }
 
 impl Line {
@@ -48,7 +50,32 @@ impl Line {
             name,
             about,
             value: value.to_string(),
+            label: String::new(),
         })
+    }
+
+    /// A line with these types ("WORK FAX" is both), its value already written as a card's.
+    pub(super) fn made(name: &str, types: &str, value: String) -> Line {
+        Line {
+            group: String::new(),
+            name: name.into(),
+            about: types.split_whitespace().map(str::to_string).collect(),
+            value,
+            label: String::new(),
+        }
+    }
+
+    /// The line with a type of the user's own, `label`; `n` tells it from the others.
+    pub(super) fn called(self, label: &str, n: usize) -> Line {
+        Line {
+            group: format!("ITEM{n}"),
+            label: label.into(),
+            ..self
+        }
+    }
+
+    pub(super) fn is_named(&self, name: &str) -> bool {
+        self.name == name
     }
 
     fn is(&self, word: &str) -> bool {
@@ -179,7 +206,7 @@ fn kind_of(line: &Line, kinds: &[(&str, &str)], other: &str) -> String {
 }
 
 /// Adds one card's details, as the phone's own lists hold them: a row for each.
-fn add(card: &[Line], gathered: &mut Gathered) {
+pub(super) fn add(card: &[Line], gathered: &mut Gathered) {
     // "item1.X-ABLabel:Boat" is what the user called item1's number.
     let labels: HashMap<&str, String> = card
         .iter()
@@ -237,7 +264,10 @@ fn add(card: &[Line], gathered: &mut Gathered) {
     }
     for line in card {
         let text = line.text();
-        let label = labels.get(line.group.as_str()).map_or("", String::as_str);
+        let label = match line.label.as_str() {
+            "" => labels.get(line.group.as_str()).map_or("", String::as_str),
+            own => own,
+        };
         // A name of the user's own is type 0 with the name beside it.
         let typed = |kinds: &[(&str, &str)], other: &str| match (label, line.group.is_empty()) {
             ("", _) | (_, true) => kind_of(line, kinds, other),
@@ -377,7 +407,12 @@ fn photo(line: &Line) -> Option<String> {
         Some((_, data)) => data,
         None => line.value.as_str(),
     };
-    let bytes = decoded(text).filter(|b| b.len() > 16)?;
+    small_photo(&decoded(text).filter(|b| b.len() > 16)?, PHOTO)
+}
+
+/// The picture `bytes` as a small JPEG, at most `side` pixels each way, in Base64; None when it
+/// does not read as a picture, or is one too big to open.
+pub(crate) fn small_photo(bytes: &[u8], side: u32) -> Option<String> {
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes))
         .with_guessed_format()
         .ok()?;
@@ -388,8 +423,8 @@ fn photo(line: &Line) -> Option<String> {
     {
         return None;
     }
-    let picture = image::load_from_memory(&decoded(text)?).ok()?;
-    let small = picture.thumbnail(PHOTO, PHOTO).into_rgb8();
+    let picture = image::load_from_memory(bytes).ok()?;
+    let small = picture.thumbnail(side, side).into_rgb8();
     let mut jpg = Vec::new();
     image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpg, 85)
         .encode_image(&small)

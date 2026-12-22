@@ -196,6 +196,8 @@ fn an_export_never_leaves_side_files() {
         [
             "calls.csv",
             "calls.html",
+            "contacts-google.csv",
+            "contacts-outlook.csv",
             "contacts.csv",
             "contacts.html",
             "messages",

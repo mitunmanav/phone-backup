@@ -15,6 +15,7 @@
 
 mod calendar;
 mod format;
+pub(crate) mod layouts;
 mod pages;
 pub(crate) mod photo_date;
 mod photos;
@@ -60,7 +61,15 @@ pub const EXPORTS: &str = "exports";
 
 /// The files each kind of export makes, and what the message calls that kind.
 const KINDS: [(&str, &[&str]); 4] = [
-    ("contacts", &["contacts.csv", "contacts.html"]),
+    (
+        "contacts",
+        &[
+            "contacts.csv",
+            "contacts.html",
+            "contacts-google.csv",
+            "contacts-outlook.csv",
+        ],
+    ),
     ("call history", &["calls.csv", "calls.html"]),
     (
         "messages",
@@ -177,6 +186,9 @@ fn export_until(
     number_key_sorted(&mut messages, |(m, _)| m);
     let texts = || messages.iter().map(|(m, _)| m);
 
+    // With every detail, for the tables Google and Outlook import.
+    let whole_contacts = || crate::restore::saved_contacts(root);
+
     // Like contacts, data with no rows makes no file. A kind whose data could not be read
     // keeps its last export.
     let readable = |text: &Option<String>| text.is_some();
@@ -190,6 +202,8 @@ fn export_until(
                 vec![
                     Box::new(|| contacts_csv(&contacts)),
                     Box::new(|| contacts_html(&contacts)),
+                    Box::new(|| layouts::google(&whole_contacts())),
+                    Box::new(|| layouts::outlook(&whole_contacts())),
                 ]
             }),
         ),
