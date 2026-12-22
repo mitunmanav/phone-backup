@@ -1766,7 +1766,7 @@ pub(crate) fn restore_in(
             (device, phone),
             root,
             pick.personal,
-            pick.blocked,
+            (pick.blocked, pick.conversations.as_ref()),
             version,
             check,
             report,
