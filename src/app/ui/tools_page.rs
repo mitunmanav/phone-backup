@@ -34,11 +34,11 @@ const TOOLS: [Tool; 8] = [
         id: "whatsapp",
         short: "WhatsApp",
         name: "Read WhatsApp chats",
-        note: "Saves the chats in the backup's copy of WhatsApp's own chat backup as web pages you can open in any browser. It needs the 64-digit key WhatsApp gave you when you turned on end-to-end encrypted backup.",
+        note: "Opens the chats in the backup's copy of WhatsApp's own chat backup to read here, or saves them as web pages you can open in any browser. It needs the 64-digit key WhatsApp gave you when you turned on end-to-end encrypted backup.",
         glyph: "\u{E8BD}",
         safe: "The key is used only here and never saved. WhatsApp's backup stays as it is.",
         input: ("\u{E8BD}", "WhatsApp's chat backup"),
-        output: ("\u{E774}", "Web pages"),
+        output: ("\u{E736}", "Read here or web pages"),
     },
     Tool {
         id: "dupes",
@@ -970,12 +970,14 @@ impl App {
             let _ = phone::explorer().arg(index).spawn();
         }
         let ready = can && readable && !self.wa_key.trim().is_empty();
-        let save = if matches!(self.tool_result("whatsapp"), Some(Ok(_))) {
-            quiet(ui, t, "Save as web pages", ready).clicked()
+        let saved = matches!(self.tool_result("whatsapp"), Some(Ok(_)));
+        let read = if saved {
+            quiet(ui, t, "Read here", ready).clicked()
         } else {
-            primary(ui, t, "Save as web pages", ready)
+            primary(ui, t, "Read here", ready)
         };
-        if save
+        let save = quiet(ui, t, "Save as web pages", ready).clicked();
+        if (read || save)
             && let Some(f) = folder
             && !self.ask_password(&f, true)
         {
@@ -985,7 +987,11 @@ impl App {
                     self.wa_key = Default::default();
                     self.run_tool("whatsapp", move |say| {
                         say("Opening the chat backup…".into());
-                        tools::Done::Text(whatsapp::save_chats(&f, app, &key))
+                        if read {
+                            tools::Done::Book(whatsapp::chats_book(&f, app, &key))
+                        } else {
+                            tools::Done::Text(whatsapp::save_chats(&f, app, &key))
+                        }
                     });
                 }
             }

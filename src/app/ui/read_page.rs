@@ -26,10 +26,12 @@ pub(crate) enum Part {
 
 /// The backup open on the Read page.
 pub(crate) struct Reading {
-    name: String,
+    pub(crate) name: String,
     /// Shared with the worker that makes `lower`.
     book: Arc<Book>,
     pub(crate) part: Part,
+    /// Only conversations, such as WhatsApp's chats: no contacts, calls or calendar to pick.
+    pub(crate) chats_only: bool,
     query: String,
     /// What the search leaves of the current part: rows, or conversations on Messages.
     shown: Vec<usize>,
@@ -106,6 +108,7 @@ impl Reading {
             name,
             book,
             part: Part::Messages,
+            chats_only: false,
             query: String::new(),
             shown: Vec::new(),
             open: None,
@@ -124,6 +127,13 @@ impl Reading {
             lower_made: Some(lower_made),
         };
         r.refilter();
+        r
+    }
+
+    /// Chats only, such as WhatsApp's: the page shows conversations and nothing else.
+    pub(crate) fn chats(name: String, book: Book) -> Self {
+        let mut r = Self::new(name, book);
+        r.chats_only = true;
         r
     }
 
@@ -688,25 +698,27 @@ impl App {
             ui.label(RichText::new("›").color(t.muted));
             ui.add(egui::Label::new(&r.name).truncate());
         });
-        ui.horizontal_wrapped(|ui| {
-            let parts = [
-                (
-                    Part::Messages,
-                    "Messages",
-                    r.book.threads.iter().map(|t| t.messages.len()).sum(),
-                ),
-                (Part::Contacts, "Contacts", r.book.contacts.len()),
-                (Part::Calls, "Calls", r.book.calls.len()),
-                (Part::Calendar, "Calendar", r.book.events.len()),
-            ];
-            for (part, label, n) in parts {
-                let text = format!("{label} {}", count(n));
-                if ui.selectable_label(r.part == part, text).clicked() && r.part != part {
-                    r.part = part;
-                    r.refilter();
+        if !r.chats_only {
+            ui.horizontal_wrapped(|ui| {
+                let parts = [
+                    (
+                        Part::Messages,
+                        "Messages",
+                        r.book.threads.iter().map(|t| t.messages.len()).sum(),
+                    ),
+                    (Part::Contacts, "Contacts", r.book.contacts.len()),
+                    (Part::Calls, "Calls", r.book.calls.len()),
+                    (Part::Calendar, "Calendar", r.book.events.len()),
+                ];
+                for (part, label, n) in parts {
+                    let text = format!("{label} {}", count(n));
+                    if ui.selectable_label(r.part == part, text).clicked() && r.part != part {
+                        r.part = part;
+                        r.refilter();
+                    }
                 }
-            }
-        });
+            });
+        }
         let search = egui::TextEdit::singleline(&mut r.query)
             .hint_text("Search")
             .desired_width(f32::INFINITY);
@@ -718,6 +730,9 @@ impl App {
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
         let empty = match r.part {
+            Part::Messages if r.book.threads.is_empty() && r.chats_only => {
+                "This chat backup has no chats."
+            }
             Part::Messages if r.book.threads.is_empty() => "This backup has no messages.",
             Part::Contacts if r.book.contacts.is_empty() => "This backup has no contacts.",
             Part::Calls if r.book.calls.is_empty() => "This backup has no call history.",

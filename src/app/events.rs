@@ -383,7 +383,11 @@ impl App {
                     .find(|b| Some(&b.path) == self.chosen.as_ref())
                     .map_or(String::new(), |b| b.name.clone());
                 self.go(Tab::Read);
-                self.reading = Some(Reading::new(name, book));
+                self.reading = Some(if which == "whatsapp" {
+                    Reading::chats(format!("{} chats in {name}", self.wa_app.name()), book)
+                } else {
+                    Reading::new(name, book)
+                });
             }
             tools::Done::Matched(_, _, Ok((list, left))) if list.is_empty() => {
                 self.tool_msg = Some((
@@ -853,6 +857,37 @@ mod tests {
         app.on_tool(tools::Done::Text(Err(job::JobError::Locked)));
         assert!(matches!(&app.ask, Some(Ask::Unlock(root, ..)) if *root == Path::new("Pixel_1")));
         assert!(app.tool_msg.is_none());
+    }
+
+    #[test]
+    fn whatsapp_chats_opened_from_tools_show_as_chats_alone_on_the_read_page() {
+        let mut app = app();
+        app.backups = vec![library::Saved {
+            path: "Pixel_1".into(),
+            name: "Pixel 8".into(),
+            files: true,
+            apps: false,
+            personal: [true; 4],
+            age_days: Some(0),
+            bytes: None,
+            password: false,
+        }];
+        app.chosen = Some("Pixel_1".into());
+        app.tool_busy = Some("whatsapp");
+        let book = export::Book {
+            threads: Vec::new(),
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+
+        app.on_tool(tools::Done::Book(Ok(book)));
+
+        let reading = app.reading.as_ref().unwrap();
+        assert!(reading.chats_only);
+        assert_eq!(reading.name, "WhatsApp chats in Pixel 8");
+        assert!(app.tab == Tab::Read);
     }
 
     #[test]
