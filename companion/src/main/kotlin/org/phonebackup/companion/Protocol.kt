@@ -100,7 +100,7 @@ internal interface Phone {
 }
 
 /** The kinds `insert` adds. */
-private val INSERT_KINDS = setOf("contacts", "calllog", "calendar", "sms", "mms")
+private val INSERT_KINDS = setOf("contacts", "calllog", "calendar", "sms", "mms", "blocked", "wallpaper")
 
 /**
  * The helper's side of one connection (docs/android-design.md section 3): hello with the token
@@ -201,7 +201,7 @@ internal class Protocol(
     /** Adds each item on its own, so one bad item fails alone. The PC sends only what the phone lacks. */
     private fun insert(id: Any?, kind: String, items: JSONArray) {
         // Android quietly drops messages from any other app while still answering as if added.
-        if ((kind == "sms" || kind == "mms") && !phone.isMessagesApp()) return send(failure(id, "not_default_sms"), true)
+        if ((kind == "sms" || kind == "mms" || kind == "blocked") && !phone.isMessagesApp()) return send(failure(id, "not_default_sms"), true)
         if (kind !in INSERT_KINDS) return send(failure(id, "unknown_kind"), true)
         // A picture message this app was still adding when it was stopped is half there: remove it.
         if (kind == "mms") {
