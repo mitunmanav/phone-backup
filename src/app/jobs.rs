@@ -914,6 +914,11 @@ pub(crate) fn file_dialog_open() -> bool {
     FILE_DIALOG.load(Ordering::Acquire)
 }
 
+/// Held by the tests that open the file dialog or count on none being open, as the flag above
+/// is shared by every window and tests run side by side.
+#[cfg(test)]
+pub(crate) static FILE_DIALOG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// What a file or folder dialog gave.
 pub(crate) enum Picked {
     Chosen(PathBuf),
@@ -1319,6 +1324,9 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_dialog_on_linux_leaves_the_window_free_while_it_is_open() {
+        let _alone = FILE_DIALOG_TESTS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut app = app();
         let (answer, asked) = mpsc::channel();
 
