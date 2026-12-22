@@ -15,23 +15,23 @@ pub(super) fn recovery_dialog(
     // Why the key could not be copied or the printable page saved, kept while this dialog is
     // open.
     let failed = egui::Id::unique("recovery page not saved");
-    let done = must_confirm(ctx, "Keep your recovery key", "Done", *kept, |ui| {
-        ui.label("If the password is ever forgotten, this key opens the backup instead. It is shown only now.");
+    let done = must_confirm(ctx, tr("Keep your recovery key"), tr("Done"), *kept, |ui| {
+        ui.label(tr("If the password is ever forgotten, this key opens the backup instead. It is shown only now."));
         ui.add_space(8.0);
         ui.label(RichText::new(key).monospace().size(18.0).color(t.ink));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if quiet(ui, t, "Copy", true).clicked() {
+            if quiet(ui, t, tr("Copy"), true).clicked() {
                 if crate::clip::copy_secret(ui.ctx(), key) {
                     ui.data_mut(|d| d.remove::<String>(failed));
                 } else {
                     // Never copied the ordinary way: Windows would keep it in its history.
-                    let why = COPY_FAILED.to_string();
+                    let why = tr(COPY_FAILED).to_string();
                     ui.data_mut(|d| d.insert_temp(failed, why));
                 }
             }
-            if quiet(ui, t, "Save printable page…", true).clicked() {
-                let file_name = format!("Phone Backup recovery key - {name}.html");
+            if quiet(ui, t, tr("Save printable page…"), true).clicked() {
+                let file_name = tf!("Phone Backup recovery key - {}.html", name);
                 let page = zeroize::Zeroizing::new(recovery_page(name, key));
                 let ctx = ui.ctx().clone();
                 crate::jobs::ask_path(
@@ -39,7 +39,7 @@ pub(super) fn recovery_dialog(
                     move || {
                         rfd::FileDialog::new()
                             .set_file_name(file_name)
-                            .add_filter("Web page", &["html"])
+                            .add_filter(tr("Web page"), &["html"])
                             .save_file()
                     },
                     move |picked| {
@@ -47,7 +47,7 @@ pub(super) fn recovery_dialog(
                             crate::jobs::Picked::Chosen(file) => file,
                             crate::jobs::Picked::Nothing => return,
                             crate::jobs::Picked::NoDialog => {
-                                let why = crate::jobs::NO_FILE_DIALOG.to_string();
+                                let why = tr(crate::jobs::NO_FILE_DIALOG).to_string();
                                 ctx.data_mut(|d| d.insert_temp(failed, why));
                                 return;
                             }
@@ -58,10 +58,7 @@ pub(super) fn recovery_dialog(
                                 let _ = phone::start_alone(phone::explorer().arg(&file));
                             }
                             Err(e) => {
-                                let why = format!(
-                                    "Could not save {}: {e}. Choose another folder, or use Copy instead.",
-                                    file.display()
-                                );
+                                let why = tf!("Could not save {}: {}. Choose another folder, or use Copy instead.", file.display(), e);
                                 ctx.data_mut(|d| d.insert_temp(failed, why));
                             }
                         }
@@ -72,9 +69,9 @@ pub(super) fn recovery_dialog(
         if let Some(e) = ui.data(|d| d.get_temp::<String>(failed)) {
             ui.label(RichText::new(e).color(t.error));
         }
-        ui.label(muted("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup."));
+        ui.label(muted(tr("Keep it away from this computer: printed, or in a password manager. Anyone with this key can open the backup.")));
         ui.add_space(6.0);
-        ui.checkbox(kept, "I have kept the recovery key somewhere safe.");
+        ui.checkbox(kept, tr("I have kept the recovery key somewhere safe."));
     });
     if done {
         ctx.data_mut(|d| d.remove::<String>(failed));
@@ -84,10 +81,10 @@ pub(super) fn recovery_dialog(
 
 /// Why the recovery key could not be copied. On Windows another program holds the clipboard
 /// open; on Linux the clipboard could not be reached, as on a desktop without one for this app.
-const COPY_FAILED: &str = phone_backup::by_system!(
+const COPY_FAILED: &str = msg!(phone_backup::by_system!(
     "Could not copy the key: another program is using the clipboard. Try Copy again, or use Save printable page.",
     "Could not copy the key: the clipboard could not be reached. Try Copy again, or use Save printable page."
-);
+));
 
 /// A page to print with the backup's name and its recovery key.
 fn recovery_page(name: &str, key: &str) -> String {

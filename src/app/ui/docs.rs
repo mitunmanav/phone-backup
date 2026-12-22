@@ -27,48 +27,48 @@ impl App {
         const USB: &str = "\u{E88E}";
         let back = self.help_from;
         let word = match back {
-            Tab::Settings => "Settings",
-            Tab::Restore => "Restore",
-            Tab::Transfer => "Transfer",
-            _ => "Back up",
+            Tab::Settings => tr("Settings"),
+            Tab::Restore => tr("Restore"),
+            Tab::Transfer => tr("Transfer"),
+            _ => tr("Back up"),
         };
         self.trail(ui, t, word, back);
         self.doc_head(
             ui,
             t,
             USB,
-            "Turn on USB debugging",
-            concat!(
+            tr("Turn on USB debugging"),
+            tr(concat!(
                 "A switch on the phone that lets ",
                 phone_backup::this_pc!(),
                 " read apps, contacts and messages. Pick your phone's brand."
-            ),
+            )),
         );
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 6.0);
             for (i, (name, _)) in BRANDS.iter().enumerate() {
-                if chip(ui, t, "", name, self.brand == i, 0.0) {
+                if chip(ui, t, "", tr(name), self.brand == i, 0.0) {
                     self.brand = i;
                 }
             }
         });
         ui.add_space(12.0);
-        let steps = BRANDS[self.brand].1;
+        let steps: Vec<&str> = BRANDS[self.brand].1.iter().map(|s| tr(s)).collect();
         info_cards(
             ui,
             t,
             &[
-                ("\u{E8EA}", "Step 1", steps[0]),
-                ("\u{E713}", "Step 2", steps[1]),
+                ("\u{E8EA}", tr("Step 1"), steps[0]),
+                ("\u{E713}", tr("Step 2"), steps[1]),
                 (
                     USB,
-                    "Step 3",
-                    "Plug the phone in and tap Allow when it asks.",
+                    tr("Step 3"),
+                    tr("Plug the phone in and tap Allow when it asks."),
                 ),
             ],
         );
         ui.add_space(10.0);
-        ui.label(txt("Phone not showing up?", 15.0, 600.0, t.ink));
+        ui.label(txt(tr("Phone not showing up?"), 15.0, 600.0, t.ink));
         ui.add_space(8.0);
         info_cards(
             ui,
@@ -76,61 +76,76 @@ impl App {
             &[
                 (
                     USB,
-                    "Try another cable",
-                    "Some only charge. Plug it straight into the computer, not a hub.",
+                    tr("Try another cable"),
+                    tr("Some only charge. Plug it straight into the computer, not a hub."),
                 ),
                 (
                     "\u{E72E}",
-                    "Unlock the phone",
-                    "Newer phones block USB while they are locked. Unlock it, then unplug it and plug it in again.",
+                    tr("Unlock the phone"),
+                    tr(
+                        "Newer phones block USB while they are locked. Unlock it, then unplug it and plug it in again.",
+                    ),
                 ),
                 (
                     "\u{E8B7}",
-                    "Choose File transfer",
-                    "Tap the USB notification on the phone and choose File transfer.",
+                    tr("Choose File transfer"),
+                    tr("Tap the USB notification on the phone and choose File transfer."),
                 ),
                 (
                     "\u{E897}",
-                    "No question on the phone?",
-                    "In Developer options, tap Revoke USB debugging authorizations, then plug it in again.",
+                    tr("No question on the phone?"),
+                    tr(
+                        "In Developer options, tap Revoke USB debugging authorizations, then plug it in again.",
+                    ),
                 ),
                 (
                     "\u{EA18}",
-                    "Samsung with Auto Blocker?",
-                    "It stops commands over USB, so USB debugging does not work. Turn it off in Settings, Security and privacy, Auto Blocker, and on again after the backup.",
+                    tr("Samsung with Auto Blocker?"),
+                    tr(
+                        "It stops commands over USB, so USB debugging does not work. Turn it off in Settings, Security and privacy, Auto Blocker, and on again after the backup.",
+                    ),
                 ),
                 (
                     "\u{E896}",
-                    phone_backup::by_system!("USB driver", "USB access"),
-                    phone_backup::by_system!(
+                    tr(phone_backup::by_system!("USB driver", "USB access")),
+                    tr(phone_backup::by_system!(
                         "Some phones need one on Windows. Get it from the phone maker's website.",
                         "Linux needs a rule to let you use a phone's USB debugging. Phone Backup's package adds it."
-                    ),
+                    )),
                 ),
             ],
         );
         ui.add_space(10.0);
-        ui.label(txt("Android calls the helper harmful?", 15.0, 600.0, t.ink));
+        ui.label(txt(
+            tr("Android calls the helper harmful?"),
+            15.0,
+            600.0,
+            t.ink,
+        ));
         ui.add_space(8.0);
         info_cards(
             ui,
             t,
             &[(
                 "\u{E7BA}",
-                "Why, and what to tap",
-                "Play Protect may warn about Phone Backup Helper because it does not come from the Play Store and reads contacts, calls, messages and the calendar, which is its whole job. It sends them only to this app, over the USB debugging connection. To go on, tap More details, then Install anyway. To go without it, leave Contacts, Call history, Messages and Calendar unticked.",
+                tr("Why, and what to tap"),
+                tr(
+                    "Play Protect may warn about Phone Backup Helper because it does not come from the Play Store and reads contacts, calls, messages and the calendar, which is its whole job. It sends them only to this app, over the USB debugging connection. To go on, tap More details, then Install anyway. To go without it, leave Contacts, Call history, Messages and Calendar unticked.",
+                ),
             )],
         );
         ui.add_space(10.0);
-        ui.label(txt("While a job runs", 15.0, 600.0, t.ink));
+        ui.label(txt(tr("While a job runs"), 15.0, 600.0, t.ink));
         ui.add_space(8.0);
         info_cards(
             ui,
             t,
             &[(
                 "\u{E706}",
-                "The phone stays awake",
-                "With USB debugging, the phone's screen stays on while it charges, and its own setting is put back after. In File transfer mode the app cannot do this: keep the phone unlocked.",
+                tr("The phone stays awake"),
+                tr(
+                    "With USB debugging, the phone's screen stays on while it charges, and its own setting is put back after. In File transfer mode the app cannot do this: keep the phone unlocked.",
+                ),
             )],
         );
     }
@@ -138,13 +153,13 @@ impl App {
     /// Privacy, License and the other pages to read, opened from Settings: a trail back, a heading, then short cards.
     pub(crate) fn doc_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         if self.tab == Tab::Keys {
-            self.trail(ui, t, "Settings", Tab::Settings);
+            self.trail(ui, t, tr("Settings"), Tab::Settings);
             self.doc_head(
                 ui,
                 t,
                 "\u{E713}",
-                "Keyboard shortcuts",
-                "Everything in the app works without a mouse.",
+                tr("Keyboard shortcuts"),
+                tr("Everything in the app works without a mouse."),
             );
             keys_list(ui, t);
             return;
@@ -156,78 +171,99 @@ impl App {
         } else if self.tab == Tab::Privacy {
             (
                 "\u{EA18}",
-                "Privacy",
-                "Your phone's data stays on your computer, and in your own cloud only if you connect one.",
+                tr("Privacy"),
+                tr(
+                    "Your phone's data stays on your computer, and in your own cloud only if you connect one.",
+                ),
                 &[
                     (
                         "\u{E8EA}",
-                        "What it reads",
-                        "The phone you connect, to show what is on it. It copies only what you choose, and only when you start a backup, restore or tool.",
+                        tr("What it reads"),
+                        tr(
+                            "The phone you connect, to show what is on it. It copies only what you choose, and only when you start a backup, restore or tool.",
+                        ),
                     ),
                     (
                         "\u{E88E}",
-                        "The helper on your phone",
-                        "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection.",
+                        tr("The helper on your phone"),
+                        tr(
+                            "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection.",
+                        ),
                     ),
                     (
                         "\u{E8B7}",
-                        "Where your backups go",
-                        "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Lock on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved, and a lost password cannot be recovered. File names stay visible.",
+                        tr("Where your backups go"),
+                        tr(
+                            "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Lock on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved, and a lost password cannot be recovered. File names stay visible.",
+                        ),
                     ),
                     (
                         "\u{E774}",
-                        "The internet",
-                        "No account, ads or tracking. The app goes online only when you click Get adb, to download it from Google, or Check for updates, to ask GitHub for the newest version. Those two send none of your data; the sites see your internet address, as any website does. If you connect your own cloud in Settings, it also talks to that company, to send and fetch your backups. Wi-Fi pairing talks only to your phone, on your own network. Links open in your browser, and only when you click them.",
+                        tr("The internet"),
+                        tr(
+                            "No account, ads or tracking. The app goes online only when you click Get adb, to download it from Google, or Check for updates, to ask GitHub for the newest version. Those two send none of your data; the sites see your internet address, as any website does. If you connect your own cloud in Settings, it also talks to that company, to send and fetch your backups. Wi-Fi pairing talks only to your phone, on your own network. Links open in your browser, and only when you click them.",
+                        ),
                     ),
                     (
                         "\u{E9D9}",
-                        "Diagnostics",
-                        "Save diagnostics writes a text file where you choose. Nothing is sent. Read it before you share it.",
+                        tr("Diagnostics"),
+                        tr(
+                            "Save diagnostics writes a text file where you choose. Nothing is sent. Read it before you share it.",
+                        ),
                     ),
-                    ("\u{E74D}", "Removing your data", REMOVING_YOUR_DATA),
+                    ("\u{E74D}", tr("Removing your data"), tr(REMOVING_YOUR_DATA)),
                 ],
             )
         } else {
             (
                 "\u{E8A5}",
-                "License",
-                "Phone Backup is free software under the GNU General Public License, version 3 or later. These are its only terms.",
+                tr("License"),
+                tr(
+                    "Phone Backup is free software under the GNU General Public License, version 3 or later. These are its only terms.",
+                ),
                 &[
                     (
                         "\u{E73E}",
-                        "You may",
-                        "Use it for anything, at home or at work. Read and change its source code. Share copies, changed or not.",
+                        tr("You may"),
+                        tr(
+                            "Use it for anything, at home or at work. Read and change its source code. Share copies, changed or not.",
+                        ),
                     ),
                     (
                         "\u{E72D}",
-                        "If you share it",
-                        "Include the source code or say where to get it, keep the same license, and mark what you changed.",
+                        tr("If you share it"),
+                        tr(
+                            "Include the source code or say where to get it, keep the same license, and mark what you changed.",
+                        ),
                     ),
                     (
                         "\u{E7BA}",
-                        "No warranty",
-                        "It comes as is, without any warranty, and the authors are not liable for lost data or other damage. Keep a second copy of anything you cannot lose.",
+                        tr("No warranty"),
+                        tr(
+                            "It comes as is, without any warranty, and the authors are not liable for lost data or other damage. Keep a second copy of anything you cannot lose.",
+                        ),
                     ),
                     (
                         "\u{E90F}",
-                        "Other tools",
-                        phone_backup::by_system!(
+                        tr("Other tools"),
+                        tr(phone_backup::by_system!(
                             "adb comes from Google under its own terms, which you accept before it downloads. The Microsoft Store version keeps adb in its own app data folder, and removing the app removes it. Screen mirroring uses scrcpy, under the Apache License 2.0.",
                             "adb comes from Google under its own terms, which you accept before it downloads. Screen mirroring uses scrcpy, under the Apache License 2.0. The text is set in Inter, under the SIL Open Font License 1.1, and the icons are Microsoft's Fluent UI System Icons, under the MIT License."
-                        ),
+                        )),
                     ),
                 ],
             )
         };
-        self.trail(ui, t, "Settings", Tab::Settings);
-        self.doc_head(ui, t, glyph, title, lede);
-        info_cards(ui, t, parts);
+        self.trail(ui, t, tr("Settings"), Tab::Settings);
+        self.doc_head(ui, t, glyph, tr(title), tr(lede));
+        let parts: Vec<_> = parts.iter().map(|p| (p.0, tr(p.1), tr(p.2))).collect();
+        info_cards(ui, t, &parts);
         if self.tab == Tab::Privacy {
             helper_sum(ui, t);
         }
         if self.tab == Tab::License {
             ui.hyperlink_to(
-                "Read the full license text",
+                tr("Read the full license text"),
                 "https://www.gnu.org/licenses/gpl-3.0.html",
             );
         }
@@ -252,9 +288,9 @@ impl App {
                 ui.painter().rect_filled(r, 2, fill);
             }
             ui.add_space(8.0);
-            ui.label(muted(&format!("Step {} of {}", step + 1, LAST + 1)));
+            ui.label(muted(&tf!("Step {} of {}", step + 1, LAST + 1)));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.link("Skip intro").clicked() {
+                if ui.link(tr("Skip intro")).clicked() {
                     self.intro = None;
                     self.go(Tab::Backup);
                 }
@@ -306,81 +342,81 @@ impl App {
                 );
                 ui.add_space(20.0);
                 ui.add(
-                    egui::Label::new(big(concat!(
+                    egui::Label::new(big(tr(concat!(
                         "Back up your Android phone to ",
                         phone_backup::this_pc!()
-                    )))
+                    ))))
                     .wrap(),
                 );
-                ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
+                ui.add(egui::Label::new(tr("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.")).wrap());
                 ui.add(
                     egui::Label::new(muted(
-                        "No account with us. Backups stay on this computer unless you send them to your own cloud.",
+                        tr("No account with us. Backups stay on this computer unless you send them to your own cloud."),
                     ))
                     .wrap(),
                 );
             }
             1 => {
-                ui.add(egui::Label::new(big("Apps and messages need adb")).wrap());
-                ui.add(egui::Label::new("Photos, videos and files back up without it. For apps, contacts, messages and the calendar, the app uses adb, Google's free tool for Android phones.").wrap());
+                ui.add(egui::Label::new(big(tr("Apps and messages need adb"))).wrap());
+                ui.add(egui::Label::new(tr("Photos, videos and files back up without it. For apps, contacts, messages and the calendar, the app uses adb, Google's free tool for Android phones.")).wrap());
                 ui.add_space(4.0);
                 if self.adb_ok {
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label("adb is ready on this computer.");
+                        ui.label(tr("adb is ready on this computer."));
                     });
                 } else {
                     self.adb_missing(ui, t);
-                    if ui.button("Check again").clicked() {
+                    if ui.button(tr("Check again")).clicked() {
                         self.adb_ok = phone::adb_installed();
                         self.lookout.look_again();
                     }
                 }
             }
             2 => {
-                ui.add(egui::Label::new(big("Connect your phone")).wrap());
+                ui.add(egui::Label::new(big(tr("Connect your phone"))).wrap());
                 steps(
                     ui,
                     t,
                     &[
-                        "Plug it into this computer with a USB cable.",
-                        "Unlock it, tap the USB notification and choose File transfer.",
-                        "For apps, contacts and messages, also turn on USB debugging:",
+                        tr("Plug it into this computer with a USB cable."),
+                        tr("Unlock it, tap the USB notification and choose File transfer."),
+                        tr("For apps, contacts and messages, also turn on USB debugging:"),
                     ],
                 );
                 ui.add_space(4.0);
                 self.brand_steps(ui, t);
                 ui.add(
                     egui::Label::new(muted(
-                        "Rather not use a cable? Connect over Wi-Fi from the Back up or Settings page later.",
+                        tr("Rather not use a cable? Connect over Wi-Fi from the Back up or Settings page later."),
                     ))
                     .wrap(),
                 );
             }
             _ => {
-                ui.add(egui::Label::new(big("Where should backups go?")).wrap());
+                ui.add(egui::Label::new(big(tr("Where should backups go?"))).wrap());
                 row(
                     ui,
                     t,
-                    "Backup folder",
-                    "A first backup is about as big as what is on the phone.",
+                    tr("Backup folder"),
+                    tr("A first backup is about as big as what is on the phone."),
                     |ui| self.folder_row(ui, t),
                 );
-                ui.add(egui::Label::new(muted("Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings.")).wrap());
+                ui.add(egui::Label::new(muted(tr("Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings."))).wrap());
             }
         }
         ui.add_space(24.0);
         ui.horizontal(|ui| {
-            if step > 0 && ui.button("Back").clicked() {
+            if step > 0 && ui.button(tr("Back")).clicked() {
                 self.intro = Some(step - 1);
                 self.tab_at = Instant::now();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match step {
-                    0 => "Get started",
-                    1 if !self.adb_ok => "Set up adb later",
-                    LAST => "Start using Phone Backup",
-                    _ => "Next",
+                    0 => tr("Get started"),
+                    1 if !self.adb_ok => tr("Set up adb later"),
+                    LAST => tr("Start using Phone Backup"),
+                    _ => tr("Next"),
                 };
                 if primary(ui, t, label, true) {
                     if step == LAST {
@@ -407,10 +443,15 @@ fn helper_sum(ui: &mut egui::Ui, t: &Tokens) {
     let Some(sum) = SUM.get_or_init(phone::helper_sum) else {
         return;
     };
-    ui.label(txt("The helper's checksum (SHA-256)", 13.0, 600.0, t.ink));
+    ui.label(txt(
+        tr("The helper's checksum (SHA-256)"),
+        13.0,
+        600.0,
+        t.ink,
+    ));
     ui.add(
         egui::Label::new(txt(
-            "The same as in the SHA256SUMS file of this version on GitHub.",
+            tr("The same as in the SHA256SUMS file of this version on GitHub."),
             12.0,
             400.0,
             t.muted,
@@ -423,64 +464,78 @@ fn helper_sum(ui: &mut egui::Ui, t: &Tokens) {
 /// What the app promises never to do. The website's questions say the same.
 const NEVER: (&str, &str, &str, &[(&str, &str, &str)]) = (
     "\u{E72E}",
-    "What this app never does",
-    "Plain promises. The source code is open, so anyone can check them.",
+    msg!("What this app never does"),
+    msg!("Plain promises. The source code is open, so anyone can check them."),
     &[
         (
             "\u{E77B}",
-            "Never asks for an account",
-            "There is nothing to sign up for, no ads, and nobody counts what you do.",
+            msg!("Never asks for an account"),
+            msg!("There is nothing to sign up for, no ads, and nobody counts what you do."),
         ),
         (
             "\u{E774}",
-            "Never sends us your data",
-            "We have no server. Your backups leave this computer only when you connect your own cloud, or carry them away yourself.",
+            msg!("Never sends us your data"),
+            msg!(
+                "We have no server. Your backups leave this computer only when you connect your own cloud, or carry them away yourself."
+            ),
         ),
         (
             "\u{E895}",
-            "Never goes online by itself",
-            "Only Get adb, Check for updates, a link you click and a cloud you connected use the internet.",
+            msg!("Never goes online by itself"),
+            msg!(
+                "Only Get adb, Check for updates, a link you click and a cloud you connected use the internet."
+            ),
         ),
         (
             "\u{E74D}",
-            "Never deletes without asking",
-            "A delete shows what goes and waits for your yes. Only older copies past the number you chose to keep go by themselves. A restore skips what the phone already has.",
+            msg!("Never deletes without asking"),
+            msg!(
+                "A delete shows what goes and waits for your yes. Only older copies past the number you chose to keep go by themselves. A restore skips what the phone already has."
+            ),
         ),
         (
             "\u{E72E}",
-            "Never breaks into the phone",
-            "It uses only what Android offers over the cable: no root and no unlocking. What an app keeps to itself, such as a bank app, stays closed.",
+            msg!("Never breaks into the phone"),
+            msg!(
+                "It uses only what Android offers over the cable: no root and no unlocking. What an app keeps to itself, such as a bank app, stays closed."
+            ),
         ),
         (
             "\u{E8EA}",
-            "Never stays behind on the phone",
-            "The small helper app is removed when the job ends, unless you chose in Settings to keep it.",
+            msg!("Never stays behind on the phone"),
+            msg!(
+                "The small helper app is removed when the job ends, unless you chose in Settings to keep it."
+            ),
         ),
         (
             "\u{E768}",
-            phone_backup::by_system!(
+            msg!(phone_backup::by_system!(
                 "Never starts with Windows",
                 "Never starts with the computer"
-            ),
-            "It runs only while its window is open, and adds nothing that starts by itself.",
+            )),
+            msg!("It runs only while its window is open, and adds nothing that starts by itself."),
         ),
         (
             "\u{E72E}",
-            "Never keeps your password",
-            "The password of a locked backup is not saved anywhere, so nobody can get it from this app.",
+            msg!("Never keeps your password"),
+            msg!(
+                "The password of a locked backup is not saved anywhere, so nobody can get it from this app."
+            ),
         ),
         (
             "\u{E8B7}",
-            "Never holds your files hostage",
-            "A backup is ordinary files in ordinary folders. Unless you locked it, everything opens without this app.",
+            msg!("Never keeps your files to itself"),
+            msg!(
+                "A backup is ordinary files in ordinary folders. Unless you locked it, everything opens without this app."
+            ),
         ),
     ],
 );
 
-const REMOVING_YOUR_DATA: &str = phone_backup::by_system!(
+const REMOVING_YOUR_DATA: &str = msg!(phone_backup::by_system!(
     "Deleting the app does not delete your backups: delete the backup folder to remove them. The app's settings are kept in your Windows user folder (AppData).",
     "Deleting the app does not delete your backups: delete the backup folder to remove them. It also leaves three hidden folders in your home folder: its settings in ~/.local/share/in.oddlybuilt.phonebackup, adb and scrcpy in ~/.local/share/Phone Backup, and its notes on phones in ~/.local/state/Phone Backup. Delete them to remove those too."
-);
+));
 
 #[cfg(test)]
 mod tests {

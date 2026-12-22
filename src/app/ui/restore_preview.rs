@@ -63,11 +63,11 @@ impl App {
             .num_columns(5)
             .spacing([18.0, 6.0])
             .show(ui, |ui| {
-                ui.label(head("Restore"));
-                ui.label(head("In backup"));
-                ui.label(head("On phone already"));
-                ui.label(head("Will add"));
-                ui.label(head("For example"));
+                ui.label(head(tr("Restore")));
+                ui.label(head(tr("In backup")));
+                ui.label(head(tr("On phone already")));
+                ui.label(head(tr("Will add")));
+                ui.label(head(tr("For example")));
                 ui.end_row();
                 for row in rows {
                     let mut on = takes(plan, row.part);

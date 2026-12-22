@@ -16,39 +16,39 @@ const HEADING: f32 = 40.0;
 const MARGIN: f32 = 300.0;
 
 const MONTHS: [&str; 12] = [
-    "January",
-    "February",
-    "March",
-    "April",
-    "May",
-    "June",
-    "July",
-    "August",
-    "September",
-    "October",
-    "November",
-    "December",
+    msg!("January"),
+    msg!("February"),
+    msg!("March"),
+    msg!("April"),
+    msg!("May"),
+    msg!("June"),
+    msg!("July"),
+    msg!("August"),
+    msg!("September"),
+    msg!("October"),
+    msg!("November"),
+    msg!("December"),
 ];
 
 fn month_name(month: u16) -> &'static str {
     MONTHS
         .get(usize::from(month).wrapping_sub(1))
-        .unwrap_or(&"")
+        .map_or("", |name| tr(name))
 }
 
 /// "August 2024", or "No date".
 fn month_words(month: &Month) -> String {
     match month.of {
         Some((y, m)) => format!("{} {y}", month_name(m)),
-        None => "No date".into(),
+        None => tr("No date").into(),
     }
 }
 
 /// "1 year ago, 2025".
 fn years_ago(year: u16, today: u16) -> String {
     match today.saturating_sub(year) {
-        1 => format!("1 year ago, {year}"),
-        n => format!("{n} years ago, {year}"),
+        1 => tf!("1 year ago, {}", year),
+        n => tf!("{} years ago, {}", n, year),
     }
 }
 
@@ -159,13 +159,13 @@ impl Photos {
     fn bar(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         ui.horizontal_wrapped(|ui| {
             if ui
-                .selectable_label(self.day.is_none(), "All photos")
+                .selectable_label(self.day.is_none(), tr("All photos"))
                 .clicked()
             {
                 self.look_back(None);
             }
             if ui
-                .selectable_label(self.day.is_some(), "On this day")
+                .selectable_label(self.day.is_some(), tr("On this day"))
                 .clicked()
             {
                 self.look_back(Some(self.today));
@@ -174,7 +174,7 @@ impl Photos {
             match self.day {
                 None => {
                     let r = egui::ComboBox::from_id_salt("photo month")
-                        .selected_text("Go to a month")
+                        .selected_text(tr("Go to a month"))
                         .show_ui(ui, |ui| {
                             for (i, m) in self.months.iter().enumerate() {
                                 if ui.selectable_label(false, month_words(m)).clicked() {
@@ -182,11 +182,11 @@ impl Photos {
                                 }
                             }
                         });
-                    named(&r.response, "Go to a month");
+                    named(&r.response, tr("Go to a month"));
                 }
                 Some(day) => {
                     let mut to = None;
-                    if quiet(ui, t, "Day before", true).clicked() {
+                    if quiet(ui, t, tr("Day before"), true).clicked() {
                         to = Some(neighbour(day, false));
                     }
                     ui.label(txt(
@@ -195,14 +195,14 @@ impl Photos {
                         600.0,
                         t.ink,
                     ));
-                    if quiet(ui, t, "Day after", true).clicked() {
+                    if quiet(ui, t, tr("Day after"), true).clicked() {
                         to = Some(neighbour(day, true));
                     }
                     let r = egui::ComboBox::from_id_salt("photo day month")
-                        .selected_text("Another month")
+                        .selected_text(tr("Another month"))
                         .show_ui(ui, |ui| {
                             for (name, month) in MONTHS.iter().zip(1..) {
-                                if ui.selectable_label(day.month == month, *name).clicked() {
+                                if ui.selectable_label(day.month == month, tr(name)).clicked() {
                                     // The 31st of a shorter month is its last day.
                                     let last = (1..=day.day)
                                         .rev()
@@ -216,9 +216,9 @@ impl Photos {
                                 }
                             }
                         });
-                    named(&r.response, "Another month");
+                    named(&r.response, tr("Another month"));
                     if (day.month, day.day) != (self.today.month, self.today.day)
-                        && quiet(ui, t, "Today", true).clicked()
+                        && quiet(ui, t, tr("Today"), true).clicked()
                     {
                         to = Some(self.today);
                     }
@@ -234,41 +234,36 @@ impl Photos {
     fn about(&self) -> String {
         let mut said = match self.day {
             None if self.gallery.photos.is_empty() => {
-                "This backup has no photos or videos.".to_string()
+                tr("This backup has no photos or videos.").to_string()
             }
             None => {
                 let videos = self.gallery.photos.iter().filter(|p| p.video).count();
                 let photos = self.gallery.photos.len() - videos;
-                let of = |n: usize, one: &str| {
-                    format!("{} {one}{}", count(n), if n == 1 { "" } else { "s" })
+                let photos = match photos {
+                    1 => tr("1 photo").to_string(),
+                    n => tf!("{} photos", count(n)),
                 };
                 match videos {
-                    0 => of(photos, "photo"),
-                    _ => format!("{} and {}", of(photos, "photo"), of(videos, "video")),
+                    0 => photos,
+                    1 => tf!("{} and 1 video", photos),
+                    n => tf!("{} and {} videos", photos, count(n)),
                 }
             }
             Some(_) if self.past.years.is_empty() => {
-                "No photos from this day in earlier years.".to_string()
+                tr("No photos from this day in earlier years.").to_string()
             }
-            Some(_) => "Photos only: videos and screenshots are left out.".to_string(),
+            Some(_) => tr("Photos only: videos and screenshots are left out.").to_string(),
         };
         if self.day.is_some() && self.past.unsure > 0 {
-            said += &format!(
-                " {} left out too, because only {} file date is known, which may be the day of a copy.",
-                match self.past.unsure {
-                    1 => "1 photo is".to_string(),
-                    n => format!("{} photos are", count(n)),
-                },
-                if self.past.unsure == 1 {
-                    "its"
-                } else {
-                    "their"
-                }
-            );
+            said += " ";
+            said += &match self.past.unsure {
+                1 => tr("1 photo is left out too, because only its file date is known, which may be the day of a copy.").to_string(),
+                n => tf!("{} photos are left out too, because only their file date is known, which may be the day of a copy.", count(n)),
+            };
         }
         if let Some(note) = &self.gallery.note {
             said += " ";
-            said += note;
+            said += &translate(note);
         }
         said
     }
@@ -360,9 +355,9 @@ impl Photos {
                 self.said = match store::openable(&photo.path) {
                     Some(at) => show_in_folder(&at)
                         .err()
-                        .map(|e| format!("The folder could not be opened: {e}")),
+                        .map(|e| tf!("The folder could not be opened: {}", e)),
                     None => Some(
-                        "This video is protected by the backup's password. Restore, Choose files opens it."
+                        tr("This video is protected by the backup's password. Restore, Choose files opens it.")
                             .into(),
                     ),
                 };
@@ -468,13 +463,13 @@ fn photo_tile(
     ring(ui, &r, rect, 6, t);
     let when = match photo.taken {
         Some(d) if photo.sure => format!("{} {} {}", d.day, month_name(d.month), d.year),
-        Some(d) => format!(
+        Some(d) => tf!(
             "{} {} {}, from the file's date",
             d.day,
             month_name(d.month),
             d.year
         ),
-        None => "No date".into(),
+        None => tr("No date").into(),
     };
     r.on_hover_text(format!("{name}\n{when}, {}", size(photo.bytes)))
         .on_hover_cursor(egui::CursorIcon::PointingHand)
@@ -485,7 +480,7 @@ impl App {
     pub(crate) fn open_photos(&mut self, folder: PathBuf, on_this_day: bool) {
         let version = self.version_of(&folder);
         self.run_tool("photos", move |say| {
-            say("Reading the backup's photos…".into());
+            say(tr("Reading the backup's photos…").into());
             let photos = phone_backup::gallery::gallery(&folder, version.as_deref(), say);
             tools::Done::Photos(on_this_day, photos)
         });
@@ -497,9 +492,9 @@ impl App {
         let mut back = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            back = ui.link("Tools").clicked();
+            back = ui.link(tr("Tools")).clicked();
             ui.label(RichText::new("›").color(t.muted));
-            ui.add(egui::Label::new(format!("Photos of {}", p.name)).truncate());
+            ui.add(egui::Label::new(tf!("Photos of {}", p.name)).truncate());
         });
         if back {
             self.go(Tab::Tools);
@@ -516,7 +511,7 @@ impl App {
         p.bar(ui, t);
         ui.add(egui::Label::new(txt(&p.about(), 12.0, 400.0, t.muted)).wrap());
         if let Some(why) = &p.said {
-            ui.add(egui::Label::new(txt(why, 13.0, 400.0, t.error)).wrap());
+            ui.add(egui::Label::new(txt(&translate(why), 13.0, 400.0, t.error)).wrap());
         }
         p.grid(ui, t);
     }
@@ -536,8 +531,8 @@ impl App {
                 app.later(
                     move || {
                         store::copy_plain(&from, &to, None)
-                            .map(|at| format!("Saved to {}.", at.display()))
-                            .map_err(|e| format!("The copy could not be saved: {e}"))
+                            .map(|at| tf!("Saved to {}.", at.display()))
+                            .map_err(|e| tf!("The copy could not be saved: {}", e))
                     },
                     move |app, said| {
                         let said = said.and_then(|s| s);

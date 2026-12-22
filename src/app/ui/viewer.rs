@@ -97,19 +97,19 @@ impl Viewer {
         let openable = store::openable(&path);
         let mut act = None;
         ui.horizontal(|ui| {
-            if quiet(ui, t, "Back", true).clicked() {
+            if quiet(ui, t, tr("Back"), true).clicked() {
                 act = Some(ViewerAct::Close);
             }
             match &openable {
                 Some(at) => {
-                    if quiet(ui, t, "Show in folder", true).clicked() {
+                    if quiet(ui, t, tr("Show in folder"), true).clicked() {
                         self.said = show_in_folder(at)
                             .err()
-                            .map(|e| Err(format!("The folder could not be opened: {e}")));
+                            .map(|e| Err(tf!("The folder could not be opened: {}", e)));
                     }
                 }
                 None => {
-                    if quiet(ui, t, "Save an unprotected copy…", true).clicked() {
+                    if quiet(ui, t, tr("Save an unprotected copy…"), true).clicked() {
                         act = Some(ViewerAct::Save(path.clone()));
                     }
                 }
@@ -119,15 +119,19 @@ impl Viewer {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let of = format!("{} of {}", count(self.at + 1), count(self.photos.len()));
+            let of = tf!("{} of {}", count(self.at + 1), count(self.photos.len()));
             ui.add(egui::Label::new(txt(&format!("{name}, {of}"), 13.0, 400.0, t.ink)).truncate());
         });
         match &self.said {
-            Some(Ok(m)) => ui.add(egui::Label::new(txt(m, 13.0, 400.0, t.accent)).wrap()),
-            Some(Err(e)) => ui.add(egui::Label::new(txt(e, 13.0, 400.0, t.error)).wrap()),
+            Some(Ok(m)) => {
+                ui.add(egui::Label::new(txt(&translate(m), 13.0, 400.0, t.accent)).wrap())
+            }
+            Some(Err(e)) => {
+                ui.add(egui::Label::new(txt(&translate(e), 13.0, 400.0, t.error)).wrap())
+            }
             None if openable.is_none() => ui.add(
                 egui::Label::new(txt(
-                    "Opened with the backup's password, only here. No copy is written.",
+                    tr("Opened with the backup's password, only here. No copy is written."),
                     12.0,
                     400.0,
                     t.muted,
@@ -150,8 +154,8 @@ impl Viewer {
             );
         };
         match &self.picture {
-            None => words("Opening the picture…"),
-            Some(None) => words("This picture cannot be shown here."),
+            None => words(tr("Opening the picture…")),
+            Some(None) => words(tr("This picture cannot be shown here.")),
             Some(Some(texture)) => {
                 let whole = texture.size_vec2();
                 let fit = (frame.width() / whole.x)
@@ -169,14 +173,14 @@ impl Viewer {
                 egui::Key::ArrowLeft,
                 room.left() + 24.0,
                 BEFORE,
-                "The photo before",
+                tr("The photo before"),
             ),
             (
                 true,
                 egui::Key::ArrowRight,
                 room.right() - 24.0,
                 AFTER,
-                "The photo after",
+                tr("The photo after"),
             ),
         ] {
             let more = if forward {

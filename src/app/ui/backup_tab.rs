@@ -9,16 +9,16 @@ const ICON_FOLDER: &str = "\u{E8B7}";
 /// Glyph, name and a note, for `KINDS` in order, then Apps, then each kind of personal data in
 /// the order of [`PERSONAL_TILES`].
 const TILES: [(&str, &str, &str); 10] = [
-    ("\u{E91B}", KINDS[0], "All pictures"),
-    ("\u{E714}", KINDS[1], "Clips"),
-    ("\u{E8D6}", KINDS[2], "Music, voice"),
-    ("\u{E8A5}", KINDS[3], "PDFs, Office files"),
-    ("\u{E8B7}", KINDS[4], "Everything else"),
-    ("\u{E71D}", "Apps", "Without logins"),
-    ("\u{E77B}", "Contacts", "People, numbers"),
-    ("\u{E717}", "Call history", "Calls in and out"),
-    ("\u{E8BD}", "Messages", "Texts, pictures"),
-    ("\u{E787}", "Calendar", "Events"),
+    ("\u{E91B}", KINDS[0], msg!("All pictures")),
+    ("\u{E714}", KINDS[1], msg!("Clips")),
+    ("\u{E8D6}", KINDS[2], msg!("Music, voice")),
+    ("\u{E8A5}", KINDS[3], msg!("PDFs, Office files")),
+    ("\u{E8B7}", KINDS[4], msg!("Everything else")),
+    ("\u{E71D}", msg!("Apps"), msg!("Without logins")),
+    ("\u{E77B}", msg!("Contacts"), msg!("People, numbers")),
+    ("\u{E717}", msg!("Call history"), msg!("Calls in and out")),
+    ("\u{E8BD}", msg!("Messages"), msg!("Texts, pictures")),
+    ("\u{E787}", msg!("Calendar"), msg!("Events")),
 ];
 
 /// Where the personal data tiles start in [`TILES`].
@@ -60,12 +60,16 @@ pub(crate) struct Cord<'a> {
 /// The card in the middle of the page while the helper installs. Most phones install it without a
 /// word; some ask first, and wait for a tap.
 const INSTALL_CARD: (&str, &str) = (
-    "Installing the helper app",
-    "Most phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
+    msg!("Installing the helper app"),
+    msg!(
+        "Most phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups."
+    ),
 );
 
 /// After the line about WhatsApp's chat backups on the phone.
-const WA_FRESH: &str = "The backup copies the chat backup as it is: for today's chats, tap Back up in WhatsApp first (Settings, Chats, Chat backup).";
+const WA_FRESH: &str = msg!(
+    "The backup copies the chat backup as it is: for today's chats, tap Back up in WhatsApp first (Settings, Chats, Chat backup)."
+);
 
 /// What the phone's WhatsApp chat backups are, in one line; None when there are none.
 fn whatsapp_line(found: &[whatsapp::Chats]) -> Option<String> {
@@ -73,25 +77,33 @@ fn whatsapp_line(found: &[whatsapp::Chats]) -> Option<String> {
         return None;
     }
     let each: Vec<String> = found.iter().map(whatsapp::Chats::words).collect();
-    Some(format!("{} {WA_FRESH}", each.join(" ")))
+    Some(format!("{} {}", each.join(" "), tr(WA_FRESH)))
 }
 
 /// Under "Ready to back up" while contacts and messages are picked.
 /// Under the backup button while two phones are in File transfer mode.
 const TWO_PHONES: &str =
-    "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
-const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
+    msg!("Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.");
+const HELPER_NOTE: &str = msg!(
+    "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store."
+);
 
 /// Above the tiles when the drive the backups go to says it is failing.
-const DRIVE_FAILING: &str = "The drive your backups go to says it may fail soon. Choose a folder on another drive in Settings, and copy your older backups there too.";
+const DRIVE_FAILING: &str = msg!(
+    "The drive your backups go to says it may fail soon. Choose a folder on another drive in Settings, and copy your older backups there too."
+);
 
 /// Under the steps while no phone shows up. Phones with Android 16's Advanced Protection, and
 /// many others, take no new USB connection while they are locked.
-const NOTHING_SHOWS: &str = "Plugged in and still nothing? Newer phones block USB while they are locked: unlock it, unplug it and plug it in again. Some cables only charge: try another one.";
+const NOTHING_SHOWS: &str = msg!(
+    "Plugged in and still nothing? Newer phones block USB while they are locked: unlock it, unplug it and plug it in again. Some cables only charge: try another one."
+);
 
 /// Under a Samsung phone that is in File transfer mode alone: its Auto Blocker stops USB
 /// debugging without a word on the computer.
-const AUTO_BLOCKER: &str = "Is USB debugging on already, or greyed out? Samsung's Auto Blocker stops it: turn it off in Settings, Security and privacy, and on again after the backup.";
+const AUTO_BLOCKER: &str = msg!(
+    "Is USB debugging on already, or greyed out? Samsung's Auto Blocker stops it: turn it off in Settings, Security and privacy, and on again after the backup."
+);
 
 /// True for the name a Samsung phone in File transfer mode gives itself.
 fn is_samsung(name: &str) -> bool {
@@ -102,19 +114,21 @@ fn is_samsung(name: &str) -> bool {
 }
 
 /// The bottom bar with nothing picked, and with nothing to copy.
-const NOTHING_PICKED: &str = "Tick at least one tile above.";
+const NOTHING_PICKED: &str = msg!("Tick at least one tile above.");
 const NOTHING_TO_COPY: &str =
-    "The folders picked hold no files of the types picked. Choose other folders or tiles.";
+    msg!("The folders picked hold no files of the types picked. Choose other folders or tiles.");
 
 /// The window that picks folders, single files, a size limit and checking, and its button.
-const CHOOSE_TITLE: &str = "Choose folders and files";
-const CHOOSE_BUTTON: &str = "Choose folders and files…";
+const CHOOSE_TITLE: &str = msg!("Choose folders and files");
+const CHOOSE_BUTTON: &str = msg!("Choose folders and files…");
 
 /// Under the tiles while "Check file contents" is on, as it makes a backup slower.
-const CHECKING_EVERY_FILE: &str = "Checking every file: slower.";
+const CHECKING_EVERY_FILE: &str = msg!("Checking every file: slower.");
 
 /// In the choose window when no folder is ticked.
-const NO_FOLDERS: &str = "No folder is ticked, so no photos, videos or other files are backed up. Tick a folder, or All folders, to back them up.";
+const NO_FOLDERS: &str = msg!(
+    "No folder is ticked, so no photos, videos or other files are backed up. Tick a folder, or All folders, to back them up."
+);
 
 /// How many files that could not be copied are named on screen when the report was not saved.
 const SHOWN_ERRORS: usize = 20;
@@ -125,17 +139,23 @@ const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
 /// The switch that lets the connected phone back itself up when plugged in.
-const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
+const AUTO_SWITCH: &str = msg!("Back up this phone by itself when it is plugged in");
 
 /// What the switch does, on hover.
-const AUTO_HOW: &str = "Once a day, while Phone Backup is open, into the same backup folder and with the same choices as its last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
+const AUTO_HOW: &str = msg!(
+    "Once a day, while Phone Backup is open, into the same backup folder and with the same choices as its last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room."
+);
 
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
     if file_transfer {
-        "Also copies a file that changed without a new size or date. Slower: every file is downloaded again."
+        tr(
+            "Also copies a file that changed without a new size or date. Slower: every file is downloaded again.",
+        )
     } else {
-        "Also copies a file that changed without a new size or date. Slower: every file is read again."
+        tr(
+            "Also copies a file that changed without a new size or date. Slower: every file is read again.",
+        )
     }
 }
 
@@ -159,14 +179,14 @@ fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
 fn folders_line(pick: &Pick) -> String {
     match pick.only.len() {
         0 => {}
-        1 => return "Only 1 picked file.".into(),
-        n => return format!("Only {n} picked files."),
+        1 => return tr("Only 1 picked file.").into(),
+        n => return tf!("Only {} picked files.", n),
     }
     if !pick.files || !pick.kinds.contains(&true) {
         return String::new();
     }
     let folders = if pick.folders.is_empty() {
-        "All folders".to_string()
+        tr("All folders").to_string()
     } else {
         let mut names: Vec<String> = pick
             .folders
@@ -175,12 +195,12 @@ fn folders_line(pick: &Pick) -> String {
             .cloned()
             .collect();
         if pick.folders.contains("") {
-            names.push("files not in any folder".into());
+            names.push(tr("files not in any folder").into());
         }
-        format!("Only {}", words::and_list(&names))
+        tf!("Only {}", and_list(&names))
     };
     let line = match pick.max_size {
-        Some(most) => format!("{folders}, skipping files over {}", size(most)),
+        Some(most) => tf!("{}, skipping files over {}", folders, size(most)),
         None => folders,
     };
     match backup::skip::words(&pick.skip) {
@@ -195,16 +215,20 @@ type Row<'a> = &'a dyn Fn(&mut egui::Ui, &mut bool, bool, String, Option<u64>) -
 /// The phone's apps for the choose dialog: None while they are read.
 pub(crate) type AppList = Option<Result<Vec<phone_backup::manage::AppInfo>, String>>;
 
-const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, the wallpaper (Android 12 and older), default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+const SETUP_NOTE: &str = msg!(
+    "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, the wallpaper (Android 12 and older), default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions."
+);
 
 /// Where Messages is in `restore::PERSONAL` and so in `Pick::personal`.
 const MESSAGES_TILE: usize = 3;
 const MESSAGES_OFF: &str =
-    "Messages are not backed up. Turn on Messages on the page to choose conversations.";
-const BLOCKED_NOTE: &str = "With personal data. The phone asks to make Phone Backup Helper the messages app for a moment, then to switch back, as only the messages app may read and add blocked numbers.";
+    msg!("Messages are not backed up. Turn on Messages on the page to choose conversations.");
+const BLOCKED_NOTE: &str = msg!(
+    "With personal data. The phone asks to make Phone Backup Helper the messages app for a moment, then to switch back, as only the messages app may read and add blocked numbers."
+);
 
-const APPS_OFF: &str = "Apps are not backed up: Apps is turned off on the Backup page.";
-const APPS_NEED_DEBUGGING: &str = "Turn on USB debugging to choose apps.";
+const APPS_OFF: &str = msg!("Apps are not backed up: Apps is turned off on the Backup page.");
+const APPS_NEED_DEBUGGING: &str = msg!("Turn on USB debugging to choose apps.");
 
 /// The user's apps, each with a tick and its size, found by the words typed above them. Only
 /// the apps the user installed: the system's come with the phone and are never saved.
@@ -220,13 +244,13 @@ fn app_choice(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(filter)
-                .hint_text("Find an app")
+                .hint_text(tr("Find an app"))
                 .desired_width(180.0),
         );
-        if ui.small_button("All").clicked() {
+        if ui.small_button(tr("All")).clicked() {
             chosen.extend(own.iter().map(|a| a.package.clone()));
         }
-        if ui.small_button("None").clicked() {
+        if ui.small_button(tr("None")).clicked() {
             chosen.clear();
         }
     });
@@ -250,9 +274,7 @@ fn app_choice(
                 }
             }
         });
-    ui.label(
-        RichText::new(format!("{} of {} apps chosen.", chosen.len(), own.len())).color(t.muted),
-    );
+    ui.label(RichText::new(tf!("{} of {} apps chosen.", chosen.len(), own.len())).color(t.muted));
 }
 
 /// The choices a saved set holds: what to back up and how, not the restore's own settings.
@@ -283,11 +305,11 @@ fn saved_choices(
         .find(|(_, p)| same_choices(p, pick))
         .map(|(name, _)| name.clone());
     ui.horizontal_wrapped(|ui| {
-        ui.label("Saved choices");
+        ui.label(tr("Saved choices"));
         let shown = match (&current, saved.is_empty()) {
             (Some(name), _) => name.clone(),
-            (None, true) => "None saved yet".into(),
-            (None, false) => "Pick saved choices".into(),
+            (None, true) => tr("None saved yet").into(),
+            (None, false) => tr("Pick saved choices").into(),
         };
         ui.add_enabled_ui(!saved.is_empty(), |ui| {
             let r = egui::ComboBox::from_id_salt("saved_picks")
@@ -302,10 +324,10 @@ fn saved_choices(
                         }
                     }
                 });
-            named(&r.response, "Saved choices");
+            named(&r.response, tr("Saved choices"));
         });
         if let Some(name) = &current
-            && ui.small_button("Delete").clicked()
+            && ui.small_button(tr("Delete")).clicked()
         {
             saved.remove(name);
         }
@@ -314,12 +336,15 @@ fn saved_choices(
         ui.horizontal(|ui| {
             ui.add(
                 egui::TextEdit::singleline(naming)
-                    .hint_text("A name for these choices")
+                    .hint_text(tr("A name for these choices"))
                     .desired_width(200.0),
             );
             let name = naming.trim().to_string();
             if ui
-                .add_enabled(!name.is_empty(), egui::Button::new("Save these choices"))
+                .add_enabled(
+                    !name.is_empty(),
+                    egui::Button::new(tr("Save these choices")),
+                )
                 .clicked()
             {
                 saved.insert(name, pick.clone());
@@ -333,7 +358,7 @@ fn saved_choices(
 /// then the kinds of personal data picked, `kinds`. None when there is nothing to say.
 fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
     let parts: Vec<String> = bytes.into_iter().chain(kinds.iter().cloned()).collect();
-    let said = words::and_list(&parts);
+    let said = and_list(&parts);
     let mut letters = said.chars();
     let first = letters.next()?;
     Some(first.to_uppercase().chain(letters).collect())
@@ -343,7 +368,7 @@ fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
 /// holds of their photos.
 fn contacts_note() -> String {
     let file = Path::new("data").join("contacts.vcf");
-    format!(
+    tf!(
         "Contacts are in {}, which Google Contacts or any phone can import. {}",
         file.display(),
         phone_backup::backup::CONTACT_PHOTOS
@@ -390,7 +415,7 @@ impl App {
     /// A few seconds in, so the first batch does not give a wild guess.
     pub(crate) fn time_left_now(&self) -> Option<String> {
         if self.paused_at.is_some() {
-            return Some("Paused".into());
+            return Some(tr("Paused").into());
         }
         // No clock yet, or a check of file contents before the copy: no time left to guess.
         if !self.timed {
@@ -669,14 +694,20 @@ impl App {
         match phase {
             Phase::Idle => {}
             Phase::Running => {
-                let percent = format!("{:.0}%", (self.fraction.unwrap_or(0.0) * 100.0).floor());
+                let percent = lang::percent((self.fraction.unwrap_or(0.0) * 100.0).floor());
                 tabular(ui, mid, align, &percent, |s| txt(s, size, 600.0, t.ink));
                 note(&self.time_left_now().unwrap_or_default());
             }
             Phase::Stopped => {
-                put_said(ui, mid, align, txt("Stopped", size, 600.0, t.ink), 150.0);
+                put_said(
+                    ui,
+                    mid,
+                    align,
+                    txt(tr("Stopped"), size, 600.0, t.ink),
+                    150.0,
+                );
                 if unplugged {
-                    note("Phone unplugged");
+                    note(tr("Phone unplugged"));
                 }
             }
             Phase::Done(_) => {
@@ -737,7 +768,7 @@ impl App {
         // What each end says.
         let free = self.free_space();
         let free_words = free.map_or(String::new(), |f| {
-            format!(concat!("{} free on ", phone_backup::this_pc!()), size(f))
+            tf!(concat!("{} free on ", phone_backup::this_pc!()), size(f))
         });
         let dest_name = self.dest.file_name().map_or_else(
             || self.dest.display().to_string(),
@@ -754,49 +785,47 @@ impl App {
                     .map_or(String::new(), |p| self.phone_note(&p.0)),
             ),
             ([_, ..], _) => (
-                format!("{} phones", adb.len()),
+                tf!("{} phones", adb.len()),
                 adb.iter()
                     .map(|(m, _)| m.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
             ),
             (_, Some(_)) if self.two_in_file_transfer() => (
-                "Two phones in File transfer mode".to_string(),
-                "Unplug one, or turn on USB debugging on it".to_string(),
+                tr("Two phones in File transfer mode").to_string(),
+                tr("Unplug one, or turn on USB debugging on it").to_string(),
             ),
-            (_, Some(name)) => (name, "File transfer mode".to_string()),
-            _ if phase == Phase::Running => ("Your phone".to_string(), String::new()),
-            _ if self.phones.is_none() => ("Looking for your phone".to_string(), String::new()),
+            (_, Some(name)) => (name, tr("File transfer mode").to_string()),
+            _ if phase == Phase::Running => (tr("Your phone").to_string(), String::new()),
+            _ if self.phones.is_none() => (tr("Looking for your phone").to_string(), String::new()),
             _ if allow => (
-                "Tap Allow on your phone".to_string(),
-                "Unlock it to see the question".to_string(),
+                tr("Tap Allow on your phone").to_string(),
+                tr("Unlock it to see the question").to_string(),
             ),
             _ => (
-                "No phone yet".to_string(),
-                "Plug it in with a USB cable and unlock it".to_string(),
+                tr("No phone yet").to_string(),
+                tr("Plug it in with a USB cable and unlock it").to_string(),
             ),
         };
-        let percent = self
-            .fraction
-            .map(|f| format!("{:.0}%", (f * 100.0).floor()));
+        let percent = self.fraction.map(|f| lang::percent((f * 100.0).floor()));
         let (word, word_ink, word_note) = match phase {
             Phase::Idle => (None, t.ink, String::new()),
             Phase::Running => (percent, t.ink, self.time_left_now().unwrap_or_default()),
-            Phase::Stopped => (Some("Stopped".to_string()), t.ink, String::new()),
+            Phase::Stopped => (Some(tr("Stopped").to_string()), t.ink, String::new()),
             Phase::Done(n) => {
                 let copied: usize = match &self.result {
                     Some(Ok(done)) => done.iter().map(|s| s.copied).sum(),
                     _ => 0,
                 };
                 let note = if copied == 0 && n == 0 {
-                    "Nothing new to copy".to_string()
+                    tr("Nothing new to copy").to_string()
                 } else {
-                    format!("{} copied", files(copied))
+                    tf!("{} copied", files(copied))
                 };
                 if n == 0 {
-                    (Some("Backed up".to_string()), t.accent, note)
+                    (Some(tr("Backed up").to_string()), t.accent, note)
                 } else {
-                    (Some("Finished".to_string()), t.warning, note)
+                    (Some(tr("Finished").to_string()), t.warning, note)
                 }
             }
         };
@@ -804,9 +833,14 @@ impl App {
             egui::WidgetInfo::labeled(
                 egui::Role::Image,
                 true,
-                format!(
-                    "{name}. {how}. {}. {word_note}. Saves to {dest_name}. {free_words}.",
-                    word.as_deref().unwrap_or_default()
+                tf!(
+                    "{}. {}. {}. {}. Saves to {}. {}.",
+                    name,
+                    how,
+                    word.as_deref().unwrap_or_default(),
+                    word_note,
+                    dest_name,
+                    free_words
                 ),
             )
         });
@@ -824,11 +858,13 @@ impl App {
             // Room for one end only: the folder's words join the phone's while idle.
             let line = match phase {
                 Phase::Idle if adb.is_empty() && !how.is_empty() => how.clone(),
-                Phase::Idle if free_words.is_empty() => format!("To {dest_name}"),
-                Phase::Idle => format!("To {dest_name}, {free_words}"),
+                Phase::Idle if free_words.is_empty() => tf!("To {}", dest_name),
+                Phase::Idle => tf!("To {}, {}", dest_name, free_words),
                 _ => word_note.clone(),
             };
-            let name_max = if word.is_some() { full - 118.0 } else { full };
+            let name_max = word.as_ref().map_or(full, |word| {
+                full - outcome_room(ui, word, title_size) - 18.0
+            });
             put_said(ui, pos2(lx, by), left_top, title(&name), name_max);
             put_said(ui, pos2(lx, sub_y), left_top, sub(&line), full);
         } else {
@@ -903,9 +939,9 @@ impl App {
                         ui.allocate_exact_size(egui::Vec2::splat(size), egui::Sense::hover());
                     icon(ui, r.center(), glyph, size, t.accent);
                     ui.add_space(8.0);
-                    ui.label(txt(INSTALL_CARD.0, 22.0, 600.0, t.ink));
+                    ui.label(txt(tr(INSTALL_CARD.0), 22.0, 600.0, t.ink));
                     ui.add_space(6.0);
-                    ui.add(egui::Label::new(txt(INSTALL_CARD.1, 13.0, 400.0, t.muted)).wrap());
+                    ui.add(egui::Label::new(txt(tr(INSTALL_CARD.1), 13.0, 400.0, t.muted)).wrap());
                 });
             });
         let height = drawn.response.rect.height();
@@ -1013,29 +1049,29 @@ impl App {
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
         if let Some(w) = &lock_warning {
-            ui.add(egui::Label::new(RichText::new(w).color(t.warning)).wrap());
+            ui.add(egui::Label::new(RichText::new(translate(w)).color(t.warning)).wrap());
         }
         if let Some(why) = sizes_err {
-            ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
+            ui.add(egui::Label::new(RichText::new(translate(&why)).color(t.warning)).wrap());
         }
         if let Some(warning) = &room_warning {
-            ui.add(egui::Label::new(RichText::new(warning).color(t.warning)).wrap());
+            ui.add(egui::Label::new(RichText::new(translate(warning)).color(t.warning)).wrap());
         }
         if let Some(chats) = &whatsapp {
-            ui.add(egui::Label::new(muted(chats)).wrap());
+            ui.add(egui::Label::new(muted(&translate(chats))).wrap());
         }
         if let Some(said) = &self.auto_said {
-            ui.add(egui::Label::new(muted(said)).wrap());
+            ui.add(egui::Label::new(muted(&translate(said))).wrap());
         }
         if drive_failing {
-            ui.add(egui::Label::new(RichText::new(DRIVE_FAILING).color(t.error)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr(DRIVE_FAILING)).color(t.error)).wrap());
         }
         if let Some(slow) = slow_cable {
             let ink = match slow {
                 phone::SlowCable::Crawls => t.warning,
                 phone::SlowCable::CouldBeFaster => t.muted,
             };
-            ui.add(egui::Label::new(RichText::new(slow.advice()).color(ink)).wrap());
+            ui.add(egui::Label::new(RichText::new(translate(slow.advice())).color(ink)).wrap());
         }
 
         let phase = self.phase();
@@ -1043,14 +1079,14 @@ impl App {
             ui.horizontal(|ui| {
                 ui.set_min_height(HIT);
                 let heading = match phase {
-                    Phase::Running => "Backing up",
-                    Phase::Done(_) => "What was backed up",
-                    Phase::Stopped => "What was copied",
-                    Phase::Idle => "Click what to back up",
+                    Phase::Running => tr("Backing up"),
+                    Phase::Done(_) => tr("What was backed up"),
+                    Phase::Stopped => tr("What was copied"),
+                    Phase::Idle => tr("Click what to back up"),
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase == Phase::Idle && quiet(ui, t, CHOOSE_BUTTON, true).clicked() {
+                    if phase == Phase::Idle && quiet(ui, t, tr(CHOOSE_BUTTON), true).clicked() {
                         self.choosing = true;
                     }
                 });
@@ -1061,11 +1097,13 @@ impl App {
                 ui.add(egui::Label::new(txt(&line, 12.0, 400.0, t.muted)).wrap());
             }
             if self.pick.check_contents {
-                ui.label(txt(CHECKING_EVERY_FILE, 12.0, 400.0, t.muted));
+                ui.label(txt(tr(CHECKING_EVERY_FILE), 12.0, 400.0, t.muted));
             }
             if let Some(folder) = auto_folder {
                 let mut on = self.auto.contains_key(&folder);
-                let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
+                let switch = ui
+                    .checkbox(&mut on, tr(AUTO_SWITCH))
+                    .on_hover_text(tr(AUTO_HOW));
                 if switch.changed() {
                     if on {
                         self.auto_picks.insert(folder.clone(), self.pick.clone());
@@ -1080,7 +1118,7 @@ impl App {
                 self.cloud_backup_row(ui, t, phase == Phase::Idle);
             }
             if adb.len() > 1 {
-                ui.label(muted("Each phone gets its own backup folder."));
+                ui.label(muted(tr("Each phone gets its own backup folder.")));
             }
             if mtp_only {
                 // USB debugging is already on when Linux keeps the phone from this user.
@@ -1093,12 +1131,12 @@ impl App {
                     no_usb_access(ui, t);
                 } else {
                     ui.label(muted(if self.adb_ok {
-                        "Turn on USB debugging to include apps, contacts and messages."
+                        tr("Turn on USB debugging to include apps, contacts and messages.")
                     } else {
-                        "USB debugging also needs adb, Google's free tool."
+                        tr("USB debugging also needs adb, Google's free tool.")
                     }));
                     if mtp.as_deref().is_some_and(is_samsung) {
-                        ui.add(egui::Label::new(muted(AUTO_BLOCKER)).wrap());
+                        ui.add(egui::Label::new(muted(tr(AUTO_BLOCKER))).wrap());
                     }
                 }
                 self.connect_help(ui, t, false);
@@ -1113,20 +1151,20 @@ impl App {
             if allow {
                 ui.add(
                     egui::Label::new(
-                        "Unlock the phone. It asks whether to allow USB debugging from this computer.",
+                        tr("Unlock the phone. It asks whether to allow USB debugging from this computer."),
                     )
                     .wrap(),
                 );
             } else {
                 ui.horizontal(|ui| {
                     ui.set_min_height(HIT - 14.0);
-                    ui.label(txt("Connect your phone", 13.0, 600.0, t.ink));
+                    ui.label(txt(tr("Connect your phone"), 13.0, 600.0, t.ink));
                 });
                 if bad_usb {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "Windows found a USB device it cannot use. If that is your phone, unplug it, unlock it and plug it in again. Still nothing? Try another cable and USB port: some cables only charge.",
+                                tr("Windows found a USB device it cannot use. If that is your phone, unplug it, unlock it and plug it in again. Still nothing? Try another cable and USB port: some cables only charge."),
                             )
                             .color(t.error),
                         )
@@ -1137,7 +1175,7 @@ impl App {
                     ui.add(
                         egui::Label::new(
                             RichText::new(
-                                "A phone is plugged in, but USB debugging is not answering. Unplug it, unlock it and plug it in again. Still nothing? Turn USB debugging off and on again in Developer options.",
+                                tr("A phone is plugged in, but USB debugging is not answering. Unplug it, unlock it and plug it in again. Still nothing? Turn USB debugging off and on again in Developer options."),
                             )
                             .color(t.error),
                         )
@@ -1151,14 +1189,16 @@ impl App {
                     ui,
                     t,
                     &[
-                        "Unlock the phone, then plug it into this computer with a USB cable.",
-                        "Tap the USB notification on it and choose File transfer.",
-                        "For apps, contacts and messages, also turn on USB debugging.",
+                        tr("Unlock the phone, then plug it into this computer with a USB cable."),
+                        tr("Tap the USB notification on it and choose File transfer."),
+                        tr("For apps, contacts and messages, also turn on USB debugging."),
                     ],
                 );
-                ui.add(egui::Label::new(muted(NOTHING_SHOWS)).wrap());
+                ui.add(egui::Label::new(muted(tr(NOTHING_SHOWS))).wrap());
                 if !self.adb_ok {
-                    ui.label(muted("USB debugging also needs adb, Google's free tool."));
+                    ui.label(muted(tr(
+                        "USB debugging also needs adb, Google's free tool.",
+                    )));
                 }
             }
             ui.add_space(10.0);
@@ -1170,7 +1210,7 @@ impl App {
         let picked = files_on || apps_on || (!mtp_only && self.pick.saves_personal());
         let name = match (adb.as_slice(), mtp) {
             ([(model, _)], _) => model.clone(),
-            ([_, ..], _) => format!("{} phones", adb.len()),
+            ([_, ..], _) => tf!("{} phones", adb.len()),
             (_, Some(name)) => name,
             _ => String::new(),
         };
@@ -1187,9 +1227,9 @@ impl App {
                 let bytes = if files_on { total } else { 0 } + if apps_on { apps } else { 0 };
                 (bytes > 0).then(|| match self.free.as_ref().and_then(|f| f.1) {
                     Some(free) if bytes > free => {
-                        format!("needs up to {}, only {} free", size(bytes), size(free))
+                        tf!("needs up to {}, only {} free", size(bytes), size(free))
                     }
-                    _ => format!("about {}", size(bytes)),
+                    _ => tf!("about {}", size(bytes)),
                 })
             });
         let kinds: Vec<String> = if personal_on {
@@ -1197,7 +1237,7 @@ impl App {
                 .iter()
                 .zip(&TILES[FIRST_PERSONAL..])
                 .filter(|(p, _)| self.pick.personal[**p])
-                .map(|(_, tile)| tile.1.to_lowercase())
+                .map(|(_, tile)| lang::inside(tr(tile.1)))
                 .collect()
         } else {
             Vec::new()
@@ -1205,11 +1245,11 @@ impl App {
         // The helper is said before the phone shows its install screen, so the user expects it.
         let what = match estimated {
             Some(line) if kinds.is_empty() => Some(line.trim_end_matches('.').to_string()),
-            Some(line) => Some(format!("{line} Also {}", words::and_list(&kinds))),
+            Some(line) => Some(tf!("{} Also {}", line, and_list(&kinds))),
             None => what_goes(bytes, &kinds),
         };
         let needs = what.map(|what| match personal_on {
-            true => format!("{what}. {HELPER_NOTE}"),
+            true => format!("{what}. {}", tr(HELPER_NOTE)),
             false => what,
         });
         // A phone that failed has no report: its reason is on screen.
@@ -1218,29 +1258,39 @@ impl App {
         let (title, note) = match phase {
             Phase::Running if self.again => (
                 running_words(&self.status, &self.now).0,
-                "The unlocked backup runs when this one ends.".into(),
+                tr("The unlocked backup runs when this one ends.").into(),
             ),
             Phase::Running => running_words(&self.status, &self.now),
-            Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
+            Phase::Done(0) => (
+                tr("Backup finished").into(),
+                done_note(0, report_saved).into(),
+            ),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
             Phase::Stopped => (
-                self.stopped_at.map_or("Backup stopped".into(), |f| {
-                    format!("Stopped at {:.0}%", (f * 100.0).floor())
+                self.stopped_at.map_or(tr("Backup stopped").into(), |f| {
+                    tf!("Stopped at {}%", (f * 100.0).floor())
                 }),
-                "Copied files are safe.".into(),
+                tr("Copied files are safe.").into(),
             ),
-            Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
-            Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
-            Phase::Idle if !picked => ("Pick something to back up".into(), NOTHING_PICKED.into()),
-            Phase::Idle if nothing_to_copy => ("Nothing to back up".into(), NOTHING_TO_COPY.into()),
-            Phase::Idle if adb.len() > 1 => (
-                format!("Ready to back up {name}"),
-                needs.unwrap_or_default(),
+            Phase::Idle if !ready => (tr("Connect a phone to start").into(), String::new()),
+            Phase::Idle if two_mtp => (
+                tr("Connect one phone at a time").into(),
+                tr(TWO_PHONES).into(),
             ),
-            Phase::Idle => ("Ready to back up".into(), needs.unwrap_or_default()),
+            Phase::Idle if !picked => (
+                tr("Pick something to back up").into(),
+                tr(NOTHING_PICKED).into(),
+            ),
+            Phase::Idle if nothing_to_copy => {
+                (tr("Nothing to back up").into(), tr(NOTHING_TO_COPY).into())
+            }
+            Phase::Idle if adb.len() > 1 => {
+                (tf!("Ready to back up {}", name), needs.unwrap_or_default())
+            }
+            Phase::Idle => (tr("Ready to back up").into(), needs.unwrap_or_default()),
         };
         let note = if !ready && phase == Phase::Stopped {
-            "Connect a phone to try again.".into()
+            tr("Connect a phone to try again.").into()
         } else {
             note
         };
@@ -1255,9 +1305,9 @@ impl App {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open folder",
-                Phase::Stopped => "Try again",
-                _ => "Back up now",
+                Phase::Done(_) => tr("Open folder"),
+                Phase::Stopped => tr("Try again"),
+                _ => tr("Back up now"),
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
             enabled: open.is_some()
@@ -1278,14 +1328,14 @@ impl App {
         // While a job runs, Wi-Fi waits; Settings and Help open, as from the bar.
         let free = !self.running();
         ui.horizontal_wrapped(|ui| {
-            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", true).clicked() {
+            if !self.adb_ok && quiet(ui, t, tr("Get adb in Settings"), true).clicked() {
                 self.go(Tab::Settings);
             }
-            if quiet(ui, t, "How to turn on USB debugging", true).clicked() {
+            if quiet(ui, t, tr("How to turn on USB debugging"), true).clicked() {
                 self.help_from = self.tab;
                 self.go(Tab::Help);
             }
-            if wifi && quiet(ui, t, "Connect over Wi-Fi", free).clicked() {
+            if wifi && quiet(ui, t, tr("Connect over Wi-Fi"), free).clicked() {
                 self.wifi_open = true;
             }
         });
@@ -1304,7 +1354,7 @@ impl App {
         let (cols, each) = tile_grid_most(ui.available_width(), room, TILES.len(), TILES_ACROSS);
         let full = ui.available_width();
         let sized = |bytes: u64| match bytes {
-            0 => "None found".to_string(),
+            0 => tr("None found").to_string(),
             n => size(n),
         };
         let stopped = phase == Phase::Stopped;
@@ -1326,20 +1376,20 @@ impl App {
                         k => self.pick.files && self.pick.kinds[k],
                     };
                     let line = match (i, measured, progress) {
-                        _ if dim => "Not in this mode".to_string(),
-                        _ if on && phase == Phase::Done(0) => "Copied".to_string(),
+                        _ if dim => tr("Not in this mode").to_string(),
+                        _ if on && phase == Phase::Done(0) => tr("Copied").to_string(),
                         (0..6, _, Some((done, total))) if on => {
                             tile_progress(done[i], total[i], stopped)
                         }
                         // Personal data is saved once the files are in.
                         (FIRST_PERSONAL.., _, Some((done, total))) if on => match stopped {
-                            true => "Not copied".to_string(),
-                            false if done == total => "Saving".to_string(),
-                            false => "Waiting".to_string(),
+                            true => tr("Not copied").to_string(),
+                            false if done == total => tr("Saving").to_string(),
+                            false => tr("Waiting").to_string(),
                         },
                         (0..5, Some((_, kinds, _)), _) => sized(kinds[i]),
                         (5, Some((apps, ..)), _) => sized(apps),
-                        _ => (*note).to_string(),
+                        _ => tr(note).to_string(),
                     };
                     // A lone tile on the last row takes the whole row.
                     let this = if chunk.len() == 1 {
@@ -1347,7 +1397,7 @@ impl App {
                     } else {
                         each
                     };
-                    let item = (*glyph, *name, line.as_str());
+                    let item = (*glyph, tr(name), line.as_str());
                     if tile(ui, t, item, on, phase != Phase::Idle, dim, this) {
                         match i {
                             5 => self.pick.apps = !self.pick.apps,
@@ -1778,7 +1828,7 @@ impl App {
                 _ => None,
             };
         let mtp_err = match mtp_list {
-            Some(Some(Err(e))) => Some(format!("Could not read the phone's folders: {e}")),
+            Some(Some(Err(e))) => Some(tf!("Could not read the phone's folders: {}", e)),
             _ => None,
         };
         // Conversations come from this phone's last backup on this computer.
@@ -1825,33 +1875,32 @@ impl App {
         // Single files need the phone's list, which only USB debugging reads.
         let listed = tally.is_some();
         let mut open_files = false;
-        let close = dialog(ctx, "choose", CHOOSE_TITLE, 480.0, "Done", |ui| {
+        let close = dialog(ctx, "choose", tr(CHOOSE_TITLE), 480.0, tr("Done"), |ui| {
             saved_choices(ui, pick, saved, naming);
             let picked = pick.only.len();
             if picked > 0 {
-                ui.label(format!(
-                    "Only the {} you picked {} backed up. Types, folders and size do not apply.",
-                    files(picked),
-                    if picked == 1 { "is" } else { "are" }
-                ));
+                ui.label(match picked {
+                    1 => tr("Only the 1 file you picked is backed up. Types, folders and size do not apply.").to_string(),
+                    n => tf!("Only the {} files you picked are backed up. Types, folders and size do not apply.", count(n)),
+                });
                 ui.horizontal(|ui| {
-                    if listed && ui.button("Change…").clicked() {
+                    if listed && ui.button(tr("Change…")).clicked() {
                         open_files = true;
                     }
-                    if ui.button("Back up by type and folder").clicked() {
+                    if ui.button(tr("Back up by type and folder")).clicked() {
                         pick.only.clear();
                     }
                 });
-            } else if listed && ui.button("Pick single files…").clicked() {
+            } else if listed && ui.button(tr("Pick single files…")).clicked() {
                 open_files = true;
             }
             // Greyed out while single files are picked: they decide alone.
             ui.add_enabled_ui(pick.only.is_empty(), |ui| {
-                heading(ui, "Folders");
+                heading(ui, tr("Folders"));
                 match &known {
                     Some(sizes) => {
                         let mut all = pick.files && pick.folders.is_empty();
-                        if ui.checkbox(&mut all, "All folders").changed() {
+                        if ui.checkbox(&mut all, tr("All folders")).changed() {
                             // Unticking starts with every folder ticked, so one can be left out.
                             pick.files = true;
                             pick.folders = if all {
@@ -1861,19 +1910,20 @@ impl App {
                             };
                         }
                         // With many folders and only one wanted, unticking each is slow.
-                        if !all && pick.files && quiet(ui, t, "Untick all", true).clicked() {
+                        if !all && pick.files && quiet(ui, t, tr("Untick all"), true).clicked() {
                             pick.files = false;
                             pick.folders.clear();
                         }
                         if reading {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label(RichText::new("Adding up the sizes…").color(t.muted));
+                                ui.label(RichText::new(tr("Adding up the sizes…")).color(t.muted));
                             });
                         }
                         if !pick.files {
                             ui.add(
-                                egui::Label::new(RichText::new(NO_FOLDERS).color(t.warning)).wrap(),
+                                egui::Label::new(RichText::new(tr(NO_FOLDERS)).color(t.warning))
+                                    .wrap(),
                             );
                         }
                         // Folders chosen on an earlier run stay listed even when this phone lacks them.
@@ -1891,7 +1941,7 @@ impl App {
                             let enabled = !all;
                             let bytes = sizes.get(&name).copied().flatten();
                             let label = match name.as_str() {
-                                "" => "Files not in a folder".into(),
+                                "" => tr("Files not in a folder").into(),
                                 n => n.into(),
                             };
                             if row(ui, &mut on, enabled, label, bytes) {
@@ -1902,20 +1952,22 @@ impl App {
                     None if reading => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the phone…");
+                            ui.label(tr("Reading the phone…"));
                         });
                     }
                     None => {
-                        let why = mtp_err
-                            .as_deref()
-                            .unwrap_or("Turn on USB debugging to choose folders and see sizes.");
-                        ui.add(egui::Label::new(RichText::new(why).color(t.muted)).wrap());
+                        let why = mtp_err.as_deref().unwrap_or(tr(
+                            "Turn on USB debugging to choose folders and see sizes.",
+                        ));
+                        ui.add(
+                            egui::Label::new(RichText::new(translate(why)).color(t.muted)).wrap(),
+                        );
                     }
                 }
-                heading(ui, "Size");
+                heading(ui, tr("Size"));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Skip files over");
-                    let label = |m: Option<u64>| m.map_or("No limit".into(), size);
+                    ui.label(tr("Skip files over"));
+                    let label = |m: Option<u64>| m.map_or(tr("No limit").into(), size);
                     let r = egui::ComboBox::from_id_salt("max_size")
                         .selected_text(label(pick.max_size))
                         .show_ui(ui, |ui| {
@@ -1929,10 +1981,11 @@ impl App {
                                 ui.selectable_value(&mut pick.max_size, m, label(m));
                             }
                         });
-                    named(&r.response, "Skip files over");
+                    named(&r.response, tr("Skip files over"));
                 });
-                heading(ui, "Leave out");
+                heading(ui, tr("Leave out"));
                 for (label, pattern) in backup::skip::READY {
+                    let label = tr(label);
                     let mut on = pick.skip.contains(pattern);
                     if ui.checkbox(&mut on, label).changed() {
                         if on {
@@ -1951,7 +2004,7 @@ impl App {
                 for pattern in own {
                     ui.horizontal(|ui| {
                         ui.label(&pattern);
-                        if ui.small_button("Remove").clicked() {
+                        if ui.small_button(tr("Remove")).clicked() {
                             pick.skip.remove(&pattern);
                         }
                     });
@@ -1959,12 +2012,12 @@ impl App {
                 ui.horizontal(|ui| {
                     let field = ui.add(
                         egui::TextEdit::singleline(&mut typed.0)
-                            .hint_text("*.tmp or Movies/Old/**")
+                            .hint_text(tr("*.tmp or Movies/Old/**"))
                             .desired_width(200.0),
                     );
                     let entered =
                         field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    if ui.button("Add").clicked() || entered {
+                    if ui.button(tr("Add")).clicked() || entered {
                         match backup::skip::check_pattern(&typed.0) {
                             Ok(p) => {
                                 pick.skip.insert(p);
@@ -1975,19 +2028,24 @@ impl App {
                     }
                 });
                 if let Some(why) = typed.1 {
-                    ui.label(RichText::new(why).color(t.warning));
+                    ui.label(RichText::new(translate(why)).color(t.warning));
                 }
                 ui.add(
-                    egui::Label::new(RichText::new(backup::skip::ALWAYS_SKIPPED).color(t.muted))
-                        .wrap(),
+                    egui::Label::new(
+                        RichText::new(tr(backup::skip::ALWAYS_SKIPPED)).color(t.muted),
+                    )
+                    .wrap(),
                 );
             });
-            heading(ui, "Apps");
+            heading(ui, tr("Apps"));
             if !pick.apps {
-                ui.label(RichText::new(APPS_OFF).color(t.muted));
+                ui.label(RichText::new(tr(APPS_OFF)).color(t.muted));
             } else {
                 let mut some = pick.only_apps.is_some();
-                if ui.checkbox(&mut some, "Only the apps I choose").changed() {
+                if ui
+                    .checkbox(&mut some, tr("Only the apps I choose"))
+                    .changed()
+                {
                     pick.only_apps = some.then(BTreeSet::new);
                     // Every app ticked at first, so one can be left out.
                     if let (Some(chosen), Some(Some(Ok(list)))) = (&mut pick.only_apps, apps_read) {
@@ -1998,17 +2056,17 @@ impl App {
                 if let Some(chosen) = &mut pick.only_apps {
                     match apps_read {
                         _ if serial.is_none() => {
-                            ui.label(RichText::new(APPS_NEED_DEBUGGING).color(t.muted));
+                            ui.label(RichText::new(tr(APPS_NEED_DEBUGGING)).color(t.muted));
                         }
                         None => read_apps = true,
                         Some(None) => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
-                                ui.label("Reading the phone's apps…");
+                                ui.label(tr("Reading the phone's apps…"));
                             });
                         }
                         Some(Some(Err(e))) => {
-                            ui.label(RichText::new(e).color(t.warning));
+                            ui.label(RichText::new(translate(e)).color(t.warning));
                         }
                         Some(Some(Ok(list))) => {
                             app_choice(ui, t, chosen, list, app_filter, &row);
@@ -2016,13 +2074,13 @@ impl App {
                     }
                 }
             }
-            heading(ui, "Messages");
+            heading(ui, tr("Messages"));
             if !pick.saves_personal() || !pick.personal[MESSAGES_TILE] {
-                ui.label(RichText::new(MESSAGES_OFF).color(t.muted));
+                ui.label(RichText::new(tr(MESSAGES_OFF)).color(t.muted));
             } else {
                 let mut some = pick.conversations.is_some();
                 if ui
-                    .checkbox(&mut some, "Only the conversations I choose")
+                    .checkbox(&mut some, tr("Only the conversations I choose"))
                     .changed()
                 {
                     pick.conversations = some.then(|| match &convs {
@@ -2035,7 +2093,7 @@ impl App {
                     match &convs {
                         _ if convs_root.is_none() => {
                             ui.add(
-                                egui::Label::new(RichText::new(NEEDS_A_BACKUP).color(t.muted))
+                                egui::Label::new(RichText::new(tr(NEEDS_A_BACKUP)).color(t.muted))
                                     .wrap(),
                             );
                         }
@@ -2044,23 +2102,25 @@ impl App {
                     }
                 }
             }
-            heading(ui, "Checking");
-            ui.checkbox(&mut pick.check_contents, "Check file contents");
+            heading(ui, tr("Checking"));
+            ui.checkbox(&mut pick.check_contents, tr("Check file contents"));
             ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
-            heading(ui, "Phone setup");
-            ui.add(egui::Label::new(RichText::new(SETUP_NOTE).color(t.muted)).wrap());
+            heading(ui, tr("Phone setup"));
+            ui.add(egui::Label::new(RichText::new(tr(SETUP_NOTE)).color(t.muted)).wrap());
             ui.add_enabled(
                 pick.saves_personal(),
-                egui::Checkbox::new(&mut pick.blocked, "Blocked numbers"),
+                egui::Checkbox::new(&mut pick.blocked, tr("Blocked numbers")),
             );
-            ui.add(egui::Label::new(RichText::new(BLOCKED_NOTE).color(t.muted)).wrap());
+            ui.add(egui::Label::new(RichText::new(tr(BLOCKED_NOTE)).color(t.muted)).wrap());
             ui.add(
-                egui::Label::new(RichText::new(phone_backup::setup::NOT_POSSIBLE).color(t.muted))
-                    .wrap(),
+                egui::Label::new(
+                    RichText::new(tr(phone_backup::setup::NOT_POSSIBLE)).color(t.muted),
+                )
+                .wrap(),
             );
             if let Some((.., total, n)) = tally {
                 ui.add_space(8.0);
-                ui.label(format!(
+                ui.label(tf!(
                     "About {} in {} will be backed up.",
                     size(total),
                     files(n)
@@ -2160,12 +2220,12 @@ impl App {
                 result_box(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
-                        RichText::new("Backup stopped")
+                        RichText::new(tr("Backup stopped"))
                             .font(semibold(16.0))
                             .color(t.error),
                     );
                     // Each error says what to do; not every one is the phone's fault.
-                    ui.label(e);
+                    ui.label(translate(e));
                 });
             }
             Some(Ok(summaries)) => {
@@ -2175,12 +2235,12 @@ impl App {
                         ui.set_width(ui.available_width());
                         // The others were backed up: this is not the whole backup stopping.
                         let title = match self.phones_failed.len() {
-                            1 => "1 phone was not backed up".to_string(),
-                            n => format!("{n} phones were not backed up"),
+                            1 => tr("1 phone was not backed up").to_string(),
+                            n => tf!("{} phones were not backed up", n),
                         };
                         ui.label(RichText::new(title).font(semibold(16.0)).color(t.error));
                         for e in &self.phones_failed {
-                            ui.label(e);
+                            ui.label(translate(e));
                         }
                     });
                 }
@@ -2200,78 +2260,81 @@ impl App {
                         ui.set_width(ui.available_width());
                         let clean = problems(std::slice::from_ref(s)) == 0;
                         let title = match (clean, summaries.len() > 1) {
-                            (true, false) => "Backup finished".to_string(),
-                            (false, false) => "Backup finished with problems".to_string(),
-                            (true, true) => format!("{}: backup finished", s.name),
-                            (false, true) => format!("{}: backup finished with problems", s.name),
+                            (true, false) => tr("Backup finished").to_string(),
+                            (false, false) => tr("Backup finished with problems").to_string(),
+                            (true, true) => tf!("{}: backup finished", s.name),
+                            (false, true) => tf!("{}: backup finished with problems", s.name),
                         };
                         let ink = if clean { t.ink } else { t.warning };
                         ui.label(RichText::new(title).font(semibold(16.0)).color(ink));
                         let in_backup = files(s.files - s.errors.len().min(s.files));
                         if s.pick.files || s.pick.apps {
                             ui.label(if s.files == 0 {
-                                "No files were found on the phone.".to_string()
+                                tr("No files were found on the phone.").to_string()
                             } else if s.copied == 0 && s.errors.is_empty() {
-                                format!("Nothing new to copy. The backup already holds {in_backup}.")
+                                tf!("Nothing new to copy. The backup already holds {}.", in_backup)
                             } else {
-                                format!("Copied {} that {} new or changed. The backup now holds {in_backup}.", files(s.copied), words::were(s.copied))
+                                match s.copied {
+                                    1 => tf!("Copied 1 file that was new or changed. The backup now holds {}.", in_backup),
+                                    n => tf!("Copied {} files that were new or changed. The backup now holds {}.", count(n), in_backup),
+                                }
                             });
                         }
                         if !s.errors.is_empty() {
-                            let list = if s.report_saved { " The list is in report.txt." } else { "" };
+                            let list = if s.report_saved { tr(" The list is in report.txt.") } else { "" };
                             ui.label(
-                                RichText::new(format!("{} could not be copied. Back up again to retry them.{list}", files(s.errors.len())))
+                                RichText::new(tf!("{} could not be copied. Back up again to retry them.{}", files(s.errors.len()), list))
                                     .color(t.error),
                             );
                         }
                         // With no report saved, the screen is the only list of what failed.
                         if !s.report_saved {
                             for e in s.errors.iter().take(SHOWN_ERRORS) {
-                                ui.label(RichText::new(e).color(t.error));
+                                ui.label(RichText::new(translate(e)).color(t.error));
                             }
                             if s.errors.len() > SHOWN_ERRORS {
-                                ui.label(muted(&format!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
+                                ui.label(muted(&tf!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
                             }
                         }
                         for problem in &s.problems {
-                            ui.label(RichText::new(problem).color(t.warning));
+                            ui.label(RichText::new(translate(problem)).color(t.warning));
                         }
                         if s.full {
-                            let mut saved: Vec<_> = s.pick.apps.then(|| "installed apps".to_string()).into_iter().collect();
-                            saved.extend(s.data.iter().filter(|d| matches!(d.1, Kept::Saved | Kept::Partly)).map(|d| d.0.to_lowercase()));
-                            let refused: Vec<_> = s.data.iter().filter(|d| d.1 == Kept::Refused).map(|d| d.0.to_lowercase()).collect();
+                            let mut saved: Vec<_> = s.pick.apps.then(|| tr("installed apps").to_string()).into_iter().collect();
+                            saved.extend(s.data.iter().filter(|d| matches!(d.1, Kept::Saved | Kept::Partly)).map(|d| lang::inside(tr(d.0))));
+                            let refused: Vec<_> = s.data.iter().filter(|d| d.1 == Kept::Refused).map(|d| lang::inside(tr(d.0))).collect();
                             if !saved.is_empty() {
-                                ui.label(format!("Also saved: {}.", saved.join(", ")));
-                                if saved.iter().any(|d| d == "contacts") {
+                                ui.label(tf!("Also saved: {}.", saved.join(", ")));
+                                if s.data.iter().any(|d| d.0 == "Contacts" && matches!(d.1, Kept::Saved | Kept::Partly)) {
                                     ui.label(muted(&contacts_note()));
                                 }
                             }
                             if !refused.is_empty() {
-                                ui.label(format!("Your phone did not allow reading {}.", or_list(&refused)));
+                                ui.label(tf!("Your phone did not allow reading {}.", or_list(&refused)));
                             }
                             // Data this computer could not save has its own note, below.
                             if s.data.iter().any(|d| d.1 == Kept::Partly) {
-                                ui.label("Some pictures in picture messages could not be saved. Back up again to try them again.");
+                                ui.label(tr("Some pictures in picture messages could not be saved. Back up again to try them again."));
                             }
                         } else {
-                            ui.label("Apps, contacts and messages were not saved. Turn on USB debugging to include them.");
+                            ui.label(tr("Apps, contacts and messages were not saved. Turn on USB debugging to include them."));
                         }
                         for note in &s.notes {
-                            ui.label(note);
+                            ui.label(translate(note));
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if quiet(ui, t, "Open backup folder", true).clicked() {
+                            if quiet(ui, t, tr("Open backup folder"), true).clicked() {
                                 let _ = phone::start_alone(phone::explorer().arg(&s.root));
                             }
-                            if s.report_saved && quiet(ui, t, "Open report", true).clicked() {
+                            if s.report_saved && quiet(ui, t, tr("Open report"), true).clicked() {
                                 let _ = phone::start_alone(phone::explorer().arg(s.root.join(backup::REPORT)));
                             }
                             // Copying shows nothing by itself, so the button says it worked for 2 s.
                             let id = egui::Id::unique("copied").with(&s.root);
                             let now = ui.input(|i| i.time);
                             let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 2.0);
-                            let label = if copied { "Copied" } else { "Copy problem list" };
+                            let label = if copied { tr("Copied") } else { tr("Copy problem list") };
                             if !s.errors.is_empty() && quiet(ui, t, label, true).clicked() {
                                 ui.ctx().copy_text(s.errors.join("\n"));
                                 ui.ctx().data_mut(|d| d.insert_temp(id, now));
@@ -2315,12 +2378,16 @@ fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
     if Path::new(USB_RULE_INSTALLED).exists() {
         said(
             ui,
-            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar.",
+            tr(
+                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar.",
+            ),
         );
     } else {
         said(
             ui,
-            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. To allow it, run this in a terminal, then unplug the phone and plug it in again:",
+            tr(
+                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. To allow it, run this in a terminal, then unplug the phone and plug it in again:",
+            ),
         );
         let command = usb_rule_command();
         ui.add(
@@ -2328,7 +2395,7 @@ fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
                 .selectable(true)
                 .wrap(),
         );
-        if quiet(ui, t, "Copy command", true).clicked() {
+        if quiet(ui, t, tr("Copy command"), true).clicked() {
             ui.ctx().copy_text(command);
         }
     }
@@ -2336,10 +2403,12 @@ fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
     {
         said(
             ui,
-            "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
+            tr(
+                "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Install Phone Backup from its package, which adds the rule for that, then unplug the phone and plug it in again.",
+            ),
         );
         ui.hyperlink_to(
-            "Add the rule by hand",
+            tr("Add the rule by hand"),
             concat!(
                 env!("CARGO_PKG_REPOSITORY"),
                 "/blob/main/packaging/linux/README.md"

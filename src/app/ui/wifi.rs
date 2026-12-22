@@ -25,7 +25,11 @@ pub(crate) fn qr_image(ui: &mut egui::Ui, qr: &qrcodegen::QrCode) {
     let px = (ui.available_width() / n as f32).floor().clamp(2.0, 5.0);
     let (rect, response) = ui.allocate_exact_size(vec2(px, px) * n as f32, egui::Sense::hover());
     response.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Image, true, "QR code to scan with the phone")
+        egui::WidgetInfo::labeled(
+            egui::Role::Image,
+            true,
+            tr("QR code to scan with the phone"),
+        )
     });
     let p = ui.painter();
     let origin = rect.min.round();
@@ -92,9 +96,14 @@ impl App {
     }
 
     pub(crate) fn wifi_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
-        if dialog(ctx, "wifi", "Connect over Wi-Fi", 400.0, "Close", |ui| {
-            self.wifi(ui, t)
-        }) {
+        if dialog(
+            ctx,
+            "wifi",
+            tr("Connect over Wi-Fi"),
+            400.0,
+            tr("Close"),
+            |ui| self.wifi(ui, t),
+        ) {
             self.close_wifi();
         }
     }
@@ -118,40 +127,40 @@ impl App {
             super::restore_tab::forget_typing(&self.ctx);
             Some(vec!["pair".into(), addr, code])
         } else {
-            self.wifi_msg = Some(Err(
-                "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code."
-                    .into(),
-            ));
+            self.wifi_msg = Some(Err(tr(
+                "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code.",
+            )
+            .into()));
             None
         }
     }
 
     pub(crate) fn wifi(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let muted = |s: &str| RichText::new(s).color(t.muted);
-        ui.label(muted("The phone and this computer must be on the same Wi-Fi. On the phone, open Settings, Developer options, Wireless debugging."));
+        ui.label(muted(tr("The phone and this computer must be on the same Wi-Fi. On the phone, open Settings, Developer options, Wireless debugging.")));
         ui.add_space(12.0);
-        ui.label(RichText::new("1. Pair (first time only)").font(semibold(14.0)));
+        ui.label(RichText::new(tr("1. Pair (first time only)")).font(semibold(14.0)));
         let working = self.wifi_working;
         if let Some(qr) = &self.qr {
-            ui.label(muted("Tap Pair device with QR code and scan this."));
+            ui.label(muted(tr("Tap Pair device with QR code and scan this.")));
             qr_image(ui, qr);
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label("Waiting for the phone to scan the code…");
+                ui.label(tr("Waiting for the phone to scan the code…"));
             });
         } else if ui
-            .add_enabled(!working, egui::Button::new("Show QR code"))
+            .add_enabled(!working, egui::Button::new(tr("Show QR code")))
             .clicked()
         {
             self.show_qr();
         }
         ui.add_space(8.0);
-        ui.label(muted(
+        ui.label(muted(tr(
             "Or tap Pair device with pairing code, then type what it shows.",
-        ));
+        )));
         let mut fields = |ui: &mut egui::Ui| {
             ui.vertical(|ui| {
-                let label = ui.label(muted("IP address and port"));
+                let label = ui.label(muted(tr("IP address and port")));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.pair_addr)
                         .hint_text("192.168.1.5:37145")
@@ -160,7 +169,7 @@ impl App {
                 .labelled_by(label.id);
             });
             ui.vertical(|ui| {
-                let label = ui.label(muted("Pairing code"));
+                let label = ui.label(muted(tr("Pairing code")));
                 ui.add(
                     egui::TextEdit::singleline(&mut self.pair_code)
                         .hint_text("123456")
@@ -176,45 +185,46 @@ impl App {
             fields(ui);
         }
         if ui
-            .add_enabled(!working, egui::Button::new("Pair"))
+            .add_enabled(!working, egui::Button::new(tr("Pair")))
             .clicked()
             && let Some(args) = self.pair_args()
         {
             self.run_wifi(args);
         }
         ui.add_space(12.0);
-        ui.label(RichText::new("2. Connect").font(semibold(14.0)));
-        ui.label(muted(
+        ui.label(RichText::new(tr("2. Connect")).font(semibold(14.0)));
+        ui.label(muted(tr(
             "Type the IP address and port shown at the top of the Wireless debugging screen.",
-        ));
+        )));
         ui.add(
             egui::TextEdit::singleline(&mut self.connect_addr)
                 .hint_text("192.168.1.5:41235")
                 .desired_width(f32::INFINITY),
         )
-        .accessible_name("IP address and port to connect to");
+        .accessible_name(tr("IP address and port to connect to"));
         if ui
-            .add_enabled(!working, egui::Button::new("Connect"))
+            .add_enabled(!working, egui::Button::new(tr("Connect")))
             .clicked()
         {
             let addr = self.connect_addr.trim().to_string();
             if valid_addr(&addr) {
                 self.run_wifi(vec!["connect".into(), addr]);
             } else {
-                self.wifi_msg = Some(Err(
-                    "Type the address with its port, like 192.168.1.5:41235.".into(),
-                ));
+                self.wifi_msg = Some(Err(tr(
+                    "Type the address with its port, like 192.168.1.5:41235.",
+                )
+                .into()));
             }
         }
         match &self.wifi_msg {
             _ if working => {
-                ui.label("Working…");
+                ui.label(tr("Working…"));
             }
             Some(Ok(m)) => {
-                ui.label(m);
+                ui.label(translate(m));
             }
             Some(Err(m)) => {
-                ui.label(RichText::new(m).color(t.error));
+                ui.label(RichText::new(translate(m)).color(t.error));
             }
             None => {}
         }

@@ -74,7 +74,7 @@ impl App {
         };
         ui.add(
             egui::Label::new(txt(
-                &format!(
+                &tf!(
                     "{} on {}",
                     view.layout.summary(),
                     view.layout.home_app_name()
@@ -91,19 +91,19 @@ impl App {
             view.page = view.page.min(pages - 1);
             ui.horizontal(|ui| {
                 if quiet(ui, t, "\u{E76B}", view.page > 0)
-                    .on_hover_text("Page before")
+                    .on_hover_text(tr("Page before"))
                     .clicked()
                 {
                     view.page -= 1;
                 }
                 ui.label(txt(
-                    &format!("Page {} of {pages}", view.page + 1),
+                    &tf!("Page {} of {}", view.page + 1, pages),
                     12.0,
                     400.0,
                     t.muted,
                 ));
                 if quiet(ui, t, "\u{E76C}", view.page + 1 < pages)
-                    .on_hover_text("Next page")
+                    .on_hover_text(tr("Next page"))
                     .clicked()
                 {
                     view.page += 1;
@@ -133,7 +133,7 @@ impl App {
         if view.phone.is_some() {
             ui.add(
                 egui::Label::new(txt(
-                    &format!("{done} of {of} already in place on the phone."),
+                    &tf!("{} of {} already in place on the phone.", done, of),
                     13.0,
                     600.0,
                     t.accent,
@@ -146,7 +146,7 @@ impl App {
             if step.group != group {
                 group = step.group.clone();
                 ui.add_space(6.0);
-                ui.label(txt(&group, 13.0, 600.0, t.ink));
+                ui.label(txt(&translate(&group), 13.0, 600.0, t.ink));
             }
             ui.horizontal_top(|ui| {
                 let mark = match step.done {
@@ -157,21 +157,21 @@ impl App {
                 if !mark.is_empty() {
                     icon(ui, r.center(), mark, 12.0, t.accent);
                 }
-                ui.add(egui::Label::new(txt(&step.text, 12.0, 400.0, t.ink)).wrap());
+                ui.add(egui::Label::new(txt(&translate(&step.text), 12.0, 400.0, t.ink)).wrap());
             });
         }
         if !view.left.is_empty() {
             ui.add_space(8.0);
-            ui.label(txt("Left for you to do", 13.0, 600.0, t.ink));
+            ui.label(txt(tr("Left for you to do"), 13.0, 600.0, t.ink));
             for line in &view.left {
-                ui.add(egui::Label::new(txt(line, 12.0, 400.0, t.ink)).wrap());
+                ui.add(egui::Label::new(txt(&translate(line), 12.0, 400.0, t.ink)).wrap());
             }
         }
         if view.asking {
             ui.add_space(10.0);
             ui.add(
                 egui::Label::new(txt(
-                    "The app will move icons on the phone's home screen by touch, one at a time, and check each one. Keep the phone unlocked on the table and do not touch it until it ends; press Stop here at any time. Nothing is removed or uninstalled: an icon in the way goes to a page at the end. Widgets are left for you to add.",
+                    tr("The app will move icons on the phone's home screen by touch, one at a time, and check each one. Keep the phone unlocked on the table and do not touch it until it ends; press Stop here at any time. Nothing is removed or uninstalled: an icon in the way goes to a page at the end. Widgets are left for you to add."),
                     12.0,
                     400.0,
                     t.ink,
@@ -195,12 +195,12 @@ impl App {
             .as_ref()
             .is_some_and(|v| Some(&v.folder) == folder.as_ref());
         if !shown {
-            if primary(ui, t, "Show", can)
+            if primary(ui, t, tr("Show"), can)
                 && let Some(f) = folder
                 && !self.ask_password(&f, false)
             {
                 self.run_tool("home", move |say| {
-                    say("Reading the home screen in the backup…".into());
+                    say(tr("Reading the home screen in the backup…").into());
                     tools::Done::HomeShown(home_shown(&f))
                 });
             }
@@ -219,7 +219,7 @@ impl App {
             }
         };
         if asking {
-            if primary(ui, t, "Start arranging", can && phone_ready.is_some())
+            if primary(ui, t, tr("Start arranging"), can && phone_ready.is_some())
                 && let Some(serial) = phone_ready.clone()
             {
                 set_asking(self, false);
@@ -232,7 +232,7 @@ impl App {
                     )
                 });
             }
-            if quiet(ui, t, "Cancel", true).clicked() {
+            if quiet(ui, t, tr("Cancel"), true).clicked() {
                 set_asking(self, false);
             }
             return;
@@ -240,16 +240,16 @@ impl App {
         if primary(
             ui,
             t,
-            "Arrange it for me (beta)",
+            tr("Arrange it for me (beta)"),
             can && phone_ready.is_some(),
         ) {
             set_asking(self, true);
         }
-        if quiet(ui, t, "Check the phone", can && phone_ready.is_some()).clicked()
+        if quiet(ui, t, tr("Check the phone"), can && phone_ready.is_some()).clicked()
             && let Some(serial) = phone_ready.clone()
         {
             self.run_tool("home", move |say| {
-                say("Reading the phone's home screen…".into());
+                say(tr("Reading the phone's home screen…").into());
                 let device = phone::AdbDevice::new(serial.as_str());
                 tools::Done::HomePhone(match hs::read_home_screen(&device) {
                     Ok(hs::Read::Saved(l)) => Ok(l),
@@ -259,7 +259,13 @@ impl App {
             });
         }
         if let Some(before) = before
-            && quiet(ui, t, "Put it back as it was", can && phone_ready.is_some()).clicked()
+            && quiet(
+                ui,
+                t,
+                tr("Put it back as it was"),
+                can && phone_ready.is_some(),
+            )
+            .clicked()
             && let Some(serial) = phone_ready.clone()
         {
             self.run_tool("home", move |say| {
@@ -271,7 +277,7 @@ impl App {
                 )
             });
         }
-        if quiet(ui, t, "Save pictures…", can).clicked() {
+        if quiet(ui, t, tr("Save pictures…"), can).clicked() {
             self.choose_path(
                 || rfd::FileDialog::new().pick_folder(),
                 move |app, dir| {
@@ -301,13 +307,13 @@ impl App {
                 }
             }
             tools::Done::HomeArranged(Ok(done)) => {
-                let said = format!(
+                let said = tf!(
                     "Arranged: {} in place.{}",
                     files_or_icons(done.placed),
                     if done.left.is_empty() {
                         String::new()
                     } else {
-                        " The rest is listed below for you to do.".into()
+                        tr(" The rest is listed below for you to do.").into()
                     }
                 );
                 if let Some(v) = self.home_view.as_mut() {
@@ -333,15 +339,15 @@ impl App {
 /// "1 icon", "12 icons".
 fn files_or_icons(n: usize) -> String {
     match n {
-        1 => "1 icon".into(),
-        n => format!("{n} icons"),
+        1 => tr("1 icon").into(),
+        n => tf!("{} icons", n),
     }
 }
 
 /// The saved home screen of the backup at `folder`, with its pictures.
 fn home_shown(folder: &Path) -> Result<tools::HomeShown, String> {
     let layout = hs::saved(folder).filter(|l| !l.items.is_empty()).ok_or_else(|| {
-        "This backup holds no home screen layout. Back up the phone again with apps ticked: phones whose home screen app shares its layout (Pixel, Nothing, Motorola and others) save it."
+        tr("This backup holds no home screen layout. Back up the phone again with apps ticked: phones whose home screen app shares its layout (Pixel, Nothing, Motorola and others) save it.")
             .to_string()
     })?;
     let pictures = hs::pictures(&layout)?;

@@ -223,22 +223,24 @@ impl CloudState {
 /// The status line of one backup in one account, as the Restore page shows it.
 pub(crate) fn sent_line(kind: Kind, when: Option<&(u64, String)>, now: u64) -> String {
     match when {
-        None => format!("{}: not sent yet.", kind.name()),
+        None => tf!("{}: not sent yet.", kind.name()),
         Some((at, line)) => {
             let days = now.saturating_sub(*at) / 86_400;
-            format!("{line} (last sent {})", days_ago(Some(days)))
+            tf!("{} (last sent {})", line, days_ago(Some(days)))
         }
     }
 }
 
 /// What unticking "Keep a copy on this PC" does.
-pub(crate) const KEEP_PC_NOTE: &str = phone_backup::by_system!(
+pub(crate) const KEEP_PC_NOTE: &str = msg!(phone_backup::by_system!(
     "Straight to cloud (beta): after each backup, photos and files leave this PC once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first.",
     "Straight to cloud (beta): after each backup, photos and files leave this computer once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first."
-);
+));
 
 /// A backup that keeps some files only in the cloud, on the Restore page.
-pub(crate) const CLOUD_ONLY_NOTE: &str = "Some photos and files of this backup are kept only in the cloud. Download it from Backups in your cloud before restoring them.";
+pub(crate) const CLOUD_ONLY_NOTE: &str = msg!(
+    "Some photos and files of this backup are kept only in the cloud. Download it from Backups in your cloud before restoring them."
+);
 
 /// Seconds since 1970, now.
 fn now_secs() -> u64 {
@@ -251,49 +253,40 @@ fn now_secs() -> u64 {
 pub(crate) fn before_lines(kind: Kind) -> Vec<String> {
     let (name, company, free) = (kind.name(), kind.company(), kind.free_gb());
     let mut lines = vec![
-        "Speed: your internet upload speed decides. At 10 Mbps, about 4.5 GB an hour, so a 50 GB phone takes about 11 hours the first time. Later backups send only what changed.".to_string(),
-        format!(
-            "Space: {company} gives {free} GB free{}. If it fills, the send stops and nothing already there is harmed.",
-            if kind == Kind::GoogleDrive {
-                ", shared with Gmail and Google Photos"
+        tr("Speed: your internet upload speed decides. At 10 Mbps, about 4.5 GB an hour, so a 50 GB phone takes about 11 hours the first time. Later backups send only what changed.").to_string(),
+        tf!("Space: {} gives {} GB free{}. If it fills, the send stops and nothing already there is harmed.", company, free, if kind == Kind::GoogleDrive {
+                tr(", shared with Gmail and Google Photos")
             } else {
                 ""
-            }
-        ),
-        format!(
-            phone_backup::by_system!("Your PC stays on. The phone's files travel phone to PC to {company}. The phone can be unplugged once its part is done, but the PC must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time.", "Your computer stays on. The phone's files travel phone to computer to {company}. The phone can be unplugged once its part is done, but the computer must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time."),
-            company = company
-        ),
-        "Data plan: on a mobile hotspot or metered Wi-Fi the app asks first.".to_string(),
-        format!(
-            "Privacy: without Lock, {company} can read every file. With Lock, {company} still sees file names, sizes and dates."
-        ),
-        format!(
-            phone_backup::by_system!("{company}'s rules apply: your account, its space and its terms are {company}'s. Keep the copy on this PC too unless you are sure.", "{company}'s rules apply: your account, its space and its terms are {company}'s. Keep the copy on this computer too unless you are sure."),
-            company = company
-        ),
-        phone_backup::by_system!("Getting it back means downloading it to a PC first, so you need free space there.", "Getting it back means downloading it to a computer first, so you need free space there.")
+            }),
+        tf!(phone_backup::by_system!("Your PC stays on. The phone's files travel phone to PC to {}. The phone can be unplugged once its part is done, but the PC must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time.", "Your computer stays on. The phone's files travel phone to computer to {}. The phone can be unplugged once its part is done, but the computer must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time."), company),
+        tr("Data plan: on a mobile hotspot or metered Wi-Fi the app asks first.").to_string(),
+        tf!("Privacy: without Lock, {} can read every file. With Lock, {} still sees file names, sizes and dates.", company, company),
+        tf!(phone_backup::by_system!("{}'s rules apply: your account, its space and its terms are {}'s. Keep the copy on this PC too unless you are sure.", "{}'s rules apply: your account, its space and its terms are {}'s. Keep the copy on this computer too unless you are sure."), company, company),
+        tr(phone_backup::by_system!("Getting it back means downloading it to a PC first, so you need free space there.", "Getting it back means downloading it to a computer first, so you need free space there."))
             .to_string(),
     ];
     match kind {
         Kind::GoogleDrive => {
-            lines.push("Up to 750 GB can be sent to Google Drive per day.".to_string())
+            lines.push(tr("Up to 750 GB can be sent to Google Drive per day.").to_string())
         }
         Kind::OneDrive => lines.push(
-            "A work or school account may need your IT team to approve Phone Backup.".to_string(),
+            tr("A work or school account may need your IT team to approve Phone Backup.")
+                .to_string(),
         ),
         Kind::Dropbox => {}
     }
-    lines.push(format!(
-        "Backups go to {}, and the app can see only that folder of your {name}.",
-        kind.folder()
+    lines.push(tf!(
+        "Backups go to {}, and the app can see only that folder of your {}.",
+        kind.folder(),
+        name
     ));
     lines
 }
 
 /// What Lock means, shown when it is turned off.
 pub(crate) fn no_lock_warning(kind: Kind) -> String {
-    format!(
+    tf!(
         "Without Lock, {} can open every photo, message and contact in this backup. Lock hides what is inside each file; file names, sizes and dates stay visible.",
         kind.company()
     )
@@ -302,10 +295,7 @@ pub(crate) fn no_lock_warning(kind: Kind) -> String {
 /// Why a backup is not sent to an account that sends locked backups only, or None to send it.
 pub(crate) fn lock_refusal(a: &Account, has_password: bool) -> Option<String> {
     (a.lock && !has_password).then(|| {
-        format!(
-            "Not sent to {}: Lock is on and this backup has no password. Give it one on the Restore page (Password…), or turn Lock off in Settings > Cloud.",
-            a.kind.name()
-        )
+        tf!("Not sent to {}: Lock is on and this backup has no password. Give it one on the Restore page (Password…), or turn Lock off in Settings > Cloud.", a.kind.name())
     })
 }
 
@@ -374,7 +364,7 @@ impl App {
     fn cloud_connect(&mut self, kind: Kind) {
         let (ids, vault) = (self.cloud.ids.clone(), self.cloud.vault.clone());
         self.cloud_job(
-            format!(
+            tf!(
                 "Waiting for the {} sign-in in your browser…",
                 kind.company()
             ),
@@ -394,8 +384,9 @@ impl App {
                             lock: true,
                         });
                     }
-                    app.cloud.msg = Some(Ok(format!(
-                        "Connected as {email}. Backups go to {}.",
+                    app.cloud.msg = Some(Ok(tf!(
+                        "Connected as {}. Backups go to {}.",
+                        email,
                         kind.folder()
                     )));
                 }
@@ -412,7 +403,7 @@ impl App {
         };
         let cloud = self.cloud.open(&a);
         self.cloud_job(
-            format!("Signing out of {}…", a.kind.name()),
+            tf!("Signing out of {}…", a.kind.name()),
             move |_| cloud.sign_out(),
             move |app, r| {
                 let p = &mut app.cloud.prefs;
@@ -420,17 +411,8 @@ impl App {
                     p.accounts.remove(i);
                 }
                 app.cloud.msg = Some(match r.and_then(|r| r.map_err(|e| e.to_string())) {
-                    Ok(()) => Ok(format!(
-                        "Signed out of {} ({}). The backups already there stay.",
-                        a.kind.name(),
-                        a.email
-                    )),
-                    Err(e) => Err(format!(
-                        phone_backup::by_system!("Signed out on this PC, but {} did not answer: {e} You can remove Phone Backup on {}.", "Signed out on this computer, but {} did not answer: {e} You can remove Phone Backup on {}."),
-                        a.kind.company(),
-                        cloud::access_page(a.kind),
-                        e = e
-                    )),
+                    Ok(()) => Ok(tf!("Signed out of {} ({}). The backups already there stay.", a.kind.name(), a.email)),
+                    Err(e) => Err(tf!(phone_backup::by_system!("Signed out on this PC, but {} did not answer: {} You can remove Phone Backup on {}.", "Signed out on this computer, but {} did not answer: {} You can remove Phone Backup on {}."), a.kind.company(), e, cloud::access_page(a.kind))),
                 });
             },
         );
@@ -450,7 +432,7 @@ impl App {
     pub(crate) fn cloud_send(&mut self, roots: Vec<PathBuf>, auto: bool, metered_ok: bool) {
         if self.cloud.busy.is_some() {
             self.cloud.msg = Some(Err(
-                "A cloud job is running. Send again when it ends.".to_string()
+                tr("A cloud job is running. Send again when it ends.").to_string()
             ));
             return;
         }
@@ -463,9 +445,10 @@ impl App {
             .cloned()
             .collect();
         if accounts.is_empty() {
-            self.cloud.msg = Some(Err(
-                "No cloud is connected. Connect one in Settings > Cloud.".to_string(),
-            ));
+            self.cloud.msg = Some(Err(tr(
+                "No cloud is connected. Connect one in Settings > Cloud.",
+            )
+            .to_string()));
             return;
         }
         if !metered_ok && cloud::metered() {
@@ -489,14 +472,14 @@ impl App {
         // leave this PC while a cloud that should have it does not.
         let release = !self.cloud.prefs.keep_pc && opened.len() == self.cloud.prefs.accounts.len();
         let names: Vec<&str> = opened.iter().map(|(a, _)| a.kind.name()).collect();
-        let what = format!(
+        let what = tf!(
             "{}Sending to {}…",
             if auto {
-                "The phone can be unplugged. "
+                tr("The phone can be unplugged. ")
             } else {
                 ""
             },
-            names.join(" and ")
+            names.join(tr(" and "))
         );
         self.cloud_job(
             what,
@@ -519,10 +502,10 @@ impl App {
                     }
                     if release && all_sent && !job::stopped() {
                         report(Msg::Status(
-                            phone_backup::by_system!(
+                            tr(phone_backup::by_system!(
                                 "Checking each file in the cloud before it leaves this PC…",
                                 "Checking each file in the cloud before it leaves this computer…"
-                            )
+                            ))
                             .into(),
                         ));
                         let clouds: Vec<&dyn Remote> =
@@ -530,7 +513,7 @@ impl App {
                         let freed = cloud::release_sent(root, &clouds)
                             .map(|r| r.line())
                             .map_err(|e| e.to_string());
-                        let said = freed.map(|l| format!("Straight to cloud (beta): {l}"));
+                        let said = freed.map(|l| tf!("Straight to cloud (beta): {}", l));
                         out.push((root.clone(), None, said));
                     }
                 }
@@ -578,7 +561,7 @@ impl App {
         if stopped && !self.cloud.close_anyway {
             // Stopped by hand: nothing is sent again by itself at the next start.
             self.cloud.prefs.pending.clear();
-            lines.push("Stopped. The next send carries on where this one ended.".to_string());
+            lines.push(tr("Stopped. The next send carries on where this one ended.").to_string());
             failed = true;
         }
         let text = lines.join(" ");
@@ -631,7 +614,7 @@ impl App {
         let cloud = self.cloud.open(&a);
         let dest = self.dest.clone();
         self.cloud_job(
-            format!("Downloading {} from {}…", l.folder, a.kind.name()),
+            tf!("Downloading {} from {}…", l.folder, a.kind.name()),
             move |report| {
                 let into = cloud::download_place(&dest, &l.folder, cloud.as_ref());
                 cloud::download_backup(cloud.as_ref(), &l.folder, &into, &Parts::default(), report)
@@ -642,7 +625,7 @@ impl App {
                 app.cloud.msg = Some(match r.and_then(|r| r) {
                     Ok((into, line)) => {
                         app.scan(&app.dest.clone());
-                        Ok(format!("Downloaded to {}. {line}", into.display()))
+                        Ok(tf!("Downloaded to {}. {}", into.display(), line))
                     }
                     Err(e) => Err(e),
                 });
@@ -666,7 +649,7 @@ impl App {
         let cloud = self.cloud.open(&a);
         let root = self.dest.join(&l.folder);
         self.cloud_job(
-            format!("Checking {} in {}…", l.folder, a.kind.name()),
+            tf!("Checking {} in {}…", l.folder, a.kind.name()),
             move |report| {
                 cloud::check_cloud(cloud.as_ref(), &l.folder, &root, whole, report)
                     .map(|c| c.line(a.kind.name()))
@@ -702,10 +685,10 @@ impl App {
     pub(crate) fn cloud_plate(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.label(txt("Cloud", 13.0, 600.0, t.ink));
+            ui.label(txt(tr("Cloud"), 13.0, 600.0, t.ink));
             ui.add(
                 egui::Label::new(txt(
-                    phone_backup::by_system!("Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this PC, sees only its own folder there, and keeps no account of its own.", "Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this computer, sees only its own folder there, and keeps no account of its own."),
+                    tr(phone_backup::by_system!("Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this PC, sees only its own folder there, and keeps no account of its own.", "Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this computer, sees only its own folder there, and keeps no account of its own.")),
                     12.0,
                     400.0,
                     t.muted,
@@ -718,27 +701,22 @@ impl App {
             for (i, a) in self.cloud.prefs.accounts.iter_mut().enumerate() {
                 ui.add(
                     egui::Label::new(txt(
-                        &format!(
-                            "{}: connected as {}. Backups go to {}.",
-                            a.kind.name(),
-                            a.email,
-                            a.kind.folder()
-                        ),
+                        &tf!("{}: connected as {}. Backups go to {}.", a.kind.name(), a.email, a.kind.folder()),
                         13.0,
                         400.0,
                         t.ink,
                     ))
                     .wrap(),
                 );
-                ui.checkbox(&mut a.auto, "Send every new backup here automatically");
-                ui.checkbox(&mut a.lock, "Lock backups sent to the cloud");
+                ui.checkbox(&mut a.auto, tr("Send every new backup here automatically"));
+                ui.checkbox(&mut a.lock, tr("Lock backups sent to the cloud"));
                 if !a.lock {
                     ui.add(
                         egui::Label::new(txt(&no_lock_warning(a.kind), 12.0, 400.0, t.warning))
                             .wrap(),
                     );
                 }
-                if quiet(ui, t, "Sign out…", !busy).clicked() {
+                if quiet(ui, t, tr("Sign out…"), !busy).clicked() {
                     remove = Some(i);
                 }
                 ui.add_space(8.0);
@@ -748,10 +726,10 @@ impl App {
             }
             ui.horizontal_wrapped(|ui| {
                 for kind in Kind::ALL {
-                    let words = format!("{} ({} GB free)", kind.name(), kind.free_gb());
+                    let words = tf!("{} ({} GB free)", kind.name(), kind.free_gb());
                     if quiet(ui, t, &words, !busy)
-                        .on_hover_text(format!("Connect your {} account.", kind.name()))
-                        .on_disabled_hover_text("Wait for the cloud job to finish.")
+                        .on_hover_text(tf!("Connect your {} account.", kind.name()))
+                        .on_disabled_hover_text(tr("Wait for the cloud job to finish."))
                         .clicked()
                     {
                         self.cloud.before = Some(kind);
@@ -767,11 +745,11 @@ impl App {
     pub(crate) fn cloud_progress(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         if self.cloud.busy.is_some() {
             ui.add_space(6.0);
-            ui.add(egui::Label::new(txt(&self.cloud.line, 12.0, 400.0, t.ink)).wrap());
+            ui.add(egui::Label::new(txt(&translate(&self.cloud.line), 12.0, 400.0, t.ink)).wrap());
             if let Some(f) = self.cloud.fraction {
                 ui.add(egui::ProgressBar::new(f).desired_height(6.0));
             }
-            if quiet(ui, t, "Stop", !self.cloud.cancel.stopped()).clicked() {
+            if quiet(ui, t, tr("Stop"), !self.cloud.cancel.stopped()).clicked() {
                 self.cloud_stop();
             }
         } else if let Some(msg) = &self.cloud.msg {
@@ -780,7 +758,7 @@ impl App {
                 Ok(m) => (m.as_str(), t.ink),
                 Err(e) => (e.as_str(), t.error),
             };
-            ui.add(egui::Label::new(txt(words, 12.0, 400.0, c)).wrap());
+            ui.add(egui::Label::new(txt(&translate(words), 12.0, 400.0, c)).wrap());
         }
     }
 
@@ -802,7 +780,7 @@ impl App {
             .collect();
         ui.horizontal_wrapped(|ui| {
             ui.label(txt(
-                &format!("Also sends to {}.", names.join(" and ")),
+                &tf!("Also sends to {}.", names.join(tr(" and "))),
                 12.0,
                 400.0,
                 t.muted,
@@ -811,16 +789,16 @@ impl App {
                 can,
                 egui::Checkbox::new(
                     &mut self.cloud.prefs.keep_pc,
-                    phone_backup::by_system!(
+                    tr(phone_backup::by_system!(
                         "Keep a copy on this PC",
                         "Keep a copy on this computer"
-                    ),
+                    )),
                 ),
             )
-            .on_hover_text(KEEP_PC_NOTE);
+            .on_hover_text(tr(KEEP_PC_NOTE));
         });
         if !self.cloud.prefs.keep_pc {
-            ui.add(egui::Label::new(txt(KEEP_PC_NOTE, 12.0, 400.0, t.warning)).wrap());
+            ui.add(egui::Label::new(txt(tr(KEEP_PC_NOTE), 12.0, 400.0, t.warning)).wrap());
         }
     }
 
@@ -833,7 +811,7 @@ impl App {
         locked: bool,
     ) {
         if phone_backup::library::Held::read(root).any_latest() {
-            ui.add(egui::Label::new(txt(CLOUD_ONLY_NOTE, 12.0, 400.0, t.warning)).wrap());
+            ui.add(egui::Label::new(txt(tr(CLOUD_ONLY_NOTE), 12.0, 400.0, t.warning)).wrap());
         }
         let now = now_secs();
         let key_root = root.to_string_lossy().into_owned();
@@ -845,19 +823,19 @@ impl App {
         let connected = !self.cloud.prefs.accounts.is_empty();
         let can = connected && !locked && self.cloud.busy.is_none();
         let why = if !connected {
-            "Connect a cloud in Settings > Cloud first."
+            tr("Connect a cloud in Settings > Cloud first.")
         } else {
-            "Wait for the job to finish."
+            tr("Wait for the job to finish.")
         };
         ui.horizontal_wrapped(|ui| {
-            if quiet(ui, t, "Send to cloud", can)
-                .on_hover_text("Sends what is new or changed since the last send.")
+            if quiet(ui, t, tr("Send to cloud"), can)
+                .on_hover_text(tr("Sends what is new or changed since the last send."))
                 .on_disabled_hover_text(why)
                 .clicked()
             {
                 self.cloud_send(vec![root.to_path_buf()], false, false);
             }
-            if quiet(ui, t, "Backups in your cloud…", connected && !locked)
+            if quiet(ui, t, tr("Backups in your cloud…"), connected && !locked)
                 .on_disabled_hover_text(why)
                 .clicked()
             {
@@ -874,9 +852,9 @@ impl App {
             let lines = before_lines(kind);
             let answer = confirm(
                 ctx,
-                &format!("Before you connect {}", kind.name()),
-                "I understand, connect",
-                "Cancel",
+                &tf!("Before you connect {}", kind.name()),
+                tr("I understand, connect"),
+                tr("Cancel"),
                 true,
                 |ui| {
                     for l in &lines {
@@ -901,25 +879,19 @@ impl App {
             };
             let answer = confirm(
                 ctx,
-                &format!("Sign out of {}?", a.kind.name()),
-                "Sign out",
-                "Cancel",
+                &tf!("Sign out of {}?", a.kind.name()),
+                tr("Sign out"),
+                tr("Cancel"),
                 true,
                 |ui| {
                     ui.add(
-                        egui::Label::new(format!(
-                            phone_backup::by_system!("The sign-in for {} is removed from this PC and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone.", "The sign-in for {} is removed from this computer and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone."),
-                            a.email,
-                            a.kind.company(),
-                            a.kind.folder(),
-                            a.kind.name()
-                        ))
+                        egui::Label::new(tf!(phone_backup::by_system!("The sign-in for {} is removed from this PC and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone.", "The sign-in for {} is removed from this computer and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone."), a.email, a.kind.company(), a.kind.folder(), a.kind.name()))
                         .wrap(),
                     );
                     ui.add_space(6.0);
                     let page = cloud::access_page(a.kind);
                     if ui
-                        .link(format!(
+                        .link(tf!(
                             "Remove Phone Backup from your {} account",
                             a.kind.company()
                         ))
@@ -941,14 +913,14 @@ impl App {
         if let Some(roots) = self.cloud.metered.clone() {
             let answer = confirm(
                 ctx,
-                "Send over a metered connection?",
-                "Send now",
-                "Not now",
+                tr("Send over a metered connection?"),
+                tr("Send now"),
+                tr("Not now"),
                 true,
                 |ui| {
                     ui.add(
                         egui::Label::new(
-                            phone_backup::by_system!("This PC is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page.", "This computer is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page."),
+                            tr(phone_backup::by_system!("This PC is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page.", "This computer is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page.")),
                         )
                         .wrap(),
                     );
@@ -962,7 +934,7 @@ impl App {
                 Some(false) => {
                     self.cloud.metered = None;
                     self.cloud.msg = Some(Err(
-                        "Not sent: the connection is metered. Send it from the Restore page when you are ready.".to_string(),
+                        tr("Not sent: the connection is metered. Send it from the Restore page when you are ready.").to_string(),
                     ));
                 }
                 None => {}
@@ -975,15 +947,13 @@ impl App {
             let line = self.cloud.busy.clone().unwrap_or_default();
             let answer = confirm(
                 ctx,
-                "Close while sending to the cloud?",
-                "Close and carry on later",
-                "Keep sending",
+                tr("Close while sending to the cloud?"),
+                tr("Close and carry on later"),
+                tr("Keep sending"),
                 true,
                 |ui| {
                     ui.add(
-                        egui::Label::new(format!(
-                            "{line} The send stops now and carries on where it ended the next time Phone Backup opens."
-                        ))
+                        egui::Label::new(tf!("{} The send stops now and carries on where it ended the next time Phone Backup opens.", line))
                         .wrap(),
                     );
                 },
@@ -1010,19 +980,19 @@ impl App {
         let close = dialog(
             ctx,
             "cloud_list",
-            "Backups in your cloud",
+            tr("Backups in your cloud"),
             520.0,
-            "Close",
+            tr("Close"),
             |ui| {
                 match &list {
                     None => {
-                        ui.label("Reading what your clouds hold…");
+                        ui.label(tr("Reading what your clouds hold…"));
                     }
                     Some(Err(e)) => {
-                        ui.add(egui::Label::new(txt(e, 13.0, 400.0, t.error)).wrap());
+                        ui.add(egui::Label::new(txt(&translate(e), 13.0, 400.0, t.error)).wrap());
                     }
                     Some(Ok(found)) if found.is_empty() => {
-                        ui.label("No backups were sent to your clouds yet.");
+                        ui.label(tr("No backups were sent to your clouds yet."));
                     }
                     Some(Ok(found)) => {
                         for l in found {
@@ -1036,23 +1006,23 @@ impl App {
                                 .wrap(),
                             );
                             ui.horizontal_wrapped(|ui| {
-                            if quiet(ui, &t, phone_backup::by_system!("Download to this PC", "Download to this computer"), !busy)
-                                .on_hover_text("Brings the backup back as a normal backup folder, each file checked.")
+                            if quiet(ui, &t, tr(phone_backup::by_system!("Download to this PC", "Download to this computer")), !busy)
+                                .on_hover_text(tr("Brings the backup back as a normal backup folder, each file checked."))
                                 .clicked()
                             {
                                 act = Some((l.clone(), 0));
                             }
                             let here = self.dest.join(&l.folder).is_dir();
-                            if quiet(ui, &t, "Check in cloud", !busy && here)
-                                .on_hover_text("Compares each file's fingerprint in the cloud with the one saved when it was sent. Downloads nothing.")
-                                .on_disabled_hover_text(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password."))
+                            if quiet(ui, &t, tr("Check in cloud"), !busy && here)
+                                .on_hover_text(tr("Compares each file's fingerprint in the cloud with the one saved when it was sent. Downloads nothing."))
+                                .on_disabled_hover_text(tr(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password.")))
                                 .clicked()
                             {
                                 act = Some((l.clone(), 1));
                             }
-                            if quiet(ui, &t, "Check by downloading", !busy && here)
-                                .on_hover_text("Downloads every file and checks it here, without keeping it.")
-                                .on_disabled_hover_text(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password."))
+                            if quiet(ui, &t, tr("Check by downloading"), !busy && here)
+                                .on_hover_text(tr("Downloads every file and checks it here, without keeping it."))
+                                .on_disabled_hover_text(tr(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password.")))
                                 .clicked()
                             {
                                 act = Some((l.clone(), 2));
@@ -1065,7 +1035,7 @@ impl App {
                 ui.add_space(4.0);
                 ui.add(
                 egui::Label::new(txt(
-                    "Older versions removed by the cleanup rule go to the company's bin, so their space comes back only when the bin empties, after about 30 days.",
+                    tr("Older versions removed by the cleanup rule go to the company's bin, so their space comes back only when the bin empties, after about 30 days."),
                     12.0,
                     400.0,
                     t.muted,

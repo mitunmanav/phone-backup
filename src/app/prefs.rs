@@ -22,6 +22,8 @@ pub(crate) struct Prefs {
     pub(crate) auto_zoom: bool,
     /// High contrast on or off; None: as the system asks.
     pub(crate) contrast: Option<bool>,
+    /// The code of the language chosen in Settings; None: the system's own.
+    pub(crate) language: Option<&'static str>,
     /// Bytes a second that earlier backups reached, by connection and phone model.
     pub(crate) speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
@@ -244,6 +246,10 @@ impl Prefs {
                 "off" => Some(false),
                 _ => None,
             },
+            language: lang::LANGS
+                .iter()
+                .find(|l| l.code == text("language"))
+                .map(|l| l.code),
             // "<bytes a second> <connection> <model>", one per line; a line that does not read
             // is dropped, and that phone gets the careful guess again.
             speeds: lines_of(&text("speeds"))
@@ -325,6 +331,7 @@ impl Prefs {
                 }
                 .into(),
             ),
+            ("language", self.language.unwrap_or("system").to_string()),
             (
                 "pick",
                 [p.files, p.apps, p.data]
@@ -488,6 +495,7 @@ mod tests {
             grey: GREY_MAX,
             auto_zoom: false,
             contrast: Some(true),
+            language: Some("es"),
             speeds: [
                 ("usb Pixel 8".into(), 31_000_000),
                 ("wifi Galaxy\nA14".into(), 4_500_000),
@@ -569,6 +577,7 @@ mod tests {
         assert!(p.pick == Pick::default());
         assert!(p.auto_zoom);
         assert_eq!(p.contrast, None);
+        assert_eq!(p.language, None);
         assert_eq!((p.sound, p.sound_pick, p.keep, p.grey), (false, 0, 0, 0));
         assert!(p.speeds.is_empty());
         assert!(p.drills.is_empty());

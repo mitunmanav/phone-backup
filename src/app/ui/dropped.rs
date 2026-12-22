@@ -66,7 +66,7 @@ fn drop_here(ctx: &egui::Context, t: &Tokens) {
     p.text(
         page.center(),
         Align2::CENTER_CENTER,
-        "Drop a backup folder to open it",
+        tr("Drop a backup folder to open it"),
         semibold(20.0),
         t.ink,
     );

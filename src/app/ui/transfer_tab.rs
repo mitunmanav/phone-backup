@@ -126,12 +126,12 @@ impl App {
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let (title, note): (String, String) = match phase {
             Phase::Running if self.checking.is_some() => (
-                format!("Backing up {from_name} and checking…"),
-                "Keep both phones plugged in and unlocked.".into(),
+                tf!("Backing up {} and checking…", from_name),
+                tr("Keep both phones plugged in and unlocked.").into(),
             ),
             Phase::Running => (
-                format!("Copying to {to_name}…"),
-                "Keep both phones plugged in and unlocked.".into(),
+                tf!("Copying to {}…", to_name),
+                tr("Keep both phones plugged in and unlocked.").into(),
             ),
             _ if busy => self.other_job_words(),
             Phase::Done(n) if n > 0 => (
@@ -139,25 +139,28 @@ impl App {
                 restore_done_note(n, self.restore_report.is_some()).into(),
             ),
             Phase::Done(_) => (
-                "Transfer finished".into(),
+                tr("Transfer finished").into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
             ),
             Phase::Stopped => (
-                self.stopped_at.map_or("Transfer stopped".into(), |f| {
-                    format!("Stopped at {:.0}%", (f * 100.0).floor())
+                self.stopped_at.map_or(tr("Transfer stopped").into(), |f| {
+                    tf!("Stopped at {}%", (f * 100.0).floor())
                 }),
                 if ready {
-                    "Copied files are safe.".into()
+                    tr("Copied files are safe.").into()
                 } else {
-                    "Connect two phones to try again.".into()
+                    tr("Connect two phones to try again.").into()
                 },
             ),
-            Phase::Idle if !ready => ("Connect two phones to start".into(), String::new()),
-            Phase::Idle if !picked => ("Pick something to copy".into(), String::new()),
-            Phase::Idle if checked => ("Ready to transfer".into(), "Nothing changes yet.".into()),
+            Phase::Idle if !ready => (tr("Connect two phones to start").into(), String::new()),
+            Phase::Idle if !picked => (tr("Pick something to copy").into(), String::new()),
+            Phase::Idle if checked => (
+                tr("Ready to transfer").into(),
+                tr("Nothing changes yet.").into(),
+            ),
             Phase::Idle => (
-                "Ready to check".into(),
-                "Backs up the first phone. Changes nothing on either.".into(),
+                tr("Ready to check").into(),
+                tr("Backs up the first phone. Changes nothing on either.").into(),
             ),
         };
         let open = match phase {
@@ -168,10 +171,10 @@ impl App {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open report",
-                Phase::Stopped => "Try again",
-                _ if checked => "Transfer now",
-                _ => "Check transfer",
+                Phase::Done(_) => tr("Open report"),
+                Phase::Stopped => tr("Try again"),
+                _ if checked => tr("Transfer now"),
+                _ => tr("Check transfer"),
             },
             enabled: !busy
                 && (open.is_some() || (ready && picked && !matches!(phase, Phase::Done(_)))),
@@ -247,17 +250,17 @@ impl App {
         let small = |at: Pos2, s: &str| {
             put_said(ui, at, Align2::LEFT_TOP, txt(s, 12.0, 400.0, t.muted), max);
         };
-        small(egui::pos2(tx, top.y - 19.0), "Copy from");
-        small(egui::pos2(tx, bot.y - 19.0), "Copy to");
+        small(egui::pos2(tx, top.y - 19.0), tr("Copy from"));
+        small(egui::pos2(tx, bot.y - 19.0), tr("Copy to"));
         let at = |y: f32| egui::pos2(tx, y - 3.0);
         // A running or finished transfer names its own two phones, plugged in or not.
         if !ready && !matches!(phase, Phase::Running | Phase::Done(_)) {
-            let first = names.first().map_or("First phone", |n| n.as_str());
+            let first = names.first().map_or(tr("First phone"), |n| n.as_str());
             let big = |y: f32, s: &str| {
                 put_said(ui, at(y), Align2::LEFT_TOP, txt(s, 15.0, 600.0, t.ink), max);
             };
             big(top.y, first);
-            big(bot.y, "Second phone");
+            big(bot.y, tr("Second phone"));
             if !one {
                 // "Allow" only makes sense once a phone is waiting for it.
                 let asking = self
@@ -265,15 +268,15 @@ impl App {
                     .as_ref()
                     .is_some_and(|p| p.contains(&Phone::Unauthorized));
                 let hint = if asking {
-                    "Tap Allow on each phone"
+                    tr("Tap Allow on each phone")
                 } else {
-                    "Plug both in with USB debugging on"
+                    tr("Plug both in with USB debugging on")
                 };
                 small(egui::pos2(tx, top.y + 20.0), hint);
             } else {
                 small(
                     egui::pos2(tx, bot.y + 20.0),
-                    "Plug it in with USB debugging on",
+                    tr("Plug it in with USB debugging on"),
                 );
             }
             return;
@@ -317,13 +320,16 @@ impl App {
         }
         let midy = (a.y + b.y) / 2.0;
         if free {
-            let swap = Rect::from_center_size(egui::pos2(frame.right(), midy), vec2(72.0, HIT));
+            // As wide as its word asks, 16 on either side of it.
+            let word = text_width(ui, txt(tr("Swap"), 13.0, 400.0, t.ink));
+            let room = vec2((word + 34.0).max(72.0), HIT);
+            let swap = Rect::from_center_size(egui::pos2(frame.right(), midy), room);
             let hit = ui
                 .scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(swap)
                         .layout(Layout::top_down(Align::Center)),
-                    |ui| quiet(ui, t, "Swap", true),
+                    |ui| quiet(ui, t, tr("Swap"), true),
                 )
                 .inner;
             if hit.clicked() {
@@ -340,7 +346,7 @@ impl App {
             Some(egui::pos2(mid, midy + 8.0)),
             Align2::LEFT_TOP,
         );
-        self.mid_words(ui, t, words, 22.0, phase, "Copied", !ready);
+        self.mid_words(ui, t, words, 22.0, phase, tr("Copied"), !ready);
     }
 
     fn transfer_body(
@@ -357,7 +363,7 @@ impl App {
             && let Some(from) = self.from.clone()
         {
             let name = self.pair_name(&self.from);
-            let label = format!("Selling {name}? Get it ready");
+            let label = tf!("Selling {}? Get it ready", name);
             if quiet(ui, t, &label, !self.running()).clicked() {
                 self.open_sell_page_for(Some((from, name)));
                 return;
@@ -374,7 +380,7 @@ impl App {
             ui,
             egui::pos2(r.left(), r.center().y),
             Align2::LEFT_CENTER,
-            txt("What to copy", 13.0, 600.0, t.ink),
+            txt(tr("What to copy"), 13.0, 600.0, t.ink),
             w,
         );
         let (files_line, label) = self.picked_words(folder.as_ref());
@@ -394,19 +400,19 @@ impl App {
         // The files to choose from exist once the check has backed up the first phone.
         let can = !locked && self.restore_files;
         if quiet(ui, t, &label, can && folder.is_some())
-            .on_disabled_hover_text("Check the transfer first. It backs up the first phone, then its files can be chosen.")
+            .on_disabled_hover_text(tr("Check the transfer first. It backs up the first phone, then its files can be chosen."))
             .clicked()
             && let Some(folder) = folder
         {
             self.open_picker(ui.ctx(), folder, PickFor::Restore);
         }
-        let label = "Back up the second phone first";
+        let label = tr("Back up the second phone first");
         plate(
             ui,
             t,
             ICON_FOLDER,
             label,
-            "A safety copy, before anything changes on it.",
+            tr("A safety copy, before anything changes on it."),
             |ui| {
                 if !locked && switch(ui, t, self.safety, label) {
                     self.safety = !self.safety;
@@ -414,9 +420,13 @@ impl App {
             },
         );
         for fact in [
-            "The first phone is backed up into its own folder, then copied to the second.",
-            "Anything the second phone already has is skipped, never replaced. Apps come back without their logins and data.",
-            "These do not move: app data and logins, alarms and Wi-Fi passwords. The home screen goes over as pictures; Tools, Home screen puts it back. Move bank, authenticator and eSIM apps with their own transfer.",
+            tr("The first phone is backed up into its own folder, then copied to the second."),
+            tr(
+                "Anything the second phone already has is skipped, never replaced. Apps come back without their logins and data.",
+            ),
+            tr(
+                "These do not move: app data and logins, alarms and Wi-Fi passwords. The home screen goes over as pictures; Tools, Home screen puts it back. Move bank, authenticator and eSIM apps with their own transfer.",
+            ),
         ] {
             ui.add(egui::Label::new(txt(fact, 12.0, 400.0, t.muted)).wrap());
         }

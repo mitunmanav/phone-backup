@@ -116,7 +116,7 @@ impl App {
         self.manage.apps = None;
         self.run_tool("manage", move |say| {
             let phone = phone::AdbDevice::new(serial.as_str());
-            say("Reading the phone's files…".into());
+            say(tr("Reading the phone's files…").into());
             let read = Tree::read(&phone);
             let r = read.map(|t| {
                 *room.lock().unwrap_or_else(|e| e.into_inner()) = Some(Room::read(&phone, &t));
@@ -126,7 +126,7 @@ impl App {
             match (r, apps_tab) {
                 (Err(e), _) => tools::Done::Text(Err(e.into())),
                 (Ok(()), true) => {
-                    say("Reading the phone's apps…".into());
+                    say(tr("Reading the phone's apps…").into());
                     tools::Done::Apps(manage::list_apps(&phone))
                 }
                 (Ok(()), false) => tools::Done::Listed,
@@ -152,7 +152,7 @@ impl App {
             let phone = phone::AdbDevice::new(serial.as_str());
             let mut held = tree.lock().unwrap_or_else(|e| e.into_inner());
             let Some(t) = held.as_mut() else {
-                return tools::Done::Text(Err("The phone's files were not read yet."
+                return tools::Done::Text(Err(tr("The phone's files were not read yet.")
                     .to_string()
                     .into()));
             };
@@ -170,9 +170,13 @@ impl App {
         let (mut back, mut sell) = (false, false);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            back = ui.link("Tools").clicked();
+            back = ui.link(tr("Tools")).clicked();
             ui.label(RichText::new("›").color(t.muted));
-            let model = self.manage.phone.as_ref().map_or("Phone", |p| p.1.as_str());
+            let model = self
+                .manage
+                .phone
+                .as_ref()
+                .map_or(tr("Phone"), |p| p.1.as_str());
             ui.add(egui::Label::new(model).truncate());
         });
         if back {
@@ -184,7 +188,7 @@ impl App {
         if here.as_ref() != self.manage.phone.as_ref().map(|p| &p.0) {
             ui.add_space(12.0);
             ui.label(txt(
-                "The phone was unplugged. Plug it in with USB debugging on, then open it again from Tools.",
+                tr("The phone was unplugged. Plug it in with USB debugging on, then open it again from Tools."),
                 13.0,
                 400.0,
                 t.error,
@@ -194,7 +198,7 @@ impl App {
         ui.horizontal(|ui| {
             if !self.running() {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    sell = ui.link("Selling this phone?").clicked();
+                    sell = ui.link(tr("Selling this phone?")).clicked();
                 });
             }
         });
@@ -204,9 +208,9 @@ impl App {
         }
         ui.horizontal(|ui| {
             for (tab, label) in [
-                (PhoneTab::Files, "Files"),
-                (PhoneTab::Space, "Space"),
-                (PhoneTab::Apps, "Apps"),
+                (PhoneTab::Files, tr("Files")),
+                (PhoneTab::Space, tr("Space")),
+                (PhoneTab::Apps, tr("Apps")),
             ] {
                 if ui.selectable_label(self.manage.tab == tab, label).clicked() {
                     self.manage.tab = tab;
@@ -221,9 +225,15 @@ impl App {
         if busy {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.add(egui::Label::new(txt(&self.tool_status, 13.0, 600.0, t.ink)).wrap());
+                ui.add(
+                    egui::Label::new(txt(&translate(&self.tool_status), 13.0, 600.0, t.ink)).wrap(),
+                );
                 let stopping = self.tool_cancel.stopped();
-                let label = if stopping { "Stopping…" } else { "Stop" };
+                let label = if stopping {
+                    tr("Stopping…")
+                } else {
+                    tr("Stop")
+                };
                 if quiet(ui, t, label, !stopping).clicked() {
                     self.stop_tool = true;
                 }
@@ -233,7 +243,7 @@ impl App {
                 Ok(m) => (m.clone(), t.accent),
                 Err(e) => (e.clone(), t.error),
             };
-            ui.add(egui::Label::new(txt(&said, 13.0, 400.0, color)).wrap());
+            ui.add(egui::Label::new(txt(&translate(&said), 13.0, 400.0, color)).wrap());
         }
         ui.add_space(6.0);
         match self.manage.tab {
@@ -257,9 +267,9 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             for (i, root) in roots.iter().enumerate() {
                 let name = if i == 0 {
-                    "Phone".to_string()
+                    tr("Phone").to_string()
                 } else {
-                    format!("SD card {i}")
+                    tf!("SD card {}", i)
                 };
                 if ui
                     .selectable_label(self.manage.dir.starts_with(root.as_str()), name)
@@ -285,7 +295,7 @@ impl App {
                     self.manage.picked.clear();
                 }
             }
-            if quiet(ui, t, "Refresh", can).clicked() {
+            if quiet(ui, t, tr("Refresh"), can).clicked() {
                 self.read_phone();
             }
         });
@@ -314,7 +324,7 @@ impl App {
             .as_ref()
             .and_then(|tree| tree.refused(&format!("{dir}/x")));
         if let Some(why) = refused {
-            ui.label(RichText::new(why).color(t.muted));
+            ui.label(RichText::new(translate(why)).color(t.muted));
         }
         let writable = refused.is_none();
         if let Some((path, mut name)) = self.manage.naming.clone() {
@@ -323,15 +333,15 @@ impl App {
                 let field = ui.add(egui::TextEdit::singleline(&mut name).desired_width(260.0));
                 let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                 let word = if path.is_some() {
-                    "Rename"
+                    tr("Rename")
                 } else {
-                    "Make folder"
+                    tr("Make folder")
                 };
                 if primary(ui, t, word, can && manage::check_name(&name).is_ok()) || (enter && can)
                 {
                     done = Some(true);
                 }
-                if quiet(ui, t, "Cancel", true).clicked() {
+                if quiet(ui, t, tr("Cancel"), true).clicked() {
                     done = Some(false);
                 }
             });
@@ -342,12 +352,12 @@ impl App {
                     match path {
                         Some(p) => self.change_phone(move |phone, tree, _| {
                             manage::rename(phone, tree, &p, &name).map(|to| {
-                                format!("Renamed to {}.", to.rsplit('/').next().unwrap_or(&to))
+                                tf!("Renamed to {}.", to.rsplit('/').next().unwrap_or(&to))
                             })
                         }),
                         None => self.change_phone(move |phone, tree, _| {
                             manage::new_folder(phone, tree, &dir, &name)
-                                .map(|_| format!("Made the folder {name}."))
+                                .map(|_| tf!("Made the folder {}.", name))
                         }),
                     }
                 }
@@ -363,7 +373,7 @@ impl App {
             if quiet(
                 ui,
                 t,
-                &format!(
+                &tf!(
                     "Copy {} to {}…",
                     count(picked.len()),
                     phone_backup::this_pc!()
@@ -374,7 +384,7 @@ impl App {
             {
                 self.copy_to_computer(picked.clone());
             }
-            if quiet(ui, t, "Add files…", can && writable).clicked() {
+            if quiet(ui, t, tr("Add files…"), can && writable).clicked() {
                 let chosen = Arc::new(Mutex::new(Vec::new()));
                 let keep = chosen.clone();
                 self.choose_path(
@@ -392,44 +402,44 @@ impl App {
                     },
                 );
             }
-            if quiet(ui, t, "Add folder…", can && writable).clicked() {
+            if quiet(ui, t, tr("Add folder…"), can && writable).clicked() {
                 self.choose_path(
                     || rfd::FileDialog::new().pick_folder(),
                     |app, folder| app.add_to_phone(vec![folder]),
                 );
             }
-            if quiet(ui, t, "New folder", can && writable).clicked() {
+            if quiet(ui, t, tr("New folder"), can && writable).clicked() {
                 self.manage.naming = Some((None, String::new()));
             }
-            if quiet(ui, t, "Rename", can && picked.len() == 1).clicked() {
+            if quiet(ui, t, tr("Rename"), can && picked.len() == 1).clicked() {
                 let name = picked[0].rsplit('/').next().unwrap_or_default().to_string();
                 self.manage.naming = Some((Some(picked[0].clone()), name));
             }
             if self.manage.moving.is_empty() {
-                if quiet(ui, t, "Move…", can && !picked.is_empty()).clicked() {
+                if quiet(ui, t, tr("Move…"), can && !picked.is_empty()).clicked() {
                     self.manage.moving = picked.clone();
                     self.manage.picked.clear();
                 }
             } else {
                 let what = count(self.manage.moving.len());
-                if primary(ui, t, &format!("Move {what} here"), can && writable) {
+                if primary(ui, t, &tf!("Move {} here", what), can && writable) {
                     let (moving, to) = (std::mem::take(&mut self.manage.moving), dir.clone());
                     self.change_phone(move |phone, tree, _| {
                         manage::move_into(phone, tree, &moving, &to)
-                            .map(|n| format!("Moved {}.", count(n)))
+                            .map(|n| tf!("Moved {}.", count(n)))
                     });
                 }
-                if quiet(ui, t, "Cancel move", true).clicked() {
+                if quiet(ui, t, tr("Cancel move"), true).clicked() {
                     self.manage.moving.clear();
                 }
             }
-            if quiet(ui, t, "Delete…", can && !picked.is_empty()).clicked() {
+            if quiet(ui, t, tr("Delete…"), can && !picked.is_empty()).clicked() {
                 self.manage.deleting = Some(picked.clone());
             }
         });
         if !self.manage.moving.is_empty() {
             ui.label(
-                RichText::new("Open the folder to move them to, then press Move here.")
+                RichText::new(tr("Open the folder to move them to, then press Move here."))
                     .color(t.muted),
             );
         }
@@ -452,23 +462,23 @@ impl App {
             .collect();
         let shown = names.iter().take(8).copied().collect::<Vec<_>>().join(", ");
         let more = names.len().saturating_sub(8);
-        let mut said = format!("Delete {shown}");
+        let mut said = tf!("Delete {}", shown);
         if more > 0 {
-            said += &format!(" and {more} more");
+            said += &tf!(" and {} more", more);
         }
-        said += &format!(
+        said += &tf!(
             " from the phone: {} in all. They do not go to a bin.",
             files(in_all)
         );
         ui.add(egui::Label::new(txt(&said, 13.0, 600.0, t.error)).wrap());
         ui.horizontal(|ui| {
-            if primary(ui, t, "Delete from the phone", can) {
+            if primary(ui, t, tr("Delete from the phone"), can) {
                 self.manage.deleting = None;
                 self.change_phone(move |phone, tree, _| {
-                    manage::delete(phone, tree, &gone).map(|n| format!("Deleted {}.", count(n)))
+                    manage::delete(phone, tree, &gone).map(|n| tf!("Deleted {}.", count(n)))
                 });
             }
-            if quiet(ui, t, "Cancel", true).clicked() {
+            if quiet(ui, t, tr("Cancel"), true).clicked() {
                 self.manage.deleting = None;
             }
         });
@@ -500,7 +510,7 @@ impl App {
             return;
         };
         if shown.is_empty() {
-            ui.label("This folder is empty.");
+            ui.label(tr("This folder is empty."));
             return;
         }
         let mut open = None;
@@ -576,7 +586,7 @@ impl App {
                 app.change_phone(move |phone, _, say| {
                     let report = |m: job::Msg| {
                         if let job::Msg::Progress { done, total, now } = m {
-                            say(format!("Copying {} of {total}: {now}", done + 1));
+                            say(tf!("Copying {} of {}: {}", done + 1, total, now));
                         }
                     };
                     let done = manage::copy_to_pc(phone, &files, &base, &to, &report);
@@ -598,13 +608,13 @@ impl App {
         self.change_phone(move |phone, tree, say| {
             let report = |m: job::Msg| {
                 if let job::Msg::Progress { done, total, now } = m {
-                    say(format!("Copying {} of {total}: {now}", done + 1));
+                    say(tf!("Copying {} of {}: {}", done + 1, total, now));
                 }
             };
             let done = manage::copy_to_phone(phone, tree, &locals, &dir, &report)?;
             match done.copied {
-                0 if !done.failed.is_empty() => Err(done.words("the phone")),
-                _ => Ok(done.words("the phone")),
+                0 if !done.failed.is_empty() => Err(done.words(tr("the phone"))),
+                _ => Ok(done.words(tr("the phone"))),
             }
         });
     }
@@ -629,7 +639,7 @@ impl App {
             return;
         };
         self.run_tool("manage", move |say| {
-            say("Reading the phone's apps…".into());
+            say(tr("Reading the phone's apps…").into());
             tools::Done::Apps(manage::list_apps(&phone::AdbDevice::new(serial.as_str())))
         });
     }
@@ -660,11 +670,11 @@ impl App {
     fn phone_apps(&mut self, ui: &mut egui::Ui, t: &Tokens, busy: bool) {
         let can = !busy && !self.running();
         ui.horizontal_wrapped(|ui| {
-            if quiet(ui, t, "Install…", can).clicked() {
+            if quiet(ui, t, tr("Install…"), can).clicked() {
                 self.choose_path(
                     || {
                         rfd::FileDialog::new()
-                            .add_filter("App installers", manage::INSTALLABLE)
+                            .add_filter(tr("App installers"), manage::INSTALLABLE)
                             .pick_file()
                     },
                     |app, file| {
@@ -678,7 +688,7 @@ impl App {
                     },
                 );
             }
-            if quiet(ui, t, "Install a folder of split installers…", can).clicked() {
+            if quiet(ui, t, tr("Install a folder of split installers…"), can).clicked() {
                 self.choose_path(
                     || rfd::FileDialog::new().pick_folder(),
                     |app, folder| {
@@ -686,26 +696,26 @@ impl App {
                     },
                 );
             }
-            ui.checkbox(&mut self.manage.system, "Show the system's apps");
-            if quiet(ui, t, "Refresh", can).clicked() {
+            ui.checkbox(&mut self.manage.system, tr("Show the system's apps"));
+            if quiet(ui, t, tr("Refresh"), can).clicked() {
                 self.read_apps();
             }
         });
         ui.label(
-            RichText::new(manage::NO_CACHE_CLEARING)
+            RichText::new(tr(manage::NO_CACHE_CLEARING))
                 .color(t.muted)
                 .small(),
         );
         ui.add(
             egui::TextEdit::singleline(&mut self.manage.filter)
                 .id(egui::Id::unique(FIND_BOX))
-                .hint_text("Search apps")
+                .hint_text(tr("Search apps"))
                 .desired_width(f32::INFINITY),
         );
         if let Some((pkg, keep)) = self.manage.removing.clone() {
             ui.add(
                 egui::Label::new(txt(
-                    &format!("Remove {pkg} from the phone?"),
+                    &tf!("Remove {} from the phone?", pkg),
                     13.0,
                     600.0,
                     t.error,
@@ -715,17 +725,17 @@ impl App {
             let mut keep_now = keep;
             ui.checkbox(
                 &mut keep_now,
-                "Keep its data on the phone, so installing it again brings it back",
+                tr("Keep its data on the phone, so installing it again brings it back"),
             );
             ui.horizontal(|ui| {
-                if primary(ui, t, "Remove", can) {
+                if primary(ui, t, tr("Remove"), can) {
                     self.manage.removing = None;
                     let p = pkg.clone();
                     self.change_app(move |phone, _| {
-                        manage::uninstall(phone, &p, keep_now).map(|()| format!("Removed {p}."))
+                        manage::uninstall(phone, &p, keep_now).map(|()| tf!("Removed {}.", p))
                     });
                 }
-                if quiet(ui, t, "Cancel", true).clicked() {
+                if quiet(ui, t, tr("Cancel"), true).clicked() {
                     self.manage.removing = None;
                 }
             });
@@ -745,7 +755,7 @@ impl App {
             })
             .collect();
         if shown.is_empty() {
-            ui.label("No app matches.");
+            ui.label(tr("No app matches."));
             return;
         }
         let row = ui.spacing().interact_size.y;
@@ -762,47 +772,48 @@ impl App {
                             name += &format!("  {v}");
                         }
                         let tag = match (app.system, app.off) {
-                            (_, true) => "  (off)",
-                            (true, false) => "  (system)",
+                            (_, true) => tr("(off)"),
+                            (true, false) => tr("(system)"),
                             _ => "",
                         };
-                        ui.add(egui::Label::new(format!("{name}{tag}")).truncate());
+                        ui.add(egui::Label::new(format!("{name}  {tag}").trim_end()).truncate());
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let pkg = app.package.clone();
                             let touchable = !app.needed;
-                            if !app.system && quiet(ui, t, "Remove…", can && touchable).clicked()
+                            if !app.system
+                                && quiet(ui, t, tr("Remove…"), can && touchable).clicked()
                             {
                                 self.manage.removing = Some((pkg.clone(), false));
                             }
                             let (word, on) = if app.off {
-                                ("Turn on", true)
+                                (tr("Turn on"), true)
                             } else {
-                                ("Turn off", false)
+                                (tr("Turn off"), false)
                             };
                             if quiet(ui, t, word, can && (on || touchable)).clicked() {
                                 let p = pkg.clone();
                                 self.change_app(move |phone, _| {
-                                    manage::set_on(phone, &p, on).map(|()| {
-                                        format!("Turned {p} {}.", if on { "on" } else { "off" })
+                                    manage::set_on(phone, &p, on).map(|()| match on {
+                                        true => tf!("Turned {} on.", p),
+                                        false => tf!("Turned {} off.", p),
                                     })
                                 });
                             }
-                            if quiet(ui, t, "Settings on the phone", can).clicked() {
+                            if quiet(ui, t, tr("Settings on the phone"), can).clicked() {
                                 let p = pkg.clone();
                                 self.change_app(move |phone, _| {
-                                    manage::open_settings(phone, &p).map(|()| {
-                                        format!("Opened the settings of {p} on the phone.")
-                                    })
+                                    manage::open_settings(phone, &p)
+                                        .map(|()| tf!("Opened the settings of {} on the phone.", p))
                                 });
                             }
-                            if !app.system && quiet(ui, t, "Save…", can).clicked() {
+                            if !app.system && quiet(ui, t, tr("Save…"), can).clicked() {
                                 let p = pkg.clone();
                                 self.choose_path(
                                     || rfd::FileDialog::new().pick_folder(),
                                     move |a, to| {
                                         a.change_app(move |phone, _| {
                                             manage::save_apk(phone, &p, &to)
-                                                .map(|at| format!("Saved {p} to {}.", at.display()))
+                                                .map(|at| tf!("Saved {} to {}.", p, at.display()))
                                         })
                                     },
                                 );

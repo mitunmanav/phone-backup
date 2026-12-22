@@ -411,6 +411,13 @@ impl App {
                     self.contrast = Some(true);
                     apply_look(ctx, self.contrast, system_contrast());
                 }
+                _ if word.starts_with("lang=") => {
+                    self.language = lang::LANGS
+                        .iter()
+                        .find(|l| l.code == &word[5..])
+                        .map(|l| l.code);
+                    lang::speak(self.language);
+                }
                 "light" => ctx.set_theme(egui::Theme::Light),
                 "dark" => ctx.set_theme(egui::Theme::Dark),
                 "wifi" => {

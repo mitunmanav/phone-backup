@@ -25,16 +25,18 @@ pub(crate) fn key_at_risk(ask: Option<&Ask>, waiting: &[Ask], ask_busy: bool) ->
 pub(crate) fn still_stopping_words(stoppable: bool, messages_app: bool) -> (&'static str, String) {
     if !stoppable {
         return (
-            "Still working",
-            "It has not finished yet. It cannot stop part way, so closing now may leave it half done."
+            tr("Still working"),
+            tr("It has not finished yet. It cannot stop part way, so closing now may leave it half done.")
                 .into(),
         );
     }
-    let mut words = "The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.".to_string();
+    let mut words = tr("The job has not stopped yet. Closing now may leave its last file half done; the next run can repeat it.").to_string();
     if messages_app {
-        words += " Phone Backup Helper is still the messages app on the phone: choose your messages app again in Settings, under Default apps.";
+        words += tr(
+            " Phone Backup Helper is still the messages app on the phone: choose your messages app again in Settings, under Default apps.",
+        );
     }
-    ("Still stopping", words)
+    (tr("Still stopping"), words)
 }
 
 /// Tools that look at their Stop button and so can stop early; the others always run to the end.
@@ -63,7 +65,9 @@ pub(crate) const ONE_WINDOW: &str = "PhoneBackup-one-window";
 pub(crate) const APP_ID: &str = "in.oddlybuilt.phonebackup";
 
 /// What a second window says before it closes.
-pub(crate) const ALREADY_OPEN: &str = "Phone Backup is already open. Only one window can run at a time, so two never change the same backup at once: use the window that is open.";
+pub(crate) const ALREADY_OPEN: &str = msg!(
+    "Phone Backup is already open. Only one window can run at a time, so two never change the same backup at once: use the window that is open."
+);
 
 /// Held while this window runs. Two windows on one backup would undo each other's work: each
 /// removes the other's half-copied files and rewrites its checksum list. The operating system
@@ -184,7 +188,7 @@ pub(crate) fn say_already_open() {
     {
         use windows_sys::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MessageBoxW};
         let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
-        let (text, title) = (wide(ALREADY_OPEN), wide("Phone Backup"));
+        let (text, title) = (wide(tr(ALREADY_OPEN)), wide("Phone Backup"));
         // SAFETY: both strings end with a NUL and outlive the call; no owner window.
         unsafe {
             MessageBoxW(
@@ -201,7 +205,7 @@ pub(crate) fn say_already_open() {
     #[cfg(target_os = "linux")]
     let _ = std::process::Command::new("/usr/bin/notify-send")
         .args(["--app-name=Phone Backup", &format!("--icon={APP_ID}")])
-        .args(["Phone Backup", ALREADY_OPEN])
+        .args(["Phone Backup", tr(ALREADY_OPEN)])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();
@@ -314,18 +318,24 @@ impl App {
             return;
         }
         let body = if self.ask_busy {
-            "The password is still being set or checked. Closing now may lose its new recovery key before you see it."
+            tr(
+                "The password is still being set or checked. Closing now may lose its new recovery key before you see it.",
+            )
         } else if !matches!(self.ask, Some(Ask::Recovery(_, _, false))) {
-            "A new recovery key is waiting to be shown. It is shown only once: without it, a forgotten password locks you out of this backup for good."
+            tr(
+                "A new recovery key is waiting to be shown. It is shown only once: without it, a forgotten password locks you out of this backup for good.",
+            )
         } else {
-            "Your recovery key is still on screen. It is shown only once: without it, a forgotten password locks you out of this backup for good."
+            tr(
+                "Your recovery key is still on screen. It is shown only once: without it, a forgotten password locks you out of this backup for good.",
+            )
         };
         // Esc or a click outside means keep open, the safe answer.
         if let Some(yes) = confirm(
             ctx,
-            "Close anyway?",
-            "Close anyway",
-            "Keep open",
+            tr("Close anyway?"),
+            tr("Close anyway"),
+            tr("Keep open"),
             true,
             |ui| {
                 ui.add(egui::Label::new(body).wrap());
@@ -355,20 +365,22 @@ impl App {
             .filter(|_| !self.busy.load(Ordering::Relaxed));
         let (title, body, go, stay) = match tool {
             Some(tool) if tool_can_stop(tool) => (
-                "Stop and close?",
-                "The tool stops first. What it has finished is kept; the backup itself is not left half changed.",
-                "Stop and close",
-                "Keep going",
+                tr("Stop and close?"),
+                tr(
+                    "The tool stops first. What it has finished is kept; the backup itself is not left half changed.",
+                ),
+                tr("Stop and close"),
+                tr("Keep going"),
             ),
             Some(_) => (
-                "Close when the tool ends?",
-                "This tool cannot stop part way. The window closes when it has finished.",
-                "Close when done",
-                "Keep open",
+                tr("Close when the tool ends?"),
+                tr("This tool cannot stop part way. The window closes when it has finished."),
+                tr("Close when done"),
+                tr("Keep open"),
             ),
             None => self.job_close_words(),
         };
-        let go = if self.stop_only { "Stop" } else { go };
+        let go = if self.stop_only { tr("Stop") } else { go };
         // Esc or a click outside means keep going, the safe answer.
         if let Some(yes) = confirm(ctx, title, go, stay, true, |ui| {
             ui.add(egui::Label::new(body).wrap());
@@ -396,64 +408,66 @@ impl App {
             self.tab
         };
         let transfer = page == Tab::Transfer && self.job == Job::Restore;
-        let stop = "Stop and close";
+        let stop = tr("Stop and close");
         match self.job {
             _ if transfer => (
-                "Stop the transfer?",
-                "Files copied so far are kept.",
+                tr("Stop the transfer?"),
+                tr("Files copied so far are kept."),
                 stop,
-                "Keep transferring",
+                tr("Keep transferring"),
             ),
             Job::Restore => (
-                "Stop restoring?",
-                "Everything restored so far stays on the phone.",
+                tr("Stop restoring?"),
+                tr("Everything restored so far stays on the phone."),
                 stop,
-                "Keep restoring",
+                tr("Keep restoring"),
             ),
             Job::Backup => (
-                "Stop the backup?",
-                "Files copied so far are kept. The next backup continues where this one stopped.",
+                tr("Stop the backup?"),
+                tr(
+                    "Files copied so far are kept. The next backup continues where this one stopped.",
+                ),
                 stop,
-                "Keep backing up",
+                tr("Keep backing up"),
             ),
             Job::Copy => (
-                "Stop copying?",
-                "Files copied so far stay in the backup.",
+                tr("Stop copying?"),
+                tr("Files copied so far stay in the backup."),
                 stop,
-                "Keep copying",
+                tr("Keep copying"),
             ),
             Job::Verify => (
-                "Stop checking the backup?",
-                "The backup is not changed. You can check it again later.",
+                tr("Stop checking the backup?"),
+                tr("The backup is not changed. You can check it again later."),
                 stop,
-                "Keep checking",
+                tr("Keep checking"),
             ),
             Job::Drill => (
-                "Stop the test restore?",
-                "The backup is not changed, and the test copies made so far are deleted.",
+                tr("Stop the test restore?"),
+                tr("The backup is not changed, and the test copies made so far are deleted."),
                 stop,
-                "Keep testing",
+                tr("Keep testing"),
             ),
             Job::Export => (
-                "Stop exporting?",
-                "Files exported so far are kept. The backup itself is not changed.",
+                tr("Stop exporting?"),
+                tr("Files exported so far are kept. The backup itself is not changed."),
                 stop,
-                "Keep exporting",
+                tr("Keep exporting"),
             ),
             Job::Protect => (
-                "Stop changing the backup?",
-                "Files changed so far are kept. Choose Lock on the backup again to finish.",
+                tr("Stop changing the backup?"),
+                tr("Files changed so far are kept. Choose Lock on the backup again to finish."),
                 stop,
-                "Keep going",
+                tr("Keep going"),
             ),
             Job::Delete => (
-                "Close when the delete ends?",
-                phone_backup::by_system!(
+                tr("Close when the delete ends?"),
+                tr(phone_backup::by_system!(
                     "Windows is moving the backup to the Recycle Bin. The window closes when it has finished.",
                     "The backup is being moved to the Trash. The window closes when it has finished."
-                ),
-                "Close when done",
-                "Keep open",
+                )),
+                tr("Close when done"),
+                tr("Keep open"),
             ),
         }
     }
@@ -474,9 +488,16 @@ impl App {
             stoppable,
             phone::HOLDS_MESSAGES_ROLE.load(Ordering::Relaxed),
         );
-        let answer = confirm(ctx, title, "Close anyway", "Keep waiting", true, |ui| {
-            ui.add(egui::Label::new(words).wrap());
-        });
+        let answer = confirm(
+            ctx,
+            title,
+            tr("Close anyway"),
+            tr("Keep waiting"),
+            true,
+            |ui| {
+                ui.add(egui::Label::new(words).wrap());
+            },
+        );
         match answer {
             Some(true) => {
                 self.force_close = true;

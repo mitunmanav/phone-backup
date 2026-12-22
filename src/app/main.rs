@@ -3,6 +3,10 @@
 // Tests build their made-up backups with plain writes; the app writes through src/disk.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+// First, for its macros.
+#[macro_use]
+mod lang;
+
 mod clip;
 mod events;
 mod fixture;
@@ -18,15 +22,15 @@ use eframe::egui::{
 };
 use fixture::*;
 use jobs::Event;
+use lang::{and_list, count, files, or_list, size, tr, translate};
 use lifecycle::remove_old_open_copies;
 use phone_backup::backup::{KINDS, Kept, Pick, Summary, Tally};
 use phone_backup::job::Msg;
 use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
-use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
     auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
-    whatsapp, words,
+    whatsapp,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -62,6 +66,8 @@ fn main() -> eframe::Result {
     // The desktop's settings are asked while the window is made, not before it shows.
     #[cfg(target_os = "linux")]
     ask_desktop_ahead();
+    // The language chosen in Settings is read with the window's own settings, a little later.
+    lang::speak(None);
     let Some(_one_window) = lifecycle::OneWindow::claim(lifecycle::ONE_WINDOW) else {
         lifecycle::say_already_open();
         return Ok(());
@@ -149,7 +155,7 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
                 .min_by_key(|a| adapter_rank(&a.get_info()))
                 .cloned()
-                .ok_or_else(|| NO_ADAPTER.into())
+                .ok_or_else(|| tr(NO_ADAPTER).into())
         }));
     }
     config
@@ -157,10 +163,10 @@ fn graphics() -> eframe::egui_wgpu::WgpuConfiguration {
 
 /// Why the window cannot open, when no graphics adapter can draw it: in the graphics engines
 /// each system's window uses.
-const NO_ADAPTER: &str = phone_backup::by_system!(
+const NO_ADAPTER: &str = msg!(phone_backup::by_system!(
     "No DX12 or OpenGL graphics adapter can draw the window.",
     "No Vulkan or OpenGL graphics adapter can draw the window."
-);
+));
 
 /// The most textures the window can hold at once: each picture shown is one. Far above what it
 /// holds (400 thumbnails kept, the previews of one conversation): their memory runs out first.
@@ -304,13 +310,13 @@ impl PwStep {
 /// How many older versions a backup keeps: words, at most this many runs, runs newer than
 /// this many months. Pruning runs after a backup with no errors and never touches the latest.
 const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
-    ("Keep all", None, None),
-    ("The last 5", Some(5), None),
-    ("The last 10", Some(10), None),
-    ("The last 30", Some(30), None),
-    ("From the last 3 months", None, Some(3)),
-    ("From the last 6 months", None, Some(6)),
-    ("From the last year", None, Some(12)),
+    (msg!("Keep all"), None, None),
+    (msg!("The last 5"), Some(5), None),
+    (msg!("The last 10"), Some(10), None),
+    (msg!("The last 30"), Some(30), None),
+    (msg!("From the last 3 months"), None, Some(3)),
+    (msg!("From the last 6 months"), None, Some(6)),
+    (msg!("From the last year"), None, Some(12)),
 ];
 
 enum Ask {
@@ -632,6 +638,8 @@ struct App {
     auto_zoom: Option<f32>,
     /// High contrast on or off, as chosen in Settings; None: as the system asks.
     contrast: Option<bool>,
+    /// The code of the language chosen in Settings; None: the system's own.
+    language: Option<&'static str>,
     /// Ctrl+Enter was pressed in this frame: the page's main button runs.
     press_main: bool,
     /// The window had the keyboard in the last frame.
@@ -910,6 +918,7 @@ impl App {
         let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
         GREY.store(prefs.grey, Ordering::Relaxed);
         apply_look(ctx, prefs.contrast, system_contrast());
+        lang::speak(prefs.language);
         let mut app = App::with(ctx.clone(), prefs);
         app.zoom_was = ctx.zoom_factor();
         if app.auto_zoom.is_some() {
@@ -1118,6 +1127,7 @@ impl App {
             // Off for good once the user zoomed by hand; `new` sets the factor itself.
             auto_zoom: prefs.auto_zoom.then_some(1.0),
             contrast: prefs.contrast,
+            language: prefs.language,
             had_focus: true,
             press_main: false,
             zoom_was: 1.0,
@@ -1164,6 +1174,7 @@ impl App {
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
             contrast: self.contrast,
+            language: self.language,
             speeds: self.speeds.clone(),
             drills: self.drills.clone(),
             auto: self.auto.clone(),
@@ -1363,7 +1374,9 @@ fn file_dialog_wait(ctx: &egui::Context) {
     egui::Modal::new(egui::Id::unique("file dialog open"))
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
-            ui.label("Choose in the window that opened, or close it to come back here.");
+            ui.label(tr(
+                "Choose in the window that opened, or close it to come back here.",
+            ));
         });
 }
 

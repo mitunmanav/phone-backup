@@ -203,7 +203,7 @@ fn dir_name(dir: &Path, folder: &Path) -> String {
         .or_else(|_| dir.strip_prefix(folder))
         .unwrap_or(dir);
     if inside.as_os_str().is_empty() {
-        "Not in a folder".into()
+        tr("Not in a folder").into()
     } else {
         inside.display().to_string()
     }
@@ -292,9 +292,9 @@ fn tile(
     let open = kind
         .map(|kind| {
             let (glyph, hint) = match kind {
-                Media::Photo => (EXPAND, "Look closer"),
-                Media::Video => (EXPAND, "Play it"),
-                Media::Music => (PLAY, "Play it"),
+                Media::Photo => (EXPAND, tr("Look closer")),
+                Media::Video => (EXPAND, tr("Play it")),
+                Media::Music => (PLAY, tr("Play it")),
             };
             let c = img.max - vec2(18.0, 18.0);
             open_button(ui, t, resp.id, c, glyph, hint)
@@ -313,8 +313,9 @@ fn tile(
         .filter(|(bit, _)| p.flags.get(i).is_some_and(|f| f & bit != 0))
         .map(|(_, word)| *word)
         .collect();
-    let mut about = format!(
-        "{name}\n{} in {}",
+    let mut about = tf!(
+        "{}\n{} in {}",
+        name,
         size(*bytes),
         dir_name(path.parent().unwrap_or(path), &p.folder)
     );
@@ -472,7 +473,7 @@ fn big_view(
     let unshown = matches!(read, Some(None));
     let bar = vec2(ui.available_width(), HIT);
     ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center), |ui| {
-        back = ui.button("Back to the files").clicked();
+        back = ui.button(tr("Back to the files")).clicked();
         ui.add_space(8.0);
         let mut on = p.chosen.contains(&path);
         let name = store::plain_path(&path)
@@ -486,7 +487,7 @@ fn big_view(
                 p.chosen.remove(&path);
             }
         }
-        if unshown && ui.button("Open in Photos").clicked() {
+        if unshown && ui.button(tr("Open in Photos")).clicked() {
             seen.outside = Some(path.clone());
         }
     });
@@ -502,7 +503,7 @@ fn big_view(
                 |ui: &mut egui::Ui| {
                     ui.horizontal(|ui| {
                         ui.spinner();
-                        ui.label("Opening the picture…");
+                        ui.label(tr("Opening the picture…"));
                     })
                     .response
                 },
@@ -512,7 +513,7 @@ fn big_view(
             ui.painter().text(
                 frame.center(),
                 Align2::CENTER_CENTER,
-                "This picture cannot be shown here.",
+                tr("This picture cannot be shown here."),
                 FontId::proportional(14.0),
                 t.muted,
             );
@@ -541,14 +542,14 @@ fn big_view(
         egui::Key::ArrowLeft,
         egui::pos2(room.left() + 26.0, mid),
         BEFORE,
-        "The photo before",
+        tr("The photo before"),
     );
     let after = go(
         true,
         egui::Key::ArrowRight,
         egui::pos2(room.right() - 26.0, mid),
         AFTER,
-        "The photo after",
+        tr("The photo after"),
     );
     if let Some(to) = before.or(after) {
         seen.want_big = Some(to);
@@ -609,7 +610,7 @@ fn select_tools(
     rtl: bool,
 ) {
     let chosen = egui::Label::new(
-        RichText::new(format!(
+        RichText::new(tf!(
             "{} of {} chosen",
             count(p.chosen.len()),
             files(list.len())
@@ -621,11 +622,11 @@ fn select_tools(
     let (all, none) = if rtl {
         ui.add(chosen);
         ui.add_space(8.0);
-        let none = ui.button("Select none").clicked();
-        (ui.button("Select all").clicked(), none)
+        let none = ui.button(tr("Select none")).clicked();
+        (ui.button(tr("Select all")).clicked(), none)
     } else {
-        let all = ui.button("Select all").clicked();
-        let none = ui.button("Select none").clicked();
+        let all = ui.button(tr("Select all")).clicked();
+        let none = ui.button(tr("Select none")).clicked();
         ui.add(chosen);
         (all, none)
     };
@@ -642,7 +643,7 @@ fn select_tools(
 /// Why the last file asked to open did not, under the top bar.
 fn said(ui: &mut egui::Ui, t: &Tokens, p: &Picker, seen: &mut Seen) {
     if let Some(why) = &p.said {
-        ui.add(egui::Label::new(RichText::new(why).color(t.error)).wrap());
+        ui.add(egui::Label::new(RichText::new(translate(why)).color(t.error)).wrap());
     }
     if let Some(f) = &p.fetch {
         seen.cancel |= fetching(ui, t, f);
@@ -674,17 +675,15 @@ fn fetching(ui: &mut egui::Ui, t: &Tokens, f: &Fetch) -> bool {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
     ui.horizontal(|ui| {
-        let cancel = ui.button("Cancel").clicked();
+        let cancel = ui.button(tr("Cancel")).clicked();
         ui.add(
             egui::ProgressBar::new(came as f32 / f.total.max(1) as f32)
                 .desired_width(160.0)
                 .fill(t.accent),
         );
         ui.add(
-            egui::Label::new(
-                RichText::new(format!("Copying {name} from the phone…")).color(t.muted),
-            )
-            .truncate(),
+            egui::Label::new(RichText::new(tf!("Copying {} from the phone…", name)).color(t.muted))
+                .truncate(),
         );
         cancel
     })
@@ -699,7 +698,7 @@ fn no_room(need: u64) -> Option<String> {
     disk::free_on(&std::env::temp_dir())
         .is_some_and(|free| free < need + ROOM)
         .then(|| {
-            format!(
+            tf!(
                 "There is not enough free space to open it: it needs {} free.",
                 size(need + ROOM)
             )
@@ -711,7 +710,7 @@ fn no_room(need: u64) -> Option<String> {
 /// that copy is returned, to be deleted later. Err in words for the user.
 fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
-        return Err("Only photos, videos and music open from here.".into());
+        return Err(tr("Only photos, videos and music open from here.").into());
     }
     let room = |len| match no_room(len) {
         Some(why) => Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why)),
@@ -719,10 +718,10 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     };
     let opened = store::open_copy(path, room).map_err(|e| match e.kind() {
         std::io::ErrorKind::StorageFull => e.to_string(),
-        _ => format!("It could not be opened: {e}"),
+        _ => tf!("It could not be opened: {}", e),
     })?;
     phone::start_alone(phone::explorer().arg(&opened.path))
-        .map_err(|e| format!("It could not be opened: {e}"))?;
+        .map_err(|e| tf!("It could not be opened: {}", e))?;
     Ok(opened.folder)
 }
 
@@ -743,10 +742,10 @@ pub(crate) enum Sort {
 impl Sort {
     fn words(self) -> &'static str {
         match self {
-            Sort::Name => "Name",
-            Sort::Date => "Newest first",
-            Sort::Size => "Largest first",
-            Sort::Type => "Type",
+            Sort::Name => tr("Name"),
+            Sort::Date => tr("Newest first"),
+            Sort::Size => tr("Largest first"),
+            Sort::Type => tr("Type"),
         }
     }
 }
@@ -779,7 +778,7 @@ fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], by: Sort) {
 fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
     let before = p.sort;
     let r = egui::ComboBox::from_id_salt("picker sort")
-        .selected_text(format!("Sort: {}", p.sort.words()))
+        .selected_text(tf!("Sort: {}", p.sort.words()))
         .show_ui(ui, |ui| {
             for by in [Sort::Name, Sort::Date, Sort::Size, Sort::Type] {
                 if !(p.phone && by == Sort::Date) {
@@ -787,7 +786,7 @@ fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
                 }
             }
         });
-    named(&r.response, "Order of the files");
+    named(&r.response, tr("Order of the files"));
     if p.sort != before {
         sort_rows(&mut p.rows, list, p.sort);
         p.anchor = None;
@@ -806,7 +805,7 @@ fn folder_rows(
     let mut to = None;
     for row in range {
         if row == 0 {
-            let all = format!("All files ({})", count(list.len()));
+            let all = tf!("All files ({})", count(list.len()));
             if ui.selectable_label(p.dir.is_none(), all).clicked() {
                 to = Some(None);
             }
@@ -855,7 +854,7 @@ fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
 fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], width: f32) {
     let shown = match &p.dir {
         Some(dir) => dir_name(dir, &p.folder),
-        None => format!("All files ({})", count(list.len())),
+        None => tf!("All files ({})", count(list.len())),
     };
     let r = egui::ComboBox::from_id_salt("picker folder")
         .selected_text(shown)
@@ -866,7 +865,7 @@ fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
             let to = folder_rows(ui, p, list, 0..1 + p.dirs.len());
             show_folder(p, list, to);
         });
-    named(&r.response, "Folder");
+    named(&r.response, tr("Folder"));
 }
 
 /// The files shown, as tiles in rows, in a box `size` large; or the one chosen to be shown large.
@@ -1140,15 +1139,15 @@ impl App {
         // Held apart while drawn, so the rest of the picker can change beside it.
         let listed = p.files.take();
         let title = if p.what_for == PickFor::Delete {
-            "Choose files to delete from the phone"
+            tr("Choose files to delete from the phone")
         } else if p.what_for == PickFor::Small {
-            "Choose photos to make small copies of"
+            tr("Choose photos to make small copies of")
         } else if p.phone {
-            "Choose single files to back up"
+            tr("Choose single files to back up")
         } else if self.tab == Tab::Transfer {
-            "Choose files to copy"
+            tr("Choose files to copy")
         } else {
-            "Choose files to restore"
+            tr("Choose files to restore")
         };
         let room = ctx.content_rect();
         // The whole window: the more of the files show at once, the easier they are to choose.
@@ -1171,7 +1170,7 @@ impl App {
                 let mut done = false;
                 let bar = vec2(size.x, HIT);
                 ui.allocate_ui_with_layout(bar, Layout::right_to_left(Align::Center), |ui| {
-                    done = primary(ui, t, "Done", true);
+                    done = primary(ui, t, tr("Done"), true);
                     if one_bar && let Some(list) = list {
                         ui.add_space(8.0);
                         sort_menu(ui, p, list);
@@ -1196,15 +1195,18 @@ impl App {
                     None => {
                         ui.horizontal(|ui| {
                             ui.spinner();
-                            ui.label("Reading the backup…");
+                            ui.label(tr("Reading the backup…"));
                         });
                     }
                     Some(Err(e)) => {
-                        ui.label(RichText::new(e).color(t.error));
+                        ui.label(RichText::new(translate(e)).color(t.error));
                     }
                     Some(Ok(list)) => {
                         if let Some(note) = &p.note {
-                            ui.add(egui::Label::new(RichText::new(note).color(t.error)).wrap());
+                            ui.add(
+                                egui::Label::new(RichText::new(translate(note)).color(t.error))
+                                    .wrap(),
+                            );
                         }
                         // Files that may not be worth restoring, one button per reason. Only
                         // ticked ones: once unticked, the button goes away.
@@ -1218,14 +1220,13 @@ impl App {
                             ui.horizontal_wrapped(|ui| {
                                 for (bit, word, n) in flagged {
                                     let label = match (word, n) {
-                                        ("large", _) => format!("Untick {} over 1 GB", files(n)),
-                                        ("duplicate", 1) => "Untick 1 duplicate".into(),
+                                        ("large", _) => tf!("Untick {} over 1 GB", files(n)),
+                                        ("duplicate", 1) => tr("Untick 1 duplicate").into(),
                                         ("duplicate", _) => {
-                                            format!("Untick {} duplicates", count(n))
+                                            tf!("Untick {} duplicates", count(n))
                                         }
-                                        ("empty", 1) => "Untick 1 empty file".into(),
-                                        ("empty", _) => format!("Untick {} empty files", count(n)),
-                                        (_, _) => format!("Untick {} {word}", files(n)),
+                                        (_, 1) => tr("Untick 1 empty file").into(),
+                                        (_, _) => tf!("Untick {} empty files", count(n)),
                                     };
                                     if ui.button(label).clicked() {
                                         for ((path, ..), f) in list.iter().zip(&p.flags) {
@@ -1411,7 +1412,7 @@ impl App {
         let dir = match store::open_slot() {
             Ok(dir) => dir,
             Err(e) => {
-                p.said = Some(format!("It could not be copied here: {e}"));
+                p.said = Some(tf!("It could not be copied here: {}", e));
                 return;
             }
         };

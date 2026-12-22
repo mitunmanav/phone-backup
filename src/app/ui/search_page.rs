@@ -51,7 +51,7 @@ impl Search {
             .flat_map(|(i, place)| {
                 let mut words = format!("{}  ·  {}", place.name, count(place.hits.len()));
                 if place.more > 0 {
-                    words += &format!(
+                    words += &tf!(
                         " shown, {} more: add a word to narrow it",
                         count(place.more)
                     );
@@ -80,20 +80,19 @@ impl Search {
     fn about(&self) -> Vec<String> {
         let Some(found) = &self.found else {
             return vec![
-                "Looks in messages, contacts, calls, the calendar and file names, in every backup and its earlier versions."
+                tr("Looks in messages, contacts, calls, the calendar and file names, in every backup and its earlier versions.")
                     .into(),
             ];
         };
         let mut said = Vec::new();
         if found.places.is_empty() {
-            said.push("Nothing found.".to_string());
+            said.push(tr("Nothing found.").to_string());
         }
         if !found.locked.is_empty() {
-            said.push(format!(
-                "Not searched, because {} password was not entered: {}. Open it once from Read, then search again.",
-                if found.locked.len() == 1 { "its" } else { "their" },
-                found.locked.join(", ")
-            ));
+            said.push(match found.locked.len() {
+                1 => tf!("Not searched, because its password was not entered: {}. Open it once from Read, then search again.", found.locked[0]),
+                _ => tf!("Not searched, because their passwords were not entered: {}. Open them once from Read, then search again.", found.locked.join(", ")),
+            });
         }
         for (name, why) in &found.unread {
             said.push(format!("{name}: {why}"));
@@ -125,7 +124,7 @@ impl Search {
                             let row = Rect::from_min_size(top, vec2(area.width(), HIT_ROW));
                             let title = match &hit.version {
                                 Some(run) => {
-                                    format!(
+                                    tf!(
                                         "{}  ·  only in an earlier version, {}",
                                         hit.title,
                                         version_words(run)
@@ -155,11 +154,11 @@ impl Search {
 
 fn kind_words(kind: Kind) -> &'static str {
     match kind {
-        Kind::Message => "Message",
-        Kind::Contact => "Contact",
-        Kind::Call => "Call",
-        Kind::Event => "Calendar",
-        Kind::File => "File",
+        Kind::Message => tr("Message"),
+        Kind::Contact => tr("Contact"),
+        Kind::Call => tr("Call"),
+        Kind::Event => tr("Calendar"),
+        Kind::File => tr("File"),
     }
 }
 
@@ -221,9 +220,9 @@ impl App {
         let mut back = false;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            back = ui.link("Tools").clicked();
+            back = ui.link(tr("Tools")).clicked();
             ui.label(RichText::new("›").color(t.muted));
-            ui.label("Search every backup");
+            ui.label(tr("Search every backup"));
         });
         if back {
             self.go(Tab::Tools);
@@ -243,7 +242,7 @@ impl App {
             let field = ui.add(
                 egui::TextEdit::singleline(&mut s.typed)
                     .id(egui::Id::unique(FIND_BOX))
-                    .hint_text("A word, a name, a number or a file name")
+                    .hint_text(tr("A word, a name, a number or a file name"))
                     .desired_width(width),
             );
             if !s.focused {
@@ -252,20 +251,20 @@ impl App {
             }
             let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             let ready = !running && !none && !s.typed.trim().is_empty();
-            go = primary(ui, t, "Search", ready) || (enter && ready);
+            go = primary(ui, t, tr("Search"), ready) || (enter && ready);
         });
         let mut stop = false;
         if busy {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label(txt(&self.tool_status, 13.0, 600.0, t.ink));
+                ui.label(txt(&translate(&self.tool_status), 13.0, 600.0, t.ink));
                 if self.tool_busy == Some("search") {
-                    stop = quiet(ui, t, "Stop", !self.tool_cancel.stopped()).clicked();
+                    stop = quiet(ui, t, tr("Stop"), !self.tool_cancel.stopped()).clicked();
                 }
             });
         } else {
             let said = if none {
-                vec!["There are no backups to search yet.".to_string()]
+                vec![tr("There are no backups to search yet.").to_string()]
             } else {
                 s.about()
             };
@@ -274,7 +273,7 @@ impl App {
             }
         }
         for why in s.said.iter().chain(&failed) {
-            ui.add(egui::Label::new(txt(why, 13.0, 400.0, t.error)).wrap());
+            ui.add(egui::Label::new(txt(&translate(why), 13.0, 400.0, t.error)).wrap());
         }
         let clicked = s.results(ui, t);
         if stop {
@@ -309,7 +308,7 @@ impl App {
         // The version read is this find's alone: Restore keeps the one chosen there.
         self.read_at = typed.map(|typed| (part, typed, hit.version.clone()));
         self.run_tool("read", move |say| {
-            say("Reading the backup…".into());
+            say(tr("Reading the backup…").into());
             tools::Done::Book(export::book_as_of(&root, hit.version.as_deref()))
         });
     }
@@ -326,9 +325,9 @@ impl Search {
         self.said = match store::openable(&file) {
             Some(at) => show_in_folder(&at)
                 .err()
-                .map(|e| format!("The folder could not be opened: {e}")),
+                .map(|e| tf!("The folder could not be opened: {}", e)),
             None => Some(
-                "This file is protected by the backup's password. Restore, Choose files opens it."
+                tr("This file is protected by the backup's password. Restore, Choose files opens it.")
                     .into(),
             ),
         };

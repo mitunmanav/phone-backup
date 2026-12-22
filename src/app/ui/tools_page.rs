@@ -22,162 +22,196 @@ pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 const TOOLS: [Tool; 15] = [
     Tool {
         id: "read",
-        short: "Read",
-        name: "Read this backup",
-        note: "See its messages, contacts, call history and calendar here, without a phone.",
+        short: msg!("Read"),
+        name: msg!("Read this backup"),
+        note: msg!("See its messages, contacts, call history and calendar here, without a phone."),
         glyph: "\u{E736}",
         safe: "",
-        input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E736}", "Read it here"),
+        input: ("\u{E8B7}", msg!("Your backup")),
+        output: ("\u{E736}", msg!("Read it here")),
     },
     Tool {
         id: "photos",
-        short: "Photos",
-        name: "Look at its photos",
-        note: "Shows the backup's photos and videos by month, and the photos taken on this day in earlier years.",
+        short: msg!("Photos"),
+        name: msg!("Look at its photos"),
+        note: msg!(
+            "Shows the backup's photos and videos by month, and the photos taken on this day in earlier years."
+        ),
         glyph: "\u{E91B}",
-        safe: "Photos a password protects are opened only here. No copy of them is written.",
-        input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E91B}", "Its photos by month"),
+        safe: msg!("Photos a password protects are opened only here. No copy of them is written."),
+        input: ("\u{E8B7}", msg!("Your backup")),
+        output: ("\u{E91B}", msg!("Its photos by month")),
     },
     Tool {
         id: "search",
-        short: "Search",
-        name: "Search every backup",
-        note: "One search box over all your backups and the earlier versions they keep: messages, contacts, calls, the calendar and file names.",
+        short: msg!("Search"),
+        name: msg!("Search every backup"),
+        note: msg!(
+            "One search box over all your backups and the earlier versions they keep: messages, contacts, calls, the calendar and file names."
+        ),
         glyph: "\u{E9D5}",
-        safe: "Only reads. No list of what your backups hold is kept.",
-        input: ("\u{E8B7}", "All your backups"),
-        output: ("\u{E9D5}", "What you look for"),
+        safe: msg!("Only reads. No list of what your backups hold is kept."),
+        input: ("\u{E8B7}", msg!("All your backups")),
+        output: ("\u{E9D5}", msg!("What you look for")),
     },
     Tool {
         id: "manage",
-        short: "Phone",
-        name: "Manage the phone",
-        note: "See the phone's files and apps from here, and what fills it up: copy files both ways, move or delete the biggest ones, and install, remove or save apps.",
+        short: msg!("Phone"),
+        name: msg!("Manage the phone"),
+        note: msg!(
+            "See the phone's files and apps from here, and what fills it up: copy files both ways, move or delete the biggest ones, and install, remove or save apps."
+        ),
         glyph: ICON_PHONE,
-        safe: "Only the phone's own storage and SD card change, never an app's own data, and a delete is listed first and asked again.",
-        input: (ICON_PHONE, "Your phone"),
-        output: ("\u{E8B7}", "Files and apps"),
+        safe: msg!(
+            "Only the phone's own storage and SD card change, never an app's own data, and a delete is listed first and asked again."
+        ),
+        input: (ICON_PHONE, msg!("Your phone")),
+        output: ("\u{E8B7}", msg!("Files and apps")),
     },
     Tool {
         id: "sell",
-        short: "Ready to sell",
-        name: "Get a phone ready to sell",
-        note: "Four steps before a phone gets a new owner: a backup you can trust, your accounts off it, the cards out, and the phone's own reset. It also says what no backup holds.",
+        short: msg!("Ready to sell"),
+        name: msg!("Get a phone ready to sell"),
+        note: msg!(
+            "Four steps before a phone gets a new owner: a backup you can trust, your accounts off it, the cards out, and the phone's own reset. It also says what no backup holds."
+        ),
         glyph: "\u{E73E}",
-        safe: "This app only looks and opens the phone's Settings. It never resets, signs out or deletes anything.",
-        input: (ICON_PHONE, "Your old phone"),
-        output: ("\u{E73E}", "Safe to hand over"),
+        safe: msg!(
+            "This app only looks and opens the phone's Settings. It never resets, signs out or deletes anything."
+        ),
+        input: (ICON_PHONE, msg!("Your old phone")),
+        output: ("\u{E73E}", msg!("Safe to hand over")),
     },
     Tool {
         id: "whatsapp",
-        short: "WhatsApp",
-        name: "Read WhatsApp chats",
-        note: "Opens the chats in the backup's copy of WhatsApp's own chat backup to read here, or saves them as web pages you can open in any browser. It needs the 64-digit key WhatsApp gave you when you turned on end-to-end encrypted backup.",
+        short: msg!("WhatsApp"),
+        name: msg!("Read WhatsApp chats"),
+        note: msg!(
+            "Opens the chats in the backup's copy of WhatsApp's own chat backup to read here, or saves them as web pages you can open in any browser. It needs the 64-digit key WhatsApp gave you when you turned on end-to-end encrypted backup."
+        ),
         glyph: "\u{E8BD}",
-        safe: "The key is used only here and never saved. WhatsApp's backup stays as it is.",
-        input: ("\u{E8BD}", "WhatsApp's chat backup"),
-        output: ("\u{E736}", "Read here or web pages"),
+        safe: msg!("The key is used only here and never saved. WhatsApp's backup stays as it is."),
+        input: ("\u{E8BD}", msg!("WhatsApp's chat backup")),
+        output: ("\u{E736}", msg!("Read here or web pages")),
     },
     Tool {
         id: "home",
-        short: "Home screen",
-        name: "Home screen layout",
-        note: "Shows where each app, folder and widget sat on the backed-up phone's home screen, page by page, with the steps to put it back. On phones that allow it, the app can arrange the icons for you while you watch.",
+        short: msg!("Home screen"),
+        name: msg!("Home screen layout"),
+        note: msg!(
+            "Shows where each app, folder and widget sat on the backed-up phone's home screen, page by page, with the steps to put it back. On phones that allow it, the app can arrange the icons for you while you watch."
+        ),
         glyph: "\u{E71D}",
-        safe: "Arranging only moves icons. It never removes or uninstalls an app, and it keeps the phone's own layout first, to put back.",
-        input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E71D}", "Your home screen"),
+        safe: msg!(
+            "Arranging only moves icons. It never removes or uninstalls an app, and it keeps the phone's own layout first, to put back."
+        ),
+        input: ("\u{E8B7}", msg!("Your backup")),
+        output: ("\u{E71D}", msg!("Your home screen")),
     },
     Tool {
         id: "dupes",
-        short: "Find copies",
-        name: "Duplicate files",
-        note: "Finds photos and files saved more than once in a backup, such as pictures shared in several chats.",
+        short: msg!("Find copies"),
+        name: msg!("Duplicate files"),
+        note: msg!(
+            "Finds photos and files saved more than once in a backup, such as pictures shared in several chats."
+        ),
         glyph: "\u{E8C8}",
-        safe: "Nothing is deleted until you confirm.",
-        input: ("\u{E8C8}", "Files in your backup"),
-        output: ("\u{E9D5}", "A list of the copies"),
+        safe: msg!("Nothing is deleted until you confirm."),
+        input: ("\u{E8C8}", msg!("Files in your backup")),
+        output: ("\u{E9D5}", msg!("A list of the copies")),
     },
     Tool {
         id: "heic",
-        short: "HEIC to JPG",
-        name: "HEIC photos to JPG",
-        note: phone_backup::by_system!(
+        short: msg!("HEIC to JPG"),
+        name: msg!("HEIC photos to JPG"),
+        note: msg!(phone_backup::by_system!(
             "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
             "Makes a JPG copy of each photo, with its date and location, for apps that cannot open HEIC."
-        ),
+        )),
         glyph: "\u{E8B9}",
-        safe: "Your HEIC photos stay as they are.",
-        input: ("\u{E8B9}", "HEIC photos"),
-        output: ("\u{EB9F}", "JPG copies"),
+        safe: msg!("Your HEIC photos stay as they are."),
+        input: ("\u{E8B9}", msg!("HEIC photos")),
+        output: ("\u{EB9F}", msg!("JPG copies")),
     },
     Tool {
         id: "small",
-        short: "Small copies",
-        name: "Small copies of photos",
-        note: "Saves small JPG copies of the photos you choose, at most 2048 pixels long, for sending or sharing. They go in the backup's exports folder.",
+        short: msg!("Small copies"),
+        name: msg!("Small copies of photos"),
+        note: msg!(
+            "Saves small JPG copies of the photos you choose, at most 2048 pixels long, for sending or sharing. They go in the backup's exports folder."
+        ),
         glyph: "\u{EB9F}",
-        safe: "Your photos stay as they are. A copy keeps its date and leaves out the place it was taken.",
-        input: ("\u{E91B}", "Photos you choose"),
-        output: ("\u{EB9F}", "Small copies to share"),
+        safe: msg!(
+            "Your photos stay as they are. A copy keeps its date and leaves out the place it was taken."
+        ),
+        input: ("\u{E91B}", msg!("Photos you choose")),
+        output: ("\u{EB9F}", msg!("Small copies to share")),
     },
     Tool {
         id: "contacts",
-        short: "Fix contacts",
-        name: "Duplicate contacts",
-        note: "Merges contacts with the same name that share a number or email into a new file.",
+        short: msg!("Fix contacts"),
+        name: msg!("Duplicate contacts"),
+        note: msg!(
+            "Merges contacts with the same name that share a number or email into a new file."
+        ),
         glyph: "\u{E77B}",
-        safe: "contacts.vcf stays as it is.",
+        safe: msg!("contacts.vcf stays as it is."),
         input: ("\u{E77B}", "contacts.vcf"),
-        output: ("\u{E716}", "One card per person"),
+        output: ("\u{E716}", msg!("One card per person")),
     },
     Tool {
         id: "phone",
-        short: "Free up space",
-        name: "Free up space on the phone",
-        note: "Deletes files from the phone that are safe in a backup: only those whose backup copy has exactly the same contents.",
+        short: msg!("Free up space"),
+        name: msg!("Free up space on the phone"),
+        note: msg!(
+            "Deletes files from the phone that are safe in a backup: only those whose backup copy has exactly the same contents."
+        ),
         glyph: ICON_PHONE,
-        safe: "This changes the phone. Nothing goes until you confirm.",
-        input: (ICON_PHONE, "Files on the phone"),
-        output: ("\u{E74D}", "Space back"),
+        safe: msg!("This changes the phone. Nothing goes until you confirm."),
+        input: (ICON_PHONE, msg!("Files on the phone")),
+        output: ("\u{E74D}", msg!("Space back")),
     },
     Tool {
         id: "import",
-        short: "Import",
-        name: "Import from other apps",
-        note: "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other.",
+        short: msg!("Import"),
+        name: msg!("Import from other apps"),
+        note: msg!(
+            "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
+        ),
         glyph: "\u{E896}",
-        safe: "It always makes a new backup. Your files and your other backups stay as they are.",
-        input: ("\u{E8A5}", "Other apps' files"),
-        output: ("\u{E8B7}", "A new backup"),
+        safe: msg!(
+            "It always makes a new backup. Your files and your other backups stay as they are."
+        ),
+        input: ("\u{E8A5}", msg!("Other apps' files")),
+        output: ("\u{E8B7}", msg!("A new backup")),
     },
     Tool {
         id: "zip",
-        short: "One file",
-        name: "Save as one file",
-        note: "Puts the whole backup in one .zip file, to move it to another drive or give it to someone. Open such a file here to make it a backup again.",
+        short: msg!("One file"),
+        name: msg!("Save as one file"),
+        note: msg!(
+            "Puts the whole backup in one .zip file, to move it to another drive or give it to someone. Open such a file here to make it a backup again."
+        ),
         glyph: "\u{E7B8}",
-        safe: "The backup itself is not changed.",
-        input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E7B8}", "One .zip file"),
+        safe: msg!("The backup itself is not changed."),
+        input: ("\u{E8B7}", msg!("Your backup")),
+        output: ("\u{E7B8}", msg!("One .zip file")),
     },
     Tool {
         id: "scrcpy",
-        short: "See screen",
-        name: "See the phone's screen",
-        note: concat!(
+        short: msg!("See screen"),
+        name: msg!("See the phone's screen"),
+        note: msg!(concat!(
             "Shows and controls the phone from ",
             phone_backup::this_pc!(),
             ", using scrcpy, a free app by Genymobile."
-        ),
+        )),
         glyph: "\u{E7F4}",
         safe: "",
-        input: (ICON_PHONE, "The phone's screen"),
+        input: (ICON_PHONE, msg!("The phone's screen")),
         output: (
             "\u{E7F4}",
-            concat!("A window on ", phone_backup::this_pc!()),
+            msg!(concat!("A window on ", phone_backup::this_pc!())),
         ),
     },
 ];
@@ -219,7 +253,7 @@ impl App {
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
         self.lookout
             .set_busy(matches!(which, "phone" | "manage" | "home" | "sell"));
-        self.tool_status = "Working…".into();
+        self.tool_status = tr("Working…").into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
         let cancel = self.tool_cancel.clone();
@@ -349,7 +383,7 @@ impl App {
         let out = mix(t.muted, t.accent, seal).gamma_multiply(a);
         icon(ui, pos2(rx, y), k.output.0, size, out);
         let label_w = r.width() * 0.44;
-        for (x, word) in [(lx, k.input.1), (rx, k.output.1)] {
+        for (x, word) in [(lx, tr(k.input.1)), (rx, tr(k.output.1))] {
             put_said(
                 ui,
                 pos2(x, y + size * 0.5 + 12.0),
@@ -387,9 +421,9 @@ impl App {
         let running = self.running();
         let full = ui.available_width().min(680.0);
         ui.set_max_width(full);
-        wrapped(ui, txt(k.name, 18.0, 600.0, t.ink));
+        wrapped(ui, txt(tr(k.name), 18.0, 600.0, t.ink));
         ui.add_space(4.0);
-        wrapped(ui, txt(k.note, 13.0, 400.0, t.ink));
+        wrapped(ui, txt(tr(k.note), 13.0, 400.0, t.ink));
         if !k.safe.is_empty() {
             ui.add_space(8.0);
             ui.horizontal_top(|ui| {
@@ -401,7 +435,7 @@ impl App {
                     15.0,
                     t.accent,
                 );
-                ui.scope(|ui| wrapped(ui, txt(k.safe, 12.0, 400.0, t.muted)));
+                ui.scope(|ui| wrapped(ui, txt(tr(k.safe), 12.0, 400.0, t.muted)));
             });
         }
         ui.add_space(14.0);
@@ -410,27 +444,30 @@ impl App {
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
         let word = match k.id {
-            "scrcpy" | "manage" | "sell" => "Phone",
-            "search" => "Backups",
-            "import" => "Goes to",
-            _ => "Backup",
+            "scrcpy" | "manage" | "sell" => tr("Phone"),
+            "search" => tr("Backups"),
+            "import" => tr("Goes to"),
+            _ => tr("Backup"),
         };
         put_said(
             ui,
             pos2(row.left(), y),
             Align2::LEFT_CENTER,
             txt(word, 12.0, 400.0, t.muted),
-            64.0,
+            f32::INFINITY,
         );
-        let at = pos2(row.left() + 64.0, y - 10.0);
+        // What it names starts at the same place for each tool, further in only for a long word.
+        let label = text_width(ui, txt(word, 12.0, 400.0, t.muted)) + 10.0;
+        let label = label.max(64.0);
+        let at = pos2(row.left() + label, y - 10.0);
         if matches!(k.id, "scrcpy" | "manage" | "sell") {
-            let name = self.adb_phone().map_or("No phone yet".into(), |p| p.1);
+            let name = self.adb_phone().map_or(tr("No phone yet").into(), |p| p.1);
             put_said(
                 ui,
                 at,
                 Align2::LEFT_TOP,
                 txt(&name, 13.0, 600.0, t.ink),
-                full - 64.0,
+                full - label,
             );
         } else if matches!(k.id, "search" | "import") {
             let folder = short_path_in(
@@ -438,14 +475,14 @@ impl App {
                 &self.scanned.display().to_string(),
                 13.0,
                 600.0,
-                full - 64.0,
+                full - label,
             );
             put_said(
                 ui,
                 at,
                 Align2::LEFT_TOP,
                 txt(&folder, 13.0, 600.0, t.ink),
-                full - 64.0,
+                full - label,
             );
         } else {
             let options: Vec<String> = self
@@ -463,10 +500,12 @@ impl App {
                 .backups
                 .iter()
                 .position(|b| Some(&b.path) == self.chosen.as_ref())
-                .map_or("Choose a backup".to_string(), |i| options[i].clone());
+                .map_or(tr("Choose a backup").to_string(), |i| options[i].clone());
             // A narrow page gives the name the whole row, with Find another under it.
             let beside = full >= 480.0;
-            let name_w = full - 64.0 - if beside { 132.0 } else { 0.0 };
+            let find_w = text_width(ui, txt(tr("Find another…"), 13.0, 600.0, t.ink)) + 32.0;
+            let find_w = find_w.max(124.0);
+            let name_w = full - label - if beside { find_w + 8.0 } else { 0.0 };
             let room = (name_w, !running && !options.is_empty());
             if let Some(n) = chooser(
                 ui,
@@ -480,21 +519,21 @@ impl App {
             ) {
                 self.choose(Some(self.backups[n].path.clone()));
             }
-            let end = Rect::from_min_max(pos2(row.right() - 124.0, row.top()), row.max);
+            let end = Rect::from_min_max(pos2(row.right() - find_w, row.top()), row.max);
             let find = if beside {
                 ui.scope_builder(
                     egui::UiBuilder::new()
                         .max_rect(end)
                         .layout(Layout::right_to_left(Align::Center)),
                     |ui| {
-                        quiet(ui, t, "Find another…", !running)
-                            .on_disabled_hover_text("Wait for the job to finish.")
+                        quiet(ui, t, tr("Find another…"), !running)
+                            .on_disabled_hover_text(tr("Wait for the job to finish."))
                     },
                 )
                 .inner
             } else {
-                quiet(ui, t, "Find another…", !running)
-                    .on_disabled_hover_text("Wait for the job to finish.")
+                quiet(ui, t, tr("Find another…"), !running)
+                    .on_disabled_hover_text(tr("Wait for the job to finish."))
             };
             if find.clicked() {
                 self.find_another();
@@ -503,7 +542,7 @@ impl App {
                 wrapped(
                     ui,
                     txt(
-                        &format!("No backups in {} yet.", self.scanned.display()),
+                        &tf!("No backups in {} yet.", self.scanned.display()),
                         12.0,
                         400.0,
                         t.muted,
@@ -536,66 +575,69 @@ impl App {
         if self.tool_busy == Some(k.id) {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.add(egui::Label::new(txt(&self.tool_status, 13.0, 600.0, t.ink)).wrap());
+                ui.add(
+                    egui::Label::new(txt(&translate(&self.tool_status), 13.0, 600.0, t.ink)).wrap(),
+                );
             });
         } else if let Some(r) = self.tool_result(k.id) {
             match r {
                 Ok(m) => {
-                    let (head, rest) = news(m);
+                    let m = translate(m);
+                    let (head, rest) = news(&m);
                     wrapped(ui, txt(head, 18.0, 600.0, t.accent));
                     wrapped(ui, txt(rest, 13.0, 400.0, t.ink));
                 }
-                Err(e) => wrapped(ui, txt(e, 13.0, 400.0, t.error)),
+                Err(e) => wrapped(ui, txt(&translate(e), 13.0, 400.0, t.error)),
             }
         } else {
             match k.id {
                 "scrcpy" if self.scrcpy.is_none() => hint(
                     ui,
-                    "scrcpy is not on this computer",
-                    phone_backup::by_system!(
+                    tr("scrcpy is not on this computer"),
+                    tr(phone_backup::by_system!(
                         "Unzip it next to this app to use it from here.",
                         "Install the scrcpy package from your system's software store to use it from here."
-                    ),
+                    )),
                 ),
                 "scrcpy" if serial.is_none() => {
-                    hint(ui, "Connect the phone with USB debugging on", "")
+                    hint(ui, tr("Connect the phone with USB debugging on"), "")
                 }
-                "scrcpy" => hint(ui, "Opens in its own window", ""),
-                "sell" if self.sell.is_some() => hint(ui, "Opens on its own page", ""),
+                "scrcpy" => hint(ui, tr("Opens in its own window"), ""),
+                "sell" if self.sell.is_some() => hint(ui, tr("Opens on its own page"), ""),
                 "manage" | "sell" if serial.is_none() => {
-                    hint(ui, "Connect the phone with USB debugging on", "")
+                    hint(ui, tr("Connect the phone with USB debugging on"), "")
                 }
                 "manage" | "sell" if many => hint(
                     ui,
-                    "More than one phone is connected",
-                    "Unplug the others, so only this phone is connected.",
+                    tr("More than one phone is connected"),
+                    tr("Unplug the others, so only this phone is connected."),
                 ),
-                "manage" | "sell" => hint(ui, "Opens on its own page", ""),
-                "search" if self.backups.is_empty() => hint(ui, "There are no backups yet", ""),
-                "search" => hint(ui, "Opens on its own page", ""),
+                "manage" | "sell" => hint(ui, tr("Opens on its own page"), ""),
+                "search" if self.backups.is_empty() => hint(ui, tr("There are no backups yet"), ""),
+                "search" => hint(ui, tr("Opens on its own page"), ""),
                 "import" => hint(
                     ui,
-                    "Choose files, or a folder",
-                    "For Google Takeout, unpack the .zip first, then choose the folder.",
+                    tr("Choose files, or a folder"),
+                    tr("For Google Takeout, unpack the .zip first, then choose the folder."),
                 ),
-                _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
-                "small" if chosen.is_empty() => hint(ui, "Choose the photos", ""),
-                "small" => hint(ui, &format!("{} chosen", files(chosen.len())), ""),
-                "phone" if chosen.is_empty() => hint(ui, "Choose what to delete", ""),
+                _ if folder.is_none() => hint(ui, tr("Choose a backup first"), ""),
+                "small" if chosen.is_empty() => hint(ui, tr("Choose the photos"), ""),
+                "small" => hint(ui, &tf!("{} chosen", files(chosen.len())), ""),
+                "phone" if chosen.is_empty() => hint(ui, tr("Choose what to delete"), ""),
                 "phone" if serial.is_none() => hint(
                     ui,
-                    &format!("{} chosen", files(chosen.len())),
-                    "Connect the phone with USB debugging on.",
+                    &tf!("{} chosen", files(chosen.len())),
+                    tr("Connect the phone with USB debugging on."),
                 ),
                 "phone" if many => hint(
                     ui,
-                    &format!("{} chosen", files(chosen.len())),
-                    "Unplug the other phones first, so only the phone to free is connected.",
+                    &tf!("{} chosen", files(chosen.len())),
+                    tr("Unplug the other phones first, so only the phone to free is connected."),
                 ),
                 "phone" => hint(
                     ui,
-                    &format!("{} chosen", files(chosen.len())),
-                    "Their copies stay in the backup.",
+                    &tf!("{} chosen", files(chosen.len())),
+                    tr("Their copies stay in the backup."),
                 ),
                 _ => {}
             }
@@ -619,7 +661,11 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if self.tool_busy == Some(k.id) {
                 let stopping = self.tool_cancel.stopped();
-                let label = if stopping { "Stopping…" } else { "Stop" };
+                let label = if stopping {
+                    tr("Stopping…")
+                } else {
+                    tr("Stop")
+                };
                 // Only these look at Stop; the others end on their own, so get no button.
                 if crate::lifecycle::tool_can_stop(k.id) && quiet(ui, t, label, !stopping).clicked()
                 {
@@ -629,20 +675,20 @@ impl App {
             }
             match k.id {
                 "read" => {
-                    if primary(ui, t, "Open", can)
+                    if primary(ui, t, tr("Open"), can)
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
                         let version = self.version_of(&f);
                         self.run_tool("read", move |say| {
-                            say("Reading the backup…".into());
+                            say(tr("Reading the backup…").into());
                             tools::Done::Book(export::book_as_of(&f, version.as_deref()))
                         });
                     }
                 }
                 "photos" => {
-                    let open = primary(ui, t, "Open", can);
-                    let today = quiet(ui, t, "On this day", can).clicked();
+                    let open = primary(ui, t, tr("Open"), can);
+                    let today = quiet(ui, t, tr("On this day"), can).clicked();
                     if (open || today)
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, true)
@@ -651,7 +697,7 @@ impl App {
                     }
                 }
                 "search" => {
-                    if primary(ui, t, "Open", !running && !self.backups.is_empty()) {
+                    if primary(ui, t, tr("Open"), !running && !self.backups.is_empty()) {
                         self.open_search();
                     }
                 }
@@ -662,19 +708,19 @@ impl App {
                     self.home_buttons(ui, t, folder.clone(), can, ready);
                 }
                 "manage" => {
-                    if primary(ui, t, "Open", !running && serial.is_some() && !many) {
+                    if primary(ui, t, tr("Open"), !running && serial.is_some() && !many) {
                         self.open_phone_page();
                     }
                 }
                 "sell" => {
                     let ready = self.sell.is_some() || serial.is_some();
-                    if primary(ui, t, "Open", !running && ready && !many) {
+                    if primary(ui, t, tr("Open"), !running && ready && !many) {
                         self.open_sell_page();
                     }
                 }
                 "whatsapp" => self.whatsapp_buttons(ui, t, folder.clone(), can),
                 "zip" => {
-                    if primary(ui, t, "Save as .zip…", can)
+                    if primary(ui, t, tr("Save as .zip…"), can)
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
@@ -682,11 +728,11 @@ impl App {
                         let must = password::has_password(&f);
                         self.show_ask(Ask::Archive(f, pw, again, None, must));
                     }
-                    if quiet(ui, t, "Open a .zip…", !running).clicked() {
+                    if quiet(ui, t, tr("Open a .zip…"), !running).clicked() {
                         self.choose_path(
                             || {
                                 rfd::FileDialog::new()
-                                    .add_filter("Zip archive", &["zip"])
+                                    .add_filter(tr("Zip archive"), &["zip"])
                                     .pick_file()
                             },
                             |app, zip| app.open_zip_picked(zip),
@@ -697,14 +743,14 @@ impl App {
                     let done = matches!(self.tool_result("heic"), Some(Ok(_)));
                     if done
                         && let Some(jpg) = folder.as_deref().and_then(|f| self.jpg_folder(f))
-                        && primary(ui, t, "Open jpg folder", true)
+                        && primary(ui, t, tr("Open jpg folder"), true)
                     {
                         let _ = phone::start_alone(phone::explorer().arg(jpg));
                     }
                     let start = if done {
-                        quiet(ui, t, "Convert to JPG", can).clicked()
+                        quiet(ui, t, tr("Convert to JPG"), can).clicked()
                     } else {
-                        primary(ui, t, "Convert to JPG", can)
+                        primary(ui, t, tr("Convert to JPG"), can)
                     };
                     if start
                         && let Some(f) = folder.clone()
@@ -721,12 +767,12 @@ impl App {
                     let made = folder.as_ref().map(|f| f.join("exports").join("small"));
                     if done
                         && let Some(small) = made.filter(|d| d.is_dir())
-                        && primary(ui, t, "Open the folder", true)
+                        && primary(ui, t, tr("Open the folder"), true)
                     {
                         let _ = phone::start_alone(phone::explorer().arg(small));
                     }
                     if !done
-                        && primary(ui, t, "Make small copies", can && !chosen.is_empty())
+                        && primary(ui, t, tr("Make small copies"), can && !chosen.is_empty())
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, true)
                     {
@@ -735,7 +781,7 @@ impl App {
                             tools::Done::Text(tools::small_copies(&f, &chosen, say))
                         });
                     }
-                    if quiet(ui, t, "Choose photos…", can).clicked()
+                    if quiet(ui, t, tr("Choose photos…"), can).clicked()
                         && let Some(f) = folder.clone()
                     {
                         self.tool_msg.take_if(|(tool, _)| *tool == "small");
@@ -750,13 +796,13 @@ impl App {
                     );
                     if merged && let Some(f) = &folder {
                         let data = f.join("data");
-                        if primary(ui, t, "Undo", can) {
+                        if primary(ui, t, tr("Undo"), can) {
                             self.unmerge(f.clone());
                         }
-                        if quiet(ui, t, "Open folder", true).clicked() {
+                        if quiet(ui, t, tr("Open folder"), true).clicked() {
                             let _ = phone::start_alone(phone::explorer().arg(&data));
                         }
-                    } else if primary(ui, t, "Merge duplicates", can)
+                    } else if primary(ui, t, tr("Merge duplicates"), can)
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
@@ -767,12 +813,12 @@ impl App {
                 }
                 "phone" => {
                     let ready = can && serial.is_some() && !many && !chosen.is_empty();
-                    if primary(ui, t, "Delete from phone…", ready)
+                    if primary(ui, t, tr("Delete from phone…"), ready)
                         && let (Some(f), Some(serial)) = (folder.clone(), serial.clone())
                         && !self.ask_password(&f, true)
                     {
                         self.run_tool("phone", move |say| {
-                            say("Checking the files on the phone…".into());
+                            say(tr("Checking the files on the phone…").into());
                             tools::Done::Matched(
                                 serial.clone(),
                                 f.clone(),
@@ -785,7 +831,7 @@ impl App {
                             )
                         });
                     }
-                    if quiet(ui, t, "Choose files…", can).clicked()
+                    if quiet(ui, t, tr("Choose files…"), can).clicked()
                         && let Some(f) = folder.clone()
                     {
                         self.open_picker(ui.ctx(), f, PickFor::Delete);
@@ -793,7 +839,7 @@ impl App {
                 }
                 _ => match &self.scrcpy {
                     Some(exe) => {
-                        if primary(ui, t, "Open scrcpy", serial.is_some()) {
+                        if primary(ui, t, tr("Open scrcpy"), serial.is_some()) {
                             let mut c = Command::new(exe);
                             c.args(["-s", serial.as_deref().unwrap_or_default()]);
                             // One adb for both apps: two different versions stop each other's server.
@@ -807,12 +853,12 @@ impl App {
                             );
                             self.tool_msg = phone::start_alone(&mut c)
                                 .err()
-                                .map(|e| ("scrcpy", Err(format!("scrcpy did not start: {e}"))));
+                                .map(|e| ("scrcpy", Err(tf!("scrcpy did not start: {}", e))));
                         }
                     }
                     None => {
                         ui.hyperlink_to(
-                            "Get scrcpy on GitHub",
+                            tr("Get scrcpy on GitHub"),
                             "https://github.com/Genymobile/scrcpy",
                         );
                     }
@@ -838,16 +884,16 @@ impl App {
             ui.add(egui::Label::new(text).wrap());
         };
         if let Some(unread) = unread {
-            wrapped(ui, txt(unread, 12.0, 400.0, t.error));
+            wrapped(ui, txt(&translate(unread), 12.0, 400.0, t.error));
         }
         if groups.is_empty() {
-            wrapped(ui, txt("No duplicates found", 18.0, 600.0, t.accent));
+            wrapped(ui, txt(tr("No duplicates found"), 18.0, 600.0, t.accent));
             return sum;
         }
         wrapped(
             ui,
             txt(
-                &format!("{} files saved more than once", count(groups.len())),
+                &tf!("{} files saved more than once", count(groups.len())),
                 18.0,
                 600.0,
                 t.accent,
@@ -856,7 +902,7 @@ impl App {
         wrapped(
             ui,
             txt(
-                &format!(
+                &tf!(
                     "{} ticked to delete ({}); one copy of each stays.",
                     count(sum.n),
                     size(sum.bytes)
@@ -884,7 +930,7 @@ impl App {
                     match f {
                         None => {
                             ui.label(
-                                RichText::new(format!(
+                                RichText::new(tf!(
                                     "{} copies, {} each",
                                     group.len(),
                                     size(group[0].1)
@@ -923,7 +969,7 @@ impl App {
             wrapped(
                 ui,
                 txt(
-                    "Leave at least one copy of each file unticked.",
+                    tr("Leave at least one copy of each file unticked."),
                     12.0,
                     400.0,
                     t.error,
@@ -957,15 +1003,19 @@ impl App {
     ) {
         let any = self.dupes.as_ref().is_some_and(|d| !d.0.is_empty());
         let start = if any {
-            if primary(ui, t, "Delete ticked copies…", can && ticked.may_delete())
-                && let Some(f) = &folder
+            if primary(
+                ui,
+                t,
+                tr("Delete ticked copies…"),
+                can && ticked.may_delete(),
+            ) && let Some(f) = &folder
             {
                 // The backup they were found in, whatever is chosen when the answer comes.
                 self.confirm = Some(Confirm::Copies(f.clone(), self.ticked_copies()));
             }
-            quiet(ui, t, "Find again", can).clicked()
+            quiet(ui, t, tr("Find again"), can).clicked()
         } else {
-            primary(ui, t, "Find duplicates", can)
+            primary(ui, t, tr("Find duplicates"), can)
         };
         if start
             && let Some(f) = folder
@@ -979,7 +1029,7 @@ impl App {
     }
 
     fn import_buttons(&mut self, ui: &mut egui::Ui, t: &Tokens, can: bool) {
-        if primary(ui, t, "Choose files…", can) {
+        if primary(ui, t, tr("Choose files…"), can) {
             // The dialog gives many files; the first stands for them all below.
             let chosen = Arc::new(std::sync::Mutex::new(Vec::new()));
             let keep = chosen.clone();
@@ -987,7 +1037,7 @@ impl App {
                 move || {
                     let files = rfd::FileDialog::new()
                         .add_filter(
-                            "Texts, calls, contacts and calendars",
+                            tr("Texts, calls, contacts and calendars"),
                             &phone_backup::import::TAKES,
                         )
                         .pick_files()?;
@@ -1002,7 +1052,7 @@ impl App {
                 },
             );
         }
-        if quiet(ui, t, "Choose a folder…", can).clicked() {
+        if quiet(ui, t, tr("Choose a folder…"), can).clicked() {
             self.choose_path(
                 || rfd::FileDialog::new().pick_folder(),
                 |app, folder| app.import(vec![folder]),
@@ -1027,12 +1077,12 @@ impl App {
         let name = folder
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "Phone backup".into());
+            .unwrap_or_else(|| tr("Phone backup").into());
         self.choose_path(
             move || {
                 rfd::FileDialog::new()
                     .set_file_name(format!("{name}.zip"))
-                    .add_filter("Zip archive", &["zip"])
+                    .add_filter(tr("Zip archive"), &["zip"])
                     .save_file()
             },
             move |app, to| app.save_zip_to(folder, password, to),
@@ -1049,7 +1099,7 @@ impl App {
         if inside(&folder, &to) {
             self.tool_msg = Some((
                 "zip",
-                Err("Save the archive outside the backup's own folder.".into()),
+                Err(tr("Save the archive outside the backup's own folder.").into()),
             ));
             return;
         }
@@ -1120,7 +1170,7 @@ impl App {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(14.0));
                 ui.label(txt(
-                    "Looking for WhatsApp's chat backup…",
+                    tr("Looking for WhatsApp's chat backup…"),
                     12.0,
                     400.0,
                     t.muted,
@@ -1129,8 +1179,8 @@ impl App {
             return;
         };
         if found.is_empty() {
-            wrapped(ui, txt(WA_NONE, 13.0, 600.0, t.ink));
-            wrapped(ui, txt(WA_HOW, 12.0, 400.0, t.muted));
+            wrapped(ui, txt(tr(WA_NONE), 13.0, 600.0, t.ink));
+            wrapped(ui, txt(tr(WA_HOW), 12.0, 400.0, t.muted));
             return;
         }
         if !found.iter().any(|c| c.app == self.wa_app)
@@ -1142,21 +1192,21 @@ impl App {
             if found.len() > 1 {
                 ui.radio_value(&mut self.wa_app, chats.app, chats.app.name());
             }
-            wrapped(ui, txt(&chats.words(), 12.0, 400.0, t.muted));
+            wrapped(ui, txt(&translate(&chats.words()), 12.0, 400.0, t.muted));
         }
         let chosen = found.iter().find(|c| c.app == self.wa_app);
         if chosen.is_some_and(|c| !c.lock.readable()) {
             ui.add_space(6.0);
-            wrapped(ui, txt(WA_TURN_ON, 12.0, 400.0, t.ink));
+            wrapped(ui, txt(tr(WA_TURN_ON), 12.0, 400.0, t.ink));
             return;
         }
         ui.add_space(8.0);
-        ui.label(txt("64-digit key", 12.0, 400.0, t.muted));
+        ui.label(txt(tr("64-digit key"), 12.0, 400.0, t.muted));
         ui.add_enabled(
             !running,
             egui::TextEdit::singleline(&mut *self.wa_key)
                 .password(true)
-                .hint_text("Spaces between groups are fine")
+                .hint_text(tr("Spaces between groups are fine"))
                 .desired_width(ui.available_width().min(520.0)),
         );
     }
@@ -1178,7 +1228,7 @@ impl App {
             .is_some_and(|found| found.iter().any(|c| c.app == app && c.lock.readable()));
         if matches!(self.tool_result("whatsapp"), Some(Ok(_)))
             && let Some(f) = &folder
-            && primary(ui, t, "Open chats", true)
+            && primary(ui, t, tr("Open chats"), true)
         {
             let index = f.join(export::EXPORTS).join(app.slug()).join("index.html");
             let _ = phone::start_alone(phone::explorer().arg(index));
@@ -1186,11 +1236,11 @@ impl App {
         let ready = can && readable && !self.wa_key.trim().is_empty();
         let saved = matches!(self.tool_result("whatsapp"), Some(Ok(_)));
         let read = if saved {
-            quiet(ui, t, "Read here", ready).clicked()
+            quiet(ui, t, tr("Read here"), ready).clicked()
         } else {
-            primary(ui, t, "Read here", ready)
+            primary(ui, t, tr("Read here"), ready)
         };
-        let save = quiet(ui, t, "Save as web pages", ready).clicked();
+        let save = quiet(ui, t, tr("Save as web pages"), ready).clicked();
         if (read || save)
             && let Some(f) = folder
             && !self.ask_password(&f, true)
@@ -1200,7 +1250,7 @@ impl App {
                 Ok(key) => {
                     self.wa_key = Default::default();
                     self.run_tool("whatsapp", move |say| {
-                        say("Opening the chat backup…".into());
+                        say(tr("Opening the chat backup…").into());
                         if read {
                             tools::Done::Book(whatsapp::chats_book(&f, app, &key))
                         } else {
@@ -1258,7 +1308,7 @@ impl App {
             self.stop_tool = false;
             return;
         };
-        if let Some(yes) = confirm(ctx, title, "Stop", "Keep going", true, |ui| {
+        if let Some(yes) = confirm(ctx, title, tr("Stop"), tr("Keep going"), true, |ui| {
             ui.add(egui::Label::new(body).wrap());
         }) {
             if yes {
@@ -1273,8 +1323,8 @@ impl App {
         let Some(c) = &self.confirm else { return };
         let (title, body, yes) = match c {
             Confirm::Copies(_, list) => (
-                format!("Delete {} from the backup?", files(list.len())),
-                format!(
+                tf!("Delete {} from the backup?", files(list.len())),
+                tf!(
                     "This frees {} on this computer. One copy of each file stays in the backup. While the phone still has these files, the next backup copies them again.",
                     size(
                         list.iter()
@@ -1283,10 +1333,10 @@ impl App {
                             .0
                     )
                 ),
-                format!("Delete {}", files(list.len())),
+                tf!("Delete {}", files(list.len())),
             ),
             Confirm::Phone(_, _, list, left) => {
-                let mut body = format!(
+                let mut body = tf!(
                     "This frees {} on the phone. Their copies in the backup are exactly the same and stay on this computer. Deleted files cannot be brought back on the phone except by restoring them.",
                     size(
                         list.iter()
@@ -1296,19 +1346,19 @@ impl App {
                     )
                 );
                 if *left > 0 {
-                    body += &format!(
+                    body += &tf!(
                         " {} chosen are left alone: they are not on the phone or differ from the backup.",
                         files(*left)
                     );
                 }
                 (
-                    format!("Delete {} from the phone?", files(list.len())),
+                    tf!("Delete {} from the phone?", files(list.len())),
                     body,
-                    format!("Delete {}", files(list.len())),
+                    tf!("Delete {}", files(list.len())),
                 )
             }
         };
-        let Some(yes) = confirm(ctx, &title, &yes, "Keep them", true, |ui| {
+        let Some(yes) = confirm(ctx, &title, &yes, tr("Keep them"), true, |ui| {
             ui.add(egui::Label::new(body).wrap());
         }) else {
             return;
@@ -1330,13 +1380,13 @@ impl App {
             Confirm::Phone(..) if yes && self.many_phones() => {
                 self.tool_msg = Some((
                     "phone",
-                    Err("Another phone was connected, so nothing was deleted. Unplug the other phones and try again.".into()),
+                    Err(tr("Another phone was connected, so nothing was deleted. Unplug the other phones and try again.").into()),
                 ));
             }
             Confirm::Phone(serial, folder, list, _) if yes => {
                 self.free_pick = None;
                 self.run_tool("phone", move |say| {
-                    say("Deleting from the phone…".into());
+                    say(tr("Deleting from the phone…").into());
                     let device = phone::AdbDevice::new(serial);
                     tools::Done::Text(
                         tools::delete_from_phone(&device, &folder, &list).map_err(Into::into),
@@ -1353,41 +1403,47 @@ impl App {
 fn stop_words(tool: &str) -> Option<(&'static str, &'static str)> {
     Some(match tool {
         "dupes" => (
-            "Stop looking for copies?",
-            "Nothing in the backup has changed.",
+            tr("Stop looking for copies?"),
+            tr("Nothing in the backup has changed."),
         ),
         "photos" => (
-            "Stop looking for photos?",
-            "The backup is only read, so nothing changes.",
+            tr("Stop looking for photos?"),
+            tr("The backup is only read, so nothing changes."),
         ),
-        "search" => ("Stop searching?", "What was found so far is shown."),
+        "search" => (tr("Stop searching?"), tr("What was found so far is shown.")),
         "import" => (
-            "Stop the import?",
-            "The backup it was making is removed. Your files stay as they are.",
+            tr("Stop the import?"),
+            tr("The backup it was making is removed. Your files stay as they are."),
         ),
         "heic" => (
-            "Stop making JPG copies?",
-            "Copies made so far are kept. The HEIC photos are not changed.",
+            tr("Stop making JPG copies?"),
+            tr("Copies made so far are kept. The HEIC photos are not changed."),
         ),
         "small" => (
-            "Stop making small copies?",
-            "Copies made so far are kept. Your photos are not changed.",
+            tr("Stop making small copies?"),
+            tr("Copies made so far are kept. Your photos are not changed."),
         ),
         "phone" => (
-            "Stop freeing up space?",
-            "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
+            tr("Stop freeing up space?"),
+            tr(
+                "Nothing more is deleted. Files already deleted from the phone stay deleted, and the rest stay on the phone.",
+            ),
         ),
         "manage" => (
-            "Stop?",
-            "What was already copied, moved or deleted stays that way. The rest is left as it is.",
+            tr("Stop?"),
+            tr(
+                "What was already copied, moved or deleted stays that way. The rest is left as it is.",
+            ),
         ),
         "home" => (
-            "Stop?",
-            "Icons already moved stay where they are now. The phone's own layout from before is kept, to put back.",
+            tr("Stop?"),
+            tr(
+                "Icons already moved stay where they are now. The phone's own layout from before is kept, to put back.",
+            ),
         ),
         "zip" => (
-            "Stop?",
-            "Nothing is kept from the part done so far. The backup is not changed.",
+            tr("Stop?"),
+            tr("Nothing is kept from the part done so far. The backup is not changed."),
         ),
         _ => return None,
     })
@@ -1410,10 +1466,14 @@ impl DupesTicked {
 }
 
 /// What the WhatsApp tool says about a backup without WhatsApp's chat backup.
-const WA_NONE: &str = "No WhatsApp chat backup in this backup";
-const WA_HOW: &str = "In WhatsApp on the phone, open Settings, Chats, Chat backup and tap Back up. Then back up the phone here again.";
+const WA_NONE: &str = msg!("No WhatsApp chat backup in this backup");
+const WA_HOW: &str = msg!(
+    "In WhatsApp on the phone, open Settings, Chats, Chat backup and tap Back up. Then back up the phone here again."
+);
 /// For a chat backup whose key stays inside WhatsApp.
-const WA_TURN_ON: &str = "This chat backup is not end-to-end encrypted, so its key stays inside WhatsApp on the phone. In WhatsApp, open Settings, Chats, Chat backup and turn on End-to-end encrypted backup with a 64-digit key. Back up, then back up the phone here again.";
+const WA_TURN_ON: &str = msg!(
+    "This chat backup is not end-to-end encrypted, so its key stays inside WhatsApp on the phone. In WhatsApp, open Settings, Chats, Chat backup and turn on End-to-end encrypted backup with a 64-digit key. Back up, then back up the phone here again."
+);
 
 /// Goes through the groups once for all three answers.
 fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
@@ -1448,8 +1508,8 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
         egui::Sense::click()
     };
     let (rect, r) = ui.allocate_exact_size(vec2(w, 64.0), sense);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, on, k.name));
-    described(&r, k.short);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, on, tr(k.name)));
+    described(&r, tr(k.short));
     let edge = if on {
         Stroke::new(2.0, t.accent)
     } else if r.hovered() && !locked {
@@ -1472,7 +1532,7 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
         ui,
         pos2(rect.center().x, rect.top() + 40.0),
         Align2::CENTER_TOP,
-        txt(k.short, 12.0, weight, t.ink),
+        txt(tr(k.short), 12.0, weight, t.ink),
         w - 8.0,
     );
     ring(ui, &r, rect, RADIUS, t);

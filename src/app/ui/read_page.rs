@@ -246,7 +246,7 @@ impl Reading {
                     let th = &self.book.threads[i];
                     let preview = th.messages.last().map_or(String::new(), |m| {
                         let day = m.when.get(..10).unwrap_or(&m.when);
-                        let first = m.text.lines().next().unwrap_or("Picture message");
+                        let first = m.text.lines().next().unwrap_or(tr("Picture message"));
                         format!("{day}  {first}")
                     });
                     if pick_row(ui, t, &th.who, &preview, self.open == Some(i)).clicked() {
@@ -266,11 +266,7 @@ impl Reading {
         let th = &self.book.threads[index];
         ui.add(egui::Label::new(RichText::new(&th.who).font(semibold(14.0))).truncate());
         let from = self.open_shown.len().saturating_sub(self.limit);
-        if from > 0
-            && ui
-                .button(format!("Show earlier ({})", count(from)))
-                .clicked()
-        {
+        if from > 0 && ui.button(tf!("Show earlier ({})", count(from))).clicked() {
             self.limit += PAGE;
         }
         let rows = &self.open_shown[from..];
@@ -326,7 +322,7 @@ impl Reading {
                                     // inside.
                                     ui.set_max_width(bubble);
                                     ui.spacing_mut().item_spacing.y = 2.0;
-                                    let from = if said.me { "Me" } else { "Them" };
+                                    let from = if said.me { tr("Me") } else { tr("Them") };
                                     ui.label(
                                         RichText::new(format!("{from}, {}", said.when))
                                             .color(t.muted)
@@ -348,7 +344,7 @@ impl Reading {
                                                 Ok(m) => (m, t.accent),
                                                 Err(e) => (e, t.error),
                                             };
-                                            let said = txt(said, 13.0, 400.0, color);
+                                            let said = txt(&translate(said), 13.0, 400.0, color);
                                             ui.add(egui::Label::new(said).wrap());
                                         }
                                     }
@@ -456,7 +452,7 @@ impl Reading {
             }
         } else if let Some(i) = self.open {
             ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
-                if ui.link("All conversations").clicked() {
+                if ui.link(tr("All conversations")).clicked() {
                     self.open = None;
                     self.refilter();
                     return;
@@ -606,9 +602,9 @@ impl Click {
 
     fn hint(&self) -> &'static str {
         match self {
-            Click::Look => "Look at it",
-            Click::Folder => "Show in folder",
-            Click::Save => "Save an unprotected copy",
+            Click::Look => tr("Look at it"),
+            Click::Folder => tr("Show in folder"),
+            Click::Save => tr("Save an unprotected copy"),
         }
     }
 }
@@ -647,8 +643,8 @@ fn attachment(
 /// Shows a file of the backup that is not protected in its folder.
 fn show_plain(path: &Path) -> Result<(), String> {
     let at = store::openable(path).filter(|at| at.is_file());
-    let at = at.ok_or("This file is missing from the backup.")?;
-    show_in_folder(&at).map_err(|e| format!("This file could not be shown: {e}"))
+    let at = at.ok_or(tr("This file is missing from the backup."))?;
+    show_in_folder(&at).map_err(|e| tf!("This file could not be shown: {}", e))
 }
 
 /// A conversation in the list: its name and last message, and a bar and fill when open.
@@ -698,8 +694,8 @@ impl App {
     pub(crate) fn read_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         // Opened from a search result, the way back is to the results.
         let (from, to) = match self.search {
-            Some(_) => ("Search every backup", Tab::Search),
-            None => ("Tools", Tab::Tools),
+            Some(_) => (tr("Search every backup"), Tab::Search),
+            None => (tr("Tools"), Tab::Tools),
         };
         let Some(r) = &mut self.reading else { return };
         let mut back = false;
@@ -725,12 +721,12 @@ impl App {
                 let parts = [
                     (
                         Part::Messages,
-                        "Messages",
+                        tr("Messages"),
                         r.book.threads.iter().map(|t| t.messages.len()).sum(),
                     ),
-                    (Part::Contacts, "Contacts", r.book.contacts.len()),
-                    (Part::Calls, "Calls", r.book.calls.len()),
-                    (Part::Calendar, "Calendar", r.book.events.len()),
+                    (Part::Contacts, tr("Contacts"), r.book.contacts.len()),
+                    (Part::Calls, tr("Calls"), r.book.calls.len()),
+                    (Part::Calendar, tr("Calendar"), r.book.events.len()),
                 ];
                 for (part, label, n) in parts {
                     let text = format!("{label} {}", count(n));
@@ -743,7 +739,7 @@ impl App {
         }
         let search = egui::TextEdit::singleline(&mut r.query)
             .id(egui::Id::unique(FIND_BOX))
-            .hint_text("Search")
+            .hint_text(tr("Search"))
             .desired_width(f32::INFINITY);
         if ui.add(search).changed() || r.searching() {
             r.refilter();
@@ -754,21 +750,21 @@ impl App {
         }
         let empty = match r.part {
             Part::Messages if r.book.threads.is_empty() && r.chats_only => {
-                "This chat backup has no chats."
+                tr("This chat backup has no chats.")
             }
-            Part::Messages if r.book.threads.is_empty() => "This backup has no messages.",
-            Part::Contacts if r.book.contacts.is_empty() => "This backup has no contacts.",
-            Part::Calls if r.book.calls.is_empty() => "This backup has no call history.",
+            Part::Messages if r.book.threads.is_empty() => tr("This backup has no messages."),
+            Part::Contacts if r.book.contacts.is_empty() => tr("This backup has no contacts."),
+            Part::Calls if r.book.calls.is_empty() => tr("This backup has no call history."),
             Part::Calendar if r.book.events.is_empty() => match &r.book.note {
                 Some(note) => note.as_str(),
-                None => "This backup has no calendar.",
+                None => tr("This backup has no calendar."),
             },
-            _ if r.searching() => "Searching…",
-            _ if r.shown.is_empty() => "Nothing matches your search.",
+            _ if r.searching() => tr("Searching…"),
+            _ if r.shown.is_empty() => tr("Nothing matches your search."),
             _ => "",
         };
         if !empty.is_empty() {
-            ui.label(empty);
+            ui.label(translate(empty));
         } else if r.part == Part::Messages {
             r.messages(ui, t);
         } else {

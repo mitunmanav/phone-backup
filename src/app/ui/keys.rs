@@ -36,23 +36,32 @@ const SHORTCUTS: [(KeyboardShortcut, Act); 6] = [
 
 /// The keys as their page lists them. The last ones are egui's own or handled where they are used.
 const LIST: [(&str, &str); 11] = [
-    ("Ctrl + B", "Open Back up"),
-    ("Ctrl + R", "Open Restore"),
-    ("Ctrl + Enter", "Press the page's main button"),
-    ("Ctrl + F", "Search on this page, or in every backup"),
-    ("F5", "Look again for phones, backups and files"),
-    ("F1", "Open the help on connecting a phone"),
+    (msg!("Ctrl + B"), msg!("Open Back up")),
+    (msg!("Ctrl + R"), msg!("Open Restore")),
+    (msg!("Ctrl + Enter"), msg!("Press the page's main button")),
     (
-        "Esc",
-        "Close a dialog or go back. While a job runs, ask whether to stop it",
+        msg!("Ctrl + F"),
+        msg!("Search on this page, or in every backup"),
     ),
-    ("Tab, Shift + Tab", "Go to the next or the last control"),
+    ("F5", msg!("Look again for phones, backups and files")),
+    ("F1", msg!("Open the help on connecting a phone")),
     (
-        "Space or Enter",
-        "Press the control with the ring around it",
+        msg!("Esc"),
+        msg!("Close a dialog or go back. While a job runs, ask whether to stop it"),
     ),
-    ("Ctrl + plus or minus", "Make everything bigger or smaller"),
-    ("Ctrl + 0", "Back to the usual size"),
+    (
+        msg!("Tab, Shift + Tab"),
+        msg!("Go to the next or the last control"),
+    ),
+    (
+        msg!("Space or Enter"),
+        msg!("Press the control with the ring around it"),
+    ),
+    (
+        msg!("Ctrl + plus or minus"),
+        msg!("Make everything bigger or smaller"),
+    ),
+    (msg!("Ctrl + 0"), msg!("Back to the usual size")),
 ];
 
 impl App {
@@ -150,10 +159,10 @@ pub(crate) fn keys_list(ui: &mut egui::Ui, t: &Tokens) {
                 ui,
                 r.min,
                 Align2::LEFT_TOP,
-                txt(keys, 13.0, 600.0, t.ink),
+                txt(tr(keys), 13.0, 600.0, t.ink),
                 r.width(),
             );
-            ui.add(egui::Label::new(txt(what, 13.0, 400.0, t.ink)).wrap());
+            ui.add(egui::Label::new(txt(tr(what), 13.0, 400.0, t.ink)).wrap());
         });
     }
 }

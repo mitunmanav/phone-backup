@@ -7,12 +7,14 @@ use phone_backup::conversations::Conversation;
 /// The conversations of a backup folder, by folder: None inside while they are read.
 pub(crate) type ConversationList = Option<(PathBuf, Option<Result<Vec<Conversation>, String>>)>;
 
-const RESTORE_TITLE: &str = "Conversations to restore";
+const RESTORE_TITLE: &str = msg!("Conversations to restore");
 pub(crate) const NEEDS_A_BACKUP: &str =
-    "Back this phone up once with Messages on, then choose its conversations here.";
-const NONE_SAVED: &str = "This backup holds no text or picture messages.";
+    msg!("Back this phone up once with Messages on, then choose its conversations here.");
+const NONE_SAVED: &str = msg!("This backup holds no text or picture messages.");
 /// Under the list: what a choice does and does not cover.
-const CHOICE_NOTE: &str = "A picture message sent to several people goes with the first of them, as on the Read page. Conversations that start after this backup are left out until you tick them.";
+const CHOICE_NOTE: &str = msg!(
+    "A picture message sent to several people goes with the first of them, as on the Read page. Conversations that start after this backup are left out until you tick them."
+);
 
 /// Ticks for each conversation in `list`, with a box to find one by name or number.
 pub(crate) fn conversation_choice(
@@ -25,13 +27,13 @@ pub(crate) fn conversation_choice(
     ui.horizontal(|ui| {
         ui.add(
             egui::TextEdit::singleline(filter)
-                .hint_text("Find a name or number")
+                .hint_text(tr("Find a name or number"))
                 .desired_width(180.0),
         );
-        if ui.small_button("All").clicked() {
+        if ui.small_button(tr("All")).clicked() {
             chosen.extend(list.iter().map(|c| c.key.clone()));
         }
-        if ui.small_button("None").clicked() {
+        if ui.small_button(tr("None")).clicked() {
             chosen.clear();
         }
     });
@@ -67,30 +69,30 @@ pub(crate) fn conversation_choice(
         });
     let picked = list.iter().filter(|c| chosen.contains(&c.key)).count();
     ui.label(
-        RichText::new(format!(
-            "{picked} of {} conversations chosen.",
+        RichText::new(tf!(
+            "{} of {} conversations chosen.",
+            picked,
             count(list.len())
         ))
         .color(t.muted),
     );
-    ui.add(egui::Label::new(RichText::new(CHOICE_NOTE).color(t.muted)).wrap());
+    ui.add(egui::Label::new(RichText::new(tr(CHOICE_NOTE)).color(t.muted)).wrap());
 }
 
 /// "1 message", "1,280 messages".
 fn messages(n: usize) -> String {
-    format!(
-        "{} {}",
-        count(n),
-        if n == 1 { "message" } else { "messages" }
-    )
+    match n {
+        1 => tr("1 message").into(),
+        n => tf!("{} messages", count(n)),
+    }
 }
 
 /// The choice in a line under a button: all, or how many.
 pub(crate) fn conversations_line(chosen: Option<&BTreeSet<String>>) -> String {
     match chosen.map(BTreeSet::len) {
-        None => "Conversations: all…".into(),
-        Some(1) => "Conversations: 1 chosen…".into(),
-        Some(n) => format!("Conversations: {n} chosen…"),
+        None => tr("Conversations: all…").into(),
+        Some(1) => tr("Conversations: 1 chosen…").into(),
+        Some(n) => tf!("Conversations: {} chosen…", n),
     }
 }
 
@@ -144,13 +146,13 @@ impl App {
         let close = dialog(
             ctx,
             "restore_conversations",
-            RESTORE_TITLE,
+            tr(RESTORE_TITLE),
             460.0,
-            "Done",
+            tr("Done"),
             |ui| {
                 let mut some = chosen.is_some();
                 if ui
-                    .checkbox(&mut some, "Only the conversations I choose")
+                    .checkbox(&mut some, tr("Only the conversations I choose"))
                     .changed()
                 {
                     chosen = some.then(|| match &list {
@@ -183,14 +185,14 @@ pub(crate) fn conversation_rows(
         None => {
             ui.horizontal(|ui| {
                 ui.spinner();
-                ui.label("Reading the backup's messages…");
+                ui.label(tr("Reading the backup's messages…"));
             });
         }
         Some(Err(e)) => {
-            ui.label(RichText::new(e).color(t.warning));
+            ui.label(RichText::new(translate(e)).color(t.warning));
         }
         Some(Ok(list)) if list.is_empty() => {
-            ui.label(RichText::new(NONE_SAVED).color(t.muted));
+            ui.label(RichText::new(tr(NONE_SAVED)).color(t.muted));
         }
         Some(Ok(list)) => conversation_choice(ui, t, chosen, list, filter),
     }

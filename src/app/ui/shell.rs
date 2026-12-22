@@ -5,10 +5,10 @@ use crate::*;
 pub(crate) const BETA_PAGES: [Tab; 2] = [Tab::Transfer, Tab::Tools];
 
 /// The line under a beta page's heading, followed by the link to the bug form.
-const BETA_LINE: &str = "Beta: works in our tests, tried on fewer phones so far.";
+const BETA_LINE: &str = msg!("Beta: works in our tests, tried on fewer phones so far.");
 
 /// The bug form on GitHub, which asks which part of the app went wrong.
-const BUG_FORM: &str = concat!(
+pub(super) const BUG_FORM: &str = concat!(
     env!("CARGO_PKG_REPOSITORY"),
     "/issues/new?template=bug_report.yml"
 );
@@ -181,12 +181,12 @@ impl App {
                             // Says the job in plain words, so nobody has to guess the page.
                             let head = match self.tab {
                                 Tab::Backup => {
-                                    concat!("Copy this phone to ", phone_backup::your_pc!())
+                                    tr(concat!("Copy this phone to ", phone_backup::your_pc!()))
                                 }
-                                Tab::Restore => "Put a backup back on a phone",
-                                Tab::Transfer => "Copy one phone straight to another",
-                                Tab::Tools => "Small jobs for your backups",
-                                Tab::Settings => "Settings",
+                                Tab::Restore => tr("Put a backup back on a phone"),
+                                Tab::Transfer => tr("Copy one phone straight to another"),
+                                Tab::Tools => tr("Small jobs for your backups"),
+                                Tab::Settings => tr("Settings"),
                                 _ => "",
                             };
                             if self.intro.is_none() && !head.is_empty() {
@@ -227,11 +227,11 @@ impl App {
         const PHONE: &str = "\u{E8EA}";
         const FOLDER: &str = "\u{E8B7}";
         const NAV: [(&str, Tab, &str, &str); 5] = [
-            ("Back up", Tab::Backup, PHONE, FOLDER),
-            ("Restore", Tab::Restore, FOLDER, PHONE),
-            ("Transfer", Tab::Transfer, PHONE, PHONE),
-            ("Tools", Tab::Tools, "\u{E90F}", ""),
-            ("Settings", Tab::Settings, "\u{E713}", ""),
+            (msg!("Back up"), Tab::Backup, PHONE, FOLDER),
+            (msg!("Restore"), Tab::Restore, FOLDER, PHONE),
+            (msg!("Transfer"), Tab::Transfer, PHONE, PHONE),
+            (msg!("Tools"), Tab::Tools, "\u{E90F}", ""),
+            (msg!("Settings"), Tab::Settings, "\u{E713}", ""),
         ];
         ui.painter().rect_filled(area, 0, t.surface);
         if rail {
@@ -261,15 +261,9 @@ impl App {
                 txt("Phone Backup", 13.0, 600.0, t.ink),
                 area.width() - 66.0,
             );
-            if let Some(tag) = tag {
-                let shown = test_version_tag(ui, t, egui::pos2(left, at.bottom() - 6.0), tag);
-                ui.interact(
-                    name.union(shown),
-                    ui.scope_id().with("app-name"),
-                    egui::Sense::hover(),
-                )
-                .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, said));
-            }
+            let tag =
+                tag.map(|tag| test_version_tag(ui, t, egui::pos2(left, at.bottom() - 6.0), tag));
+            read_out(ui, tag.map_or(name, |tag| name.union(tag)), said);
         } else {
             ui.painter()
                 .hline(area.x_range(), area.bottom(), Stroke::new(1.0, t.line));
@@ -280,6 +274,7 @@ impl App {
         let mut lit = area;
         let mut focused = false;
         for (i, (name, tab, a, b)) in NAV.iter().enumerate() {
+            let name = tr(name);
             let rect = if rail {
                 let h = 50.0;
                 // Settings sits apart at the foot: it is not a job.
@@ -314,7 +309,7 @@ impl App {
             let r = ui.interact(rect, egui::Id::unique(("nav", i)), sense);
             let beta = BETA_PAGES.contains(tab);
             let said = if beta {
-                format!("{name}, beta")
+                tf!("{}, beta", name)
             } else {
                 name.to_string()
             };
@@ -380,7 +375,10 @@ impl App {
                 } else {
                     mix(t.muted, t.ink, hover)
                 };
-                let room = rect.width() - 34.0 - if beta { TAG_W + 6.0 } else { 0.0 };
+                let room = rect.width() - 34.0;
+                // A long name keeps its line; its tag then stands beside the pictures.
+                let named = text_width(ui, txt(name, 13.0, 600.0, text));
+                let beside = named <= room - TAG_W - 6.0;
                 let shown = put(
                     ui,
                     egui::pos2(rect.left() + 10.0, rect.top() + 29.0),
@@ -388,8 +386,10 @@ impl App {
                     txt(name, 13.0, weight, text),
                     room,
                 );
-                if beta {
+                if beta && beside {
                     beta_tag(ui, t, egui::pos2(shown.right() + 6.0, shown.center().y));
+                } else if beta {
+                    beta_tag(ui, t, egui::pos2(rect.left() + 68.0, y));
                 }
                 // Every page has a socket the cable can plug into.
                 ui.painter().circle_stroke(
@@ -485,7 +485,11 @@ impl App {
                     let busy = self.busy.load(Ordering::Relaxed);
                     if busy {
                         let stopping = self.cancel.stopped();
-                        let label = if stopping { "Stopping…" } else { "Stop" };
+                        let label = if stopping {
+                            tr("Stopping…")
+                        } else {
+                            tr("Stop")
+                        };
                         if quiet(ui, t, label, !stopping && self.job != Job::Delete).clicked() {
                             // A stray click must not end a long job: ask first.
                             self.confirm_close = true;
@@ -494,9 +498,9 @@ impl App {
                         // Only copying to or from a phone waits between batches.
                         if matches!(self.job, Job::Backup | Job::Restore) && !stopping {
                             let label = if self.paused_at.is_some() {
-                                "Resume"
+                                tr("Resume")
                             } else {
-                                "Pause"
+                                tr("Pause")
                             };
                             if quiet(ui, t, label, true).clicked() {
                                 self.pause_or_resume();
@@ -517,7 +521,7 @@ impl App {
                     // A finished or stopped job must not be the end of the road.
                     if cmd.again && !busy {
                         ui.add_space(4.0);
-                        if link(ui, t, "Start again") {
+                        if link(ui, t, tr("Start again")) {
                             if self.tab == Tab::Backup {
                                 self.result = None;
                                 self.phones_failed.clear();
@@ -538,9 +542,9 @@ impl App {
                             let label = egui::Label::new(text);
                             if busy { label.truncate() } else { label.wrap() }
                         };
-                        ui.add(line(txt(&cmd.title, 13.0, 600.0, t.ink)));
+                        ui.add(line(txt(&translate(&cmd.title), 13.0, 600.0, t.ink)));
                         if !cmd.note.is_empty() {
-                            ui.add(line(txt(&cmd.note, 12.0, 400.0, t.muted)));
+                            ui.add(line(txt(&translate(&cmd.note), 12.0, 400.0, t.muted)));
                         }
                     });
                 });
@@ -567,7 +571,7 @@ pub(crate) const TEST_VERSION: bool = cfg!(target_os = "linux");
 /// not.
 pub(crate) fn app_name(test_version: bool) -> (&'static str, Option<&'static str>) {
     if test_version {
-        ("Phone Backup, test version", Some("Test version"))
+        (tr("Phone Backup, test version"), Some(tr("Test version")))
     } else {
         ("Phone Backup", None)
     }
@@ -612,7 +616,7 @@ fn beta_tag(ui: &egui::Ui, t: &Tokens, left: egui::Pos2) {
         ui,
         rect.center(),
         Align2::CENTER_CENTER,
-        txt("Beta", 10.0, 600.0, t.accent),
+        txt(tr("Beta"), 10.0, 600.0, t.accent),
         TAG_W,
     );
 }
@@ -622,8 +626,8 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
     ui.add_space(2.0);
     ui.horizontal_wrapped(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
-        ui.label(txt(BETA_LINE, 12.0, 400.0, t.muted));
-        ui.hyperlink_to(txt("Report a problem", 12.0, 400.0, t.accent), BUG_FORM);
+        ui.label(txt(tr(BETA_LINE), 12.0, 400.0, t.muted));
+        ui.hyperlink_to(txt(tr("Report a problem"), 12.0, 400.0, t.accent), BUG_FORM);
     });
 }
 

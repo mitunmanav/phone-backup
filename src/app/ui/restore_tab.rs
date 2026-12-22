@@ -6,10 +6,10 @@ use super::recovery_key::recovery_dialog;
 /// report that could not be saved is never pointed to: the one there is an earlier one.
 pub(crate) fn restore_done_note(problems: usize, report_saved: bool) -> &'static str {
     match (problems, report_saved) {
-        (0, true) => "No errors. Report saved.",
-        (0, false) => "No errors.",
-        (_, true) => "The report says what failed.",
-        (_, false) => "The message below says what failed.",
+        (0, true) => tr("No errors. Report saved."),
+        (0, false) => tr("No errors."),
+        (_, true) => tr("The report says what failed."),
+        (_, false) => tr("The message below says what failed."),
     }
 }
 use crate::*;
@@ -38,45 +38,51 @@ fn backup_card(
     tested: Option<(u64, bool)>,
 ) -> (bool, Option<usize>, f32) {
     const ACTIONS: [(&str, &str, &str); 8] = [
-        ("\u{E838}", "Open", "Opens the backup's folder."),
+        ("\u{E838}", msg!("Open"), msg!("Opens the backup's folder.")),
         (
             "\u{E8AC}",
-            "Rename",
-            "Gives the backup's folder a new name.",
+            msg!("Rename"),
+            msg!("Gives the backup's folder a new name."),
         ),
         (
             "\u{E9D5}",
-            "Verify",
-            "Checks every file against its checksum. Nothing changes.",
+            msg!("Verify"),
+            msg!("Checks every file against its checksum. Nothing changes."),
         ),
         (
             "\u{E777}",
-            "Test",
-            concat!(
+            msg!("Test"),
+            msg!(concat!(
                 "Restores a sample of this backup to a temporary folder on ",
                 phone_backup::this_pc!(),
                 " and checks that it came back whole. Nothing goes to the phone, and the backup is not changed."
-            ),
+            )),
         ),
         (
             "\u{EDE1}",
-            "Export",
-            "Saves contacts, calls and messages as files you can open, print or import, and sorts photos into year and month folders. The backup itself is not changed.",
+            msg!("Export"),
+            msg!(
+                "Saves contacts, calls and messages as files you can open, print or import, and sorts photos into year and month folders. The backup itself is not changed."
+            ),
         ),
         (
             "\u{E8C8}",
-            "Copy",
-            "Copies this backup's files into another backup.",
+            msg!("Copy"),
+            msg!("Copies this backup's files into another backup."),
         ),
         (
             "\u{E72E}",
-            "Lock",
-            "Protects the backup with a password, or changes or removes its password.",
+            msg!("Lock"),
+            msg!("Protects the backup with a password, or changes or removes its password."),
         ),
         (
             "\u{E74D}",
-            "Delete",
-            concat!("Moves the backup to ", phone_backup::the_trash!(), "."),
+            msg!("Delete"),
+            msg!(concat!(
+                "Moves the backup to ",
+                phone_backup::the_trash!(),
+                "."
+            )),
         ),
     ];
     let w = ui.available_width();
@@ -87,7 +93,15 @@ fn backup_card(
     } else {
         on as u8 as f32
     };
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0 + 46.0 * open), egui::Sense::hover());
+    // Narrow windows get smaller words, so none is cut short, and longer words two lines.
+    let one_line = (w - 12.0) / ACTIONS.len() as f32;
+    let words = if one_line < 50.0 { 11.0 } else { 12.0 };
+    let fits = |(_, name, _): &(&str, &'static str, &str)| {
+        text_width(ui, txt(tr(name), words, 400.0, t.ink)) <= one_line - 2.0
+    };
+    let lines = if ACTIONS.iter().all(fits) { 1 } else { 2 };
+    let height = 56.0 + 46.0 * lines as f32 * open;
+    let (rect, _) = ui.allocate_exact_size(vec2(w, height), egui::Sense::hover());
     let top = Rect::from_min_size(rect.min, vec2(w, 56.0));
     let sense = if locked {
         egui::Sense::hover()
@@ -133,19 +147,19 @@ fn backup_card(
         shown.left() - tx - 10.0,
     );
     let holds = match (b.files, b.apps) {
-        (true, true) => "Photos, files and apps",
-        (true, false) => "Photos and files",
-        _ => "Apps",
+        (true, true) => tr("Photos, files and apps"),
+        (true, false) => tr("Photos and files"),
+        _ => tr("Apps"),
     };
-    let lock = if b.password { " · Password" } else { "" };
+    let lock = if b.password { tr(" · Password") } else { "" };
     let test = tested.map_or(String::new(), |(when, passed)| {
         let ago = days_since(when);
         match (passed, ago) {
-            (true, Some(0)) => " · Tested today".into(),
-            (true, Some(1)) => " · Tested yesterday".into(),
-            (true, Some(d)) => format!(" · Tested {d} days ago"),
-            (true, None) => " · Tested".into(),
-            (false, _) => " · Test restore failed".into(),
+            (true, Some(0)) => tr(" · Tested today").into(),
+            (true, Some(1)) => tr(" · Tested yesterday").into(),
+            (true, Some(d)) => tf!(" · Tested {} days ago", d),
+            (true, None) => tr(" · Tested").into(),
+            (false, _) => tr(" · Test restore failed").into(),
         }
     });
     let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
@@ -161,12 +175,17 @@ fn backup_card(
     let mut action = None;
     if open > 0.5 {
         let fade = (open - 0.5) * 2.0;
-        let cell_w = (w - 12.0) / ACTIONS.len() as f32;
+        let a_line = ACTIONS.len() / lines;
+        let cell_w = one_line * lines as f32;
         for (k, (glyph, name, hint)) in ACTIONS.iter().enumerate() {
             // Copying needs another backup to copy into.
             let live = !locked && (k != 5 || many);
             let cell = Rect::from_min_size(
-                rect.min + vec2(6.0 + k as f32 * cell_w, 54.0),
+                rect.min
+                    + vec2(
+                        6.0 + (k % a_line) as f32 * cell_w,
+                        54.0 + (k / a_line) as f32 * 46.0,
+                    ),
                 vec2(cell_w, 46.0),
             );
             let sense = if live {
@@ -174,21 +193,19 @@ fn backup_card(
             } else {
                 egui::Sense::hover()
             };
-            let a = ui.interact(cell, id.with(k), sense).on_hover_text(*hint);
-            a.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, *name));
+            let a = ui.interact(cell, id.with(k), sense).on_hover_text(tr(hint));
+            a.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, tr(name)));
             if a.hovered() && live {
                 ui.painter().rect_filled(cell, 6, t.hover);
             }
             ring(ui, &a, cell, 6, t);
             let ink = if live { t.ink } else { t.muted }.gamma_multiply(fade);
             icon(ui, cell.center_top() + vec2(0.0, 15.0), glyph, 14.0, ink);
-            // Narrow windows get smaller words, so none is cut short.
-            let words = if cell_w < 50.0 { 11.0 } else { 12.0 };
             put(
                 ui,
                 cell.center_top() + vec2(0.0, 25.0),
                 Align2::CENTER_TOP,
-                txt(name, words, 400.0, ink),
+                txt(tr(name), words, 400.0, ink),
                 cell_w - 2.0,
             );
             if a.clicked() {
@@ -203,15 +220,21 @@ const ICON_FOLDER: &str = "\u{E8B7}";
 
 /// Said when a change to what a password protects cannot change the files now: another job
 /// is running. The password file says the change is not finished, so the menu offers it.
-const PROTECT_WAITS: &str = "Another job is running, so the backup's files were not changed to match its password yet. When it ends, choose Lock on the backup, then Finish now.";
+const PROTECT_WAITS: &str = msg!(
+    "Another job is running, so the backup's files were not changed to match its password yet. When it ends, choose Lock on the backup, then Finish now."
+);
 
 /// Said when what a password protects is to change while another job runs: nothing changed.
-const SCOPE_WAITS: &str = "Another job is running, so what the password protects was not changed. Change it again once the job ends.";
+const SCOPE_WAITS: &str = msg!(
+    "Another job is running, so what the password protects was not changed. Change it again once the job ends."
+);
 
 /// A backup not given a test restore for this many days is offered one.
 const TEST_EVERY_DAYS: u64 = 30;
 
-const TEST_DUE: &str = "This backup has not had a test restore in the last 30 days. Choose Test on it to check that it comes back whole; nothing goes to the phone.";
+const TEST_DUE: &str = msg!(
+    "This backup has not had a test restore in the last 30 days. Choose Test on it to check that it comes back whole; nothing goes to the phone."
+);
 
 /// Whole days since `when` (Unix seconds); None when the clock reads earlier than it.
 fn days_since(when: u64) -> Option<u64> {
@@ -243,28 +266,28 @@ fn history_list(
     let muted = |s: &str| RichText::new(s).color(t.muted);
     ui.add(
         egui::Label::new(muted(
-            "Each backup keeps the copies it replaced, so you can restore or read the backup as it was then. Files the phone already has are still never replaced.",
+            tr("Each backup keeps the copies it replaced, so you can restore or read the backup as it was then. Files the phone already has are still never replaced."),
         ))
         .wrap(),
     );
     ui.add_space(6.0);
     if ui
-        .radio(pick.is_none(), "Latest: everything in the backup now")
+        .radio(pick.is_none(), tr("Latest: everything in the backup now"))
         .clicked()
     {
         *pick = None;
     }
     if runs.is_empty() {
-        ui.label(muted(
+        ui.label(muted(tr(
             "No older versions yet. Each backup from now on adds one.",
-        ));
+        )));
     }
     // The newest run is the latest itself, so it is listed for what it did but not picked.
     for (k, run) in runs.iter().rev().enumerate() {
         ui.add_space(4.0);
-        let label = format!("{}, {}", run.title(), run.how);
+        let label = format!("{}, {}", run.title(), translate(&run.how));
         if k == 0 {
-            ui.label(RichText::new(format!("{label} (latest)")).font(semibold(14.0)));
+            ui.label(RichText::new(tf!("{} (latest)", label)).font(semibold(14.0)));
         } else if ui
             .radio(pick.as_deref() == Some(run.name.as_str()), label)
             .clicked()
@@ -273,8 +296,8 @@ fn history_list(
         }
         ui.horizontal_wrapped(|ui| {
             ui.add_space(24.0);
-            ui.label(muted(&run.said()));
-            if !run.replaced.is_empty() && ui.link("Show replaced copies").clicked() {
+            ui.label(muted(&translate(&run.said())));
+            if !run.replaced.is_empty() && ui.link(tr("Show replaced copies")).clicked() {
                 let dir = root.join(library::HISTORY).join(&run.name);
                 let _ = phone::start_alone(phone::explorer().arg(dir));
             }
@@ -397,7 +420,13 @@ impl App {
         badge(ui, t, phone + vec2(12.0, 17.0), seal);
         let tx = right.left() + 36.0;
         // Leaves room for the percent or outcome at the right edge, when there is one.
-        let max = right.width() - if phase == Phase::Idle { 36.0 } else { 136.0 };
+        let outcome = match phase {
+            Phase::Idle => 0.0,
+            Phase::Running => 100.0,
+            Phase::Stopped => outcome_room(ui, tr("Stopped"), 18.0),
+            Phase::Done(_) => outcome_room(ui, tr("Restored"), 18.0),
+        };
+        let max = right.width() - 36.0 - outcome;
         let (name, note) = self.restore_phone_words();
         let at = |dy: f32| egui::pos2(tx, area.top() + dy);
         put_said(
@@ -419,7 +448,7 @@ impl App {
             Some(egui::pos2(right.right(), area.top() + 25.0)),
             Align2::RIGHT_TOP,
         );
-        self.mid_words(ui, t, words, 18.0, phase, "Restored", !connected);
+        self.mid_words(ui, t, words, 18.0, phase, tr("Restored"), !connected);
 
         let rows = Rect::from_min_max(egui::pos2(right.left(), area.top() + 54.0), right.max);
         let room = rows.height() - 2.0 * HIT - 16.0;
@@ -475,7 +504,7 @@ impl App {
             .backups
             .iter()
             .find(|b| Some(&b.path) == self.chosen.as_ref());
-        let name = chosen.map_or("No backup chosen".to_string(), |b| {
+        let name = chosen.map_or(tr("No backup chosen").to_string(), |b| {
             Self::label(&self.backups, b)
         });
         let when = chosen.map_or(String::new(), |b| saved_when(b.age_days));
@@ -485,7 +514,12 @@ impl App {
         let title = |s: &str| txt(s, 15.0, 600.0, t.ink);
         let sub = |s: &str| txt(s, 12.0, 400.0, t.muted);
         if narrow {
-            let max = full - 118.0;
+            let word = match phase {
+                Phase::Stopped => tr("Stopped"),
+                Phase::Done(_) => tr("Restored"),
+                _ => "",
+            };
+            let max = full - outcome_room(ui, word, 15.0) - 18.0;
             put_said(
                 ui,
                 egui::pos2(lx, by + 2.0),
@@ -494,13 +528,13 @@ impl App {
                 max,
             );
             let to = if phase == Phase::Stopped && !connected {
-                "Phone unplugged".to_string()
+                tr("Phone unplugged").to_string()
             } else {
-                format!("To {phone_name}")
+                tf!("To {}", phone_name)
             };
             put_said(ui, egui::pos2(lx, sub_y), Align2::LEFT_TOP, sub(&to), full);
             let words = (egui::pos2(rx, by), None, Align2::RIGHT_TOP);
-            self.mid_words(ui, t, words, 15.0, phase, "Restored", !connected);
+            self.mid_words(ui, t, words, 15.0, phase, tr("Restored"), !connected);
         } else {
             put_said(
                 ui,
@@ -536,7 +570,7 @@ impl App {
                 Some(egui::pos2(x, sub_y)),
                 Align2::CENTER_TOP,
             );
-            self.mid_words(ui, t, words, 18.0, phase, "Restored", !connected);
+            self.mid_words(ui, t, words, 18.0, phase, tr("Restored"), !connected);
         }
         ui.add_space(8.0);
         // What to restore comes first so it shows at once, unless a backup must be chosen first.
@@ -557,8 +591,8 @@ impl App {
         match self.adb_phone() {
             Some((serial, model)) => (model, self.phone_note(&serial)),
             None => (
-                "No phone yet".to_string(),
-                "Plug it in with USB debugging on".to_string(),
+                tr("No phone yet").to_string(),
+                tr("Plug it in with USB debugging on").to_string(),
             ),
         }
     }
@@ -588,7 +622,7 @@ impl App {
             ui,
             at,
             Align2::LEFT_CENTER,
-            txt("What to restore", 13.0, 600.0, t.ink),
+            txt(tr("What to restore"), 13.0, 600.0, t.ink),
             w,
         );
 
@@ -598,11 +632,11 @@ impl App {
         ui.add_space(6.0);
         let can = !locked && has_files && self.restore_files;
         let why = if locked {
-            "Wait for the job to finish."
+            tr("Wait for the job to finish.")
         } else if !has_files {
-            "This backup has no files to choose from."
+            tr("This backup has no files to choose from.")
         } else {
-            "Turn on Photos, files above first."
+            tr("Turn on Photos, files above first.")
         };
         if quiet(ui, t, &label, can)
             .on_disabled_hover_text(why)
@@ -620,14 +654,14 @@ impl App {
                 .map(|(_, c)| c);
             let can = !locked && has_personal[3] && self.restore_personal[3];
             let why = if locked {
-                "Wait for the job to finish."
+                tr("Wait for the job to finish.")
             } else if !has_personal[3] {
-                "This backup has no messages."
+                tr("This backup has no messages.")
             } else {
-                "Turn on Messages above first."
+                tr("Turn on Messages above first.")
             };
             if quiet(ui, t, &conversations_line(chosen), can)
-                .on_hover_text("Restore the messages of only some conversations.")
+                .on_hover_text(tr("Restore the messages of only some conversations."))
                 .on_disabled_hover_text(why)
                 .clicked()
             {
@@ -637,7 +671,7 @@ impl App {
         if let Some(b) = folder {
             let version = self.version_of(&b);
             let words = match &version {
-                Some(name) => format!(
+                Some(name) => tf!(
                     "Version: {}…",
                     library::Run {
                         name: name.clone(),
@@ -645,11 +679,13 @@ impl App {
                     }
                     .title()
                 ),
-                None => "Version: latest…".to_string(),
+                None => tr("Version: latest…").to_string(),
             };
             if quiet(ui, t, &words, !locked)
-                .on_hover_text("Restore or read the backup as it was after an earlier backup.")
-                .on_disabled_hover_text("Wait for the job to finish.")
+                .on_hover_text(tr(
+                    "Restore or read the backup as it was after an earlier backup.",
+                ))
+                .on_disabled_hover_text(tr("Wait for the job to finish."))
                 .clicked()
             {
                 self.ask_version(b.clone(), version);
@@ -660,25 +696,25 @@ impl App {
             !locked,
             egui::Checkbox::new(
                 &mut self.pick.check_before_restore,
-                "Check files before restoring",
+                tr("Check files before restoring"),
             ),
         )
         .on_hover_text(
-            "Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive.",
+            tr("Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive."),
         );
         ui.add_enabled(
             !locked,
             egui::Checkbox::new(
                 &mut self.pick.check_after_restore,
-                "Check restored files on the phone",
+                tr("Check restored files on the phone"),
             ),
         )
         .on_hover_text(
-            "The phone reads back each copy and removes any that arrived damaged. Also used when moving to a new phone. Slower.",
+            tr("The phone reads back each copy and removes any that arrived damaged. Also used when moving to a new phone. Slower."),
         );
         ui.add(
             egui::Label::new(txt(
-                "Anything the phone already has is skipped, never replaced. Apps come back without their logins and data.",
+                tr("Anything the phone already has is skipped, never replaced. Apps come back without their logins and data."),
                 12.0,
                 400.0,
                 t.muted,
@@ -691,14 +727,14 @@ impl App {
     pub(crate) fn picked_words(&self, folder: Option<&PathBuf>) -> (String, String) {
         match self.only.as_ref().filter(|(f, ..)| Some(f) == folder) {
             Some((_, picked, total)) => (
-                format!("{} of {}", count(picked.len()), files(*total)),
-                format!(
+                tf!("{} of {}", count(picked.len()), files(*total)),
+                tf!(
                     "Choose files ({} of {})…",
                     count(picked.len()),
                     count(*total)
                 ),
             ),
-            None => ("All files".into(), "Choose files…".into()),
+            None => (tr("All files").into(), tr("Choose files…").into()),
         }
     }
 
@@ -716,11 +752,11 @@ impl App {
         locked: bool,
         phase: Phase,
     ) {
-        const NOT_IN: &str = "Not in backup";
-        const NOT_YET: &str = "Not yet";
+        const NOT_IN: &str = msg!("Not in backup");
+        const NOT_YET: &str = msg!("Not yet");
         let line = |has: bool, on: bool, line: &'static str| match (has, phase) {
-            (false, _) => NOT_IN,
-            (_, Phase::Done(0)) if on => "Copied",
+            (false, _) => tr(NOT_IN),
+            (_, Phase::Done(0)) if on => tr("Copied"),
             _ => line,
         };
         let (files_on, apps_on) = (
@@ -731,7 +767,7 @@ impl App {
         let mut items = vec![
             (
                 "\u{E91B}",
-                "Photos, files",
+                tr("Photos, files"),
                 if copied.is_empty() {
                     files_line
                 } else {
@@ -742,29 +778,29 @@ impl App {
             ),
             (
                 "\u{E71D}",
-                "Apps",
-                line(has_apps, apps_on, "Without logins"),
+                tr("Apps"),
+                line(has_apps, apps_on, tr("Without logins")),
                 apps_on,
                 !has_apps,
             ),
         ];
         match personal {
             None => items.extend([
-                ("\u{E77B}", "Contacts", NOT_YET, false, true),
-                ("\u{E8BD}", "Messages", NOT_YET, false, true),
+                ("\u{E77B}", tr("Contacts"), tr(NOT_YET), false, true),
+                ("\u{E8BD}", tr("Messages"), tr(NOT_YET), false, true),
             ]),
             Some(has) => {
                 const GLYPHS: [&str; 4] = ["\u{E77B}", "\u{E717}", "\u{E787}", "\u{E8BD}"];
                 const LINES: [&str; 4] = [
-                    "Not doubled",
-                    "Not doubled",
-                    "Own calendar",
-                    "Asks on phone",
+                    msg!("Not doubled"),
+                    msg!("Not doubled"),
+                    msg!("Own calendar"),
+                    msg!("Asks on phone"),
                 ];
                 for k in 0..4 {
                     let on = self.restore_personal[k] && has[k];
-                    let said = line(has[k], on, LINES[k]);
-                    items.push((GLYPHS[k], restore::PERSONAL[k], said, on, !has[k]));
+                    let said = line(has[k], on, tr(LINES[k]));
+                    items.push((GLYPHS[k], tr(restore::PERSONAL[k]), said, on, !has[k]));
                 }
             }
         }
@@ -807,10 +843,10 @@ impl App {
         let w = ui.available_width();
         let mut find = false;
         ui.allocate_ui_with_layout(vec2(w, HIT), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(txt("Your backups", 13.0, 600.0, t.ink));
+            ui.label(txt(tr("Your backups"), 13.0, 600.0, t.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                find = quiet(ui, t, "Find another…", !locked)
-                    .on_disabled_hover_text("Wait for the job to finish.")
+                find = quiet(ui, t, tr("Find another…"), !locked)
+                    .on_disabled_hover_text(tr("Wait for the job to finish."))
                     .clicked();
             });
         });
@@ -840,12 +876,12 @@ impl App {
         if self.backups.is_empty() && self.scanning {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label(txt("Looking for backups…", 12.0, 400.0, t.muted));
+                ui.label(txt(tr("Looking for backups…"), 12.0, 400.0, t.muted));
             });
         } else if self.backups.is_empty() {
             ui.add(
                 egui::Label::new(txt(
-                    "No backups in this folder yet. Back up a phone first, or find the folder that holds your backups.",
+                    tr("No backups in this folder yet. Back up a phone first, or find the folder that holds your backups."),
                     12.0,
                     400.0,
                     t.muted,
@@ -909,18 +945,18 @@ impl App {
     /// What a command bar says while a job of another page runs: that job, not this page's
     /// "Ready to…".
     pub(crate) fn other_job_words(&self) -> (String, String) {
-        let percent = self
-            .fraction
-            .map_or(String::new(), |f| format!(" {:.0}%", (f * 100.0).floor()));
+        let percent = self.fraction.map_or(String::new(), |f| {
+            format!(" {}", lang::percent((f * 100.0).floor()))
+        });
         let title = match self.job {
-            Job::Backup => format!("Backing up…{percent}"),
-            Job::Verify => format!("Checking the backup…{percent}"),
-            Job::Drill => format!("Testing a restore…{percent}"),
-            Job::Copy => format!("Copying between backups…{percent}"),
-            Job::Delete => "Deleting the backup…".into(),
-            Job::Export => format!("Exporting…{percent}"),
-            Job::Protect => format!("Changing the backup's protection…{percent}"),
-            Job::Restore => "Checking…".into(),
+            Job::Backup => tf!("Backing up…{}", percent),
+            Job::Verify => tf!("Checking the backup…{}", percent),
+            Job::Drill => tf!("Testing a restore…{}", percent),
+            Job::Copy => tf!("Copying between backups…{}", percent),
+            Job::Delete => tr("Deleting the backup…").into(),
+            Job::Export => tf!("Exporting…{}", percent),
+            Job::Protect => tf!("Changing the backup's protection…{}", percent),
+            Job::Restore => tr("Checking…").into(),
         };
         (title, self.status.clone())
     }
@@ -935,7 +971,7 @@ impl App {
             Phase::Running => running_words(&self.status, &self.now),
             _ if busy => self.other_job_words(),
             Phase::Done(0) => (
-                "Restore finished".into(),
+                tr("Restore finished").into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
             ),
             Phase::Done(n) => (
@@ -943,42 +979,44 @@ impl App {
                 restore_done_note(n, self.restore_report.is_some()).into(),
             ),
             Phase::Stopped => (
-                self.stopped_at.map_or("Restore stopped".into(), |f| {
-                    format!("Stopped at {:.0}%", (f * 100.0).floor())
+                self.stopped_at.map_or(tr("Restore stopped").into(), |f| {
+                    tf!("Stopped at {}%", (f * 100.0).floor())
                 }),
                 if phone {
-                    "Copied files are safe.".into()
+                    tr("Copied files are safe.").into()
                 } else {
-                    "Connect a phone to try again.".into()
+                    tr("Connect a phone to try again.").into()
                 },
             ),
             Phase::Idle if !phone => (
-                "Connect a phone to restore".into(),
-                "With USB debugging on.".into(),
+                tr("Connect a phone to restore").into(),
+                tr("With USB debugging on.").into(),
             ),
             Phase::Idle if self.many_phones() => (
-                "Unplug the other phones".into(),
-                "Only the phone to restore to may be connected.".into(),
+                tr("Unplug the other phones").into(),
+                tr("Only the phone to restore to may be connected.").into(),
             ),
             Phase::Idle if self.backups.is_empty() => {
-                ("No backups to restore yet".into(), String::new())
+                (tr("No backups to restore yet").into(), String::new())
             }
             Phase::Idle if self.chosen.is_none() => {
-                ("Choose a backup to restore".into(), String::new())
+                (tr("Choose a backup to restore").into(), String::new())
             }
-            Phase::Idle if plan.is_none() => ("Pick something to restore".into(), String::new()),
+            Phase::Idle if plan.is_none() => {
+                (tr("Pick something to restore").into(), String::new())
+            }
             Phase::Idle if checked => (
-                "Ready to restore".into(),
+                tr("Ready to restore").into(),
                 match self.preview_for(plan.as_ref()) {
                     Some(Ok(said)) if said.contains(restore::PICTURE_MESSAGES) => {
-                        "Picture messages sent to you during it may not arrive.".into()
+                        tr("Picture messages sent to you during it may not arrive.").into()
                     }
-                    _ => "Nothing changes yet.".into(),
+                    _ => tr("Nothing changes yet.").into(),
                 },
             ),
             Phase::Idle => (
-                "Ready to check".into(),
-                "Changes nothing on the phone.".into(),
+                tr("Ready to check").into(),
+                tr("Changes nothing on the phone.").into(),
             ),
         };
         let open = match phase {
@@ -989,10 +1027,10 @@ impl App {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open report",
-                Phase::Stopped => "Try again",
-                _ if checked => "Restore now",
-                _ => "Check restore",
+                Phase::Done(_) => tr("Open report"),
+                Phase::Stopped => tr("Try again"),
+                _ if checked => tr("Restore now"),
+                _ => tr("Check restore"),
             },
             enabled: open.is_some() || (plan.is_some() && !matches!(phase, Phase::Done(_))),
             plan: plan.map(|p| (p, !checked)),
@@ -1030,11 +1068,11 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match r {
-                    Ok(m) => ("Backup verified", t.ink, m),
-                    Err(e) => ("Backup not verified", t.error, e),
+                    Ok(m) => (tr("Backup verified"), t.ink, m),
+                    Err(e) => (tr("Backup not verified"), t.error, e),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                ui.label(translate(text));
             });
         }
         if let Some((_, r)) = self
@@ -1047,11 +1085,11 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match r {
-                    Ok(m) => ("Test restore passed", t.ink, m),
-                    Err(e) => ("Test restore did not pass", t.error, e),
+                    Ok(m) => (tr("Test restore passed"), t.ink, m),
+                    Err(e) => (tr("Test restore did not pass"), t.error, e),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                ui.label(translate(text));
             });
         } else if restore
             && !self.busy.load(Ordering::Relaxed)
@@ -1059,7 +1097,7 @@ impl App {
             && test_due(self.drills.get(chosen).copied())
         {
             ui.add_space(12.0);
-            ui.add(egui::Label::new(txt(TEST_DUE, 12.0, 400.0, t.muted)).wrap());
+            ui.add(egui::Label::new(txt(tr(TEST_DUE), 12.0, 400.0, t.muted)).wrap());
         }
         if self.tab == Tab::Restore
             && let Some(r) = &self.tidy_msg
@@ -1069,15 +1107,15 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match (r, self.job) {
-                    (Ok(m), Job::Protect) => ("Password changed", t.ink, m),
-                    (Err(e), Job::Protect) => ("Not finished", t.error, e),
-                    (Ok(m), Job::Delete) => ("Backup deleted", t.ink, m),
-                    (Ok(m), _) => ("Copy finished", t.ink, m),
-                    (Err(e), Job::Delete) => ("Backup not deleted", t.error, e),
-                    (Err(e), _) => ("Copy stopped", t.error, e),
+                    (Ok(m), Job::Protect) => (tr("Password changed"), t.ink, m),
+                    (Err(e), Job::Protect) => (tr("Not finished"), t.error, e),
+                    (Ok(m), Job::Delete) => (tr("Backup deleted"), t.ink, m),
+                    (Ok(m), _) => (tr("Copy finished"), t.ink, m),
+                    (Err(e), Job::Delete) => (tr("Backup not deleted"), t.error, e),
+                    (Err(e), _) => (tr("Copy stopped"), t.error, e),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                ui.label(translate(text));
             });
         }
         if let Some(r) = self
@@ -1095,9 +1133,11 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match &r {
-                    Ok(m) => ("What will happen", t.ink, m.clone()),
-                    Err(e) if self.tab == Tab::Transfer => ("Cannot transfer", t.error, e.clone()),
-                    Err(e) => ("Cannot restore", t.error, e.clone()),
+                    Ok(m) => (tr("What will happen"), t.ink, m.clone()),
+                    Err(e) if self.tab == Tab::Transfer => {
+                        (tr("Cannot transfer"), t.error, e.clone())
+                    }
+                    Err(e) => (tr("Cannot restore"), t.error, e.clone()),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
                 match rows {
@@ -1106,11 +1146,11 @@ impl App {
                         ui.add_space(6.0);
                         let rest = lines_kept(&text, &rows, &plan);
                         if !rest.is_empty() {
-                            ui.label(rest);
+                            ui.label(translate(&rest));
                         }
                     }
                     _ => {
-                        ui.label(text.as_str());
+                        ui.label(translate(&text));
                     }
                 }
             });
@@ -1120,13 +1160,13 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match r {
-                    Ok(m) => ("Export finished", t.ink, m),
-                    Err(e) => ("Export stopped", t.error, e),
+                    Ok(m) => (tr("Export finished"), t.ink, m),
+                    Err(e) => (tr("Export stopped"), t.error, e),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                ui.label(translate(text));
                 ui.add_space(4.0);
-                if ui.button("Open folder").clicked() {
+                if ui.button(tr("Open folder")).clicked() {
                     let _ = phone::start_alone(phone::explorer().arg(folder));
                 }
             });
@@ -1138,13 +1178,13 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(if self.tab == Tab::Transfer {
-                            "Transfer finished"
+                            tr("Transfer finished")
                         } else {
-                            "Restore finished"
+                            tr("Restore finished")
                         })
                         .font(semibold(16.0)),
                     );
-                    ui.label(m);
+                    ui.label(translate(m));
                 });
             }
             Some(Err(e)) => {
@@ -1153,14 +1193,14 @@ impl App {
                     ui.set_width(ui.available_width());
                     ui.label(
                         RichText::new(if self.tab == Tab::Transfer {
-                            "Transfer stopped"
+                            tr("Transfer stopped")
                         } else {
-                            "Restore stopped"
+                            tr("Restore stopped")
                         })
                         .font(semibold(16.0))
                         .color(t.error),
                     );
-                    ui.label(e);
+                    ui.label(translate(e));
                     self.open_restore_report(ui);
                 });
             }
@@ -1180,7 +1220,7 @@ impl App {
             .map(|(_, id)| id)
             .filter(|_| twin);
         match id {
-            Some(id) => format!(
+            Some(id) => tf!(
                 "{} (ID {})",
                 b.name,
                 id.char_indices().rev().nth(3).map_or(id, |(i, _)| &id[i..])
@@ -1240,28 +1280,27 @@ impl App {
                 };
                 confirm(
                     ctx,
-                    &format!("Delete the backup of {name}?"),
-                    "Delete",
-                    "Cancel",
+                    &tf!("Delete the backup of {}?", name),
+                    tr("Delete"),
+                    tr("Cancel"),
                     true,
                     |ui| {
-                        ui.label(concat!(
+                        ui.label(tr(concat!(
                             "This moves the whole folder to ",
                             phone_backup::the_trash!(),
                             ":"
-                        ));
+                        )));
                         ui.label(RichText::new(full).font(semibold(14.0)));
                         if older > 0 {
-                            ui.label(format!(
-                                "Its {} older {} go with it.",
-                                count(older),
-                                if older == 1 { "version" } else { "versions" }
-                            ));
+                            ui.label(match older {
+                                1 => tr("Its 1 older version goes with it.").to_string(),
+                                n => tf!("Its {} older versions go with it.", count(n)),
+                            });
                         }
-                        ui.label(muted(phone_backup::by_system!(
+                        ui.label(muted(tr(phone_backup::by_system!(
                             "You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good.",
                             "You can bring it back from the Trash. If its drive has no Trash, you are asked before it is deleted for good."
-                        )));
+                        ))));
                     },
                 )
             }
@@ -1270,28 +1309,28 @@ impl App {
                 let full = path.display().to_string();
                 confirm(
                     ctx,
-                    &format!("Delete the backup of {name} for good?"),
-                    "Delete for good",
-                    "Keep it",
+                    &tf!("Delete the backup of {} for good?", name),
+                    tr("Delete for good"),
+                    tr("Keep it"),
                     true,
                     |ui| {
-                        ui.label("Its drive has no Trash, so it cannot be moved there:");
+                        ui.label(tr("Its drive has no Trash, so it cannot be moved there:"));
                         ui.label(RichText::new(full).font(semibold(14.0)));
-                        ui.label(muted("Deleted for good, it cannot be brought back."));
+                        ui.label(muted(tr("Deleted for good, it cannot be brought back.")));
                     },
                 )
             }
             Ask::Rename(_, name, err) => {
                 let mut entered = false;
-                confirm(ctx, "Rename backup", "Rename", "Cancel", true, |ui| {
+                confirm(ctx, tr("Rename backup"), tr("Rename"), tr("Cancel"), true, |ui| {
                     let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
-                    named(&r, "The backup's name");
+                    named(&r, tr("The backup's name"));
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
-                        ui.label(RichText::new(e.as_str()).color(t.error));
+                        ui.label(RichText::new(translate(e)).color(t.error));
                     }
                     ui.label(muted(
-                        "The next backup of this phone starts a new folder with its usual name.",
+                        tr("The next backup of this phone starts a new folder with its usual name."),
                     ));
                 })
                 .or(entered.then_some(true))
@@ -1300,17 +1339,17 @@ impl App {
                 let (name, _) = label_of(path);
                 let ready = !password.is_empty() && !busy;
                 let title = if *recovery {
-                    format!("Recovery key for {name}")
+                    tf!("Recovery key for {}", name)
                 } else {
-                    format!("Password for {name}")
+                    tf!("Password for {}", name)
                 };
                 let can_recover = *can_recover;
                 let mut entered = false;
-                confirm(ctx, &title, "Unlock", "Cancel", ready, |ui| {
+                confirm(ctx, &title, tr("Unlock"), tr("Cancel"), ready, |ui| {
                     ui.label(if *recovery {
-                        "Type the recovery key you kept when the password was set."
+                        tr("Type the recovery key you kept when the password was set.")
                     } else {
-                        "This backup is protected with a password."
+                        tr("This backup is protected with a password.")
                     });
                     let edit = egui::TextEdit::singleline(&mut **password)
                         .password(!*recovery)
@@ -1319,19 +1358,19 @@ impl App {
                     named(
                         &r,
                         if *recovery {
-                            "Recovery key"
+                            tr("Recovery key")
                         } else {
-                            "Password"
+                            tr("Password")
                         },
                     );
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
-                        ui.label(RichText::new(e.as_str()).color(t.error));
+                        ui.label(RichText::new(translate(e)).color(t.error));
                     }
                     checking(ui, t, busy);
                     let other = match (*recovery, can_recover) {
-                        (true, _) => Some("Use the password instead"),
-                        (false, true) => Some("Forgot the password? Use the recovery key"),
+                        (true, _) => Some(tr("Use the password instead")),
+                        (false, true) => Some(tr("Forgot the password? Use the recovery key")),
                         (false, false) => None,
                     };
                     if let Some(other) = other
@@ -1342,7 +1381,7 @@ impl App {
                         password.clear();
                         *err = None;
                     }
-                    ui.label(muted("It stays unlocked until you close Phone Backup."));
+                    ui.label(muted(tr("It stays unlocked until you close Phone Backup.")));
                 })
                 .or((entered && ready).then_some(true))
             }
@@ -1364,18 +1403,18 @@ impl App {
                 let mut entered = false;
                 confirm(
                     ctx,
-                    "Password for this archive",
-                    "Open",
-                    "Cancel",
+                    tr("Password for this archive"),
+                    tr("Open"),
+                    tr("Cancel"),
                     ready,
                     |ui| {
                         let edit = egui::TextEdit::singleline(&mut **pw)
                             .password(true)
                             .desired_width(f32::INFINITY);
                         let r = ui.add(edit);
-                        named(&r, "Password");
+                        named(&r, tr("Password"));
                         entered = typed_in(ui, &r);
-                        ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
+                        ui.label(muted(tr("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password.")));
                     },
                 )
                 .or((entered && ready).then_some(true))
@@ -1384,9 +1423,9 @@ impl App {
                 let (name, _) = label_of(path);
                 confirm(
                     ctx,
-                    &format!("Versions of {name}"),
-                    "Use this version",
-                    "Cancel",
+                    &tf!("Versions of {}", name),
+                    tr("Use this version"),
+                    tr("Cancel"),
                     true,
                     |ui| history_list(ui, t, path, runs, pick),
                 )
@@ -1407,19 +1446,20 @@ impl App {
                     .collect();
                 confirm(
                     ctx,
-                    "Copy files into another backup",
-                    "Copy files",
-                    "Cancel",
+                    tr("Copy files into another backup"),
+                    tr("Copy files"),
+                    tr("Cancel"),
                     into.is_some(),
                     |ui| {
-                        ui.label(format!(
-                            "Copies every file of {name} into the backup you choose."
+                        ui.label(tf!(
+                            "Copies every file of {} into the backup you choose.",
+                            name
                         ));
-                        ui.label(muted("Files already there are kept. A file with the same name but different contents is saved as name (2)."));
+                        ui.label(muted(tr("Files already there are kept. A file with the same name but different contents is saved as name (2).")));
                         ui.add_space(4.0);
                         for (path, other, age) in others {
                             let on = into.as_ref() == Some(&path);
-                            if ui.radio(on, format!("{other}, backed up {age}")).clicked() {
+                            if ui.radio(on, tf!("{}, backed up {}", other, age)).clicked() {
                                 *into = Some(path);
                             }
                         }
@@ -1428,62 +1468,57 @@ impl App {
             }
             Ask::SpaceUnknown(_, said, transfer) => {
                 let space = said.iter().any(|l| l.starts_with(restore::SPACE_UNKNOWN));
-                let (title, go, what) = match (transfer, space) {
+                let (title, go) = match (transfer, space) {
                     (_, false) => (
-                        "Restore from a backup that was changed?",
-                        "Restore anyway",
-                        "restore",
+                        tr("Restore from a backup that was changed?"),
+                        tr("Restore anyway"),
                     ),
                     (true, true) => (
-                        "Transfer without knowing the free space?",
-                        "Transfer anyway",
-                        "transfer",
+                        tr("Transfer without knowing the free space?"),
+                        tr("Transfer anyway"),
                     ),
                     (false, true) => (
-                        "Restore without knowing the free space?",
-                        "Restore anyway",
-                        "restore",
+                        tr("Restore without knowing the free space?"),
+                        tr("Restore anyway"),
                     ),
                 };
-                confirm(ctx, title, go, "Cancel", true, |ui| {
+                confirm(ctx, title, go, tr("Cancel"), true, |ui| {
                     for line in said.iter() {
-                        ui.add(egui::Label::new(line.as_str()).wrap());
+                        ui.add(egui::Label::new(translate(line)).wrap());
                     }
                     if space {
-                        ui.label(muted(&format!("If it fills up, the {what} stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
-                        ui.label(muted(
+                        ui.label(muted(tr("If it fills up, the job stops part way: the files copied by then stay on the phone, and nothing already there is replaced.")));
+                        ui.label(muted(tr(
                             "The phone shows its free space in Settings, under Storage.",
-                        ));
+                        )));
                     }
                 })
             }
             Ask::TakeOver(plan, transfer, _) => {
                 let wifi = phone::is_wifi(&plan.0);
-                let (title, go, what) = match transfer {
+                let (title, go) = match transfer {
                     true => (
-                        "Leave the phone alone during the transfer",
-                        "Transfer",
-                        "transfer",
+                        tr("Leave the phone alone during the transfer"),
+                        tr("Transfer"),
                     ),
                     false => (
-                        "Leave the phone alone during the restore",
-                        "Restore",
-                        "restore",
+                        tr("Leave the phone alone during the restore"),
+                        tr("Restore"),
                     ),
                 };
-                confirm(ctx, title, go, "Cancel", true, |ui| {
-                    ui.add(egui::Label::new(take_over_words(what, wifi)).wrap());
-                    ui.label(muted(&if wifi {
-                        format!("The phone shows a notice until the {what} ends.")
+                confirm(ctx, title, go, tr("Cancel"), true, |ui| {
+                    ui.add(egui::Label::new(take_over_words(wifi)).wrap());
+                    ui.label(muted(if wifi {
+                        tr("The phone shows a notice until the job ends.")
                     } else {
-                        format!("The phone shows a notice until the {what} ends, then airplane mode goes off again.")
+                        tr("The phone shows a notice until the job ends, then airplane mode goes off again.")
                     }));
                 })
             }
             Ask::Note(title, text) => {
                 let text = text.clone();
                 dialog(ctx, "note", title, 440.0, "OK", |ui| {
-                    ui.add(egui::Label::new(text).wrap());
+                    ui.add(egui::Label::new(translate(&text)).wrap());
                 })
                 .then_some(false)
             }
@@ -1514,9 +1549,9 @@ impl App {
                         self.save_zip(path, None);
                     } else if pw.chars().count() < 8 || *pw != *again {
                         let why = if *pw != *again {
-                            "The two passwords are not the same."
+                            tr("The two passwords are not the same.")
                         } else {
-                            "Use at least 8 characters."
+                            tr("Use at least 8 characters.")
                         };
                         self.show_ask(Ask::Archive(path, pw, again, Some(why.into()), must));
                     } else {
@@ -1585,9 +1620,9 @@ impl App {
     fn password_step(&mut self, path: PathBuf, step: PwStep) {
         let check = |pw: &str, again: &str| {
             if pw.chars().count() < 8 {
-                Err("Use at least 8 characters.".to_string())
+                Err(tr("Use at least 8 characters.").to_string())
             } else if pw != again {
-                Err("The two passwords are not the same.".to_string())
+                Err(tr("The two passwords are not the same.").to_string())
             } else {
                 Ok(())
             }
@@ -1667,9 +1702,10 @@ impl App {
                             Ok(()) => {
                                 app.ask = None;
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Ok(
-                                    "The password is changed. Use the new one from now on.".into(),
-                                ));
+                                app.tidy_msg = Some(Ok(tr(
+                                    "The password is changed. Use the new one from now on.",
+                                )
+                                .into()));
                             }
                             Err(e) => {
                                 if let Some(Ask::Password(_, PwStep::Change { err, .. })) =
@@ -1695,11 +1731,11 @@ impl App {
             // dialog held, so no job can start before the files are changed to match.
             PwStep::Finish if self.running() => {
                 self.job = Job::Protect;
-                self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+                self.tidy_msg = Some(Err(tr(PROTECT_WAITS).into()));
             }
             PwStep::Scope(_) if self.running() => {
                 self.job = Job::Protect;
-                self.tidy_msg = Some(Err(SCOPE_WAITS.into()));
+                self.tidy_msg = Some(Err(tr(SCOPE_WAITS).into()));
             }
             PwStep::Finish => {
                 let root = path.clone();
@@ -1778,7 +1814,7 @@ impl App {
     fn protect_now(&mut self, folder: PathBuf, remove: bool) {
         if self.running() {
             self.job = Job::Protect;
-            self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+            self.tidy_msg = Some(Err(tr(PROTECT_WAITS).into()));
         } else {
             self.protect(folder, remove);
         }
@@ -1811,7 +1847,7 @@ impl App {
     pub(crate) fn open_restore_report(&self, ui: &mut egui::Ui) {
         if let Some(path) = &self.restore_report {
             ui.add_space(4.0);
-            if ui.button("Open report").clicked() {
+            if ui.button(tr("Open report")).clicked() {
                 let _ = phone::start_alone(phone::explorer().arg(path));
             }
         }
@@ -1823,7 +1859,7 @@ fn checking(ui: &mut egui::Ui, t: &Tokens, busy: bool) {
     if busy {
         ui.horizontal(|ui| {
             ui.add(egui::Spinner::new().size(16.0));
-            ui.label(RichText::new("Checking the password…").color(t.muted));
+            ui.label(RichText::new(tr("Checking the password…")).color(t.muted));
         });
     }
 }
@@ -1838,7 +1874,7 @@ impl App {
             move |app, r| {
                 app.show_ask(match r {
                     Ok(runs) => Ask::History(b, runs, version),
-                    Err(e) => Ask::Note("The versions could not be read".into(), e),
+                    Err(e) => Ask::Note(tr("The versions could not be read").into(), e),
                 })
             },
         );
@@ -1852,7 +1888,7 @@ impl App {
             move || library::versions(&root).saturating_sub(1),
             move |app, r| match r {
                 Ok(older) => app.show_ask(Ask::Delete(path, older)),
-                Err(e) => app.show_ask(Ask::Note("The backup could not be read".into(), e)),
+                Err(e) => app.show_ask(Ask::Note(tr("The backup could not be read").into(), e)),
             },
         );
     }
@@ -1878,9 +1914,10 @@ fn recovery_closes(kept: bool, done: bool) -> bool {
 /// The password is set, but its recovery key could not be made: said, not left out silently.
 fn no_recovery_key(why: &str) -> Ask {
     Ask::Note(
-        "No recovery key yet".into(),
-        format!(
-            "The password is set, but its recovery key could not be made: {why} Choose Lock on the backup, then Make a recovery key, to try again."
+        tr("No recovery key yet").into(),
+        tf!(
+            "The password is set, but its recovery key could not be made: {} Choose Lock on the backup, then Make a recovery key, to try again.",
+            why
         ),
     )
 }
@@ -1901,25 +1938,29 @@ fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>
         })
 }
 
-/// What the dialog before a restore or transfer (`what`) says. Airplane mode is left out for a
-/// phone on Wi-Fi, which never gets it (see `restore::take_over`).
-fn take_over_words(what: &str, wifi: bool) -> String {
-    let lost = "Don't use the phone: files saved on it at the same time could be lost.";
-    if wifi {
-        format!("During the {what}, Phone Backup takes over your phone. {lost}")
+/// What the dialog before a restore or transfer says. Airplane mode is left out for a phone on
+/// Wi-Fi, which never gets it (see `restore::take_over`).
+fn take_over_words(wifi: bool) -> String {
+    let lost = tr("Don't use the phone: files saved on it at the same time could be lost.");
+    let takes = if wifi {
+        tr("During the job, Phone Backup takes over your phone.")
     } else {
-        format!(
-            "During the {what}, Phone Backup takes over your phone and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes. {lost}"
+        tr(
+            "During the job, Phone Backup takes over your phone and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes.",
         )
-    }
+    };
+    format!("{takes} {lost}")
 }
 
 /// The menu's protect button: widening runs at once, narrowing asks first (`asks_first`).
 fn scope_choice(all: bool) -> (PwStep, &'static str) {
     if all {
-        (PwStep::Narrow, "Protect only personal data")
+        (PwStep::Narrow, tr("Protect only personal data"))
     } else {
-        (PwStep::Scope(password::Scope::All), "Protect everything")
+        (
+            PwStep::Scope(password::Scope::All),
+            tr("Protect everything"),
+        )
     }
 }
 
@@ -1961,17 +2002,17 @@ fn archive_dialog(
     let mut entered = false;
     confirm(
         ctx,
-        &format!("Save {name} as one file"),
-        "Choose where…",
-        "Cancel",
+        &tf!("Save {} as one file", name),
+        tr("Choose where…"),
+        tr("Cancel"),
         ready,
         |ui| {
             ui.label(if must {
-                "This backup has a password, so the archive gets one too. It can be the same password or another."
+                tr("This backup has a password, so the archive gets one too. It can be the same password or another.")
             } else {
-                "A password is optional. Without one, anyone with the file can open it."
+                tr("A password is optional. Without one, anyone with the file can open it.")
             });
-            for (label, text) in [("Password", pw), ("Type it again", again)] {
+            for (label, text) in [(tr("Password"), pw), (tr("Type it again"), again)] {
                 ui.label(label);
                 let r = ui.add(
                     egui::TextEdit::singleline(&mut **text)
@@ -1984,7 +2025,7 @@ fn archive_dialog(
             if let Some(e) = err {
                 ui.label(RichText::new(e).color(t.error));
             }
-            ui.label(RichText::new(concat!("With a password, 7-Zip opens the archive and asks for it; ", phone_backup::by_system!("Windows' own zip folders cannot", "some file managers cannot"), ". Photos and videos are stored as they are, so the file is about as big as the backup.")).color(t.muted));
+            ui.label(RichText::new(tr(concat!("With a password, 7-Zip opens the archive and asks for it; ", phone_backup::by_system!("Windows' own zip folders cannot", "some file managers cannot"), ". Photos and videos are stored as they are, so the file is about as big as the backup."))).color(t.muted));
         },
     )
     .or((entered && ready).then_some(true))
@@ -2016,7 +2057,7 @@ fn password_dialog(
     let enter = |ready: bool| (entered.get() && ready).then_some(true);
     let error = |ui: &mut egui::Ui, err: &Option<String>| {
         if let Some(e) = err {
-            ui.label(RichText::new(e.as_str()).color(t.error));
+            ui.label(RichText::new(translate(e)).color(t.error));
         }
     };
     match step {
@@ -2028,26 +2069,26 @@ fn password_dialog(
             err,
         } => {
             let ready = *sure && !pw.is_empty() && !again.is_empty() && !busy;
-            let title = format!("Protect {name} with a password");
-            confirm(ctx, &title, "Protect", "Cancel", ready, |ui| {
-                typed(ui, "Password", pw);
-                typed(ui, "Type it again", again);
+            let title = tf!("Protect {} with a password", name);
+            confirm(ctx, &title, tr("Protect"), tr("Cancel"), ready, |ui| {
+                typed(ui, tr("Password"), pw);
+                typed(ui, tr("Type it again"), again);
                 error(ui, err);
                 checking(ui, t, busy);
                 ui.add_space(6.0);
-                ui.label("What it protects:");
-                ui.radio_value(all, false, "Contacts, calls, messages and calendar");
-                ui.label(muted(concat!(
+                ui.label(tr("What it protects:"));
+                ui.radio_value(all, false, tr("Contacts, calls, messages and calendar"));
+                ui.label(muted(tr(concat!(
                     "Photos, videos and files stay ordinary files that open in ",
                     phone_backup::file_manager!(),
                     "."
-                )));
-                ui.radio_value(all, true, "Everything copied from the phone");
-                ui.label(muted(concat!("Photos, videos and files then open only through Phone Backup, not with a double-click in ", phone_backup::file_manager!(), ".")));
+                ))));
+                ui.radio_value(all, true, tr("Everything copied from the phone"));
+                ui.label(muted(tr(concat!("Photos, videos and files then open only through Phone Backup, not with a double-click in ", phone_backup::file_manager!(), "."))));
                 ui.add_space(6.0);
-                ui.checkbox(sure, "I understand that without the password or the recovery key shown next, nobody can open this backup, not even Phone Backup.");
-                ui.label(muted("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later."));
-                ui.label(muted(concat!("To open a protected file in another program, Phone Backup puts an unprotected copy of it in ", phone_backup::by_system!("Windows'", "the computer's"), " temporary folder until Phone Backup closes.")));
+                ui.checkbox(sure, tr("I understand that without the password or the recovery key shown next, nobody can open this backup, not even Phone Backup."));
+                ui.label(muted(tr("File names stay visible. Exports are ordinary files and are not protected. Changing a large backup takes a while; you can stop and finish later.")));
+                ui.label(muted(tr(concat!("To open a protected file in another program, Phone Backup puts an unprotected copy of it in ", phone_backup::by_system!("Windows'", "the computer's"), " temporary folder until Phone Backup closes."))));
             })
             .or(enter(ready))
         }
@@ -2055,20 +2096,20 @@ fn password_dialog(
             let ready = !pw.is_empty() && !again.is_empty() && !busy;
             confirm(
                 ctx,
-                "New password",
-                "Change password",
-                "Cancel",
+                tr("New password"),
+                tr("Change password"),
+                tr("Cancel"),
                 ready,
                 |ui| {
-                    typed(ui, "New password", pw);
-                    typed(ui, "Type it again", again);
+                    typed(ui, tr("New password"), pw);
+                    typed(ui, tr("Type it again"), again);
                     error(ui, err);
                     checking(ui, t, busy);
                     ui.label(muted(
-                        "The files stay sealed with the same key; only the password that opens it changes, so this is quick. A copy of this backup made earlier still opens with the old password.",
+                        tr("The files stay sealed with the same key; only the password that opens it changes, so this is quick. A copy of this backup made earlier still opens with the old password."),
                     ));
                     ui.label(muted(
-                        "If someone may know the old password, remove the password and set a new one instead: that makes a new key.",
+                        tr("If someone may know the old password, remove the password and set a new one instead: that makes a new key."),
                     ));
                 },
             )
@@ -2076,15 +2117,17 @@ fn password_dialog(
         }
         PwStep::Remove => confirm(
             ctx,
-            &format!("Remove the password of {name}?"),
-            "Remove password",
-            "Cancel",
+            &tf!("Remove the password of {}?", name),
+            tr("Remove password"),
+            tr("Cancel"),
             true,
             |ui| {
-                ui.label("Every protected file is opened and saved as an ordinary file again.");
-                ui.label(muted(
-                    "Anyone who can open the backup folder can then read it.",
+                ui.label(tr(
+                    "Every protected file is opened and saved as an ordinary file again.",
                 ));
+                ui.label(muted(tr(
+                    "Anyone who can open the backup folder can then read it.",
+                )));
             },
         ),
         PwStep::Menu {
@@ -2097,34 +2140,34 @@ fn password_dialog(
             let mut next = None;
             let answer = confirm(
                 ctx,
-                &format!("Password of {name}"),
-                "Change password…",
-                "Close",
+                &tf!("Password of {}", name),
+                tr("Change password…"),
+                tr("Close"),
                 !busy,
                 |ui| {
                     ui.label(if all {
-                        "The password protects everything copied from the phone."
+                        tr("The password protects everything copied from the phone.")
                     } else {
-                        "The password protects contacts, calls, messages and calendar."
+                        tr("The password protects contacts, calls, messages and calendar.")
                     });
                     if let Some(finish) = finish {
                         ui.add_space(4.0);
-                        ui.label(RichText::new(finish).color(t.error));
+                        ui.label(RichText::new(translate(finish)).color(t.error));
                     }
                     if let Some(p) = pending {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(match p {
                                 password::Pending::Protect => {
-                                    "Protecting the files was stopped part way."
+                                    tr("Protecting the files was stopped part way.")
                                 }
                                 password::Pending::Remove => {
-                                    "Removing the password was stopped part way."
+                                    tr("Removing the password was stopped part way.")
                                 }
                             })
                             .color(t.error),
                         );
-                        if primary(ui, t, "Finish now", !busy) {
+                        if primary(ui, t, tr("Finish now"), !busy) {
                             next = Some(PwStep::Finish);
                         }
                     }
@@ -2135,13 +2178,13 @@ fn password_dialog(
                     }
                     let (words, hint) = if recovery {
                         (
-                            "New recovery key…",
-                            "Makes a new recovery key. The old one stops working.",
+                            tr("New recovery key…"),
+                            tr("Makes a new recovery key. The old one stops working."),
                         )
                     } else {
                         (
-                            "Make a recovery key…",
-                            "A key that opens the backup if the password is forgotten.",
+                            tr("Make a recovery key…"),
+                            tr("A key that opens the backup if the password is forgotten."),
                         )
                     };
                     if quiet(ui, t, words, !busy).on_hover_text(hint).clicked() {
@@ -2151,13 +2194,13 @@ fn password_dialog(
                             PwStep::NewRecovery
                         });
                     }
-                    if quiet(ui, t, "Lock now", !busy)
-                        .on_hover_text("Asks for the password again before the backup is read.")
+                    if quiet(ui, t, tr("Lock now"), !busy)
+                        .on_hover_text(tr("Asks for the password again before the backup is read."))
                         .clicked()
                     {
                         next = Some(PwStep::Lock);
                     }
-                    if quiet(ui, t, "Remove password…", !busy).clicked() {
+                    if quiet(ui, t, tr("Remove password…"), !busy).clicked() {
                         next = Some(PwStep::Remove);
                     }
                     // A change to the password file being saved keeps this page busy.
@@ -2165,7 +2208,7 @@ fn password_dialog(
                         ui.add_space(4.0);
                         ui.horizontal(|ui| {
                             ui.add(egui::Spinner::new().size(16.0));
-                            ui.label(muted("Saving the change…"));
+                            ui.label(muted(tr("Saving the change…")));
                         });
                     }
                 },
@@ -2185,28 +2228,30 @@ fn password_dialog(
         }
         PwStep::Narrow => confirm(
             ctx,
-            &format!("Protect only personal data in {name}?"),
-            "Protect only personal data",
-            "Cancel",
+            &tf!("Protect only personal data in {}?", name),
+            tr("Protect only personal data"),
+            tr("Cancel"),
             true,
             |ui| {
-                ui.label(
+                ui.label(tr(
                     "Photos, videos and other files are opened and saved without the password.",
-                );
+                ));
                 ui.label(muted(
-                    "Anyone who can open the backup folder can then see them. Contacts, calls, messages and calendar stay protected.",
+                    tr("Anyone who can open the backup folder can then see them. Contacts, calls, messages and calendar stay protected."),
                 ));
             },
         ),
         PwStep::Rekey => confirm(
             ctx,
-            &format!("New recovery key for {name}?"),
-            "Make a new key",
-            "Cancel",
+            &tf!("New recovery key for {}?", name),
+            tr("Make a new key"),
+            tr("Cancel"),
             true,
             |ui| {
-                ui.label("The old recovery key stops working.");
-                ui.label(muted("The new one is shown once. Keep it somewhere safe."));
+                ui.label(tr("The old recovery key stops working."));
+                ui.label(muted(tr(
+                    "The new one is shown once. Keep it somewhere safe.",
+                )));
             },
         ),
         // Steps chosen in the menu run at once and show no page of their own.
@@ -2379,15 +2424,15 @@ mod tests {
 
     #[test]
     fn the_take_over_words_name_airplane_mode_only_over_usb() {
-        let usb = take_over_words("restore", false);
+        let usb = take_over_words(false);
         assert!(usb.contains("turns on airplane mode"), "{usb}");
         assert!(
             usb.contains("files saved on it at the same time could be lost"),
             "{usb}"
         );
-        let wifi = take_over_words("transfer", true);
+        let wifi = take_over_words(true);
         assert!(!wifi.contains("airplane"), "{wifi}");
-        assert!(wifi.starts_with("During the transfer,"), "{wifi}");
+        assert!(wifi.starts_with("During the job,"), "{wifi}");
     }
 
     fn saved(path: &str, name: &str) -> library::Saved {

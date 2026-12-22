@@ -7,16 +7,21 @@ use crate::*;
 /// The progress line and how full the bar is, for `done` of `total` items of `job`.
 /// The bar never passes the end, even when files appear while the job runs.
 pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Option<f32>) {
-    let (verb, past) = match job {
-        Job::Verify | Job::Drill => ("Checking", "checked"),
-        Job::Protect => ("Changing", "changed"),
-        _ => ("Copying", "copied"),
-    };
     if total > 0 {
-        let line = format!("{verb} {} of {}…", count(done.min(total)), files(total));
+        let (at, of) = (count(done.min(total)), files(total));
+        let line = match job {
+            Job::Verify | Job::Drill => tf!("Checking {} of {}…", at, of),
+            Job::Protect => tf!("Changing {} of {}…", at, of),
+            _ => tf!("Copying {} of {}…", at, of),
+        };
         (line, Some((done as f32 / total as f32).min(1.0)))
     } else {
-        (format!("{} {past} so far", files(done)), None)
+        let line = match job {
+            Job::Verify | Job::Drill => tf!("{} checked so far", files(done)),
+            Job::Protect => tf!("{} changed so far", files(done)),
+            _ => tf!("{} copied so far", files(done)),
+        };
+        (line, None)
     }
 }
 
@@ -133,7 +138,7 @@ impl App {
             Msg::Checking { done, total, now } => {
                 self.timed = false;
                 self.now = now;
-                self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
+                self.status = tf!("Checking {} of {}…", count(done.min(total)), files(total));
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
             }
             // Not a copy: no time left shows, as for a check of file contents.
@@ -421,12 +426,12 @@ impl App {
                 let name = self.chosen_name();
                 self.go(Tab::Read);
                 self.reading = Some(if which == "whatsapp" {
-                    Reading::chats(format!("{} chats in {name}", self.wa_app.name()), book)
+                    Reading::chats(tf!("{} chats in {}", self.wa_app.name(), name), book)
                 } else {
                     match self.read_at.take() {
                         Some((part, words, version)) => {
                             let name = version.map_or(name.clone(), |run| {
-                                format!("{name}, as of {}", version_words(&run))
+                                tf!("{}, as of {}", name, version_words(&run))
                             });
                             let mut reading = Reading::new(name, book);
                             reading.look_for(part, words);
@@ -439,7 +444,7 @@ impl App {
             tools::Done::Matched(_, _, Ok((list, left))) if list.is_empty() => {
                 self.tool_msg = Some((
                     which,
-                    Err(format!(
+                    Err(tf!(
                         "None of the {} chosen match their backup copy on the phone, so nothing was deleted.",
                         files(left)
                     )),

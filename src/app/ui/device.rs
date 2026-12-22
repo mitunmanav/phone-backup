@@ -3,53 +3,67 @@ use crate::*;
 /// Public steps to turn on USB debugging, per phone maker.
 pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
     (
-        "Samsung",
+        msg!("Samsung"),
         &[
-            "Settings, About phone, Software information: tap Build number 7 times.",
-            "Settings, Developer options: turn on USB debugging. Greyed out? Settings, Security and privacy, Auto Blocker: turn it off, and on again after the backup.",
+            msg!("Settings, About phone, Software information: tap Build number 7 times."),
+            msg!(
+                "Settings, Developer options: turn on USB debugging. Greyed out? Settings, Security and privacy, Auto Blocker: turn it off, and on again after the backup."
+            ),
         ],
     ),
     (
-        "Xiaomi, Redmi, POCO",
+        msg!("Xiaomi, Redmi, POCO"),
         &[
-            "Settings, About phone: tap OS version (or MIUI version) 7 times.",
-            "Settings, Additional settings, Developer options: turn on USB debugging. To restore apps, also turn on Install via USB.",
+            msg!("Settings, About phone: tap OS version (or MIUI version) 7 times."),
+            msg!(
+                "Settings, Additional settings, Developer options: turn on USB debugging. To restore apps, also turn on Install via USB."
+            ),
         ],
     ),
     (
-        "OnePlus, OPPO, realme",
+        msg!("OnePlus, OPPO, realme"),
         &[
-            "Settings, About device (or About phone), Version: tap Build number 7 times.",
-            "Settings, System settings (or Additional settings), Developer options: turn on USB debugging.",
+            msg!("Settings, About device (or About phone), Version: tap Build number 7 times."),
+            msg!(
+                "Settings, System settings (or Additional settings), Developer options: turn on USB debugging."
+            ),
         ],
     ),
     (
-        "Vivo",
+        msg!("Vivo"),
         &[
-            "Settings, About phone: tap Software version 7 times.",
-            "Settings, System management (or More settings), Developer options: turn on USB debugging.",
+            msg!("Settings, About phone: tap Software version 7 times."),
+            msg!(
+                "Settings, System management (or More settings), Developer options: turn on USB debugging."
+            ),
         ],
     ),
     (
-        "Pixel and others",
+        msg!("Pixel and others"),
         &[
-            "Settings, About phone: tap Build number 7 times.",
-            "Settings, System, Developer options: turn on USB debugging.",
+            msg!("Settings, About phone: tap Build number 7 times."),
+            msg!("Settings, System, Developer options: turn on USB debugging."),
         ],
     ),
 ];
 
 /// After "Check again" with no usable adb in the folders looked in.
-const NOT_FOUND_YET: &str = "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it.";
+const NOT_FOUND_YET: &str = msg!(
+    "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it."
+);
 
 /// How to add adb by hand once it is downloaded: `beside` this app, or in the folder shown.
 fn by_hand(beside: bool) -> [&'static str; 2] {
     [
-        "Open the downloaded zip.",
+        tr("Open the downloaded zip."),
         if beside {
-            "Copy the whole platform-tools folder from it next to this app, then press Check again."
+            tr(
+                "Copy the whole platform-tools folder from it next to this app, then press Check again.",
+            )
         } else {
-            "Copy the whole platform-tools folder from it into the folder below, then press Check again."
+            tr(
+                "Copy the whole platform-tools folder from it into the folder below, then press Check again.",
+            )
         },
     ]
 }
@@ -106,10 +120,10 @@ impl App {
             _ => None,
         });
         match found {
-            Some((false, Some(l))) => format!("{l}% charged"),
-            Some((true, Some(l))) => format!("{l}% charged, over Wi-Fi"),
-            Some((true, None)) => "Connected over Wi-Fi".into(),
-            _ => "Connected by USB cable".into(),
+            Some((false, Some(l))) => tf!("{}% charged", l),
+            Some((true, Some(l))) => tf!("{}% charged, over Wi-Fi", l),
+            Some((true, None)) => tr("Connected over Wi-Fi").into(),
+            _ => tr("Connected by USB cable").into(),
         }
     }
 
@@ -130,20 +144,19 @@ impl App {
             })
             .collect();
         for (model, level) in &low {
-            let who = if many {
-                format!("{model}: battery")
-            } else {
-                "Battery".into()
-            };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(format!(
-                        "{who} at {level}% and not charging. Charge the phone so it does not switch off mid-backup."
-                    ))
-                    .color(t.warning),
+            let said = if many {
+                tf!(
+                    "{}: battery at {}% and not charging. Charge the phone so it does not switch off mid-backup.",
+                    model,
+                    level
                 )
-                .wrap(),
-            );
+            } else {
+                tf!(
+                    "Battery at {}% and not charging. Charge the phone so it does not switch off mid-backup.",
+                    level
+                )
+            };
+            ui.add(egui::Label::new(RichText::new(said).color(t.warning)).wrap());
         }
     }
 
@@ -153,12 +166,12 @@ impl App {
         let busy = self.running();
         ui.horizontal_wrapped(|ui| {
             // Only while adb is missing: once found, checking again would show no change.
-            if !self.adb_ok && quiet(ui, t, "Check again", true).clicked() {
+            if !self.adb_ok && quiet(ui, t, tr("Check again"), true).clicked() {
                 self.adb_ok = phone::adb_installed();
                 self.lookout.look_again();
             }
-            if quiet(ui, t, "Connect over Wi-Fi…", !busy)
-                .on_disabled_hover_text("Wait for the job to finish.")
+            if quiet(ui, t, tr("Connect over Wi-Fi…"), !busy)
+                .on_disabled_hover_text(tr("Wait for the job to finish."))
                 .clicked()
             {
                 self.wifi_open = true;
@@ -168,11 +181,11 @@ impl App {
         if self.report_working {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label("Reading the phone…");
+                ui.label(tr("Reading the phone…"));
             });
         }
         if let Some(e) = &self.report_err {
-            ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
+            ui.add(egui::Label::new(RichText::new(translate(e)).color(t.error)).wrap());
         }
     }
 
@@ -189,15 +202,15 @@ impl App {
             .collect();
         for (serial, model) in &phones {
             let label = if phones.len() > 1 {
-                format!("Save report for {model}…")
+                tf!("Save report for {}…", model)
             } else {
-                "Save phone report…".into()
+                tr("Save phone report…").into()
             };
             if quiet(ui, t, &label, !busy && !self.report_working)
                 .on_disabled_hover_text(if busy {
-                    "Wait for the job to finish."
+                    tr("Wait for the job to finish.")
                 } else {
-                    "Reading the phone…"
+                    tr("Reading the phone…")
                 })
                 .clicked()
             {
@@ -236,26 +249,26 @@ impl App {
         if self.adb_working {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
-                ui.label("Getting adb from Google…");
+                ui.label(tr("Getting adb from Google…"));
             });
             return;
         }
         ui.horizontal_wrapped(|ui| {
-            ui.checkbox(&mut self.adb_agreed, "I agree to Google's terms");
+            ui.checkbox(&mut self.adb_agreed, tr("I agree to Google's terms"));
             ui.hyperlink_to(
-                "Read the terms",
+                tr("Read the terms"),
                 "https://developer.android.com/studio/terms",
             );
         });
         let get = ui
             .add_enabled(
                 self.adb_agreed,
-                egui::Button::new(phone_backup::by_system!(
+                egui::Button::new(tr(phone_backup::by_system!(
                     "Get adb (8 MB)",
                     "Get adb (10 MB)"
-                )),
+                ))),
             )
-            .on_disabled_hover_text("Agree to Google's terms first");
+            .on_disabled_hover_text(tr("Agree to Google's terms first"));
         if get.clicked() {
             self.adb_working = true;
             self.adb_err = None;
@@ -267,10 +280,10 @@ impl App {
             });
         }
         if let Some(e) = &self.adb_err {
-            ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
-            ui.label("Or add it yourself, with no installer:");
+            ui.add(egui::Label::new(RichText::new(translate(e)).color(t.error)).wrap());
+            ui.label(tr("Or add it yourself, with no installer:"));
             ui.hyperlink_to(
-                "Download Platform Tools",
+                tr("Download Platform Tools"),
                 "https://developer.android.com/tools/releases/platform-tools",
             );
             // The Store version cannot change its own folder, and Linux never looks beside the
@@ -280,12 +293,12 @@ impl App {
             if !beside && let Some(dir) = disk::tools_dir() {
                 ui.add(egui::Label::new(dir.display().to_string()).selectable(true));
             }
-            if quiet(ui, t, "Check again", true).clicked() {
+            if quiet(ui, t, tr("Check again"), true).clicked() {
                 self.adb_ok = phone::adb_installed();
                 if self.adb_ok {
                     self.adb_err = None;
                 } else {
-                    self.adb_err = Some(NOT_FOUND_YET.into());
+                    self.adb_err = Some(tr(NOT_FOUND_YET).into());
                 }
                 self.lookout.look_again();
             }
@@ -294,14 +307,15 @@ impl App {
 
     /// The phone maker picker and its steps to turn on USB debugging.
     pub(crate) fn brand_steps(&mut self, ui: &mut egui::Ui, t: &Tokens) {
-        egui::ComboBox::from_label("Phone brand")
-            .selected_text(BRANDS[self.brand].0)
+        egui::ComboBox::from_label(tr("Phone brand"))
+            .selected_text(tr(BRANDS[self.brand].0))
             .show_ui(ui, |ui| {
                 for (i, (name, _)) in BRANDS.iter().enumerate() {
-                    ui.selectable_value(&mut self.brand, i, *name);
+                    ui.selectable_value(&mut self.brand, i, tr(name));
                 }
             });
-        steps(ui, t, BRANDS[self.brand].1);
+        let list: Vec<&str> = BRANDS[self.brand].1.iter().map(|s| tr(s)).collect();
+        steps(ui, t, &list);
     }
 }
 

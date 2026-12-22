@@ -93,9 +93,10 @@ impl App {
             let prune = |s: &mut backup::Summary| prune_older(s, keep, months, report);
             let (mut done, mut failed) = (Vec::new(), Vec::new());
             if let Err(e) = fs::create_dir_all(&dest) {
-                failed.push(format!(
-                    "Cannot use the folder {}: {e}. Choose another folder.",
-                    dest.display()
+                failed.push(tf!(
+                    "Cannot use the folder {}: {}. Choose another folder.",
+                    dest.display(),
+                    e
                 ));
             } else if adb.is_empty() {
                 // Over File transfer nothing can keep the phone awake.
@@ -239,8 +240,9 @@ impl App {
                 self.start_with(look.dest().to_path_buf(), look.pick.clone());
                 if self.running() {
                     self.auto.insert(look.root.clone(), now);
-                    self.auto_said = Some(format!(
-                        "{model} started a backup by itself when it was plugged in."
+                    self.auto_said = Some(tf!(
+                        "{} started a backup by itself when it was plugged in.",
+                        model
                     ));
                 }
             }
@@ -283,7 +285,7 @@ impl App {
         phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
-        self.status = "Starting…".into();
+        self.status = tr("Starting…").into();
         self.now.clear();
         self.fraction = None;
         self.progress_from = Instant::now();
@@ -375,9 +377,10 @@ impl App {
         match picked {
             Picked::Chosen(path) => then(self, path),
             Picked::Nothing => {}
-            Picked::NoDialog => {
-                self.offer_ask(Ask::Note("No file dialog".into(), NO_FILE_DIALOG.into()))
-            }
+            Picked::NoDialog => self.offer_ask(Ask::Note(
+                tr("No file dialog").into(),
+                tr(NO_FILE_DIALOG).into(),
+            )),
         }
     }
 
@@ -604,8 +607,9 @@ impl App {
             Some(((to, _, files, apps, Some(_), personal), false)) => {
                 if !self.has_adb_phone(to) {
                     self.preview = None;
-                    self.restore_msg = Some(Err(format!(
-                        "The phone this transfer was checked for ({to}) is no longer connected. Nothing was copied. Connect it, then check the transfer again."
+                    self.restore_msg = Some(Err(tf!(
+                        "The phone this transfer was checked for ({}) is no longer connected. Nothing was copied. Connect it, then check the transfer again.",
+                        to
                     )));
                     return;
                 }
@@ -751,8 +755,8 @@ impl App {
     /// waits behind a dialog open then: a password or a name being typed is not lost.
     fn airplane_turned_off(&mut self, model: &str) {
         self.offer_ask(Ask::Note(
-            "Airplane mode is off again".into(),
-            format!("A restore on {model} ended before it could turn airplane mode off. Phone Backup has turned it off now."),
+            tr("Airplane mode is off again").into(),
+            tf!("A restore on {} ended before it could turn airplane mode off. Phone Backup has turned it off now.", model),
         ));
     }
 
@@ -797,7 +801,12 @@ impl App {
         }
         self.tidying = Some((from.clone(), into.clone()));
         if job == Job::Delete {
-            self.status = concat!("Moving the backup to ", phone_backup::the_trash!(), "…").into();
+            self.status = tr(concat!(
+                "Moving the backup to ",
+                phone_backup::the_trash!(),
+                "…"
+            ))
+            .into();
         }
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
@@ -821,7 +830,7 @@ impl App {
             return;
         }
         self.tidying = Some((from.clone(), None));
-        self.status = "Deleting the backup for good…".into();
+        self.status = tr("Deleting the backup for good…").into();
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |_| {
             let r = disk::lock_backup(&from).and_then(|_only_run| library::delete_for_good(&from));
@@ -871,7 +880,7 @@ fn watch_charging(
 }
 
 /// What a backup says while it removes older versions.
-const REMOVING_OLDER: &str = "Removing older versions…";
+const REMOVING_OLDER: &str = msg!("Removing older versions…");
 
 /// Removes the older versions of the backup `s` beyond `keep` or `months`, when it may, saying
 /// so first; a removal that fails is noted in `s`.
@@ -884,7 +893,7 @@ fn prune_older(s: &mut Summary, keep: Option<usize>, months: Option<u32>, report
         disk::lock_backup(&s.root).and_then(|_only_run| library::prune(&s.root, keep, months))
     {
         s.notes
-            .push(format!("Older versions could not all be removed: {e}"));
+            .push(tf!("Older versions could not all be removed: {}", e));
     }
 }
 
@@ -901,8 +910,11 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| e.downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "unknown error".into());
-        format!("Stopped because of an internal error ({why}). Please report it.")
+            .unwrap_or_else(|| tr("unknown error").into());
+        tf!(
+            "Stopped because of an internal error ({}). Please report it.",
+            why
+        )
     })
 }
 
@@ -934,7 +946,9 @@ pub(crate) enum Picked {
 const NO_DIALOG_WITHIN: Duration = Duration::from_millis(500);
 
 /// What the user is told when no file dialog could open (Linux).
-pub(crate) const NO_FILE_DIALOG: &str = "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again.";
+pub(crate) const NO_FILE_DIALOG: &str = msg!(
+    "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again."
+);
 
 /// What a dialog gave: `chosen` after it was open for `took`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]

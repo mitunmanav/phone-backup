@@ -42,14 +42,17 @@ pub(crate) struct SpaceTab {
 
 /// The colors of the shares, in the order they are named. Each share is also in words.
 const COLORS: [(&str, Color32); 7] = [
-    ("Photos", Color32::from_rgb(0x2F, 0x7F, 0xD1)),
-    ("Videos", Color32::from_rgb(0xE0, 0x8A, 0x2B)),
-    ("Music", Color32::from_rgb(0xC9, 0x5B, 0x9A)),
-    ("Documents", Color32::from_rgb(0x2E, 0x9E, 0x86)),
-    ("Other files", Color32::from_rgb(0x8E, 0x6B, 0xD0)),
-    ("Apps and their data", Color32::from_rgb(0xC2, 0xA5, 0x2E)),
+    (msg!("Photos"), Color32::from_rgb(0x2F, 0x7F, 0xD1)),
+    (msg!("Videos"), Color32::from_rgb(0xE0, 0x8A, 0x2B)),
+    (msg!("Music"), Color32::from_rgb(0xC9, 0x5B, 0x9A)),
+    (msg!("Documents"), Color32::from_rgb(0x2E, 0x9E, 0x86)),
+    (msg!("Other files"), Color32::from_rgb(0x8E, 0x6B, 0xD0)),
     (
-        "The system and the rest",
+        msg!("Apps and their data"),
+        Color32::from_rgb(0xC2, 0xA5, 0x2E),
+    ),
+    (
+        msg!("The system and the rest"),
         Color32::from_rgb(0x7A, 0x84, 0x8F),
     ),
 ];
@@ -86,13 +89,13 @@ impl App {
             self.manage.space.root = roots.first().cloned().unwrap_or_default();
         }
         ui.horizontal_wrapped(|ui| {
-            if quiet(ui, t, "Refresh", can).clicked() {
+            if quiet(ui, t, tr("Refresh"), can).clicked() {
                 self.read_phone();
             }
             for (i, root) in roots.iter().enumerate().filter(|_| roots.len() > 1) {
                 let name = match i {
-                    0 => "Phone".to_string(),
-                    i => format!("SD card {i}"),
+                    0 => tr("Phone").to_string(),
+                    i => tf!("SD card {}", i),
                 };
                 let on = self.manage.space.root == *root;
                 if ui.selectable_label(on, name).clicked() {
@@ -157,13 +160,10 @@ impl App {
             .fold(0_u64, |sum, c| sum.saturating_add(c.size));
         ui.horizontal_wrapped(|ui| {
             for (list, label) in [
-                (List::Files, "Biggest files".to_string()),
-                (List::Folders, "Biggest folders".to_string()),
-                (
-                    List::Empty,
-                    format!("Empty folders ({})", shown.empty.len()),
-                ),
-                (List::Caches, format!("Caches ({})", size(cached))),
+                (List::Files, tr("Biggest files").to_string()),
+                (List::Folders, tr("Biggest folders").to_string()),
+                (List::Empty, tf!("Empty folders ({})", shown.empty.len())),
+                (List::Caches, tf!("Caches ({})", size(cached))),
             ] {
                 let on = self.manage.space.list == list;
                 if ui.selectable_label(on, label).clicked() && !on {
@@ -185,41 +185,52 @@ impl App {
             List::Files => {
                 say(
                     ui,
-                    "A moved file is deleted from the phone only once its copy here has been checked to be the same.",
+                    tr(
+                        "A moved file is deleted from the phone only once its copy here has been checked to be the same.",
+                    ),
                 );
                 ui.horizontal_wrapped(|ui| {
-                    let label = format!("Move to {}…", phone_backup::this_pc!());
+                    let label = tf!("Move to {}…", phone_backup::this_pc!());
                     if quiet(ui, t, &label, some).clicked() {
                         self.move_off_phone(shown, &chosen);
                     }
-                    if quiet(ui, t, "Delete…", some).clicked() {
+                    if quiet(ui, t, tr("Delete…"), some).clicked() {
                         self.manage.deleting = Some(chosen);
                     }
                 });
             }
             List::Folders => say(
                 ui,
-                "Each folder counts the files right in it. Click one to open it under Files.",
+                tr("Each folder counts the files right in it. Click one to open it under Files."),
             ),
             List::Empty => {
                 say(
                     ui,
-                    "Nothing is in these folders. An app may make its own again.",
+                    tr("Nothing is in these folders. An app may make its own again."),
                 );
-                self.all_and_go(ui, t, can, &shown.empty, "Delete", |phone, tree, chosen| {
-                    manage::delete_empty(phone, tree, &chosen)
-                        .map(|n| format!("Deleted {}.", folders(n)))
-                });
+                self.all_and_go(
+                    ui,
+                    t,
+                    can,
+                    &shown.empty,
+                    tr("Delete"),
+                    |phone, tree, chosen| {
+                        manage::delete_empty(phone, tree, &chosen)
+                            .map(|n| tf!("Deleted {}.", folders(n)))
+                    },
+                );
             }
             List::Caches => {
                 say(
                     ui,
-                    "Apps keep these to be quicker and make them again when they need them. A backup never holds them.",
+                    tr(
+                        "Apps keep these to be quicker and make them again when they need them. A backup never holds them.",
+                    ),
                 );
                 let all: Vec<String> = shown.caches.iter().map(|c| c.path.clone()).collect();
-                self.all_and_go(ui, t, can, &all, "Clear", |phone, tree, chosen| {
+                self.all_and_go(ui, t, can, &all, tr("Clear"), |phone, tree, chosen| {
                     manage::clear_caches(phone, tree, &chosen).map(|(n, bytes)| {
-                        format!(
+                        tf!(
                             "Deleted {} from the caches, freeing {}.",
                             files(n),
                             size(bytes)
@@ -237,14 +248,18 @@ impl App {
         t: &Tokens,
         can: bool,
         all: &[String],
-        word: &str,
+        word: &'static str,
         work: impl FnOnce(&dyn phone::Device, &mut manage::Tree, Vec<String>) -> Result<String, String>
         + Send
         + 'static,
     ) {
         ui.horizontal_wrapped(|ui| {
             let every = !all.is_empty() && self.manage.space.chosen.len() == all.len();
-            let label = if every { "Choose none" } else { "Choose all" };
+            let label = if every {
+                tr("Choose none")
+            } else {
+                tr("Choose all")
+            };
             if quiet(ui, t, label, can && !all.is_empty()).clicked() {
                 self.manage.space.chosen = match every {
                     true => BTreeSet::new(),
@@ -253,8 +268,8 @@ impl App {
             }
             let n = self.manage.space.chosen.len();
             let label = match n {
-                0 => word.to_string(),
-                n => format!("{word} {}", folders(n)),
+                0 => tr(word).to_string(),
+                n => format!("{} {}", tr(word), folders(n)),
             };
             if quiet(ui, t, &label, can && n > 0).clicked() {
                 let chosen = self.manage.space.chosen.iter().cloned().collect();
@@ -292,9 +307,9 @@ impl App {
         ui.add_space(4.0);
         if lines.is_empty() {
             ui.label(match list {
-                List::Files | List::Folders => "There are no files here.",
-                List::Empty => "There are no empty folders.",
-                List::Caches => "There are no caches here.",
+                List::Files | List::Folders => tr("There are no files here."),
+                List::Empty => tr("There are no empty folders."),
+                List::Caches => tr("There are no caches here."),
             });
             return;
         }
@@ -339,7 +354,7 @@ impl App {
                 app.change_phone(move |phone, tree, say| {
                     let report = |m: job::Msg| match m {
                         job::Msg::Progress { done, total, now } => {
-                            say(format!("Copying {} of {total}: {now}", done + 1));
+                            say(tf!("Copying {} of {}: {}", done + 1, total, now));
                         }
                         job::Msg::Status(s) => say(s),
                         _ => {}
@@ -354,8 +369,8 @@ impl App {
 /// `n` folders in words.
 fn folders(n: usize) -> String {
     match n {
-        1 => "1 folder".into(),
-        n => format!("{} folders", count(n)),
+        1 => tr("1 folder").into(),
+        n => tf!("{} folders", count(n)),
     }
 }
 
@@ -366,8 +381,8 @@ fn share_bar(ui: &mut egui::Ui, t: &Tokens, filled: &Filled) {
         .iter()
         .fold(0, |sum, (_, bytes)| sum.saturating_add(*bytes));
     let said = match filled.total {
-        Some((used, free)) => format!("{} used, {} free", size(used), size(free)),
-        None => format!(
+        Some((used, free)) => tf!("{} used, {} free", size(used), size(free)),
+        None => tf!(
             "{} of files. This phone does not say how much room it has.",
             size(taken)
         ),

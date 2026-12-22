@@ -116,7 +116,7 @@ impl App {
         sell.look_again = false;
         let (serial, model) = sell.phone.clone();
         self.run_tool("sell", move |say| {
-            say("Looking at the phone…".into());
+            say(tr("Looking at the phone…").into());
             let phone = phone::AdbDevice::new(serial);
             tools::Done::Sell(sell::look(&phone, &model, &dest))
         });
@@ -131,7 +131,7 @@ impl App {
             let opened = open(&phone::AdbDevice::new(serial));
             tools::Done::Text(
                 opened
-                    .map(|()| "Look at the phone: its Settings are open.".to_string())
+                    .map(|()| tr("Look at the phone: its Settings are open.").to_string())
                     .map_err(Into::into),
             )
         });
@@ -165,15 +165,15 @@ impl App {
         let mut ask = None;
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
-            if ui.link("Tools").clicked() {
+            if ui.link(tr("Tools")).clicked() {
                 ask = Some(Ask::Back);
             }
             ui.label(RichText::new("›").color(t.muted));
-            let title = format!("Get {} ready to sell", sell.phone.1);
+            let title = tf!("Get {} ready to sell", sell.phone.1);
             ui.add(egui::Label::new(title).truncate());
         });
         ui.horizontal_wrapped(|ui| {
-            if quiet(ui, t, "Check the phone again", can).clicked() {
+            if quiet(ui, t, tr("Check the phone again"), can).clicked() {
                 ask = Some(Ask::Look);
             }
             if busy {
@@ -181,14 +181,16 @@ impl App {
             }
         });
         let note = |ui: &mut egui::Ui, words: &str, color: Color32| {
-            ui.add(egui::Label::new(txt(words, 13.0, 400.0, color)).wrap());
+            ui.add(egui::Label::new(txt(&translate(words), 13.0, 400.0, color)).wrap());
         };
         match (&sell.error, &said) {
             (Some(why), _) | (None, Some(Err(why))) => note(ui, why, t.error),
             (None, Some(Ok(words))) => note(ui, words, t.accent),
             _ if !connected && !done.all() => note(
                 ui,
-                "The phone is not connected. After its reset that is as it should be; before it, plug the phone in with USB debugging on.",
+                tr(
+                    "The phone is not connected. After its reset that is as it should be; before it, plug the phone in with USB debugging on.",
+                ),
                 t.muted,
             ),
             _ => {}
@@ -200,32 +202,32 @@ impl App {
                 if done.all() {
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(txt("Safe to hand over", 18.0, 600.0, t.accent));
+                        ui.label(txt(tr("Safe to hand over"), 18.0, 600.0, t.accent));
                         note(
                             ui,
-                            "Its backup stays on this computer. Take off the case and wipe the screen.",
+                            tr("Its backup stays on this computer. Take off the case and wipe the screen."),
                             t.ink,
                         );
                     });
                     ui.add_space(8.0);
                 }
-                step(ui, t, 1, "A backup you can trust", done.backup, |ui| {
+                step(ui, t, 1, tr("A backup you can trust"), done.backup, |ui| {
                     ask = backup_step(ui, t, sell, checked.as_deref(), busy, connected).or(ask.take());
                 });
-                step(ui, t, 2, "Accounts removed", done.accounts, |ui| {
+                step(ui, t, 2, tr("Accounts removed"), done.accounts, |ui| {
                     ask = accounts_step(ui, t, sell, can).or(ask.take());
                 });
-                step(ui, t, 3, "SIM, eSIM and memory card out", done.cards, |ui| {
+                step(ui, t, 3, tr("SIM, eSIM and memory card out"), done.cards, |ui| {
                     cards_step(ui, t, sell);
                 });
-                step(ui, t, 4, "Reset by the phone itself", done.reset, |ui| {
+                step(ui, t, 4, tr("Reset by the phone itself"), done.reset, |ui| {
                     ask = reset_step(ui, t, sell, can, done.may_reset()).or(ask.take());
                 });
                 ui.add_space(6.0);
-                ui.label(txt("What no backup here holds", 15.0, 600.0, t.ink));
+                ui.label(txt(tr("What no backup here holds"), 15.0, 600.0, t.ink));
                 for (what, how) in sell::NOT_IN_A_BACKUP {
                     ui.add_space(4.0);
-                    ui.label(txt(what, 13.0, 600.0, t.ink));
+                    ui.label(txt(&translate(what), 13.0, 600.0, t.ink));
                     note(ui, how, t.muted);
                 }
             });
@@ -264,9 +266,9 @@ fn step(
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 let (r, mark) = ui.allocate_exact_size(vec2(26.0, 26.0), egui::Sense::hover());
-                let state = if done { "done" } else { "not done yet" };
+                let state = if done { tr("done") } else { tr("not done yet") };
                 mark.widget_info(|| {
-                    egui::WidgetInfo::labeled(egui::Role::Label, true, format!("Step {n}, {state}"))
+                    egui::WidgetInfo::labeled(egui::Role::Label, true, tf!("Step {}, {}", n, state))
                 });
                 if done {
                     badge(ui, t, r.center(), 1.0);
@@ -284,28 +286,29 @@ fn step(
 }
 
 fn words(ui: &mut egui::Ui, t: &Tokens, said: &str) {
-    ui.add(egui::Label::new(txt(said, 13.0, 400.0, t.ink)).wrap());
+    ui.add(egui::Label::new(txt(&translate(said), 13.0, 400.0, t.ink)).wrap());
 }
 
 /// What the page says about the phone's backup.
 fn backup_words(backup: Option<&Backup>, checked: bool) -> String {
     let Some(b) = backup else {
-        return "This phone has no backup in the folder this app uses. Back it up first.".into();
+        return tr("This phone has no backup in the folder this app uses. Back it up first.")
+            .into();
     };
-    let mut said = format!(
+    let mut said = tf!(
         "The last backup of this phone was {}.",
         days_ago(b.age_days)
     );
     if !b.recent() {
-        said += " Back it up once more, so nothing new is lost.";
+        said += tr(" Back it up once more, so nothing new is lost.");
     } else if checked {
-        said += " Every file in it was checked and is as it was saved.";
+        said += tr(" Every file in it was checked and is as it was saved.");
     } else {
-        said += " Now verify it: every file in it is read and checked.";
+        said += tr(" Now verify it: every file in it is read and checked.");
     }
     if !b.lacks.is_empty() {
         let lacks: Vec<String> = b.lacks.iter().map(|k| k.to_string()).collect();
-        said += &format!(" It holds no {}.", or_list(&lacks));
+        said += &tf!(" It holds no {}.", or_list(&lacks));
     }
     said
 }
@@ -319,7 +322,7 @@ fn backup_step(
     connected: bool,
 ) -> Option<Ask> {
     let Some(facts) = &sell.facts else {
-        words(ui, t, "The app looks for this phone's last backup.");
+        words(ui, t, tr("The app looks for this phone's last backup."));
         return None;
     };
     let backup = facts.backup.as_ref();
@@ -327,19 +330,19 @@ fn backup_step(
     words(ui, t, &backup_words(backup, whole));
     let mut ask = None;
     ui.horizontal_wrapped(|ui| {
-        if quiet(ui, t, "Back up this phone", !busy && connected).clicked() {
+        if quiet(ui, t, tr("Back up this phone"), !busy && connected).clicked() {
             ask = Some(Ask::Backup);
         }
         if let Some(b) = backup
             && !whole
-            && quiet(ui, t, "Verify the backup", !busy).clicked()
+            && quiet(ui, t, tr("Verify the backup"), !busy).clicked()
         {
             ask = Some(Ask::Verify(b.root.clone()));
         }
     });
     ui.checkbox(
         &mut sell.no_backup,
-        "I have what I need from this phone without a backup here",
+        tr("I have what I need from this phone without a backup here"),
     );
     ask
 }
@@ -350,39 +353,43 @@ fn accounts_step(ui: &mut egui::Ui, t: &Tokens, sell: &mut Sell, can: bool) -> O
         Some(list) if list.is_empty() => words(
             ui,
             t,
-            "No Google, Samsung or Xiaomi account is left on the phone, so its next owner is not locked out.",
+            tr(
+                "No Google, Samsung or Xiaomi account is left on the phone, so its next owner is not locked out.",
+            ),
         ),
         Some(list) => {
             let names: Vec<String> = list.iter().map(ToString::to_string).collect();
             words(
                 ui,
                 t,
-                &format!(
+                &tf!(
                     "Remove {} on the phone. An account left on it locks the phone after the reset, and only you could open it.",
-                    words::and_list(&names)
+                    and_list(&names)
                 ),
             );
         }
         None => words(
             ui,
             t,
-            "Remove every Google, Samsung and Xiaomi account on the phone. One left on it locks the phone after the reset, and only you could open it.",
+            tr(
+                "Remove every Google, Samsung and Xiaomi account on the phone. One left on it locks the phone after the reset, and only you could open it.",
+            ),
         ),
     }
     let mut ask = None;
     if locking.as_ref().is_none_or(|l| !l.is_empty()) {
-        if quiet(ui, t, "Open Accounts on the phone", can).clicked() {
+        if quiet(ui, t, tr("Open Accounts on the phone"), can).clicked() {
             ask = Some(Ask::Accounts);
         }
         match locking {
-            Some(_) => words(ui, t, "Then press Check the phone again."),
+            Some(_) => words(ui, t, tr("Then press Check the phone again.")),
             None => {
                 words(
                     ui,
                     t,
-                    "This phone does not tell the app which accounts it has.",
+                    tr("This phone does not tell the app which accounts it has."),
                 );
-                ui.checkbox(&mut sell.signed_out, "I removed them all");
+                ui.checkbox(&mut sell.signed_out, tr("I removed them all"));
             }
         }
     }
@@ -395,21 +402,24 @@ fn cards_step(ui: &mut egui::Ui, t: &Tokens, sell: &mut Sell) {
         .as_ref()
         .map_or((None, None), |f| (f.sim, f.card));
     let seen = match (sim, card) {
-        (Some(true), Some(true)) => "A SIM or eSIM is in use, and a memory card is in the phone. ",
-        (Some(true), _) => "A SIM or eSIM is in use in the phone. ",
-        (_, Some(true)) => "A memory card is in the phone. ",
+        (Some(true), Some(true)) => {
+            tr("A SIM or eSIM is in use, and a memory card is in the phone. ")
+        }
+        (Some(true), _) => tr("A SIM or eSIM is in use in the phone. "),
+        (_, Some(true)) => tr("A memory card is in the phone. "),
         _ => "",
     };
     words(
         ui,
         t,
-        &format!(
-            "{seen}Take out the SIM and the memory card. An eSIM cannot be taken out: move it to your new phone, or delete it in the phone's Settings, under SIMs."
+        &tf!(
+            "{}Take out the SIM and the memory card. An eSIM cannot be taken out: move it to your new phone, or delete it in the phone's Settings, under SIMs.",
+            seen
         ),
     );
     ui.checkbox(
         &mut sell.cards_out,
-        "Both are out, and no eSIM of mine is left",
+        tr("Both are out, and no eSIM of mine is left"),
     );
 }
 
@@ -424,26 +434,30 @@ fn reset_step(
         words(
             ui,
             t,
-            "This comes last, once the three steps above are done.",
+            tr("This comes last, once the three steps above are done."),
         );
         sell.reset = false;
         return None;
     }
-    let path = sell.facts.as_ref().map_or("Settings, Reset", |f| f.reset);
+    let path = sell
+        .facts
+        .as_ref()
+        .map_or(tr("Settings, Reset"), |f| f.reset);
     words(
         ui,
         t,
-        &format!(
-            "On the phone, go to {path}. If it is not there, search the phone's Settings for \"reset\". The reset deletes everything on the phone for good. This app never starts it."
+        &tf!(
+            "On the phone, go to {}. If it is not there, search the phone's Settings for \"reset\". The reset deletes everything on the phone for good. This app never starts it.",
+            path
         ),
     );
     let mut ask = None;
-    if quiet(ui, t, "Open Settings on the phone", can).clicked() {
+    if quiet(ui, t, tr("Open Settings on the phone"), can).clicked() {
         ask = Some(Ask::Settings);
     }
     ui.checkbox(
         &mut sell.reset,
-        "It is reset and shows its welcome screen, without asking for my account",
+        tr("It is reset and shows its welcome screen, without asking for my account"),
     );
     ask
 }

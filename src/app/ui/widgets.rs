@@ -76,13 +76,21 @@ pub(crate) fn own_scroll(
 
 /// Cuts the middle out of a long name, so both of its ends still show.
 pub(crate) fn cut_middle(ui: &egui::Ui, s: &str, size: f32, wght: f32, max_w: f32) -> String {
-    let width = |x: &str| {
-        let text = txt(x, size, wght, Color32::PLACEHOLDER);
-        galley(ui, text, egui::TextWrapMode::Extend, f32::INFINITY)
-            .size()
-            .x
-    };
+    let width = |x: &str| text_width(ui, txt(x, size, wght, Color32::PLACEHOLDER));
     cut_to(s, max_w, width)
+}
+
+/// What a name leaves free at its right for the percent or outcome of a job.
+pub(crate) fn outcome_room(ui: &egui::Ui, word: &str, size: f32) -> f32 {
+    let ink = ui.visuals().text_color();
+    (text_width(ui, txt(word, size, 600.0, ink)) + 14.0).max(100.0)
+}
+
+/// How wide `text` is on one line.
+pub(crate) fn text_width(ui: &egui::Ui, text: RichText) -> f32 {
+    galley(ui, text, egui::TextWrapMode::Extend, f32::INFINITY)
+        .size()
+        .x
 }
 
 /// `s` with letters taken from its middle until `width` says it fits in `max_w`. When even four
@@ -367,6 +375,7 @@ pub(crate) fn txt(s: &str, size: f32, wght: f32, c: Color32) -> RichText {
     } else {
         FontFamily::Proportional
     };
+    let size = size.max(crate::lang::smallest());
     RichText::new(s)
         .font(FontId::new(size, family))
         .color(c)
@@ -857,12 +866,16 @@ pub(crate) fn tile(
     );
     let x = rect.left() + 42.0;
     let name_ink = if dim { t.muted } else { t.ink };
+    let name_w = rect.right() - x - 24.0;
+    // A long word is a little smaller rather than cut.
+    let fits = text_width(ui, txt(name, 13.0, 600.0, name_ink)) <= name_w;
+    let name_size = if fits { 13.0 } else { 12.0 };
     put(
         ui,
         pos2(x, rect.center().y - 18.0),
         Align2::LEFT_TOP,
-        txt(name, 13.0, 600.0, name_ink),
-        rect.right() - x - 24.0,
+        txt(name, name_size, 600.0, name_ink),
+        name_w,
     );
     put(
         ui,
@@ -1056,15 +1069,20 @@ fn short_unix_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
 
 /// 0 -> "today", 1 -> "yesterday", 5 -> "5 days ago", 75 -> "2 months ago", 1284 -> "3 years ago"
 pub(crate) fn days_ago(days: Option<u64>) -> String {
-    let ago = |n: u64, unit: &str| format!("{n} {unit}{} ago", if n == 1 { "" } else { "s" });
     match days {
-        Some(0) => "today".into(),
-        Some(1) => "yesterday".into(),
-        Some(n @ ..=44) => ago(n, "day"),
+        Some(0) => tr("today").into(),
+        Some(1) => tr("yesterday").into(),
+        Some(n @ ..=44) => tf!("{} days ago", n),
         // Up to 344 days rounds to at most 11 months; past that, "12 months" reads better as a year.
-        Some(n @ ..=344) => ago((n + 15) / 30, "month"),
-        Some(n) => ago((n / 365).max(1), "year"),
-        None => "at an unknown date".into(),
+        Some(n @ ..=344) => match (n + 15) / 30 {
+            1 => tr("1 month ago").into(),
+            n => tf!("{} months ago", n),
+        },
+        Some(n) => match n / 365 {
+            ..=1 => tr("1 year ago").into(),
+            n => tf!("{} years ago", n),
+        },
+        None => tr("at an unknown date").into(),
     }
 }
 
@@ -1072,10 +1090,10 @@ pub(crate) fn days_ago(days: Option<u64>) -> String {
 pub(crate) fn time_left(secs: u64) -> String {
     let min = secs.div_ceil(60);
     match min {
-        ..=1 => "less than a minute left".into(),
-        2..=59 => format!("about {min} min left"),
-        _ if min.is_multiple_of(60) => format!("about {} h left", min / 60),
-        _ => format!("about {} h {} min left", min / 60, min % 60),
+        ..=1 => tr("less than a minute left").into(),
+        2..=59 => tf!("about {} min left", min),
+        _ if min.is_multiple_of(60) => tf!("about {} h left", min / 60),
+        _ => tf!("about {} h {} min left", min / 60, min % 60),
     }
 }
 

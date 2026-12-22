@@ -12,7 +12,7 @@ pub(crate) fn running_words(status: &str, now: &str) -> (String, String) {
     }
     let note = match now.rsplit(['/', '\\']).next() {
         Some(file) if !file.is_empty() => file.to_string(),
-        _ => "Keep the phone plugged in and unlocked.".into(),
+        _ => tr("Keep the phone plugged in and unlocked.").into(),
     };
     (status.to_string(), note)
 }
@@ -26,27 +26,22 @@ pub(crate) fn problems(done: &[Summary]) -> usize {
         .sum()
 }
 
-fn plural(n: usize, word: &str) -> String {
-    if n == 1 {
-        word.into()
-    } else {
-        format!("{word}s")
-    }
-}
-
 /// A finished job's title when `n` things went wrong.
 pub(crate) fn finished_with(n: usize) -> String {
-    format!("Finished with {n} {}", plural(n, "problem"))
+    match n {
+        1 => tr("Finished with 1 problem").to_string(),
+        n => tf!("Finished with {} problems", n),
+    }
 }
 
 /// The line under a finished backup's title: where its `problems` are listed. A report that
 /// could not be saved is never pointed to: the one there is from an earlier backup.
 pub(super) fn done_note(problems: usize, report_saved: bool) -> &'static str {
     match (problems, report_saved) {
-        (0, true) => "No errors. Report saved.",
-        (0, false) => "No errors.",
-        (_, true) => "The list is in the report.",
-        (_, false) => "The list is below.",
+        (0, true) => tr("No errors. Report saved."),
+        (0, false) => tr("No errors."),
+        (_, true) => tr("The list is in the report."),
+        (_, false) => tr("The list is below."),
     }
 }
 
@@ -68,15 +63,15 @@ pub(super) fn sizes_reading(
 pub(super) fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     // None on the phone, or all of it already in the backup.
     if total == 0 {
-        "Nothing new".into()
+        tr("Nothing new").into()
     } else if done >= total {
-        "Copied".into()
+        tr("Copied").into()
     } else if done > 0 {
-        format!("{} of {}", size(done), size(total))
+        tf!("{} of {}", size(done), size(total))
     } else if stopped {
-        "Not copied".into()
+        tr("Not copied").into()
     } else {
-        "Waiting".into()
+        tr("Waiting").into()
     }
 }
 
@@ -143,7 +138,7 @@ impl Speed {
 /// The time left with the speed after it, as in "About 5 minutes left · 12 MB/s".
 pub(super) fn with_speed(left: String, speed: Option<u64>) -> String {
     match speed {
-        Some(speed) => format!("{left} · {}/s", size(speed)),
+        Some(speed) => tf!("{} · {}/s", left, size(speed)),
         None => left,
     }
 }
