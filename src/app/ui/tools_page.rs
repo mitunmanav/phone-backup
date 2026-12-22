@@ -54,7 +54,7 @@ const TOOLS: [Tool; 15] = [
         id: "manage",
         short: "Phone",
         name: "Manage the phone",
-        note: "See the phone's files and apps from here: copy files both ways, rename, move and delete them, and install, remove, turn off or save apps.",
+        note: "See the phone's files and apps from here, and what fills it up: copy files both ways, move or delete the biggest ones, and install, remove or save apps.",
         glyph: ICON_PHONE,
         safe: "Only the phone's own storage and SD card change, never an app's own data, and a delete is listed first and asked again.",
         input: (ICON_PHONE, "Your phone"),
@@ -273,9 +273,10 @@ impl App {
     pub(crate) fn tools_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let width = ui.available_width();
         let locked = self.running();
-        // Two rows when they fit, else rows of four; very narrow windows get three.
+        // Two rows when they fit, else three; narrow windows get rows of four or three.
         let cols: f32 = match width {
             w if w >= 760.0 => TOOLS.len().div_ceil(2).max(8) as f32,
+            w if w >= 560.0 => TOOLS.len().div_ceil(3).max(5) as f32,
             w if w >= 440.0 => 4.0,
             _ => 3.0,
         };
@@ -422,7 +423,7 @@ impl App {
             64.0,
         );
         let at = pos2(row.left() + 64.0, y - 10.0);
-        if k.id == "scrcpy" {
+        if matches!(k.id, "scrcpy" | "manage" | "sell") {
             let name = self.adb_phone().map_or("No phone yet".into(), |p| p.1);
             put(
                 ui,
