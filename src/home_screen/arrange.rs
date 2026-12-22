@@ -1322,7 +1322,9 @@ mod tests {
                 .cloned()
                 .collect();
             assert!(apps.len() == 3, "too few apps to move on {before:?}");
-            let page = before.pages();
+            // A page after the last one, so the drag crosses pages. A home screen with icons
+            // only in its dock still has its first page, with the search bar on it.
+            let page = before.pages().max(1);
             let mut want = before.clone();
             for item in &mut want.items {
                 if item.id == apps[0].id {
@@ -1358,7 +1360,7 @@ mod tests {
             };
             let moved = now.items.iter().find(|n| same(&apps[0], n)).unwrap();
             assert!(
-                moved.page().is_some_and(|p| p >= 1),
+                moved.page() == Some(page),
                 "{moved:?} in {now:?}\n{:?}",
                 said.lock().unwrap()
             );

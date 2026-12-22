@@ -88,7 +88,7 @@ pub(super) fn command() -> String {
         "p=$(cmd role get-role-holders android.app.role.HOME 2>/dev/null | head -n 1)",
         "[ -z \"$p\" ] && p=$(cmd package resolve-activity --brief -a android.intent.action.MAIN -c android.intent.category.HOME 2>/dev/null | tail -n 1 | cut -d/ -f1)",
         "echo \"__pb_home $p\"",
-        "case \"$p\" in *[!A-Za-z0-9._]*|'') ;; *) dumpsys activity \"$p\" 2>/dev/null ;; esac",
+        "case \"$p\" in *[!A-Za-z0-9._]*|'') ;; *) dumpsys activity \"$p\" --all 2>/dev/null ;; esac",
         &format!("echo {END}"),
     ]
     .join("; ")
@@ -104,7 +104,10 @@ pub(super) fn parse_answer(said: &str) -> Result<Read, String> {
         .ok_or_else(|| NO_HOME_APP.to_string())?
         .to_string();
     let items = parse_items(said);
-    if !items.iter().any(|i| i.page().is_some()) {
+    if !items
+        .iter()
+        .any(|i| matches!(i.place, Place::Page { .. } | Place::Dock { .. }))
+    {
         return Ok(Read::NotShared { home_app });
     }
     let (grid, dock) = parse_grid(said);
@@ -157,9 +160,11 @@ struct Printed {
 }
 
 /// Where the home screen app said an item is.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Container {
     Desktop,
+    /// On this page, counted from 0, as the screen's own list of its pages says.
+    Page(u32),
     Dock,
     Folder(u32),
     /// In a folder, but which one was not printed.
@@ -173,15 +178,27 @@ enum Container {
 /// several lines, as the container is printed as a block on some versions. The same item can be
 /// listed in two sections; it is kept once. Suggested apps and the search bar are left out.
 fn parse_items(said: &str) -> Vec<Item> {
-    let mut records: Vec<String> = Vec::new();
+    // Each record with the place the screen's own list of its pages puts it in, if it is in
+    // that list: Launcher3 prints it, before its data, when asked with `--all`.
+    let mut records: Vec<(String, Option<Container>)> = Vec::new();
+    let mut shown: Option<Container> = None;
     for line in said.lines() {
         let t = line.trim();
-        if starts_record(t) {
-            records.push(t.to_string());
+        if let Some(page) = t.strip_prefix("Homescreen ") {
+            shown = page.trim().parse().ok().map(Container::Page);
+            records.push((String::new(), None));
+        } else if t == "Hotseat" {
+            shown = Some(Container::Dock);
+            records.push((String::new(), None));
+        } else if t == "Misc:" || t == "Workspace Items" {
+            shown = None;
+            records.push((String::new(), None));
+        } else if starts_record(t) {
+            records.push((t.to_string(), shown));
         } else if t.starts_with("----") || t.starts_with("Data Model") || t.is_empty() {
             // A section's start ends the record before it.
-            records.push(String::new());
-        } else if let Some(last) = records.last_mut()
+            records.push((String::new(), None));
+        } else if let Some((last, _)) = records.last_mut()
             && !last.is_empty()
         {
             last.push(' ');
@@ -191,15 +208,24 @@ fn parse_items(said: &str) -> Vec<Item> {
         // (its grid, its other parts) is not part of the record.
         if records
             .last()
-            .is_some_and(|r| r.contains(" title=") && r.ends_with(')'))
+            .is_some_and(|(r, _)| r.contains(" title=") && r.ends_with(')'))
         {
-            records.push(String::new());
+            records.push((String::new(), None));
         }
     }
+    // The list of pages comes first, so an item in it keeps the place it gives.
     let mut seen = BTreeSet::new();
     let printed: Vec<Printed> = records
         .iter()
-        .filter_map(|r| parse_record(r))
+        .filter_map(|(r, shown)| {
+            let mut p = parse_record(r)?;
+            if let Some(shown) = shown
+                && p.container != Container::Elsewhere
+            {
+                p.container = *shown;
+            }
+            Some(p)
+        })
         .filter(|p| seen.insert(p.id))
         .collect();
     place_items(printed)
@@ -360,7 +386,11 @@ fn place_items(printed: Vec<Printed>) -> Vec<Item> {
     let shown: BTreeSet<u32> = printed
         .iter()
         .filter(|p| {
-            p.kind.holds_icons() && matches!(p.container, Container::Desktop | Container::Dock)
+            p.kind.holds_icons()
+                && matches!(
+                    p.container,
+                    Container::Desktop | Container::Page(_) | Container::Dock
+                )
         })
         .map(|p| p.id)
         .collect();
@@ -369,6 +399,11 @@ fn place_items(printed: Vec<Printed>) -> Vec<Item> {
         let place = match p.container {
             Container::Desktop => Place::Page {
                 page: page_of.get(&p.screen).copied().unwrap_or(0),
+                x: p.x,
+                y: p.y,
+            },
+            Container::Page(page) => Place::Page {
+                page,
                 x: p.x,
                 y: p.y,
             },
@@ -667,6 +702,85 @@ workspace {
             layout,
             saved(&answer("com.android.launcher3", ANDROID_15, ""))
         );
+    }
+
+    /// Pixel Launcher on Android 14, asked with `--all`: its container is printed only as a
+    /// name and a number, so the list of pages before the data says where each item is.
+    const PIXEL_14: &str = "\
+Workspace Items
+  Homescreen 0
+    WorkspaceItemInfo(id=7 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a1 targetComponent=ComponentInfo{com.google.android.apps.maps/com.google.android.maps.MapsActivity} screen=0 cell(1,2) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Maps)
+    FolderInfo(id=8 type=FOLDER container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a2 targetComponent=null screen=0 cell(2,2) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Tools; labelState=FOLDER_LABEL_STATE_CUSTOMIZED)
+  Homescreen 1
+    WorkspaceItemInfo(id=11 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a3 targetComponent=ComponentInfo{com.android.settings/com.android.settings.Settings} screen=7 cell(0,1) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Settings)
+  Hotseat
+Hotseat:
+\tmIconsAlphaChannels: [1.0]
+    WorkspaceItemInfo(id=1 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a4 targetComponent=ComponentInfo{com.google.android.dialer/com.google.android.dialer.extensions.GoogleDialtactsActivity} screen=0 cell(0,0) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Phone)
+    WorkspaceItemInfo(id=3 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a5 targetComponent=ComponentInfo{com.android.chrome/com.google.android.apps.chrome.Main} screen=3 cell(3,0) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Chrome)
+Misc:
+\tmWorkspaceLoading=false
+\tinv.numRows: 5
+\tinv.numColumns: 5
+\tnumShownHotseatIcons: 5
+Data Model:
+ ---- workspace items 
+\tWorkspaceItemInfo(id=1 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a4 targetComponent=ComponentInfo{com.google.android.dialer/com.google.android.dialer.extensions.GoogleDialtactsActivity} screen=0 cell(0,0) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Phone)
+\tWorkspaceItemInfo(id=9 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a6 targetComponent=ComponentInfo{com.google.android.gm/com.google.android.gm.ConversationListActivityGmail} screen=0 cell(0,0) span(1,1) minSpan(1,1) rank=1 user=UserHandle{0} title=Gmail)
+\tWorkspaceItemInfo(id=7 type=APP container=# com.android.launcher3.logger.LauncherAtom$ContainerInfo@1a1 targetComponent=ComponentInfo{com.google.android.apps.maps/com.google.android.maps.MapsActivity} screen=0 cell(1,2) span(1,1) minSpan(1,1) rank=0 user=UserHandle{0} title=Maps)
+ ---- folder items 
+";
+
+    #[test]
+    fn pixel_launcher_s_list_of_pages_says_where_each_item_is() {
+        let layout = saved(&answer(
+            "com.google.android.apps.nexuslauncher",
+            PIXEL_14,
+            "",
+        ));
+
+        assert_eq!(
+            named(&layout, "Maps").place,
+            Place::Page {
+                page: 0,
+                x: 1,
+                y: 2
+            }
+        );
+        assert_eq!(
+            named(&layout, "Settings").place,
+            Place::Page {
+                page: 1,
+                x: 0,
+                y: 1
+            }
+        );
+        assert_eq!(named(&layout, "Chrome").place, Place::Dock { slot: 3 });
+        assert_eq!(
+            named(&layout, "Gmail").place,
+            Place::Folder { folder: 8, rank: 1 }
+        );
+        assert_eq!(
+            layout.grid,
+            Some(Grid {
+                columns: 5,
+                rows: 5
+            })
+        );
+        assert_eq!(layout.dock, Some(5));
+    }
+
+    #[test]
+    fn a_home_screen_with_icons_only_in_the_dock_is_saved() {
+        let data = PIXEL_14
+            .lines()
+            .filter(|l| !l.contains("Maps") && !l.contains("Tools") && !l.contains("Settings"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let layout = saved(&answer("com.google.android.apps.nexuslauncher", &data, ""));
+
+        assert_eq!(layout.pages(), 0);
+        assert_eq!(layout.in_dock().len(), 2);
     }
 
     #[test]
