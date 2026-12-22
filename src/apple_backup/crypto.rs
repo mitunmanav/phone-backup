@@ -23,10 +23,10 @@ pub(crate) fn unwrap_key(kek: &[u8], wrapped: &[u8]) -> Option<Zeroizing<Vec<u8>
     if !wrapped.len().is_multiple_of(8) || wrapped.len() < 24 {
         return None;
     }
-    let mut halves = wrapped.chunks_exact(8);
-    let mut a: [u8; 8] = halves.next()?.try_into().ok()?;
-    let mut r: Zeroizing<Vec<[u8; 8]>> =
-        Zeroizing::new(halves.filter_map(|h| h.try_into().ok()).collect());
+    let (halves, _) = wrapped.as_chunks::<8>();
+    let (first, rest) = halves.split_first()?;
+    let mut a: [u8; 8] = *first;
+    let mut r: Zeroizing<Vec<[u8; 8]>> = Zeroizing::new(rest.to_vec());
     let n = r.len() as u64;
     for j in (0..6u64).rev() {
         for (i, half) in r.iter_mut().enumerate().rev() {
@@ -60,12 +60,11 @@ pub(crate) fn decrypt_blocks(key: &[u8], data: &[u8]) -> Option<Zeroizing<Vec<u8
     }
     let mut out = Zeroizing::new(Vec::with_capacity(data.len()));
     let mut before = [0u8; 16];
-    for chunk in data.chunks_exact(16) {
-        let mut block = aes::Block::default();
-        block.copy_from_slice(chunk);
+    for chunk in data.as_chunks::<16>().0 {
+        let mut block = aes::Block::from(*chunk);
         aes.decrypt_block(&mut block);
         out.extend(block.iter().zip(before).map(|(b, p)| b ^ p));
-        before.copy_from_slice(chunk);
+        before = *chunk;
     }
     Some(out)
 }
