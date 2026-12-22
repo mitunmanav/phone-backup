@@ -1806,8 +1806,8 @@ msgid "The helper on your phone"
 msgstr "L'appli auxiliaire sur votre téléphone"
 
 #: src/app/ui/docs.rs
-msgid "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection."
-msgstr "Quand une sauvegarde comprend les contacts, les appels, les messages et l'agenda, l'appli installe une petite appli auxiliaire sur le téléphone pour les lire, et la retire à la fin. Si le téléphone est débranché avant, la sauvegarde suivante la retire. Elle n'envoie de données qu'à votre ordinateur, par la connexion de débogage USB."
+msgid "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection. On the Phone page it also changes contacts and sends or deletes texts, each only when you press the button for it."
+msgstr "Quand une sauvegarde comprend les contacts, les appels, les messages et l'agenda, l'appli installe une petite appli auxiliaire sur le téléphone pour les lire, et la retire à la fin. Si le téléphone est débranché avant, la sauvegarde suivante la retire. Elle n'envoie de données qu'à votre ordinateur, par la connexion de débogage USB. Sur la page du téléphone, elle change aussi des contacts et envoie ou supprime des messages, chaque fois seulement quand vous cliquez sur le bouton prévu."
 
 #: src/app/ui/docs.rs
 msgid "Where your backups go"

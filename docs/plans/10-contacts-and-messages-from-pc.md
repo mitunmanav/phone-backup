@@ -72,3 +72,29 @@ to a new `.vcf` file.
 
 Live Outlook or Google two-way sync (not planned), calls from the PC (live-link product,
 not planned), editing calendar (later, same pattern if users ask).
+
+## What was built (2.10.0)
+
+- Two tabs on the Phone page: Contacts (`src/app/ui/people_tab.rs`, `src/people/`) and Messages
+  (`src/app/ui/texts_tab.rs`, `src/texts/`). Every step reads the phone again first, so a contact or
+  message that changed there meanwhile is left alone.
+- Contacts: names, numbers, emails, addresses, websites, company, birthday, note, groups and photo.
+  Only the details that differ are written. An edit of a contact kept in an account says so, since
+  it changes there too. Contacts of apps that take no changes, such as WhatsApp's, are left.
+- Duplicates are joined, not merged: Android shows the cards as one contact and each account keeps
+  its own. Split undoes it.
+- Import reads `.vcf` and `.csv`, in the column names of Google Contacts and Outlook, also in older
+  layouts. Contacts already on the phone are not added twice. Exports and the Contacts tab write the
+  same two tables.
+- Texts go out one a second, to at most 30 people at once, as Android itself asks about each text
+  past 30 in half an hour. The box counts what the network counts. What became of each is said, and
+  a text whose fate the phone did not say is never sent again by itself.
+- `SEND_SMS` is asked for when the box for a text opens, and taken back at the next install.
+- Before contacts change or go, a copy is kept in the phone's backup (`data/changed/`), and before
+  messages go, in `data/deleted/`. Both have a list to put them back from. A picture message goes
+  only when the backup has its files.
+- After a backup, messages older than a chosen age can be offered for deleting. The backup is
+  checked first, and the user sees how many there are and presses Delete.
+
+Left out: replying to picture messages with pictures, and delivery reports, which many networks no
+longer give.

@@ -1806,8 +1806,8 @@ msgid "The helper on your phone"
 msgstr "Aplikasi pembantu di ponsel Anda"
 
 #: src/app/ui/docs.rs
-msgid "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection."
-msgstr "Kalau cadangan menyertakan kontak, panggilan, pesan, dan kalender, aplikasi memasang aplikasi pembantu kecil di ponsel untuk membacanya, dan menghapusnya di akhir. Kalau ponsel dicabut sebelum itu, pencadangan berikutnya yang menghapusnya. Aplikasi pembantu hanya mengirim data ke komputer Anda, lewat koneksi debugging USB."
+msgid "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection. On the Phone page it also changes contacts and sends or deletes texts, each only when you press the button for it."
+msgstr "Kalau cadangan menyertakan kontak, panggilan, pesan, dan kalender, aplikasi memasang aplikasi pembantu kecil di ponsel untuk membacanya, dan menghapusnya di akhir. Kalau ponsel dicabut sebelum itu, pencadangan berikutnya yang menghapusnya. Aplikasi pembantu hanya mengirim data ke komputer Anda, lewat koneksi debugging USB. Di halaman ponsel, aplikasi ini juga mengubah kontak dan mengirim atau menghapus pesan, masing-masing hanya saat Anda menekan tombolnya."
 
 #: src/app/ui/docs.rs
 msgid "Where your backups go"

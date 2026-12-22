@@ -436,14 +436,14 @@ These are new since the catalog was made, so the catalog's rows do not name them
 
 | Feature | What it means | Who has it | PB |
 |---|---|---|---|
-| Add, edit, delete contacts from the PC | Full editor | DF, CM, MK, AD, SY, MPE | — |
-| Merge duplicate contacts | Combine cards with the same name that share a number or email | MK, DF, SY, AD, PB | ✓ (into a new file) |
-| Import contacts from vCard, CSV, Outlook | | CM, MK, SY, MPE | ~ (phone imports our vCard) |
+| Add, edit, delete contacts from the PC | Full editor | DF, CM, MK, AD, SY, MPE | ✓ |
+| Merge duplicate contacts | Combine cards with the same name that share a number or email | MK, DF, SY, AD, PB | ✓ (on the phone, or into a new file) |
+| Import contacts from vCard, CSV, Outlook | | CM, MK, SY, MPE | ✓ (tables of Google Contacts and Outlook) |
 | Sync contacts with Outlook or Google | Ongoing two-way sync | MPE, CM | — |
-| Send SMS from the PC | Type on keyboard | MK, AD, AIR, PL, KC, MPE, DF | — |
-| Send group SMS | One message, many people | DF | — |
+| Send SMS from the PC | Type on keyboard | MK, AD, AIR, PL, KC, MPE, DF | ✓ |
+| Send group SMS | One message, many people | DF | ✓ (one by one) |
 | Reply to messages from PC notifications | | PL, KC, AIR | — |
-| Delete messages from the PC | | MK, SY, MPE, SBR (on phone) | — |
+| Delete messages from the PC | | MK, SY, MPE, SBR (on phone) | ✓ |
 | Delete messages after backup | Free space on the phone | SBR | — |
 | Make and answer calls from the PC | | PL, MPE, AIR | — |
 | Edit calendar from the PC | | MPE, SY | — |

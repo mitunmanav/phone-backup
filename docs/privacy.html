@@ -124,7 +124,8 @@
           <ul class="ticks">
             <li><strong>It leaves when the job ends.</strong> If the phone is unplugged first, the next backup removes it.</li>
             <li><strong>You can let it stay.</strong> Turn on "Keep the helper app on the phone between backups", new in version 2.1.2 and off by default. The next backup then installs it again only for a newer helper, or when Android took back its permissions after months unused. A restore or phone to phone still installs it fresh and removes it after.</li>
-            <li><strong>It asks first.</strong> It needs your permission to read and add contacts, call history, messages and calendar events. It also asks to receive messages while it is the messages app, and to show a notification while it works. During a restore it shows "Restore in progress" on the phone's screen.</li>
+            <li><strong>It asks first.</strong> It needs your permission to read and add contacts, call history, messages and calendar events. It also asks to receive messages while it is the messages app, and to show a notification while it works. It asks to send texts only when you write one on the computer. The next time it is put on the phone, it has to ask again. During a restore it shows "Restore in progress" on the phone's screen.</li>
+            <li><strong>It changes only what you tell it to.</strong> On the Phone page you can edit or delete contacts, and send or delete texts. Each needs your press of its button. A copy of what is changed or deleted goes into the phone's backup first.</li>
             <li><strong>It talks only to your computer.</strong> It has internet permission just so the computer can reach it. It listens on the phone's own internal address (127.0.0.1). Only the computer that started it can talk to it, over the adb connection. It sends data to nothing else.</li>
           </ul>
         </div>
