@@ -51,6 +51,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Cloud copies: sending a backup to the user's own Google Drive, OneDrive or Dropbox, getting it back | `src/cloud/` |
+| Single conversations: the conversations a backup holds, to tick, and keeping only the chosen ones' text and picture messages in a backup or a restore | `src/conversations/`; kept in `src/backup/adb.rs`, matched in `src/restore/personal.rs`, ticked in `src/app/ui/conversations.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
 | Backup on plug-in: whether a chosen phone may back itself up now, and why not | `src/auto/` (`rules.rs`, `look.rs`); hearing the plug-in in `src/app/events.rs`, starting it in `src/app/jobs.rs`, the switch on the Backup page in `src/app/ui/backup_tab.rs`, the chosen phones kept in `src/app/prefs.rs` |

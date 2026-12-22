@@ -82,9 +82,13 @@ Where the build differs from the design above:
   not labels or icons. The restore installs every saved app as before.
 - **Presets:** kept in the settings file as `saved_picks`, not `presets.json`.
 - **Speed:** from the last 20 seconds of copying, shown after the time left.
-- **Not built yet:** single conversations, for backup and restore. Messages are saved as one
-  list each run, so leaving conversations out needs a change to how that list is saved and
-  checked.
+- **Single conversations:** `Pick.conversations` in `src/conversations/`, keys of a number's
+  last ten digits or a sender's name. The list to tick comes from the phone's last backup on
+  this computer, so a phone backed up for the first time saves every conversation. The full
+  list is still read from the phone and cut down before it is saved, text and helper copy
+  together; only the chosen picture messages' files are copied. A picture message to several
+  people goes with the one person the Read page files it under. The restore has its own
+  choice, per backup folder, under "Conversations: all…".
 
 ## Not in this group
 
