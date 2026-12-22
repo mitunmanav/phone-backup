@@ -1646,8 +1646,23 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             String::new()
         }
         ("rm", _) => {
-            for p in w[1..].iter().filter(|p| !p.starts_with('-')) {
-                remove(s, p);
+            // Steps joined with "; ", as the phone manager sends them.
+            for step in line.split("; ").filter(|step| step.starts_with("rm ")) {
+                for p in words(step).iter().skip(1).filter(|p| !p.starts_with('-')) {
+                    remove(s, p);
+                }
+            }
+            String::new()
+        }
+        ("mv", _) => {
+            let no_clobber = w.iter().any(|a| a == "-n");
+            if let [from, to] = &w[1..]
+                .iter()
+                .filter(|a| !a.starts_with('-'))
+                .collect::<Vec<_>>()[..]
+                && !(no_clobber && (exists(s, to) || s.dirs.contains(*to)))
+            {
+                move_path(s, from, to);
             }
             String::new()
         }
@@ -1681,6 +1696,27 @@ fn remove(s: &mut State, path: &str) {
         .retain(|f, _| held(&stuck, f) || (f != path && !f.starts_with(&inside)));
     s.dirs
         .retain(|d| held(&stuck, d) || (d != path && !d.starts_with(&inside)));
+}
+
+/// Moves the file or folder `from`, with all inside it, to `to`.
+fn move_path(s: &mut State, from: &str, to: &str) {
+    let inside = format!("{from}/");
+    let moved = |p: &str| format!("{to}{}", &p[from.len()..]);
+    let files: Vec<(String, (Vec<u8>, i64))> = s
+        .files
+        .iter()
+        .filter(|(p, _)| *p == from || p.starts_with(&inside))
+        .map(|(p, v)| (moved(p), v.clone()))
+        .collect();
+    let dirs: Vec<String> = s
+        .dirs
+        .iter()
+        .filter(|d| *d == from || d.starts_with(&inside))
+        .map(|d| moved(d))
+        .collect();
+    remove(s, from);
+    s.files.extend(files);
+    s.dirs.extend(dirs);
 }
 
 /// True when the phone has the file `path`, or a folder there with files in it.

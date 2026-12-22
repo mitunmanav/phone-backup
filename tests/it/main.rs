@@ -19,6 +19,7 @@ mod estimate;
 mod export;
 mod layout;
 mod library;
+mod manage;
 mod password;
 mod phone;
 mod restore;

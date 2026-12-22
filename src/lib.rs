@@ -11,6 +11,7 @@ pub mod estimate;
 pub mod export;
 pub mod job;
 pub mod library;
+pub mod manage;
 pub mod password;
 pub mod phone;
 pub mod restore;
