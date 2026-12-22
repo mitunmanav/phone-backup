@@ -376,7 +376,23 @@ fn put_on(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<(), String> {
     if !said_success(&said) {
         return Err(install_error(&said));
     }
+    // The install granted everything the helper can ever ask. Sending texts waits until the user
+    // opens the box to write one (see `Helper::allow_sending`).
+    shell(serial, &sending("revoke"));
     Ok(())
+}
+
+/// The permissions only sending texts needs.
+const SENDS: [&str; 2] = [
+    "android.permission.SEND_SMS",
+    "android.permission.READ_PHONE_STATE",
+];
+
+/// The shell line that gives (`grant`) or takes back (`revoke`) the permissions to send texts.
+fn sending(verb: &str) -> String {
+    SENDS
+        .map(|perm| format!("pm {verb} {PACKAGE} {perm}"))
+        .join("; ")
 }
 
 /// The helper's full-screen notice on a phone (see `Device::notice`). Dropping it closes the
@@ -988,6 +1004,25 @@ impl Helper {
         let ask = format!("ask-{}", token());
         self.open(&sms_role_screen(&self.key, &ask));
         ask
+    }
+
+    /// Lets the helper send texts and name the phone's SIMs, for as long as it is on the phone.
+    pub fn allow_sending(&self) {
+        let line = sending("grant");
+        if let Some(serial) = self.serial() {
+            shell(serial, &line);
+        } else if let Some(shell) = &self.shell {
+            shell(&line);
+        }
+    }
+
+    /// Opens the helper's screen on the phone, which asks the user to let it send texts: for a
+    /// phone that did not take [`Helper::allow_sending`].
+    pub fn ask_sending(&self) {
+        self.open(&format!(
+            "-n {PACKAGE}/.MainActivity --es key {} --ez sending true",
+            self.key
+        ));
     }
 
     /// Opens the helper's screen on the phone, which asks for the permissions it needs.
@@ -1781,6 +1816,16 @@ mod tests {
         ] {
             assert_eq!(version_on_phone(none), None, "{none:?}");
         }
+    }
+
+    #[test]
+    fn texts_can_be_sent_only_after_the_two_permissions_for_it_are_given() {
+        assert_eq!(
+            sending("grant"),
+            "pm grant org.phonebackup.companion android.permission.SEND_SMS; pm grant org.phonebackup.companion android.permission.READ_PHONE_STATE"
+        );
+        // Every other job reads or adds: none of what it needs is taken back.
+        assert!(SENDS.iter().all(|perm| !READS.contains(perm)));
     }
 
     #[test]

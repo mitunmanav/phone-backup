@@ -22,7 +22,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // A messages app must open for "send a message to"; the helper sends nothing.
+        // A messages app must open for "send a message to"; the helper's screen sends nothing.
         if (intent?.action == Intent.ACTION_SENDTO) return finish()
         // Only the PC may ask to become the messages app: another app's request would take the
         // place of the PC's, which then never hears the answer to its own.
@@ -63,6 +63,11 @@ class MainActivity : Activity() {
                 if (asking.isNotEmpty()) answer = "$asking:denied"
                 finish()
             }
+            return
+        }
+        // Only for the PC, and only while the user writes a text on it.
+        if (intent?.getBooleanExtra("sending", false) == true && ScreenKey.sentByPc(this, intent)) {
+            requestPermissions(arrayOf(Manifest.permission.SEND_SMS, Manifest.permission.READ_PHONE_STATE), 1)
             return
         }
         requestPermissions(
