@@ -217,7 +217,8 @@ class BridgeService : Service() {
                     ) { each(withGroupTitle(it, groups)) }
                 }
                 "people" -> listPeople(each)
-                "sms" -> listSms(each)
+                "sms" -> listSms(SMS_LIST_FIELDS, SMS_FIELDS, each)
+                "texts" -> listSms(SMS_LIST_FIELDS + TEXT_ID, SMS_FIELDS + TEXT_ID, each)
                 "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each = each)
                 "calendar" -> {
                     val reminders = reminders()
@@ -267,7 +268,11 @@ class BridgeService : Service() {
 
         override fun change(op: String, kind: String, item: JSONObject): Boolean = when (op) {
             "update" -> updateContact(item)
-            "delete" -> deleteContact(item)
+            "delete" -> when (kind) {
+                "sms" -> deleteMessage(Telephony.Sms.CONTENT_URI, item)
+                "mms" -> deleteMessage(Telephony.Mms.CONTENT_URI, item)
+                else -> deleteContact(item)
+            }
             "join" -> joinContacts(item)
             else -> false
         }
@@ -355,9 +360,19 @@ class BridgeService : Service() {
         emptyMap()
     }
 
-    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
-    private fun listSms(each: (JSONObject) -> Unit) {
-        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, each = row) }, each)
+    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed with the `fallback` columns. */
+    private fun listSms(columns: Array<String>, fallback: Array<String>, each: (JSONObject) -> Unit) {
+        listedRows(columns, fallback, { asked, row -> rows(Telephony.Sms.CONTENT_URI, asked, each = row) }, each)
+    }
+
+    /**
+     * Deletes one message, by its id and its date: the phone gives the id of a deleted message to
+     * a new one, which must never go in its place.
+     */
+    private fun deleteMessage(all: Uri, item: JSONObject): Boolean {
+        val id = item.optString("_id").toLongOrNull() ?: return false
+        val date = item.optString("date").toLongOrNull() ?: return false
+        return contentResolver.delete(all, "_id=? AND date=?", arrayOf("$id", "$date")) == 1
     }
 
     /** Every event's reminders, by the event's id; none when the phone will not tell. */

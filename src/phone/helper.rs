@@ -872,7 +872,8 @@ pub enum Change {
     /// Takes details off a contact and gives it others: {"raw_contact_id", "remove": [ids of
     /// details], "rows": [details]}, with the contact's "account_type" and "account_name".
     Update,
-    /// Deletes a contact, by its "raw_contact_id".
+    /// Deletes a contact, by its "raw_contact_id", or while the helper is the messages app a
+    /// message, by its "_id" and "date".
     Delete,
     /// Shows contacts as one person, or with "apart" as several again: {"raw_contact_ids"}.
     Join,

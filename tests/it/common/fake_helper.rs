@@ -88,6 +88,8 @@ pub struct Personal {
     next_contact: u64,
     /// The `_id` last given to a contact's detail row, as `people` lists them.
     next_detail: u64,
+    /// The `_id` last given to a text, as `texts` lists them.
+    next_text: u64,
     /// The titles of the phone's contact groups; a group's id is its place here plus 100.
     groups: Vec<String>,
     /// What hello says besides the proof: `app`, `sdk` and `perms`. A recent phone that has
@@ -101,6 +103,8 @@ pub struct Personal {
     /// Picture messages (numbered from 1) the phone hides from the helper, as Android can hide
     /// rows from an app; `content query` still lists them.
     pub hidden_mms: Vec<usize>,
+    /// Picture messages (numbered from 1) deleted from the phone through the helper.
+    pub deleted_mms: Vec<usize>,
     pub role: Role,
     /// The numbers the user blocked, which only the messages app may read and add.
     pub blocked: Vec<Value>,
@@ -447,9 +451,42 @@ impl Personal {
         self.contacts.clone()
     }
 
+    /// The texts as `texts` lists them, each with its own `_id`.
+    pub fn texts(&mut self) -> Vec<Value> {
+        for text in &mut self.sms {
+            self.next_text += 1;
+            if text["_id"].is_null() {
+                text["_id"] = self.next_text.to_string().into();
+            }
+        }
+        self.sms.clone()
+    }
+
     /// Changes one item of `kind` already on the phone, as the helper does; false when it would
     /// count it failed.
-    fn change(&mut self, op: &str, item: &Value) -> bool {
+    fn change(&mut self, op: &str, kind: &str, item: &Value) -> bool {
+        let (id, date) = (field(item, "_id"), field(item, "date"));
+        match kind {
+            "sms" => {
+                let before = self.sms.len();
+                self.sms
+                    .retain(|m| m["_id"] != id || field(m, "date") != date);
+                return self.sms.len() < before;
+            }
+            "mms" => {
+                // A deleted one leaves its place, so the others keep their ids.
+                let at = id.parse::<usize>().ok().and_then(|id| id.checked_sub(1));
+                let found = at
+                    .and_then(|at| self.mms.get(at))
+                    .is_some_and(|m| m.date == date);
+                let gone = at.is_some_and(|at| self.deleted_mms.contains(&(at + 1)));
+                if found && !gone {
+                    self.deleted_mms.extend(at.map(|at| at + 1));
+                }
+                return found && !gone;
+            }
+            _ => {}
+        }
         let raw = field(item, "raw_contact_id");
         match op {
             "update" => self.update_contact(&raw, item),
@@ -529,12 +566,20 @@ impl Personal {
             "people" => self.people(),
             "calllog" => self.calls.clone(),
             "calendar" => self.events.clone(),
-            "sms" => self.sms.clone(),
+            "sms" => {
+                let mut texts = self.sms.clone();
+                for text in texts.iter_mut().filter_map(Value::as_object_mut) {
+                    text.remove("_id");
+                }
+                texts
+            }
+            "texts" => self.texts(),
             "mms" => self
                 .mms
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !self.hidden_mms.contains(&(i + 1)))
+                .filter(|(i, _)| !self.deleted_mms.contains(&(i + 1)))
                 .map(|(i, m)| mms_item(i + 1, m))
                 .collect(),
             "blocked" => self.blocked.clone(),
@@ -1038,11 +1083,18 @@ fn answers(
             )]
         }
         op @ ("update" | "delete" | "join") => {
-            if request["kind"] != "contacts" {
+            let kind = request["kind"].as_str().unwrap_or("");
+            if kind != "contacts" && !(op == "delete" && matches!(kind, "sms" | "mms")) {
                 return error("unknown_kind");
             }
+            if kind != "contacts" && !personal.role.holder.is_empty() {
+                return error("not_default_sms");
+            }
             let items = request["items"].as_array().cloned().unwrap_or_default();
-            let done = items.iter().filter(|i| personal.change(op, i)).count();
+            let done = items
+                .iter()
+                .filter(|i| personal.change(op, kind, i))
+                .count();
             let failed = items.len() - done;
             vec![with_id(
                 id,

@@ -165,6 +165,7 @@ class TranscriptTest {
         private val kept = mutableMapOf<String, MutableList<JSONObject>>()
         private var contacts = 0
         private var details = 0
+        private var texts = 0
 
         init {
             for (kind in listOf("contacts", "calllog", "calendar", "sms", "mms")) {
@@ -191,6 +192,14 @@ class TranscriptTest {
                         each(without(row, emptySet()))
                     }
                 }
+                "sms" -> kept.getValue(kind).forEach { each(without(it, setOf(TEXT_ID))) }
+                "texts" -> {
+                    for (text in kept.getValue("sms")) {
+                        texts++
+                        if (!text.has(TEXT_ID)) text.put(TEXT_ID, "$texts")
+                        each(without(text, emptySet()))
+                    }
+                }
                 else -> (kept[kind] ?: return false).forEach(each)
             }
             return true
@@ -202,7 +211,11 @@ class TranscriptTest {
             val raw = item.optString("raw_contact_id")
             return when (op) {
                 "update" -> updateContact(rows, raw, item)
-                "delete" -> rows.removeAll { it.optString("raw_contact_id") == raw }
+                "delete" -> if (kind == "contacts") {
+                    rows.removeAll { it.optString("raw_contact_id") == raw }
+                } else {
+                    kept.getValue(kind).removeAll { m -> listOf("_id", "date").all { m.optString(it) == item.optString(it) } }
+                }
                 "join" -> joinContacts(rows, item)
                 else -> throw UnsupportedOperationException("no $op in transcripts")
             }

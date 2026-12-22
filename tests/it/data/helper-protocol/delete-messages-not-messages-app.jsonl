@@ -1,0 +1,14 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "sms_app": "com.example.messages", "sms": [{"_id": "5", "address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "sub_id": "1"}, {"_id": "6", "address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}], "mms": [{"_id": "1", "date": "1700000000", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": [{"ct": "text/plain", "cl": "t.txt", "text": "one"}]}, {"_id": "2", "date": "1700000100", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": []}]}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "delete-sms", "op": "delete", "kind": "sms", "items": [{"_id": "5", "date": "1700000000000"}]}}
+{"get": {"id": "delete-sms", "ok": false, "error": "not_default_sms"}}
+{"send": {"id": "delete-mms", "op": "delete", "kind": "mms", "items": [{"_id": "5", "date": "1700000000000"}]}}
+{"get": {"id": "delete-mms", "ok": false, "error": "not_default_sms"}}
+{"send": {"id": "a", "op": "list", "kind": "texts"}}
+{"get": {"id": "a", "item": {"_id": "5", "address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "sub_id": "1"}}}
+{"get": {"id": "a", "item": {"_id": "6", "address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}}}
+{"get": {"id": "a", "end": true, "count": 2}}
+{"send": {"id": "bye-0", "op": "bye"}}
+{"get": {"id": "bye-0", "ok": true}}
+{"closed": true}

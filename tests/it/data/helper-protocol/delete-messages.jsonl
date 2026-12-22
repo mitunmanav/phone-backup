@@ -1,0 +1,26 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "sms": [{"_id": "5", "address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "sub_id": "1"}, {"_id": "6", "address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}], "mms": [{"_id": "1", "date": "1700000000", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": [{"ct": "text/plain", "cl": "t.txt", "text": "one"}]}, {"_id": "2", "date": "1700000100", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": []}]}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "a", "op": "list", "kind": "texts"}}
+{"get": {"id": "a", "item": {"_id": "5", "address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "sub_id": "1"}}}
+{"get": {"id": "a", "item": {"_id": "6", "address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}}}
+{"get": {"id": "a", "end": true, "count": 2}}
+{"send": {"id": "b", "op": "list", "kind": "sms"}}
+{"get": {"id": "b", "item": {"address": "+15550100", "date": "1700000000000", "type": "1", "body": "hi", "sub_id": "1"}}}
+{"get": {"id": "b", "item": {"address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}}}
+{"get": {"id": "b", "end": true, "count": 2}}
+{"send": {"id": "delete-0", "op": "delete", "kind": "sms", "items": [{"_id": "5", "date": "1700000000000"}, {"_id": "5", "date": "1700000000000"}, {"_id": "6", "date": "1700000000000"}, {"_id": "6"}]}}
+{"get": {"id": "delete-0", "ok": true, "done": 1, "failed": 3}}
+{"send": {"id": "delete-1", "op": "delete", "kind": "mms", "items": [{"_id": "1", "date": "1700000000"}, {"_id": "2", "date": "1700000000"}]}}
+{"get": {"id": "delete-1", "ok": true, "done": 1, "failed": 1}}
+{"send": {"id": "c", "op": "list", "kind": "texts"}}
+{"get": {"id": "c", "item": {"_id": "6", "address": "+15550100", "date": "1700000060000", "type": "2", "body": "hello"}}}
+{"get": {"id": "c", "end": true, "count": 1}}
+{"send": {"id": "d", "op": "list", "kind": "mms"}}
+{"get": {"id": "d", "item": {"_id": "2", "date": "1700000100", "msg_box": "1", "sub": "", "addresses": [{"address": "+15550100", "type": "137"}], "parts": []}}}
+{"get": {"id": "d", "end": true, "count": 1}}
+{"send": {"id": "update-0", "op": "update", "kind": "sms", "items": []}}
+{"get": {"id": "update-0", "ok": false, "error": "unknown_kind"}}
+{"send": {"id": "bye-0", "op": "bye"}}
+{"get": {"id": "bye-0", "ok": true}}
+{"closed": true}

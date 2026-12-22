@@ -27,6 +27,9 @@ internal const val SUBSCRIPTION_ID = "sub_id"
 /** The fields `list` reads of a text: [SMS_FIELDS] and the SIM it was on. */
 internal val SMS_LIST_FIELDS = SMS_FIELDS + SUBSCRIPTION_ID
 
+/** A text's own id on this phone, which `texts` lists too, to delete it by. */
+internal const val TEXT_ID = "_id"
+
 /**
  * Every row `query` gives with `columns`, or, when it throws before giving any row (a column
  * the phone's provider lacks), every row with `fallback`. A failure after a row was given is
@@ -105,7 +108,7 @@ internal interface Phone {
 /** The operations that change what the phone already has, each with the kinds it takes. */
 private val CHANGES = mapOf(
     "update" to setOf("contacts"),
-    "delete" to setOf("contacts"),
+    "delete" to setOf("contacts", "sms", "mms"),
     "join" to setOf("contacts"),
 )
 
@@ -237,6 +240,8 @@ internal class Protocol(
     /** Changes each item on its own, so one the phone refuses fails alone. A missing permission ends them all. */
     private fun change(id: Any?, op: String, kind: String, items: JSONArray) {
         if (kind !in CHANGES.getValue(op)) return send(failure(id, "unknown_kind"), true)
+        // From any other app Android ignores the delete and still answers as if it were done.
+        if (kind != "contacts" && !phone.isMessagesApp()) return send(failure(id, "not_default_sms"), true)
         var done = 0
         for (i in 0 until items.length()) {
             val ok = try {
