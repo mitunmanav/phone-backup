@@ -100,6 +100,51 @@ fn the_messages_page_shows_each_text_safely_under_its_contact() {
 }
 
 #[test]
+fn each_conversation_gets_its_own_page_with_its_pictures() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    let mms = "Row: 0 _id=7, date=1767312000, msg_box=1, sub=NULL\n\nParts:\n\
+               Row: 0 _id=9, mid=7, ct=image/jpeg, cl=pic.jpg, text=NULL\n\nAddresses:\n\
+               Row: 0 msg_id=7, address=+15550199, type=137\n";
+    put(
+        root,
+        &[("data/mms.txt", mms), ("data/mms/9_pic.jpg", "jpeg")],
+    );
+
+    export(root, &|_| {}).unwrap();
+
+    let pages = root.join(EXPORTS).join("messages");
+    // The newest conversation comes first in the list.
+    let list = read(&pages.join("index.html"));
+    let (new, old) = (list.find("+15550199").unwrap(), list.find("Ann").unwrap());
+    assert!(new < old, "{list}");
+    let picture = read(&pages.join("chat-0001.html"));
+    assert!(
+        picture.contains("<img src=\"../../data/mms/9_pic.jpg\""),
+        "{picture}"
+    );
+    assert!(pages.join("../../data/mms/9_pic.jpg").is_file());
+    let texts = read(&pages.join("chat-0002.html"));
+    assert!(texts.contains("Ok 👍"), "{texts}");
+    assert!(!texts.contains("<script>alert(1)"), "{texts}");
+    assert!(!pages.join("chat-0003.html").exists());
+}
+
+#[test]
+fn the_pages_go_when_the_backup_has_no_messages_any_more() {
+    let root = folder();
+    let root = root.path();
+    small_backup(root);
+    export(root, &|_| {}).unwrap();
+    fs::write(root.join("data/sms.txt"), "No result found.\n").unwrap();
+
+    export(root, &|_| {}).unwrap();
+
+    assert!(!root.join(EXPORTS).join("messages").exists());
+}
+
+#[test]
 fn an_export_removes_files_left_from_an_earlier_one() {
     let root = folder();
     small_backup(root.path());
@@ -153,6 +198,7 @@ fn an_export_never_leaves_side_files() {
             "calls.html",
             "contacts.csv",
             "contacts.html",
+            "messages",
             "messages.csv",
             "messages.html",
             "messages.txt",
@@ -316,6 +362,13 @@ fn reads_and_exports_a_protected_backup() {
     let said = export(root, &|_| {}).unwrap();
     assert!(said.contains("password does not protect them"), "{said}");
     assert!(read(&root.join(EXPORTS).join("messages.txt")).contains("Secret hello"));
+    // The page's picture is an opened copy beside it: a browser cannot open the sealed one.
+    let pages = root.join(EXPORTS).join("messages");
+    assert!(read(&pages.join("chat-0001.html")).contains("<img src=\"pictures/9_pic.jpg\""));
+    assert_eq!(
+        fs::read(pages.join("pictures/9_pic.jpg")).unwrap(),
+        b"jpeg bytes"
+    );
 
     password::forget(root);
     assert_eq!(book_as_of(root, None).err(), Some(JobError::Locked));

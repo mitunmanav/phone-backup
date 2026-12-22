@@ -6,18 +6,13 @@ use super::crypt15::{self, Key};
 use super::db::{self, Chat, Line};
 use super::find::{App, folder_in, in_backup};
 use crate::export::{
-    Book, EXPORTS, Said, Thread, html_escape, names, number_key, page, people, read_data, time,
+    Book, EXPORTS, Said, Thread, bubble, href, html_escape, names, number_key, people, picture,
+    read_data, time,
 };
 use crate::job::JobError;
-use crate::{disk, password, store};
+use crate::{password, store};
 use std::collections::BTreeMap;
-use std::fs;
 use std::path::{Component, Path};
-
-/// The name of one chat's page, by its place in the list.
-fn page_name(n: usize) -> String {
-    format!("chat-{n:04}.html")
-}
 
 /// What to call a chat: the group's name, the contact's name, or the number.
 fn title(chat: &Chat, names: &BTreeMap<String, String>) -> String {
@@ -48,18 +43,7 @@ fn link(app: App, path: &str) -> Option<String> {
     if !stays_inside(path) {
         return None;
     }
-    let whole = format!("../../files/{}/{path}", app.folder());
-    Some(
-        whole
-            .bytes()
-            .map(|b| match b {
-                b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'-' | b'_' | b'.' | b'~' => {
-                    (b as char).to_string()
-                }
-                _ => format!("%{b:02X}"),
-            })
-            .collect(),
-    )
+    Some(href(&format!("../../files/{}/{path}", app.folder())))
 }
 
 /// One message as HTML. A file WhatsApp kept in the backup is linked, and a picture shown.
@@ -88,10 +72,9 @@ fn line_html(
             .filter(|p| folder_in(root, app).join(p).is_file())
             .and_then(|p| Some((p, link(app, p)?)));
         body += &match kept {
-            Some((_, href)) if matches!(media.kind, "photo" | "sticker") => format!(
-                "<a href=\"{href}\"><img src=\"{href}\" alt=\"{}\" loading=\"lazy\" style=\"max-width:100%\"></a><br>",
-                media.kind
-            ),
+            Some((_, href)) if matches!(media.kind, "photo" | "sticker") => {
+                picture(&href, media.kind)
+            }
             Some((path, href)) => {
                 let name = path.rsplit('/').next().unwrap_or(path);
                 format!(
@@ -104,11 +87,7 @@ fn line_html(
         };
     }
     body += &html_escape(&line.text);
-    format!(
-        "<div class=\"msg{}\"><span class=\"when\">{}</span><div dir=\"auto\">{body}</div></div>\n",
-        if line.me { " me" } else { "" },
-        html_escape(&time::when_ms(line.ms)),
-    )
+    bubble(line.me, &time::when_ms(line.ms), &body)
 }
 
 /// The chats of `app` in the backup at `root`, opened with `key` in memory only, newest chat
@@ -221,49 +200,21 @@ pub fn save_chats(root: &Path, app: App, key: &Key) -> Result<String, JobError> 
     let _zone = time::hold_zone();
 
     let out = root.join(EXPORTS).join(app.slug());
-    fs::create_dir_all(&out).map_err(|e| format!("Cannot create {}: {e}", out.display()))?;
-    let mut list =
-        String::from("<table><tr><th>Chat</th><th>Messages</th><th>Last message</th></tr>\n");
-    for (n, chat) in chats.iter().enumerate() {
-        let name = title(chat, &names);
-        let mut body = String::new();
-        for line in &chat.lines {
-            body += &line_html(root, app, line, chat.is_group(), &names);
-        }
-        let written = disk::write_whole(
-            &out.join(page_name(n + 1)),
-            page(&html_escape(&name), &body).as_bytes(),
-        );
-        written.map_err(|e| {
-            format!(
-                "Cannot write {}: {e}. Close it in other programs.",
-                page_name(n + 1)
-            )
-        })?;
-        list += &format!(
-            "<tr><td dir=\"auto\"><a href=\"{}\">{}</a></td><td>{}</td><td>{}</td></tr>\n",
-            page_name(n + 1),
-            html_escape(&name),
-            chat.lines.len(),
-            html_escape(
-                &chat
-                    .lines
-                    .last()
-                    .map(|l| time::when_ms(l.ms))
-                    .unwrap_or_default()
-            )
-        );
-    }
-    list += "</table>";
-    let index = page(&format!("{} chats", app.name()), &list);
-    disk::write_whole(&out.join("index.html"), index.as_bytes())
-        .map_err(|e| format!("Cannot write index.html: {e}. Close it in other programs."))?;
-    // Pages left from an earlier export with more chats would mix old and new.
-    for n in chats.len() + 1.. {
-        if fs::remove_file(out.join(page_name(n))).is_err() {
-            break;
-        }
-    }
+    let pages = chats.iter().map(|chat| crate::export::Chat {
+        title: title(chat, &names),
+        messages: chat.lines.len(),
+        last: chat
+            .lines
+            .last()
+            .map(|l| time::when_ms(l.ms))
+            .unwrap_or_default(),
+        body: chat
+            .lines
+            .iter()
+            .map(|line| line_html(root, app, line, chat.is_group(), &names))
+            .collect(),
+    });
+    crate::export::save_chats(&out, &format!("{} chats", app.name()), pages)?;
     let mut said = format!(
         "Saved {} {} chats as web pages in {}. Open index.html to read them.",
         chats.len(),

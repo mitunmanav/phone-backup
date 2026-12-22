@@ -263,9 +263,13 @@ pub(crate) fn filed_under<'a>(received: bool, people: &[(&'a str, &'a str)]) -> 
         .map_or("", |(address, _)| address)
 }
 
-/// Sorts messages by conversation, then oldest first; each conversation's key is worked out once.
-pub(crate) fn number_key_sorted(messages: &mut [Message]) {
-    messages.sort_by_cached_key(|m| (number_key(&m.1), m.0));
+/// Sorts by conversation, then oldest first; `message` gives an item's message, and each
+/// conversation's key is worked out once.
+pub(crate) fn number_key_sorted<T>(items: &mut [T], message: impl Fn(&T) -> &Message) {
+    items.sort_by_cached_key(|item| {
+        let m = message(item);
+        (number_key(&m.1), m.0)
+    });
 }
 
 /// Contact names by number: messages and calls show the name where the number matches one.
@@ -427,7 +431,7 @@ mod tests {
             message(1, "VM-BANK"),
             message(2, "5550100100"),
         ];
-        number_key_sorted(&mut all);
+        number_key_sorted(&mut all, |m| m);
         let order: Vec<i64> = all.iter().map(|m| m.0).collect();
         assert_eq!(order, [2, 3, 1]);
     }

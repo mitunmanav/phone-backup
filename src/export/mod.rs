@@ -15,6 +15,7 @@
 
 mod calendar;
 mod format;
+mod pages;
 mod photos;
 mod read;
 mod text;
@@ -28,7 +29,8 @@ pub(crate) use calendar::duration_ms;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use calendar::fuzz_calendar;
-pub(crate) use format::{html_escape, page, who};
+pub(crate) use format::{html_escape, who};
+pub(crate) use pages::{Chat, bubble, href, picture, save_chats};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use photos::fuzz_heif;
@@ -148,23 +150,28 @@ fn export_until(
     let contacts = people(contacts_txt.as_deref().unwrap_or_default());
     let names = names(&contacts);
     let calls = calls(calls_txt.as_deref().unwrap_or_default(), &names);
-    let mut messages = messages(sms_txt.as_deref().unwrap_or_default(), &names);
+    let sms = messages(sms_txt.as_deref().unwrap_or_default(), &names);
     // Picture and group messages, with each attachment named in brackets; the files are in data/mms.
     let pictures = picture_messages(root, None, mms_txt.as_deref().unwrap_or_default(), &names);
-    messages.extend(
-        pictures
-            .into_iter()
-            .map(|((ms, number, name, me, text), files)| {
-                let lines =
-                    std::iter::once(text).chain(files.into_iter().map(|(f, _)| format!("[{f}]")));
-                let text = lines
-                    .filter(|l| !l.is_empty())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                (ms, number, name, me, text)
-            }),
-    );
-    number_key_sorted(&mut messages);
+    let mut messages: Vec<(text::Message, read::Files)> = sms
+        .into_iter()
+        .map(|m| (m, Vec::new()))
+        .chain(
+            pictures
+                .into_iter()
+                .map(|((ms, number, name, me, text), files)| {
+                    let names = files.iter().map(|(f, _)| format!("[{f}]"));
+                    let text = std::iter::once(text)
+                        .chain(names)
+                        .filter(|l| !l.is_empty())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    ((ms, number, name, me, text), files)
+                }),
+        )
+        .collect();
+    number_key_sorted(&mut messages, |(m, _)| m);
+    let texts = || messages.iter().map(|(m, _)| m);
 
     // Like contacts, data with no rows makes no file. A kind whose data could not be read
     // keeps its last export.
@@ -195,9 +202,9 @@ fn export_until(
             messages_read,
             (messages_read && !messages.is_empty()).then(|| -> Vec<Make> {
                 vec![
-                    Box::new(|| messages_csv(&messages)),
-                    Box::new(|| messages_html(&messages)),
-                    Box::new(|| messages_txt(&messages)),
+                    Box::new(|| messages_csv(texts())),
+                    Box::new(|| messages_html(texts())),
+                    Box::new(|| messages_txt(texts())),
                 ]
             }),
         ),
@@ -220,11 +227,20 @@ fn export_until(
                         ));
                     }
                 }
+                if *kind == "messages"
+                    && let Err(e) = pages::save_messages(root, &out, &messages)
+                {
+                    whole = false;
+                    problems.push(e);
+                }
                 if whole {
                     made.push(*kind);
                 }
             }
             None if read => {
+                if *kind == "messages" {
+                    pages::remove_messages(&out);
+                }
                 for name in names.iter() {
                     match fs::remove_file(out.join(name)) {
                         Err(e) if e.kind() != ErrorKind::NotFound => problems.push(format!(

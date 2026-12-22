@@ -48,7 +48,8 @@ pub(crate) fn html_escape(s: &str) -> String {
         .replace('\'', "&#39;")
 }
 
-/// A whole page that opens offline and prints cleanly (the browser's Print can save it as PDF).
+/// A whole page that opens offline and prints cleanly. Its button opens the browser's Print,
+/// which can save it as a PDF.
 pub(crate) fn page(title: &str, body: &str) -> String {
     format!(
         r#"<!doctype html>
@@ -63,10 +64,13 @@ th {{ background: #f3f3f3; }}
 .msg {{ margin: 6px 0; padding: 8px 12px; border-radius: 8px; background: #f3f3f3; max-width: 75%; white-space: pre-wrap; overflow-wrap: anywhere; }}
 .me {{ margin-left: auto; background: #dbeafe; }}
 .when {{ display: block; font-size: 12px; color: #616161; }}
+img {{ border-radius: 6px; }} .back {{ margin: 0 0 12px; }}
+button {{ font: inherit; padding: 6px 14px; border: 1px solid #8a8a8a; border-radius: 6px; background: #fff; cursor: pointer; }}
 input {{ font: inherit; width: 100%; box-sizing: border-box; padding: 8px 10px; margin-bottom: 8px; border: 1px solid #8a8a8a; border-radius: 6px; }}
-@media print {{ input {{ display: none; }} body {{ margin: 0; max-width: none; }} section, tr, .msg {{ break-inside: avoid; }} .msg {{ border: 1px solid #ccc; }} }}
+@media print {{ input, button, .back {{ display: none; }} body {{ margin: 0; max-width: none; }} section, tr, .msg {{ break-inside: avoid; }} .msg {{ border: 1px solid #ccc; }} }}
 </style></head><body>
 <h1>{title}</h1>
+<p><button type="button" onclick="window.print()">Print or save as PDF</button></p>
 {body}
 </body></html>
 "#
@@ -152,10 +156,10 @@ pub(crate) fn calls_html(calls: &[[String; 5]]) -> String {
     page("Call history", &table(&CALL_HEAD, call_rows(calls)))
 }
 
-pub(crate) fn messages_csv(messages: &[Message]) -> String {
+pub(crate) fn messages_csv<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
     csv(
         &["Date", "Number", "Name", "Direction", "Text"],
-        messages.iter().map(|(ms, number, name, me, text)| {
+        messages.into_iter().map(|(ms, number, name, me, text)| {
             [
                 when_ms(*ms),
                 number.clone(),
@@ -176,7 +180,7 @@ pub(crate) fn who(number: &str, name: &str) -> String {
 }
 
 /// One section per conversation, with a search box that hides messages without the words.
-pub(crate) fn messages_html(messages: &[Message]) -> String {
+pub(crate) fn messages_html<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
     let mut body = String::from(
         r#"<input id="q" type="search" placeholder="Search messages" aria-label="Search messages">"#,
     );
@@ -234,7 +238,7 @@ document.getElementById("q").addEventListener("input", function () {
     page("Messages", &body)
 }
 
-pub(crate) fn messages_txt(messages: &[Message]) -> String {
+pub(crate) fn messages_txt<'a>(messages: impl IntoIterator<Item = &'a Message>) -> String {
     let mut out = String::new();
     let mut last = None;
     for (ms, number, name, me, text) in messages {
@@ -321,7 +325,7 @@ mod tests {
                     Row: 1 address=112, date=1, type=1, body=c\n\
                     Row: 2 address=+919876543210, date=1, type=2, body=a";
         let mut sorted = messages(text, &names);
-        number_key_sorted(&mut sorted);
+        number_key_sorted(&mut sorted, |m| m);
         let txt = messages_txt(&sorted);
         assert_eq!(
             txt,
