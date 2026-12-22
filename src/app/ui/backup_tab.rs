@@ -164,6 +164,17 @@ fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
     Some(first.to_uppercase().chain(letters).collect())
 }
 
+/// Where a backup keeps its contacts, written with this system's folder sign, and what the file
+/// holds of their photos.
+fn contacts_note() -> String {
+    let file = Path::new("data").join("contacts.vcf");
+    format!(
+        "Contacts are in {}, which Google Contacts or any phone can import. {}",
+        file.display(),
+        phone_backup::backup::CONTACT_PHOTOS
+    )
+}
+
 /// Ticks or unticks the folder `name`. Unticking the last one leaves files out of the backup
 /// altogether, as no folder means no files; ticking one then backs up that folder alone.
 fn tick_folder(pick: &mut Pick, name: &str, on: bool) {
@@ -1719,7 +1730,7 @@ impl App {
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
-                                    ui.label(muted(&format!("Contacts are in data\\contacts.vcf, which Google Contacts or any phone can import. {}", phone_backup::backup::CONTACT_PHOTOS)));
+                                    ui.label(muted(&contacts_note()));
                                 }
                             }
                             if !refused.is_empty() {
@@ -1868,6 +1879,22 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    #[test]
+    fn the_contacts_note_names_the_file_as_this_system_writes_paths() {
+        let note = contacts_note();
+
+        #[cfg(windows)]
+        assert!(
+            note.starts_with(r"Contacts are in data\contacts.vcf,"),
+            "{note}"
+        );
+        #[cfg(not(windows))]
+        assert!(
+            note.starts_with("Contacts are in data/contacts.vcf,"),
+            "{note}"
+        );
     }
 
     /// The window with one phone plugged in by USB, its sizes read, and its backup folder read:
