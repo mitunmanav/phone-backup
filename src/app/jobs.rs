@@ -64,6 +64,10 @@ impl App {
         if !self.begin(Job::Backup) {
             return;
         }
+        // A phone that backs itself up does so next time with the choices of this backup.
+        if let Some(folder) = self.auto_folder().filter(|f| self.auto.contains_key(f)) {
+            self.auto_picks.insert(folder, pick.clone());
+        }
         self.forget_transfer_check();
         self.result = None;
         self.phones_failed.clear();

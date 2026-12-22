@@ -853,8 +853,10 @@ impl App {
                 let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
                 if switch.changed() {
                     if on {
+                        self.auto_picks.insert(folder.clone(), self.pick.clone());
                         self.auto.insert(folder, 0);
                     } else {
+                        self.auto_picks.remove(&folder);
                         self.auto.remove(&folder);
                     }
                 }
@@ -1143,7 +1145,7 @@ impl App {
 
     /// The backup folder of the one USB-debugging phone, once read: only a phone backed up
     /// here before can back itself up.
-    fn auto_folder(&self) -> Option<PathBuf> {
+    pub(crate) fn auto_folder(&self) -> Option<PathBuf> {
         let (serial, _) = self.adb_phone()?;
         if self.connected().0.len() != 1 {
             return None;

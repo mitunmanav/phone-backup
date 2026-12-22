@@ -98,7 +98,7 @@ pub struct Summary {
 }
 
 /// What the user chose to back up.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {
     pub files: bool,
     pub apps: bool,

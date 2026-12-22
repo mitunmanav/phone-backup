@@ -27,6 +27,9 @@ pub(crate) struct Prefs {
     /// Backup folders whose phone backs itself up when plugged in, each with when (Unix
     /// seconds) it last did, 0 for never. None are chosen at first.
     pub(crate) auto: BTreeMap<PathBuf, u64>,
+    /// What the last backup made by hand of each folder in `auto` copied: its phone backs itself
+    /// up with the same choices.
+    pub(crate) auto_picks: BTreeMap<PathBuf, Pick>,
 }
 
 /// Home folder, not Documents: Documents is often synced to OneDrive, and this stays offline.
@@ -42,6 +45,70 @@ pub(crate) fn default_dest() -> PathBuf {
         .or_else(|| env::current_dir().ok())
         .unwrap_or_else(env::temp_dir);
     base.join("Phone backups")
+}
+
+/// A backup's choices as JSON: what it copies, never the restore-only choices.
+fn pick_json(p: &Pick) -> serde_json::Value {
+    serde_json::json!({
+        "files": p.files,
+        "apps": p.apps,
+        "data": p.data,
+        "folders": p.folders,
+        "kinds": p.kinds,
+        "max_size": p.max_size,
+        "only": p.only,
+        "check_contents": p.check_contents,
+        "personal": p.personal,
+        "keep_helper": p.keep_helper,
+    })
+}
+
+/// The choices [`pick_json`] wrote; None when `v` is not such a choice. A choice missing from
+/// `v`, as from an older app, takes its default.
+fn pick_from_json(v: &serde_json::Value) -> Option<Pick> {
+    let base = Pick::default();
+    let flag = |key: &str, or: bool| match v.get(key) {
+        None => Some(or),
+        Some(b) => b.as_bool(),
+    };
+    let names = |key: &str| -> Option<BTreeSet<String>> {
+        match v.get(key) {
+            None => Some(BTreeSet::new()),
+            Some(list) => list
+                .as_array()?
+                .iter()
+                .map(|n| n.as_str().map(str::to_string))
+                .collect(),
+        }
+    };
+    fn flags<const N: usize>(v: Option<&serde_json::Value>, or: [bool; N]) -> Option<[bool; N]> {
+        let Some(list) = v else {
+            return Some(or);
+        };
+        let read: Vec<bool> = list
+            .as_array()?
+            .iter()
+            .map(serde_json::Value::as_bool)
+            .collect::<Option<_>>()?;
+        read.try_into().ok()
+    }
+    v.as_object()?;
+    Some(Pick {
+        files: flag("files", base.files)?,
+        apps: flag("apps", base.apps)?,
+        data: flag("data", base.data)?,
+        folders: names("folders")?,
+        kinds: flags(v.get("kinds"), base.kinds)?,
+        max_size: match v.get("max_size") {
+            None | Some(serde_json::Value::Null) => None,
+            Some(m) => Some(m.as_u64()?),
+        },
+        only: names("only")?,
+        check_contents: flag("check_contents", base.check_contents)?,
+        personal: flags(v.get("personal"), base.personal)?,
+        keep_helper: flag("keep_helper", base.keep_helper)?,
+        ..base
+    })
 }
 
 /// Names one per line, each ending its line, so {""} saves as a blank line, not as nothing. A
@@ -177,6 +244,16 @@ impl Prefs {
                     Some((PathBuf::from(folder), last.parse().ok()?))
                 })
                 .collect(),
+            // One JSON object a line: the backup folder and its choices. A line that does not
+            // read is dropped, and that phone backs itself up with the choices on the page.
+            auto_picks: lines_of(&text("auto_picks"))
+                .iter()
+                .filter_map(|line| {
+                    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+                    let folder = v.get("folder")?.as_str()?;
+                    Some((PathBuf::from(folder), pick_from_json(v.get("pick")?)?))
+                })
+                .collect(),
         }
     }
 
@@ -243,6 +320,22 @@ impl Prefs {
                         .auto
                         .iter()
                         .filter_map(|(folder, last)| Some(format!("{last} {}", folder.to_str()?)))
+                        .collect(),
+                ),
+            ),
+            (
+                "auto_picks",
+                as_lines(
+                    &self
+                        .auto_picks
+                        .iter()
+                        .filter_map(|(folder, pick)| {
+                            let line = serde_json::json!({
+                                "folder": folder.to_str()?,
+                                "pick": pick_json(pick),
+                            });
+                            Some(line.to_string())
+                        })
                         .collect(),
                 ),
             ),
@@ -320,6 +413,18 @@ mod tests {
                 (env::temp_dir().join("Galaxy A14"), 0),
             ]
             .into(),
+            auto_picks: [(
+                env::temp_dir().join("Pixel 8"),
+                Pick {
+                    apps: false,
+                    folders: ["DCIM".into(), "".into()].into(),
+                    kinds: [true, true, false, false, false],
+                    max_size: Some(4_000_000_000),
+                    personal: [true, false, true, false],
+                    ..Pick::default()
+                },
+            )]
+            .into(),
         };
         let kv = saved.to_kv();
         let pairs: Vec<(&str, &str)> = kv.iter().map(|(k, v)| (*k, v.as_str())).collect();
@@ -362,6 +467,32 @@ mod tests {
         assert!(p.speeds.is_empty());
         assert!(p.drills.is_empty());
         assert!(p.auto.is_empty(), "no phone backs itself up until chosen");
+        assert!(p.auto_picks.is_empty());
+    }
+
+    #[test]
+    fn choices_kept_for_a_phone_that_backs_itself_up_read_back_and_bad_ones_are_dropped() {
+        let p = read(&[(
+            "auto_picks",
+            concat!(
+                r#"{"folder":"/home/asha/Backups/Pixel 8","pick":{"files":true,"apps":false,"folders":["DCIM"],"kinds":[true,false,false,false,false]}}"#,
+                "\n",
+                r#"{"folder":"/home/asha/Backups/A14","pick":{"kinds":[true,true]}}"#,
+                "\n",
+                "not json\n",
+            ),
+        )]);
+
+        let pixel = &p.auto_picks[&PathBuf::from("/home/asha/Backups/Pixel 8")];
+        assert!(pixel.files && !pixel.apps);
+        assert_eq!(pixel.folders, ["DCIM".to_string()].into());
+        assert_eq!(pixel.kinds, [true, false, false, false, false]);
+        assert_eq!(
+            pixel.personal,
+            Pick::default().personal,
+            "not saved: the default"
+        );
+        assert_eq!(p.auto_picks.len(), 1, "two kinds of five is not a choice");
     }
 
     #[test]

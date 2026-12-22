@@ -475,6 +475,8 @@ struct App {
     drills: BTreeMap<PathBuf, (u64, bool)>,
     /// Backup folders whose phone backs itself up when plugged in, with when it last did.
     auto: BTreeMap<PathBuf, u64>,
+    /// The choices of the last backup made by hand of each folder in `auto`.
+    auto_picks: BTreeMap<PathBuf, Pick>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -919,6 +921,7 @@ impl App {
             speeds: prefs.speeds,
             drills: prefs.drills,
             auto: prefs.auto,
+            auto_picks: prefs.auto_picks,
             progress_from: Instant::now(),
             timed: false,
             counted: (0, 0),
@@ -1018,6 +1021,7 @@ impl App {
             speeds: self.speeds.clone(),
             drills: self.drills.clone(),
             auto: self.auto.clone(),
+            auto_picks: self.auto_picks.clone(),
         }
     }
 }
