@@ -221,6 +221,49 @@ pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), Strin
     Ok((files, apps_size(&apps.0)))
 }
 
+/// One file on the phone as its listing gave it: the whole path on the phone, its size and its
+/// time (seconds since 1970).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhoneFile {
+    pub path: String,
+    pub size: u64,
+    pub mtime: i64,
+}
+
+/// Every file in the phone's shared storage and on its SD cards, and the folder each storage
+/// starts at ("/sdcard", "/storage/<card>"). A listing the phone did not finish is an error,
+/// never a shorter list. Only reads.
+pub fn phone_files(phone: &dyn Device) -> Result<(Vec<String>, Vec<PhoneFile>), String> {
+    let ask = |cmd: &str| -> Result<String, String> {
+        if let Some(why) = phone.interrupted() {
+            return Err(why.into());
+        }
+        Ok(phone.shell(cmd).unwrap_or_default())
+    };
+    let storages_said = ask(STORAGES)?;
+    let (found, checked) = storages(&|_| storages_said.clone());
+    if !checked {
+        return Err(NOT_LISTED.into());
+    }
+    let mut roots = Vec::new();
+    let mut files = Vec::new();
+    for (remote_root, _) in found {
+        let list = parse_listing(&ask(&listing_command(&remote_root))?)
+            .filter(|l| l.complete)
+            .ok_or(NOT_LISTED)?;
+        files.extend(list.rows.into_iter().map(|(size, mtime, path)| PhoneFile {
+            path,
+            size,
+            mtime,
+        }));
+        roots.push(remote_root);
+    }
+    Ok((roots, files))
+}
+
+const NOT_LISTED: &str =
+    "The phone's files could not be listed. Unlock the phone and keep it unlocked, then try again.";
+
 /// The size of all the app installers `apks`.
 fn apps_size(apks: &[Apk]) -> u64 {
     apks.iter().map(|a| a.0).sum::<Bytes>().0
