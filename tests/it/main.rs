@@ -19,6 +19,7 @@ mod disk;
 mod drill;
 mod estimate;
 mod export;
+mod gallery;
 mod home_screen;
 mod layout;
 mod library;

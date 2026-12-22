@@ -900,6 +900,21 @@ pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::R
     })
 }
 
+/// Where a page in the exports folder finds the file at `path` (named plain or sealed): a plain
+/// file where it is, a sealed one as an opened copy in `folder`, made if it is not there. A copy
+/// made before is written again.
+pub fn plain_or_copied(path: &Path, folder: &Path) -> io::Result<PathBuf> {
+    let file = locate(path).ok_or(io::ErrorKind::NotFound)?;
+    let Some((at, _)) = file.sealed_home() else {
+        return Ok(file.path().to_path_buf());
+    };
+    let to = folder.join(plain_path(at).file_name().unwrap_or_default());
+    let bytes = read_file(path)?;
+    fs::create_dir_all(folder)?;
+    write_whole(&to, &bytes)?;
+    Ok(to)
+}
+
 /// A new empty folder for one file copied out to be opened in another program, emptied when the
 /// app closes. A folder per file keeps two files of the same name apart.
 pub fn open_slot() -> io::Result<PathBuf> {

@@ -32,11 +32,14 @@ pub(crate) use calendar::duration_ms;
 pub use calendar::fuzz_calendar;
 pub(crate) use format::{html_escape, who};
 pub(crate) use pages::{Chat, bubble, href, picture, save_chats};
+pub use photo_date::Taken;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use photo_date::fuzz_heif;
+pub(crate) use photo_date::{file_date, own_date};
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
+pub(crate) use photos::{is_media, is_video};
 pub(crate) use read::picture_messages;
 pub(crate) use text::{EVENT_KEYS, filed_under, messages, mms_tables, names, number_key, records};
 

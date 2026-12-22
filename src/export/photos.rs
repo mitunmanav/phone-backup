@@ -14,10 +14,21 @@ use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-pub(crate) const MEDIA: [&str; 14] = [
-    "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "dng", "mp4", "mov", "3gp", "mkv", "webm",
-    "avi",
-];
+const PICTURES: [&str; 8] = ["jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "dng"];
+const VIDEOS: [&str; 6] = ["mp4", "mov", "3gp", "mkv", "webm", "avi"];
+
+/// A video, by its name.
+pub(crate) fn is_video(path: &Path) -> bool {
+    VIDEOS.contains(&extension(path).as_str())
+}
+
+/// A photo or video of the backup at `root` that the user would know: not one in a hidden
+/// folder, which holds thumbnails, app caches and the phone's trash.
+pub(crate) fn is_media(root: &Path, path: &Path) -> bool {
+    let hidden = |c: &std::ffi::OsStr| c.to_string_lossy().starts_with('.');
+    (is_video(path) || PICTURES.contains(&extension(path).as_str()))
+        && !path.strip_prefix(root).unwrap_or(path).iter().any(hidden)
+}
 
 /// What [`sort_photos`] did.
 #[derive(Debug, Default)]
@@ -62,12 +73,7 @@ pub(crate) fn sort_photos(
     let media: Vec<_> = listing
         .files
         .iter()
-        .filter(|(p, ..)| {
-            let ext = extension(p);
-            MEDIA.contains(&ext.as_str())
-                // Hidden folders hold thumbnails and app caches.
-                && !p.strip_prefix(root).unwrap_or(p).iter().any(|c| c.to_string_lossy().starts_with('.'))
-        })
+        .filter(|(p, ..)| is_media(root, p))
         .collect();
     let mut done = Sorted {
         unread: listing.note(),

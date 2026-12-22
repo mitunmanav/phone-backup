@@ -193,22 +193,16 @@ fn linked(root: &Path, out: &Path, at: &Path, opened: &mut HashSet<String>) -> O
     if !SHOWN.contains(&ext.as_str()) {
         return None;
     }
-    if !store::is_sealed(at) {
-        let below = plain
-            .strip_prefix(root)
-            .ok()?
-            .to_string_lossy()
-            .into_owned();
-        return Some(href(&format!("../../{}", below.replace('\\', "/"))));
-    }
-    let name = plain.file_name()?.to_string_lossy().into_owned();
-    let bytes = store::read_file(at).ok()?;
     let folder = out.join(PICTURES);
-    fs::create_dir_all(&folder).ok()?;
-    disk::write_whole(&folder.join(&name), &bytes).ok()?;
-    let link = href(&format!("{PICTURES}/{name}"));
-    opened.insert(name);
-    Some(link)
+    let at = store::plain_or_copied(at, &folder).ok()?;
+    if let Ok(copied) = at.strip_prefix(&folder) {
+        let name = copied.to_string_lossy().into_owned();
+        let link = href(&format!("{PICTURES}/{name}"));
+        opened.insert(name);
+        return Some(link);
+    }
+    let below = at.strip_prefix(root).ok()?.to_string_lossy().into_owned();
+    Some(href(&format!("../../{}", below.replace('\\', "/"))))
 }
 
 #[cfg(test)]
@@ -252,6 +246,8 @@ mod tests {
         let mut opened = HashSet::new();
         let mut link = |name: &str| {
             let at = dir.path().join("data/mms").join(name);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(&at, "sent by someone").unwrap();
             linked(
                 dir.path(),
                 &dir.path().join("exports/messages"),
