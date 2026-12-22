@@ -53,7 +53,7 @@ fn a_deleted_conversation_is_kept_first_and_comes_back_with_its_picture() {
     let dest = folder();
     let (phone, root) = backed_up(dest.path());
     let to = at(&phone, dest.path());
-    let chats = read(&to, &quiet).unwrap();
+    let chats = read(&to, &quiet).unwrap().chats;
     assert_eq!(bodies(&chats), ["code 1", "hi", "look", "hello"]);
 
     let gone = delete(&to, &from_ann(&chats), &quiet).unwrap();
@@ -62,7 +62,7 @@ fn a_deleted_conversation_is_kept_first_and_comes_back_with_its_picture() {
         gone.said.as_deref(),
         Ok("Deleted 3 messages from the phone. A copy is in the phone's backup.")
     );
-    assert_eq!(bodies(&gone.chats), ["code 1"]);
+    assert_eq!(bodies(&gone.texts.chats), ["code 1"]);
     let copies = kept(&root).unwrap();
     assert_eq!((copies.len(), copies[0].messages), (1, 3));
     assert_eq!(copies[0].who, ["Ann"]);
@@ -72,14 +72,14 @@ fn a_deleted_conversation_is_kept_first_and_comes_back_with_its_picture() {
     let back = put_back(&to, &copies[0], &quiet).unwrap();
 
     assert!(back.said.is_ok(), "{back:?}");
-    assert_eq!(bodies(&back.chats), ["code 1", "hi", "look", "hello"]);
+    assert_eq!(bodies(&back.texts.chats), ["code 1", "hi", "look", "hello"]);
     let pictures = phone.picture_messages();
     assert_eq!(
         (pictures.len(), &*pictures[0].1[0].1),
         (1, &b"jpeg bytes"[..])
     );
     let again = put_back(&to, &copies[0], &quiet).unwrap();
-    assert_eq!(bodies(&again.chats).len(), 4);
+    assert_eq!(bodies(&again.texts.chats).len(), 4);
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn a_picture_message_newer_than_the_backup_stays_on_the_phone() {
     phone.add_picture_message(ANN, START / 1000 + 90, "new", "b.jpg", b"new bytes");
     phone.add_text(ANN, START + 3 * DAY, 1, "new text");
     let to = at(&phone, dest.path());
-    let chats = read(&to, &quiet).unwrap();
+    let chats = read(&to, &quiet).unwrap().chats;
 
     let gone = delete(&to, &from_ann(&chats), &quiet).unwrap();
 
@@ -99,7 +99,7 @@ fn a_picture_message_newer_than_the_backup_stays_on_the_phone() {
             "1 message with pictures left on the phone: back up again first, so their pictures are saved."
         )
     );
-    assert_eq!(bodies(&gone.chats), ["code 1", "new"]);
+    assert_eq!(bodies(&gone.texts.chats), ["code 1", "new"]);
 }
 
 #[test]
@@ -108,16 +108,16 @@ fn nothing_is_deleted_without_a_backup_its_password_or_the_users_yes() {
     let bare = FakePhone::with_helper();
     bare.add_text(ANN, START, 1, "hi");
     let to = at(&bare, dest.path());
-    let chats = read(&to, &quiet).unwrap();
+    let chats = read(&to, &quiet).unwrap().chats;
     let refused = delete(&to, &chats[0].messages, &quiet).unwrap_err();
     assert!(refused.words().starts_with("Back up this phone first"));
-    assert_eq!(bodies(&read(&to, &quiet).unwrap()), ["hi"]);
+    assert_eq!(bodies(&read(&to, &quiet).unwrap().chats), ["hi"]);
 
     let dest = folder();
     let (phone, root) = backed_up(dest.path());
     phone.user_when_asked(Asked::Refuses);
     let to = at(&phone, dest.path());
-    let chats = read(&to, &quiet).unwrap();
+    let chats = read(&to, &quiet).unwrap().chats;
     let refused = delete(&to, &from_ann(&chats), &quiet).unwrap();
     assert!(
         refused
@@ -125,7 +125,7 @@ fn nothing_is_deleted_without_a_backup_its_password_or_the_users_yes() {
             .unwrap_err()
             .starts_with("No message was deleted: on Pixel 8")
     );
-    assert_eq!(bodies(&refused.chats).len(), 4);
+    assert_eq!(bodies(&refused.texts.chats).len(), 4);
 
     phone_backup::password::set_password(&root, "pw", phone_backup::password::Scope::Data).unwrap();
     phone_backup::password::forget(&root);
@@ -138,13 +138,13 @@ fn messages_older_than_a_day_chosen_are_the_only_ones_deleted() {
     let dest = folder();
     let (phone, _) = backed_up(dest.path());
     let to = at(&phone, dest.path());
-    let chats = read(&to, &quiet).unwrap();
+    let chats = read(&to, &quiet).unwrap().chats;
 
     let old = older_than(&chats, START + DAY);
     let gone = delete(&to, &old, &quiet).unwrap();
 
     assert_eq!(old.len(), 2);
-    assert_eq!(bodies(&gone.chats), ["code 1", "hello"]);
+    assert_eq!(bodies(&gone.texts.chats), ["code 1", "hello"]);
 }
 
 #[test]

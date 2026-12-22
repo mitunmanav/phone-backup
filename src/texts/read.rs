@@ -59,6 +59,21 @@ impl Chat {
     }
 }
 
+/// What the phone holds now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Texts {
+    /// Its conversations, newest first.
+    pub chats: Vec<Chat>,
+    /// Its contacts' names, each with a number, by name: to choose who a text goes to.
+    pub book: Vec<(String, String)>,
+}
+
+/// `ms`, milliseconds since 1970, as this computer's zone shows it.
+pub fn when(ms: i64) -> String {
+    let _zone = crate::export::time::hold_zone();
+    crate::export::time::when_ms(ms)
+}
+
 /// `item`'s `key` as text, "" when it has none.
 pub(super) fn text<'a>(item: &'a Value, key: &str) -> &'a str {
     item.get(key).and_then(Value::as_str).unwrap_or_default()
@@ -76,27 +91,44 @@ pub(super) fn why(failure: &Failure) -> String {
 }
 
 /// The phone's conversations now, newest first, with the names of its contacts.
-pub fn read(phone: &Phone, say: &dyn Fn(String)) -> Result<Vec<Chat>, Halt> {
+pub fn read(phone: &Phone, say: &dyn Fn(String)) -> Result<Texts, Halt> {
     let helper = phone.helper(say)?;
     say("Reading the phone's messages…".into());
     list(&helper)
 }
 
-pub(super) fn list(helper: &Helper) -> Result<Vec<Chat>, Halt> {
+pub(super) fn list(helper: &Helper) -> Result<Texts, Halt> {
     let items = |kind: &str| helper.items(kind).map_err(|e| why(&e));
     // Without contacts, conversations go by number.
     let contacts = items("contacts").unwrap_or_default();
-    Ok(chats(items("texts")?, items("mms")?, &contacts))
+    let book = book(&contacts);
+    Ok(Texts {
+        chats: chats(items("texts")?, items("mms")?, &book),
+        book,
+    })
+}
+
+/// The names of the phone's `contacts`, each with each of its numbers once, by name.
+fn book(contacts: &[Value]) -> Vec<(String, String)> {
+    let mut book: BTreeMap<(String, String), (String, String)> = BTreeMap::new();
+    for row in contacts {
+        let (name, number) = (text(row, "display_name"), text(row, "data1"));
+        if text(row, "mimetype") == "vnd.android.cursor.item/phone_v2"
+            && !name.is_empty()
+            && !number.is_empty()
+        {
+            book.entry((name.to_lowercase(), number_key(number)))
+                .or_insert_with(|| (name.to_string(), number.to_string()));
+        }
+    }
+    book.into_values().collect()
 }
 
 /// The conversations of the phone's `texts` and picture messages `mms`.
-fn chats(texts: Vec<Value>, mms: Vec<Value>, contacts: &[Value]) -> Vec<Chat> {
+fn chats(texts: Vec<Value>, mms: Vec<Value>, book: &[(String, String)]) -> Vec<Chat> {
     let mut names: BTreeMap<String, &str> = BTreeMap::new();
-    for row in contacts {
-        let name = text(row, "display_name");
-        if text(row, "mimetype") == "vnd.android.cursor.item/phone_v2" && !name.is_empty() {
-            names.entry(number_key(text(row, "data1"))).or_insert(name);
-        }
+    for (name, number) in book {
+        names.entry(number_key(number)).or_insert(name);
     }
     let mut chats: BTreeMap<String, Chat> = BTreeMap::new();
     let all = texts
@@ -216,7 +248,7 @@ mod tests {
             json!({"mimetype": "vnd.android.cursor.item/phone_v2", "display_name": "Ann", "data1": "9845012345"}),
         ];
 
-        let chats = chats(texts, mms, &contacts);
+        let chats = chats(texts, mms, &book(&contacts));
 
         assert_eq!(chats.len(), 2);
         assert_eq!(chats[0].who(), "HDFCBK");

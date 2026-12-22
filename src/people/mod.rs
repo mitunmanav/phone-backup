@@ -31,6 +31,13 @@ pub use twins::{MOST_JOINED, twins};
 use crate::job::JobError;
 use std::path::PathBuf;
 
+/// What a job on the phone's contacts brings back for the Phone page.
+pub enum News {
+    Read(Vec<Person>),
+    Changed(Changed),
+    Copies(Vec<Copy>),
+}
+
 /// Why a job on the phone's contacts or messages did not finish.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Halt {

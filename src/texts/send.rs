@@ -1,6 +1,6 @@
 //! Texts written on this computer and sent by the phone, to one person or to several one by one.
 
-use super::read::{Chat, list, text, why};
+use super::read::{Texts, list, text, why};
 use crate::job::{Waited, poll_until, stopped};
 use crate::people::{Halt, Phone};
 use crate::phone::conn::Failure;
@@ -37,13 +37,13 @@ pub enum Outcome {
     Unknown,
 }
 
-/// What sending did, and the phone's conversations after it.
+/// What sending did, and the phone's messages after it.
 #[derive(Debug, PartialEq)]
 pub struct Sent {
     /// Each number and what became of its text. Those Stop kept from going out are not listed.
     pub outcomes: Vec<(String, Outcome)>,
     /// None when the phone could not be read again afterwards.
-    pub chats: Option<Vec<Chat>>,
+    pub texts: Option<Texts>,
 }
 
 impl Sent {
@@ -188,7 +188,7 @@ pub fn send(
     }
     Ok(Sent {
         outcomes,
-        chats: list(&helper).ok(),
+        texts: list(&helper).ok(),
     })
 }
 

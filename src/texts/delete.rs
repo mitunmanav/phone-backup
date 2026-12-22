@@ -3,7 +3,7 @@
 //! Helper that for a moment, as for a restore of messages.
 
 use super::kept::{self, Kept};
-use super::read::{Chat, Message, list, text, why};
+use super::read::{Chat, Message, Texts, list, text, why};
 use crate::job::{Msg, stopped};
 use crate::people::{Halt, Phone};
 use crate::phone::helper::{Change, Helper, batches};
@@ -12,12 +12,12 @@ use crate::words::count;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// What deleting did, and the phone's conversations after it.
+/// What deleting or putting back did, and the phone's messages after it.
 #[derive(Debug, PartialEq)]
 pub struct Deleted {
     /// In words for the user: Err when it did not do what was asked.
     pub said: Result<String, String>,
-    pub chats: Vec<Chat>,
+    pub texts: Texts,
 }
 
 /// Said when the phone has no backup yet.
@@ -55,7 +55,7 @@ pub fn delete(phone: &Phone, chosen: &[Message], say: &dyn Fn(String)) -> Result
     say("Reading the phone's messages…".into());
     let now = list(&helper)?;
     let mut there: HashMap<_, (&Chat, &Message)> = HashMap::new();
-    for chat in &now {
+    for chat in &now.chats {
         for message in &chat.messages {
             there.insert(own(message), (chat, message));
         }
@@ -90,7 +90,7 @@ pub fn delete(phone: &Phone, chosen: &[Message], say: &dyn Fn(String)) -> Result
         };
         return Ok(Deleted {
             said: Err(said),
-            chats: now,
+            texts: now,
         });
     }
     if stopped() {
@@ -132,9 +132,14 @@ pub fn delete(phone: &Phone, chosen: &[Message], say: &dyn Fn(String)) -> Result
     let note = previous.and_then(|p| give_back_sms_role(&mut helper, phone.model, &p, &report));
     let after = list(&helper);
     let mut said = String::new();
-    let chats = match after {
-        Ok(chats) => {
-            let still: HashSet<_> = chats.iter().flat_map(|c| &c.messages).map(own).collect();
+    let texts = match after {
+        Ok(texts) => {
+            let still: HashSet<_> = texts
+                .chats
+                .iter()
+                .flat_map(|c| &c.messages)
+                .map(own)
+                .collect();
             let gone = going.iter().filter(|m| !still.contains(&own(m))).count();
             let kept = going.len().saturating_sub(gone);
             if gone > 0 {
@@ -146,7 +151,7 @@ pub fn delete(phone: &Phone, chosen: &[Message], say: &dyn Fn(String)) -> Result
             if kept > 0 && ended.is_none() {
                 said += &format!(" The phone did not delete {}.", messages(kept));
             }
-            chats
+            texts
         }
         Err(e) => return Err(join([ended, Some(e.words()), note]).into()),
     };
@@ -154,7 +159,7 @@ pub fn delete(phone: &Phone, chosen: &[Message], say: &dyn Fn(String)) -> Result
     let said = join([Some(said), ended, note]);
     Ok(Deleted {
         said: if ok { Ok(said) } else { Err(said) },
-        chats,
+        texts,
     })
 }
 
@@ -210,7 +215,7 @@ pub fn put_back(phone: &Phone, copy: &Kept, say: &dyn Fn(String)) -> Result<Dele
         Ok((said, _)) | Err(said) => Err(said),
     };
     match super::read(phone, say) {
-        Ok(chats) => Ok(Deleted { said, chats }),
+        Ok(texts) => Ok(Deleted { said, texts }),
         Err(e) => match said {
             Ok(said) => Err(format!("{said} {}", e.words()).into()),
             Err(said) => Err(said.into()),

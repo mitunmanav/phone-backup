@@ -85,6 +85,10 @@ pub enum Done {
     Apps(Result<Vec<crate::manage::AppInfo>, String>),
     /// What a change to an app did, and the phone's apps read again after it.
     AppsSaid(String, Result<Vec<crate::manage::AppInfo>, String>),
+    /// The phone's contacts, read or changed for the Phone page.
+    People(Result<crate::people::News, crate::people::Halt>),
+    /// The phone's messages, read, sent or deleted for the Phone page.
+    Texts(Result<crate::texts::News, crate::people::Halt>),
     /// A backup's saved home screen and one picture per page, for the Home screen tool; Err in
     /// words for the user.
     HomeShown(Result<HomeShown, String>),

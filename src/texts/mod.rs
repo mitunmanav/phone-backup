@@ -20,5 +20,14 @@ mod send;
 
 pub use delete::{Deleted, delete, older_than, put_back};
 pub use kept::{Kept, kept};
-pub use read::{Chat, Message, read};
+pub use read::{Chat, Message, Texts, read, when};
+/// What a job on the phone's messages brings back for the Phone page.
+pub enum News {
+    Read(Texts),
+    Deleted(Deleted),
+    Sims(Vec<Sim>),
+    Sent(Sent),
+    Kept(Vec<Kept>),
+}
+
 pub use send::{MOST, Outcome, Sent, Sim, numbers_in, parts, send, sims};
