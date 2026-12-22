@@ -20,7 +20,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
   commit that builds, passes `cargo fmt`, `cargo clippy -D warnings` and `cargo test`, and
   leaves the app usable.
 - **Respect the Not planned list.** Nothing here overrides the "Not planned" and "Never" lists in
-  [README](../../README.md#roadmap). Where a group touches one of those lines it says so.
+  the [roadmap](../ROADMAP.md#not-planned). Where a group touches one of those lines it says so.
 
 ## Order and dependencies
 
@@ -48,7 +48,7 @@ group is done and CI passes. A release with a feature group raises the minor ver
 
 How to build, test and check the work is in [AGENTS.md](../../AGENTS.md).
 
-Which version each group is planned for is in the [README's roadmap](../../README.md#roadmap).
+Which version each group is planned for is in the [roadmap](../ROADMAP.md).
 The first order, from before 2.0: **00 → 01 → 02 → 03 → 04 → 07 → 05 → 06 → 09 → 08 → 10 → 11 → 12 →
 15 → 14 → 13 → 16.** 01 and 02 close the biggest gap against every paid suite. 03 must
 settle the folder layout before 04 encrypts it. 07 is the most-asked-for feature after
@@ -70,4 +70,4 @@ in parallel without touching the same files much.
 | Deleted-data recovery | Needs root to work and over-promises without it. |
 | Screen-lock or FRP removal, fake GPS, password readers | Never: clashes with the trust promise. |
 | Media downloader, storage-saver recompression | Legal risk; we keep originals. |
-| Reminder pop-ups, accounts, telemetry, ads | Never (README's Not planned list). |
+| Reminder pop-ups, accounts, telemetry, ads | Never (the roadmap's Never list). |
