@@ -736,3 +736,6 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Read page shows the chats alone, newest first, under "WhatsApp chats in" and the backup's
      name; search finds a word in a chat; a sent photo opens from its message; a group
      message starts with who sent it; no exports folder was made; the key field is empty after.
+166. [manual] On Linux, do steps 162 and 165 with the same backup, once on the home drive and once
+     on a FAT32 or exFAT USB stick. Look for: Open chats opens index.html in the browser, Read
+     here shows the same chats as on Windows, and a sent photo opens in the picture viewer.
