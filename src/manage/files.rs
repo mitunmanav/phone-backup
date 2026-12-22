@@ -223,6 +223,8 @@ pub fn dates(times: &[i64]) -> Vec<String> {
         .collect()
 }
 
+const TOO_BIG_HERE: &str = "it is 4 GB or more, which a drive formatted as FAT32 cannot hold; copy \
+     it to a drive formatted as exFAT or NTFS";
 const OUTSIDE: &str = "Only the phone's own storage and its SD card can be changed from here.";
 const BAD_NAME: &str = "That name cannot be used on the phone.";
 const APP_FOLDER: &str = "Apps keep their own files in Android, and only they may change them.";
@@ -286,6 +288,9 @@ pub fn copy_to_pc(
 ) -> Copied {
     let mut done = Copied::default();
     let base = format!("{}/", base.trim_end_matches('/'));
+    // A USB stick formatted FAT32 cannot hold a file of 4 GB or more: such a file would fail
+    // only after it was all sent.
+    let fat32 = disk::is_fat32(to);
     for (n, file) in files.iter().enumerate() {
         if stopped() || phone.interrupted().is_some() {
             done.failed
@@ -297,6 +302,10 @@ pub fn copy_to_pc(
             total: files.len(),
             now: file.path.clone(),
         });
+        if fat32 && file.size > disk::FAT32_MOST {
+            done.failed.push(format!("{} ({TOO_BIG_HERE})", file.path));
+            continue;
+        }
         let rel = file.path.strip_prefix(&base).unwrap_or(&file.path);
         let mut dir = to.to_path_buf();
         let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();

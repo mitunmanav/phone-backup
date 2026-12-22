@@ -70,6 +70,25 @@ fn a_folder_copies_to_this_computer_whole_beside_what_is_there() {
 }
 
 #[test]
+fn a_video_too_big_for_a_fat32_stick_is_named_and_the_rest_still_copy() {
+    let phone = phone();
+    phone.put("/sdcard/DCIM/Camera/VID_1.mp4", "long video");
+    phone.claim_size("/sdcard/DCIM/Camera/VID_1.mp4", 5_000_000_000);
+    let tree = Tree::read(&phone).unwrap();
+    let to = folder();
+    let _stick = phone_backup::disk::force_fat32(to.path());
+
+    let files = tree.files_of(&["/sdcard/DCIM/Camera".into()]);
+    let done = copy_to_pc(&phone, &files, "/sdcard/DCIM", to.path(), &quiet);
+
+    assert_eq!(done.copied, 2, "{:?}", done.failed);
+    assert_eq!(done.failed.len(), 1);
+    assert!(done.failed[0].contains("VID_1.mp4"), "{:?}", done.failed);
+    assert!(done.failed[0].contains("FAT32"), "{:?}", done.failed);
+    assert!(!to.path().join("Camera").join("VID_1.mp4").exists());
+}
+
+#[test]
 fn a_copy_cut_off_by_the_cable_leaves_no_half_file() {
     let phone = phone();
     let tree = Tree::read(&phone).unwrap();
