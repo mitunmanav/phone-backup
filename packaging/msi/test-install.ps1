@@ -28,12 +28,21 @@ function Entries {
         foreach ($key in Get-ChildItem $place) {
             [pscustomobject]@{
                 Place     = $key.Name
+                Code      = $key.PSChildName
                 Name      = $key.GetValue('DisplayName')
                 Version   = $key.GetValue('DisplayVersion')
                 Publisher = $key.GetValue('Publisher')
             }
         }
     }
+}
+
+# Who Windows Installer says it is for. The place of the entry does not tell: an administrator's
+# install for one user is listed under HKEY_LOCAL_MACHINE too.
+function For-OneUser([string]$code) {
+    $installer = New-Object -ComObject WindowsInstaller.Installer
+    $type = $installer.GetType().InvokeMember('ProductInfo', 'GetProperty', $null, $installer, @($code, 'AssignmentType'))
+    "$type" -eq '0'
 }
 
 function Entry {
@@ -63,7 +72,7 @@ try {
         throw 'No entry in Installed apps.'
     }
     Write-Host "Installed apps shows: $($entry.Name) $($entry.Version) by $($entry.Publisher)"
-    if ($entry.Place -notlike 'HKEY_CURRENT_USER*') { throw "The app is not installed for this user alone: $($entry.Place)" }
+    if (-not (For-OneUser $entry.Code)) { throw 'The app is installed for every user, not for this one alone.' }
     if (Get-Process 'phone-backup' -ErrorAction SilentlyContinue) { throw 'A silent install must not open the app.' }
 
     Write-Host 'Starting the app from the Start menu...'
