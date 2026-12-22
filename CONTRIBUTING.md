@@ -39,6 +39,7 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Settings kept between runs | `src/app/prefs.rs` |
 | Test data for screens (`PB_FIXTURE`) | `src/app/fixture.rs` |
 | End-of-job sounds | `src/app/sound.rs` |
+| The app's words in other languages | `assets/lang/`, one file per language; how they are read and found in `src/app/lang.rs`. `docs/LANGUAGES.md` says how to correct or add one |
 | Progress messages, Stop and Pause | `src/job.rs` |
 | Sizes, counts and lists in messages | `src/words.rs` |
 | Free space, a drive that says it is failing (`src/disk/health.rs`), safe names, the Recycle Bin, safe writes, the Store version and its tools folder | `src/disk/`; the Store version and the tools folder in `src/disk/package.rs`; the lock that keeps two computers out of one backup in `src/disk/lock.rs` |

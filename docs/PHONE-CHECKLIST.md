@@ -971,3 +971,22 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      for: the same results as on Windows. Videos show their name instead of a picture, and open
      in the desktop's own player. The folder and file choosers are the desktop's own, and the
      print button opens the browser's print page.
+237. [manual] In Settings, set the text size to 150 and 200 percent and go through every page. Look
+     for: nothing cut off or out of reach, and the same size after the app is opened again.
+238. [manual] Turn on a contrast theme in Windows Settings, Accessibility, Contrast themes while
+     the app is open. Look for: the app changes at once to black and white with one bright colour,
+     every button and tick is easy to see, and it changes back when the theme is turned off.
+239. [manual] Do a backup and a restore with Narrator on and without a mouse, then again with
+     NVDA. Look for: each button, tile and line is read with its name and whether it is on, the
+     end of the job is read, and the ring always shows where you are.
+240. [manual] Press each shortcut on the Keyboard shortcuts page, once with nothing running and
+     once during a backup. Look for: each does what the page says, and Esc asks before it stops
+     a job.
+241. [manual] Drag a backup folder from File Explorer onto the window, then a folder that is no
+     backup. Look for: the first opens on the Restore page, and the second says why it cannot.
+242. [manual] Install the .msi on a Windows PC, start the app from the Start menu, back up a phone,
+     install the next version over it, then uninstall it. Look for: no question about an
+     administrator, settings and backups kept each time, and no trace in the Start menu at the end.
+243. [manual] In Settings, choose each language in turn, best with someone who speaks it, and do a
+     backup, a check and a restore. Look for: no word cut off, nothing in English but the details
+     of a problem, and sentences a person would say. Hindi letters must show whole, with every dot.

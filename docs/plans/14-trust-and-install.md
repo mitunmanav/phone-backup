@@ -72,3 +72,14 @@ options allow", and *Comfort* listed "a plain list of what the app never does".
 
 Automatic updates (keep the manual check; an auto-updater is another trust question),
 Mac notarisation (16).
+
+## What was built (2.9.0)
+
+- `deny.toml` and a CI step: every crate's licence must fit the app's, and all come from crates.io.
+- "What it never does" is a page in Settings (`src/app/ui/docs.rs`) and an answer in the FAQ.
+- The helper's SHA-256 stands on the privacy page, to compare with the release's `SHA256SUMS`.
+- A per-user installer (`packaging/msi/`), built and tried in CI: install, update and uninstall. It
+  keeps settings and backups.
+- The winget manifests (`packaging/winget/`) are filled in by each release. The owner sends them.
+- `docs/REBUILD.md`: how to check a download, or build the same exe again.
+- Left out: signing. It needs the owner's application to SignPath, and their approval.

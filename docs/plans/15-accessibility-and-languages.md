@@ -68,3 +68,16 @@ accessibility, so doing it well is a way to stand out.
 ## Not in this group
 
 Mac and Linux builds (16).
+
+## What was built (2.9.0)
+
+- Screen readers: every control has a name, and every word on a page can be read
+  (`src/app/ui/reader_tests.rs` walks every page).
+- Keyboard: shortcuts, listed on their own page (`src/app/ui/keys.rs`).
+- Text size from 100 to 200 percent, and high-contrast colours that follow the system.
+- A backup folder dropped on the window opens it (`src/app/ui/dropped.rs`).
+- Languages (`src/app/lang.rs`, `docs/LANGUAGES.md`): Spanish, Portuguese (Brazil), French, German,
+  Indonesian and Hindi, as `.po` files instead of Fluent: common tools open them, and the English
+  sentence is the key, so the code still reads as the window does and nothing is ever shown as a
+  key. Numbers and sizes are written as the language does.
+- No fonts are bundled for Windows, whose own fonts hold every letter of these languages.
