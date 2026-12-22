@@ -5,11 +5,13 @@
 mod fit;
 mod guide;
 mod layout;
+mod picture;
 mod read;
 
 pub use fit::{Fitted, LeftOut, fit, placed_by_touch};
 pub use guide::{Step, guide, progress};
 pub use layout::{FILE, Grid, Item, Kind, Layout, Place, home_app_name, saved};
+pub use picture::{Picture, pictures};
 pub use read::{NO_HOME_APP, Read, read_home_screen};
 
 /// A package name as Android writes one: letters, digits, dots and underscores, with a dot in
