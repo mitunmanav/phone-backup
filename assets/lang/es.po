@@ -413,7 +413,7 @@ msgstr "Apps"
 msgid "Without logins"
 msgstr "Sin cuentas"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Contacts"
 msgstr "Contactos"
 
@@ -429,7 +429,7 @@ msgstr "Llamadas"
 msgid "Calls in and out"
 msgstr "Hechas y recibidas"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Messages"
 msgstr "Mensajes"
 
@@ -925,7 +925,7 @@ msgstr "Sin límite"
 msgid "Leave out"
 msgstr "Dejar fuera"
 
-#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
 msgid "Remove"
 msgstr "Quitar"
 
@@ -933,7 +933,7 @@ msgstr "Quitar"
 msgid "*.tmp or Movies/Old/**"
 msgstr "*.tmp o Movies/Old/**"
 
-#: src/app/ui/backup_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs
 msgid "Add"
 msgstr "Añadir"
 
@@ -968,6 +968,18 @@ msgstr "Números bloqueados"
 #: src/app/ui/backup_tab.rs
 msgid "About {} in {} will be backed up."
 msgstr "Se copiarán unos {} en {}."
+
+#: src/app/ui/backup_tab.rs
+msgid "Messages older than {}"
+msgstr "Mensajes de hace más de {}"
+
+#: src/app/ui/backup_tab.rs
+msgid "They can go from the phone now. The backup is checked first, then you see how many there are, and nothing goes without your yes."
+msgstr "Ya se pueden quitar del teléfono. Primero se comprueba la copia, luego ves cuántos son, y no se borra nada sin tu permiso."
+
+#: src/app/ui/backup_tab.rs
+msgid "Check the backup and show them…"
+msgstr "Comprobar la copia y mostrarlos…"
 
 #: src/app/ui/backup_tab.rs
 msgid "1 phone was not backed up"
@@ -1048,6 +1060,18 @@ msgstr "Abrir informe"
 #: src/app/ui/backup_tab.rs
 msgid "Copy problem list"
 msgstr "Copiar lista de problemas"
+
+#: src/app/ui/backup_tab.rs
+msgid "After a backup, offer to delete from the phone messages older than"
+msgstr "Después de una copia, ofrecer borrar del teléfono los mensajes de hace más de"
+
+#: src/app/ui/backup_tab.rs
+msgid "Never"
+msgstr "Nunca"
+
+#: src/app/ui/backup_tab.rs
+msgid "The backup is checked first, and nothing goes without your yes."
+msgstr "Primero se comprueba la copia, y no se borra nada sin tu permiso."
 
 #: src/app/ui/backup_tab.rs
 msgid "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar."
@@ -1305,7 +1329,7 @@ msgstr "Antes de conectar {}"
 msgid "I understand, connect"
 msgstr "Entendido, conectar"
 
-#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs
+#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs src/app/ui/texts_tab.rs
 msgid "Cancel"
 msgstr "Cancelar"
 
@@ -1441,7 +1465,7 @@ msgstr "Esta copia no tiene mensajes de texto ni multimedia."
 msgid "A picture message sent to several people goes with the first of them, as on the Read page. Conversations that start after this backup are left out until you tick them."
 msgstr "Un mensaje multimedia enviado a varias personas va con la primera de ellas, como en la página Leer. Las conversaciones que empiecen después de esta copia quedan fuera hasta que las marques."
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "Find a name or number"
 msgstr "Buscar un nombre o número"
 
@@ -1449,11 +1473,11 @@ msgstr "Buscar un nombre o número"
 msgid "{} of {} conversations chosen."
 msgstr "{} de {} conversaciones elegidas."
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "1 message"
 msgstr "1 mensaje"
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "{} messages"
 msgstr "{} mensajes"
 
@@ -1929,7 +1953,7 @@ msgstr "La primera copia ocupa más o menos lo mismo que lo que hay en el teléf
 msgid "Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings."
 msgstr "Las copias son archivos normales, salvo que les pongas una contraseña con Bloquear en Restaurar. La privacidad y la licencia están en Ajustes."
 
-#: src/app/ui/docs.rs src/app/ui/viewer.rs
+#: src/app/ui/docs.rs src/app/ui/people_tab.rs src/app/ui/texts_tab.rs src/app/ui/viewer.rs
 msgid "Back"
 msgstr "Atrás"
 
@@ -2213,6 +2237,254 @@ msgstr "Ctrl + 0"
 msgid "Back to the usual size"
 msgstr "Volver al tamaño normal"
 
+#: src/app/ui/people_tab.rs
+msgid "On the phone only"
+msgstr "Solo en el teléfono"
+
+#: src/app/ui/people_tab.rs
+msgid "1 contact"
+msgstr "1 contacto"
+
+#: src/app/ui/people_tab.rs
+msgid "{} contacts"
+msgstr "{} contactos"
+
+#: src/app/ui/people_tab.rs
+msgid "{} and {} more"
+msgstr "{} y {} más"
+
+#: src/app/ui/people_tab.rs
+msgid "A change here also reaches {}, and every device that uses it."
+msgstr "Un cambio aquí también llega a {} y a todos los dispositivos que la usan."
+
+#: src/app/ui/people_tab.rs
+msgid "Your contacts are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "Tus contactos se leen con Phone Backup Helper, que se instala en el teléfono para eso y se quita después."
+
+#: src/app/ui/people_tab.rs
+msgid "Read the contacts"
+msgstr "Leer los contactos"
+
+#: src/app/ui/people_tab.rs
+msgid "New contact"
+msgstr "Contacto nuevo"
+
+#: src/app/ui/people_tab.rs
+msgid "Import…"
+msgstr "Importar…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save to a file…"
+msgstr "Guardar en un archivo…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} to a file…"
+msgstr "Guardar {} en un archivo…"
+
+#: src/app/ui/people_tab.rs src/app/ui/tools_page.rs
+msgid "Find duplicates"
+msgstr "Buscar duplicados"
+
+#: src/app/ui/people_tab.rs
+msgid "Join"
+msgstr "Unir"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete…"
+msgstr "Eliminar…"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Put back…"
+msgstr "Recuperar…"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Refresh"
+msgstr "Actualizar"
+
+#: src/app/ui/people_tab.rs
+msgid "Search by name, number or email"
+msgstr "Buscar por nombre, número o correo"
+
+#: src/app/ui/people_tab.rs
+msgid "There are no contacts on this phone."
+msgstr "No hay contactos en este teléfono."
+
+#: src/app/ui/people_tab.rs
+msgid "No contact matches."
+msgstr "Ningún contacto coincide."
+
+#: src/app/ui/people_tab.rs
+msgid "No name"
+msgstr "Sin nombre"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete {} from the phone: {}?"
+msgstr "¿Eliminar {} del teléfono: {}?"
+
+#: src/app/ui/people_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back."
+msgstr "Primero se guarda una copia en la copia de seguridad del teléfono, así que se pueden recuperar."
+
+#: src/app/ui/people_tab.rs
+msgid "They also go from {}."
+msgstr "También se borran de {}."
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
+msgid "Delete from the phone"
+msgstr "Eliminar del teléfono"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} as:"
+msgstr "Guardar {} como:"
+
+#: src/app/ui/people_tab.rs
+msgid "Contact cards (.vcf)"
+msgstr "Tarjetas de contacto (.vcf)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Google Contacts (.csv)"
+msgstr "Tabla para Contactos de Google (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Outlook (.csv)"
+msgstr "Tabla para Outlook (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Add to the phone"
+msgstr "Añadir al teléfono"
+
+#: src/app/ui/people_tab.rs
+msgid "Keep in"
+msgstr "Guardar en"
+
+#: src/app/ui/people_tab.rs
+msgid "No duplicates found."
+msgstr "No se encontraron duplicados."
+
+#: src/app/ui/people_tab.rs
+msgid "Each line looks like one person: the names agree, and a number or email is the same. Joined, the phone shows them as one contact, and nothing is lost. Untick what is not the same person."
+msgstr "Cada línea parece una sola persona: los nombres coinciden y un número o correo es el mismo. Al unirlos, el teléfono los muestra como un solo contacto y no se pierde nada. Desmarca lo que no sea la misma persona."
+
+#: src/app/ui/people_tab.rs
+msgid "Join the ones ticked ({})"
+msgstr "Unir los marcados ({})"
+
+#: src/app/ui/people_tab.rs
+msgid "Nothing was changed or deleted from here yet."
+msgstr "Todavía no se ha cambiado ni borrado nada desde aquí."
+
+#: src/app/ui/people_tab.rs
+msgid "Contacts as they were before each change made here. Those deleted are added again; those changed get their old details back."
+msgstr "Los contactos como estaban antes de cada cambio hecho aquí. Los borrados se añaden de nuevo; los cambiados recuperan sus datos anteriores."
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a delete"
+msgstr "{}, antes de un borrado"
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a change"
+msgstr "{}, antes de un cambio"
+
+#: src/app/ui/people_tab.rs
+msgid "Save on the phone"
+msgstr "Guardar en el teléfono"
+
+#: src/app/ui/people_tab.rs
+msgid "Split into its parts"
+msgstr "Separar en sus partes"
+
+#: src/app/ui/people_tab.rs
+msgid "The app this contact belongs to takes no changes from others."
+msgstr "La aplicación de este contacto no acepta cambios de otras."
+
+#: src/app/ui/people_tab.rs
+msgid "The contact's photo"
+msgstr "La foto del contacto"
+
+#: src/app/ui/people_tab.rs
+msgid "Choose a photo…"
+msgstr "Elegir una foto…"
+
+#: src/app/ui/people_tab.rs
+msgid "Pictures"
+msgstr "Imágenes"
+
+#: src/app/ui/people_tab.rs
+msgid "Remove the photo"
+msgstr "Quitar la foto"
+
+#: src/app/ui/people_tab.rs
+msgid "Groups"
+msgstr "Grupos"
+
+#: src/app/ui/people_tab.rs
+msgid "New group"
+msgstr "Grupo nuevo"
+
+#: src/app/ui/people_tab.rs
+msgid "Number"
+msgstr "Número"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a number"
+msgstr "Añadir un número"
+
+#: src/app/ui/people_tab.rs
+msgid "Email"
+msgstr "Correo"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an email"
+msgstr "Añadir un correo"
+
+#: src/app/ui/people_tab.rs
+msgid "Address"
+msgstr "Dirección"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an address"
+msgstr "Añadir una dirección"
+
+#: src/app/ui/people_tab.rs
+msgid "Website"
+msgstr "Sitio web"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a website"
+msgstr "Añadir un sitio web"
+
+#: src/app/ui/people_tab.rs
+msgid "First name"
+msgstr "Nombre"
+
+#: src/app/ui/people_tab.rs
+msgid "Last name"
+msgstr "Apellidos"
+
+#: src/app/ui/people_tab.rs
+msgid "Company"
+msgstr "Empresa"
+
+#: src/app/ui/people_tab.rs
+msgid "Job title"
+msgstr "Cargo"
+
+#: src/app/ui/people_tab.rs
+msgid "Birthday"
+msgstr "Cumpleaños"
+
+#: src/app/ui/people_tab.rs
+msgid "Note"
+msgstr "Nota"
+
+#: src/app/ui/people_tab.rs
+msgid "Other"
+msgstr "Otro"
+
+#: src/app/ui/people_tab.rs
+msgid "Type of {}"
+msgstr "Tipo de {}"
+
 #: src/app/ui/phone_page.rs
 msgid "Reading the phone's files…"
 msgstr "Leyendo los archivos del teléfono…"
@@ -2252,10 +2524,6 @@ msgstr "Deteniendo…"
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "SD card {}"
 msgstr "Tarjeta SD {}"
-
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Refresh"
-msgstr "Actualizar"
 
 #: src/app/ui/phone_page.rs src/app/ui/restore_tab.rs
 msgid "Rename"
@@ -2305,10 +2573,6 @@ msgstr "Se movieron {}."
 msgid "Cancel move"
 msgstr "Cancelar mover"
 
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Delete…"
-msgstr "Eliminar…"
-
 #: src/app/ui/phone_page.rs
 msgid "Open the folder to move them to, then press Move here."
 msgstr "Abre la carpeta de destino y pulsa Mover aquí."
@@ -2324,10 +2588,6 @@ msgstr " y {} más"
 #: src/app/ui/phone_page.rs
 msgid " from the phone: {} in all. They do not go to a bin."
 msgstr " del teléfono: {} en total. No van a una papelera."
-
-#: src/app/ui/phone_page.rs
-msgid "Delete from the phone"
-msgstr "Eliminar del teléfono"
 
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "Deleted {}."
@@ -2424,6 +2684,10 @@ msgstr "Guardar…"
 #: src/app/ui/phone_page.rs
 msgid "Saved {} to {}."
 msgstr "{} se guardó en {}."
+
+#: src/app/ui/phone_page.rs
+msgid "Put back"
+msgstr "Recuperar"
 
 #: src/app/ui/photos_page.rs
 msgid "January"
@@ -2765,7 +3029,7 @@ msgstr "{} de {}"
 msgid "{} · {}/s"
 msgstr "{} · {}/s"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Picture message"
 msgstr "Mensaje multimedia"
 
@@ -2773,11 +3037,11 @@ msgstr "Mensaje multimedia"
 msgid "Show earlier ({})"
 msgstr "Mostrar anteriores ({})"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Me"
 msgstr "Yo"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Them"
 msgstr "La otra persona"
 
@@ -4337,6 +4601,146 @@ msgstr "{} usados, {} libres"
 msgid "{} of files. This phone does not say how much room it has."
 msgstr "{} de archivos. Este teléfono no dice cuánto espacio tiene."
 
+#: src/app/ui/texts_tab.rs
+msgid "6 months"
+msgstr "6 meses"
+
+#: src/app/ui/texts_tab.rs
+msgid "1 year"
+msgstr "1 año"
+
+#: src/app/ui/texts_tab.rs
+msgid "2 years"
+msgstr "2 años"
+
+#: src/app/ui/texts_tab.rs
+msgid "5 years"
+msgstr "5 años"
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {}."
+msgstr "Enviado a {}."
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {} people, one by one."
+msgstr "Enviado a {} personas, una por una."
+
+#: src/app/ui/texts_tab.rs
+msgid "Only the first part of the text went out to {}."
+msgstr "A {} solo le salió la primera parte del mensaje."
+
+#: src/app/ui/texts_tab.rs
+msgid "Not sent to {}: {}."
+msgstr "No se envió a {}: {}."
+
+#: src/app/ui/texts_tab.rs
+msgid "The phone did not say whether the text to {} went out. Look on the phone before you send it again."
+msgstr "El teléfono no dijo si el mensaje para {} salió. Míralo en el teléfono antes de enviarlo otra vez."
+
+#: src/app/ui/texts_tab.rs
+msgid "checked in the backup, from every conversation"
+msgstr "comprobados en la copia, de todas las conversaciones"
+
+#: src/app/ui/texts_tab.rs
+msgid "Your messages are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "Tus mensajes se leen con Phone Backup Helper, que se instala en el teléfono para eso y se quita después."
+
+#: src/app/ui/texts_tab.rs
+msgid "Read the messages"
+msgstr "Leer los mensajes"
+
+#: src/app/ui/texts_tab.rs
+msgid "New message"
+msgstr "Mensaje nuevo"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete older ones…"
+msgstr "Borrar los antiguos…"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages on this phone."
+msgstr "No hay mensajes en este teléfono."
+
+#: src/app/ui/texts_tab.rs
+msgid "No conversation matches."
+msgstr "Ninguna conversación coincide."
+
+#: src/app/ui/texts_tab.rs
+msgid "Unknown"
+msgstr "Desconocido"
+
+#: src/app/ui/texts_tab.rs
+msgid "Choose messages"
+msgstr "Elegir mensajes"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete {}…"
+msgstr "Eliminar {}…"
+
+#: src/app/ui/texts_tab.rs
+msgid "This sender takes no answers."
+msgstr "Este remitente no admite respuestas."
+
+#: src/app/ui/texts_tab.rs
+msgid "Write a text"
+msgstr "Escribir un mensaje"
+
+#: src/app/ui/texts_tab.rs
+msgid "Me, not sent"
+msgstr "Yo, sin enviar"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send"
+msgstr "Enviar"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send to {} people"
+msgstr "Enviar a {} personas"
+
+#: src/app/ui/texts_tab.rs
+msgid "Goes out as {} texts to each person."
+msgstr "Sale como {} mensajes para cada persona."
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages with {} older than:"
+msgstr "Borrar los mensajes con {} de hace más de:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of every conversation older than:"
+msgstr "Borrar los mensajes de todas las conversaciones de hace más de:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of the chosen conversations older than:"
+msgstr "Borrar los mensajes de las conversaciones elegidas de hace más de:"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages that old."
+msgstr "No hay mensajes tan antiguos."
+
+#: src/app/ui/texts_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back. The phone then asks to make Phone Backup Helper its messages app: say yes, and your own app is put back right after."
+msgstr "Primero se guarda una copia en la copia de seguridad del teléfono, así que se pueden recuperar. Después el teléfono pide que Phone Backup Helper sea su aplicación de mensajes: acepta, y la tuya vuelve justo después."
+
+#: src/app/ui/texts_tab.rs
+msgid "No messages were deleted from here yet."
+msgstr "Todavía no se ha borrado ningún mensaje desde aquí."
+
+#: src/app/ui/texts_tab.rs
+msgid "Messages deleted from here. Those the phone still has are not added twice."
+msgstr "Mensajes borrados desde aquí. Los que el teléfono aún tiene no se añaden dos veces."
+
+#: src/app/ui/texts_tab.rs
+msgid "A text goes to at most {} people at once."
+msgstr "Un mensaje va a {} personas como máximo a la vez."
+
+#: src/app/ui/texts_tab.rs
+msgid "To: a name or number"
+msgstr "Para: un nombre o número"
+
+#: src/app/ui/texts_tab.rs
+msgid "SIM card to send from"
+msgstr "Tarjeta SIM para enviar"
+
 #: src/app/ui/tools_page.rs
 msgid "Read"
 msgstr "Leer"
@@ -4598,8 +5002,8 @@ msgid "Import from other apps"
 msgstr "Importar de otras apps"
 
 #: src/app/ui/tools_page.rs
-msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
-msgstr "Crea una copia con lo que guardaron otras apps: los archivos .xml de SMS Backup & Restore, contactos (.vcf), calendarios (.ics), o un Google Takeout descomprimido con sus fotos. Después puedes leerla, buscar en ella y restaurarla como cualquier otra."
+msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
+msgstr "Crea una copia con lo que guardaron otras aplicaciones: los archivos .xml de SMS Backup & Restore, contactos (.vcf o .csv), calendarios (.ics) o un Google Takeout descomprimido con sus fotos. Luego puedes leerla, buscar en ella y restaurarla como cualquier otra."
 
 #: src/app/ui/tools_page.rs
 msgid "It always makes a new backup. Your files and your other backups stay as they are."
@@ -4844,10 +5248,6 @@ msgstr "Eliminar las copias marcadas…"
 #: src/app/ui/tools_page.rs
 msgid "Find again"
 msgstr "Buscar otra vez"
-
-#: src/app/ui/tools_page.rs
-msgid "Find duplicates"
-msgstr "Buscar duplicados"
 
 #: src/app/ui/tools_page.rs
 msgid "Texts, calls, contacts and calendars"
@@ -5810,8 +6210,8 @@ msgid "Nothing could be read. {}"
 msgstr "No se pudo leer nada. {}"
 
 #: src/app/lang/library.rs
-msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or the folder of an unpacked Google Takeout."
-msgstr "Ahí no hay nada que importar. Elige los archivos .xml de SMS Backup & Restore, contactos (.vcf), calendarios (.ics), o la carpeta de un Google Takeout descomprimido."
+msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or the folder of an unpacked Google Takeout."
+msgstr "Ahí no hay nada que importar. Elige los archivos .xml de SMS Backup & Restore, contactos (.vcf o .csv), calendarios (.ics) o la carpeta de un Google Takeout descomprimido."
 
 #: src/app/lang/library.rs
 msgid "There is nothing to import there."
@@ -6640,3 +7040,327 @@ msgstr "No se pudieron leer los mensajes multimedia de {}; solo pueden pasar los
 #: src/app/lang/library.rs
 msgid "Picture messages from {} could not be saved on this computer; only those saved in an earlier backup of it can move."
 msgstr "No se pudieron guardar en este equipo los mensajes multimedia de {}; solo pueden pasar los guardados en una copia anterior."
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each contact is kept in the phone's backup before it is changed or deleted."
+msgstr "Haz primero una copia de este teléfono: se guarda en ella cada contacto antes de cambiarlo o borrarlo."
+
+#: src/app/lang/library.rs
+msgid "This contact changed on the phone meanwhile, so nothing was changed. Look at it again first."
+msgstr "Este contacto cambió en el teléfono mientras tanto, así que no se cambió nada. Vuelve a mirarlo primero."
+
+#: src/app/lang/library.rs
+msgid "This phone has no backup yet, so there is no copy to put back."
+msgstr "Este teléfono aún no tiene copia, así que no hay nada que recuperar."
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your contacts. Allow its permissions on the phone, then try again."
+msgstr "El teléfono no dejó que Phone Backup Helper usara tus contactos. Dale los permisos en el teléfono e inténtalo de nuevo."
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so it is not known whether everything was changed. Plug it back in and press Refresh."
+msgstr "El teléfono dejó de responder, así que no se sabe si se cambió todo. Conéctalo de nuevo y pulsa Actualizar."
+
+#: src/app/lang/library.rs
+msgid "The phone refused."
+msgstr "El teléfono se negó."
+
+#: src/app/lang/library.rs
+msgid "The phone could not do it ({})."
+msgstr "El teléfono no pudo hacerlo ({})."
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's contacts…"
+msgstr "Leyendo los contactos del teléfono…"
+
+#: src/app/lang/library.rs
+msgid "Saving the contact…"
+msgstr "Guardando el contacto…"
+
+#: src/app/lang/library.rs
+msgid "Added the contact."
+msgstr "Contacto añadido."
+
+#: src/app/lang/library.rs
+msgid "The phone did not take the contact."
+msgstr "El teléfono no aceptó el contacto."
+
+#: src/app/lang/library.rs
+msgid "Nothing was changed."
+msgstr "No se cambió nada."
+
+#: src/app/lang/library.rs
+msgid "Saved the contact. A copy of the old one is in the phone's backup."
+msgstr "Contacto guardado. En la copia del teléfono queda el anterior."
+
+#: src/app/lang/library.rs
+msgid "The phone did not take every change to this contact. Look at it again."
+msgstr "El teléfono no aceptó todos los cambios de este contacto. Míralo otra vez."
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: its app takes no changes from others."
+msgstr "Quedó 1 contacto: su aplicación no acepta cambios de otras."
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: their app takes no changes from others."
+msgstr "Quedaron {} contactos: su aplicación no acepta cambios de otras."
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: it changed on the phone meanwhile."
+msgstr "Quedó 1 contacto: cambió en el teléfono mientras tanto."
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: they changed on the phone meanwhile."
+msgstr "Quedaron {} contactos: cambiaron en el teléfono mientras tanto."
+
+#: src/app/lang/library.rs
+msgid "Nothing was deleted.{}"
+msgstr "No se borró nada.{}"
+
+#: src/app/lang/library.rs
+msgid "Deleted {}. A copy is in the phone's backup.{}"
+msgstr "Eliminado: {}. Queda una copia en la copia de seguridad del teléfono.{}"
+
+#: src/app/lang/library.rs
+msgid "The phone did not delete {}."
+msgstr "El teléfono no borró {}."
+
+#: src/app/lang/library.rs
+msgid "Joining contacts…"
+msgstr "Uniendo contactos…"
+
+#: src/app/lang/library.rs
+msgid "Joined {} into {}."
+msgstr "{} unidos en {}."
+
+#: src/app/lang/library.rs
+msgid "The phone did not join {}."
+msgstr "El teléfono no unió {}."
+
+#: src/app/lang/library.rs
+msgid "Splitting the contact…"
+msgstr "Separando el contacto…"
+
+#: src/app/lang/library.rs
+msgid "Split it into {}."
+msgstr "Separado en {}."
+
+#: src/app/lang/library.rs
+msgid "The phone did not split the contact."
+msgstr "El teléfono no separó el contacto."
+
+#: src/app/lang/library.rs
+msgid "Checking the contacts on the phone…"
+msgstr "Comprobando los contactos del teléfono…"
+
+#: src/app/lang/library.rs
+msgid "Adding contacts: {} of {}"
+msgstr "Añadiendo contactos: {} de {}"
+
+#: src/app/lang/library.rs
+msgid "Added {} of {}."
+msgstr "Añadidos {} de {}."
+
+#: src/app/lang/library.rs
+msgid "On the phone already: {}."
+msgstr "Ya estaban en el teléfono: {}."
+
+#: src/app/lang/library.rs
+msgid "The contacts are on the phone as they were already."
+msgstr "Los contactos ya están en el teléfono como estaban."
+
+#: src/app/lang/library.rs
+msgid "Putting the contacts back…"
+msgstr "Recuperando los contactos…"
+
+#: src/app/lang/library.rs
+msgid "Put {} of {} back."
+msgstr "Recuperados {} de {}."
+
+#: src/app/lang/library.rs
+msgid "Mobile"
+msgstr "Móvil"
+
+#: src/app/lang/library.rs
+msgid "Home"
+msgstr "Casa"
+
+#: src/app/lang/library.rs
+msgid "Work"
+msgstr "Trabajo"
+
+#: src/app/lang/library.rs
+msgid "Main"
+msgstr "Principal"
+
+#: src/app/lang/library.rs
+msgid "Work fax"
+msgstr "Fax del trabajo"
+
+#: src/app/lang/library.rs
+msgid "Home fax"
+msgstr "Fax de casa"
+
+#: src/app/lang/library.rs
+msgid "Pager"
+msgstr "Buscapersonas"
+
+#: src/app/lang/library.rs
+msgid "Write a name, a number or an email first."
+msgstr "Escribe primero un nombre, un número o un correo."
+
+#: src/app/lang/library.rs
+msgid "Write the birthday as year, month and day, such as 1990-05-12, or --05-12 without the year."
+msgstr "Escribe el cumpleaños como año, mes y día, por ejemplo 1990-05-12, o --05-12 sin el año."
+
+#: src/app/lang/library.rs
+msgid "This picture could not be read. Choose a JPG or PNG."
+msgstr "No se pudo leer esta imagen. Elige un JPG o PNG."
+
+#: src/app/lang/library.rs
+msgid "Cannot open the picture: {}"
+msgstr "No se puede abrir la imagen: {}"
+
+#: src/app/lang/library.rs
+msgid "The copy kept first did not read back as written, so nothing on the phone was changed. Check the backup drive."
+msgstr "La copia previa no se leyó igual que se escribió, así que no se cambió nada en el teléfono. Revisa la unidad de las copias."
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing on the phone was changed."
+msgstr "No se pudo guardar primero una copia en la copia de seguridad del teléfono ({}), así que no se cambió nada en el teléfono."
+
+#: src/app/lang/library.rs
+msgid "Found {}."
+msgstr "Encontrado: {}."
+
+#: src/app/lang/library.rs
+msgid "There are none in {}."
+msgstr "No hay ninguno en {}."
+
+#: src/app/lang/library.rs
+msgid "There are no contacts in that file. Choose a .vcf file, or a .csv table saved by Google Contacts or Outlook."
+msgstr "No hay contactos en ese archivo. Elige un archivo .vcf o una tabla .csv guardada por Contactos de Google u Outlook."
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each message is kept in the phone's backup before it is deleted."
+msgstr "Haz primero una copia de este teléfono: se guarda en ella cada mensaje antes de borrarlo."
+
+#: src/app/lang/library.rs
+msgid "Checking the backup…"
+msgstr "Comprobando la copia…"
+
+#: src/app/lang/library.rs
+msgid "The backup did not pass its check, so nothing is deleted. {}"
+msgstr "La copia no pasó la comprobación, así que no se borra nada. {}"
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's messages…"
+msgstr "Leyendo los mensajes del teléfono…"
+
+#: src/app/lang/library.rs
+msgid "{} with pictures left on the phone: back up again first, so their pictures are saved."
+msgstr "Con imágenes, quedan en el teléfono {}: haz otra copia primero para guardar sus imágenes."
+
+#: src/app/lang/library.rs
+msgid "These messages are not on the phone any more."
+msgstr "Estos mensajes ya no están en el teléfono."
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was deleted."
+msgstr "Detenido. No se borró nada."
+
+#: src/app/lang/library.rs
+msgid "Keeping a copy in the phone's backup…"
+msgstr "Guardando una copia en la copia de seguridad del teléfono…"
+
+#: src/app/lang/library.rs
+msgid "Deleting…"
+msgstr "Borrando…"
+
+#: src/app/lang/library.rs
+msgid "Deleted {} from the phone. A copy is in the phone's backup.{}"
+msgstr "Eliminado del teléfono: {}. Queda una copia en la copia de seguridad del teléfono.{}"
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing was deleted."
+msgstr "No se pudo guardar primero una copia en la copia de seguridad del teléfono ({}), así que no se borró nada."
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your messages. Allow its permissions on the phone, then try again."
+msgstr "El teléfono no dejó que Phone Backup Helper usara tus mensajes. Dale los permisos en el teléfono e inténtalo de nuevo."
+
+#: src/app/lang/library.rs
+msgid "Phone Backup Helper stopped being the messages app, so the rest were left on the phone."
+msgstr "Phone Backup Helper dejó de ser la aplicación de mensajes, así que los demás se quedaron en el teléfono."
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering. Plug it back in and press Refresh to see what is there now."
+msgstr "El teléfono dejó de responder. Conéctalo de nuevo y pulsa Actualizar para ver qué hay ahora."
+
+#: src/app/lang/library.rs
+msgid "{} is not a phone number."
+msgstr "{} no es un número de teléfono."
+
+#: src/app/lang/library.rs
+msgid "Write a phone number first."
+msgstr "Escribe primero un número de teléfono."
+
+#: src/app/lang/library.rs
+msgid "Write a text and choose who gets it first."
+msgstr "Escribe un mensaje y elige primero quién lo recibe."
+
+#: src/app/lang/library.rs
+msgid "Sending…"
+msgstr "Enviando…"
+
+#: src/app/lang/library.rs
+msgid "Sending {} of {}…"
+msgstr "Enviando {} de {}…"
+
+#: src/app/lang/library.rs
+msgid "Nothing was sent: on the phone, allow Phone Backup Helper to send texts, then press Send again."
+msgstr "No se envió nada: en el teléfono, permite que Phone Backup Helper envíe mensajes y pulsa Enviar otra vez."
+
+#: src/app/lang/library.rs
+msgid "This text is too long to send."
+msgstr "Este mensaje es demasiado largo para enviarlo."
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was sent."
+msgstr "Detenido. No se envió nada."
+
+#: src/app/lang/library.rs
+msgid "the phone is in flight mode"
+msgstr "el teléfono está en modo avión"
+
+#: src/app/lang/library.rs
+msgid "the phone has no signal"
+msgstr "el teléfono no tiene cobertura"
+
+#: src/app/lang/library.rs
+msgid "the phone or its user refused it"
+msgstr "el teléfono o su dueño lo rechazó"
+
+#: src/app/lang/library.rs
+msgid "the network did not take it"
+msgstr "la red no lo aceptó"
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so no message was deleted."
+msgstr "El teléfono dejó de responder, así que no se borró ningún mensaje."
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: on {}, Phone Backup Helper was not chosen as the messages app. Try again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
+msgstr "No se borró ningún mensaje: en {}, no se eligió Phone Backup Helper como aplicación de mensajes. Inténtalo de nuevo y elígela cuando el teléfono lo pida. Si no lo pide, elígela en Ajustes, en Aplicaciones predeterminadas."
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: the phone did not make Phone Backup Helper its messages app. Try again and choose it when the phone asks."
+msgstr "No se borró ningún mensaje: el teléfono no puso Phone Backup Helper como su aplicación de mensajes. Inténtalo de nuevo y elígela cuando el teléfono lo pida."
+
+#: src/app/lang/library.rs
+msgid "it did not read back as written"
+msgstr "no se leyó igual que se escribió"
+
+#: src/app/lang/library.rs
+msgid "the backup's picture messages could not be read"
+msgstr "no se pudieron leer los mensajes con imágenes de la copia"

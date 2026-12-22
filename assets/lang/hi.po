@@ -413,7 +413,7 @@ msgstr "ऐप"
 msgid "Without logins"
 msgstr "लॉगिन नहीं"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Contacts"
 msgstr "संपर्क"
 
@@ -429,7 +429,7 @@ msgstr "कॉल"
 msgid "Calls in and out"
 msgstr "आई और गई"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Messages"
 msgstr "मैसेज"
 
@@ -925,7 +925,7 @@ msgstr "कोई सीमा नहीं"
 msgid "Leave out"
 msgstr "छोड़ें"
 
-#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
 msgid "Remove"
 msgstr "हटाएँ"
 
@@ -933,7 +933,7 @@ msgstr "हटाएँ"
 msgid "*.tmp or Movies/Old/**"
 msgstr "*.tmp, या Movies/Old/**"
 
-#: src/app/ui/backup_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs
 msgid "Add"
 msgstr "जोड़ें"
 
@@ -968,6 +968,18 @@ msgstr "ब्लॉक किए गए नंबर"
 #: src/app/ui/backup_tab.rs
 msgid "About {} in {} will be backed up."
 msgstr "{1} में से करीब {0} का बैकअप।"
+
+#: src/app/ui/backup_tab.rs
+msgid "Messages older than {}"
+msgstr "{} से पुराने मैसेज"
+
+#: src/app/ui/backup_tab.rs
+msgid "They can go from the phone now. The backup is checked first, then you see how many there are, and nothing goes without your yes."
+msgstr "अब ये फ़ोन से हट सकते हैं। पहले बैकअप की जाँच होती है, फिर आप देखते हैं कि कितने हैं, और आपकी हाँ के बिना कुछ नहीं हटता।"
+
+#: src/app/ui/backup_tab.rs
+msgid "Check the backup and show them…"
+msgstr "बैकअप जाँचें और दिखाएँ…"
 
 #: src/app/ui/backup_tab.rs
 msgid "1 phone was not backed up"
@@ -1048,6 +1060,18 @@ msgstr "रिपोर्ट खोलें"
 #: src/app/ui/backup_tab.rs
 msgid "Copy problem list"
 msgstr "समस्याओं की सूची कॉपी करें"
+
+#: src/app/ui/backup_tab.rs
+msgid "After a backup, offer to delete from the phone messages older than"
+msgstr "बैकअप के बाद फ़ोन से इससे पुराने मैसेज मिटाने का विकल्प दें:"
+
+#: src/app/ui/backup_tab.rs
+msgid "Never"
+msgstr "कभी नहीं"
+
+#: src/app/ui/backup_tab.rs
+msgid "The backup is checked first, and nothing goes without your yes."
+msgstr "पहले बैकअप की जाँच होती है, और आपकी हाँ के बिना कुछ नहीं हटता।"
 
 #: src/app/ui/backup_tab.rs
 msgid "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar."
@@ -1305,7 +1329,7 @@ msgstr "{} जोड़ने से पहले"
 msgid "I understand, connect"
 msgstr "ठीक है, जोड़ें"
 
-#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs
+#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs src/app/ui/texts_tab.rs
 msgid "Cancel"
 msgstr "रद्द करें"
 
@@ -1441,7 +1465,7 @@ msgstr "इस बैकअप में SMS या MMS नहीं हैं�
 msgid "A picture message sent to several people goes with the first of them, as on the Read page. Conversations that start after this backup are left out until you tick them."
 msgstr "कई लोगों को भेजा गया MMS उनमें से पहले के साथ रहता है, जैसे पढ़ें पेज पर। इस बैकअप के बाद शुरू हुई बातचीत तब तक बाहर रहती है जब तक आप उस पर टिक न करें।"
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "Find a name or number"
 msgstr "नाम या नंबर खोजें"
 
@@ -1449,11 +1473,11 @@ msgstr "नाम या नंबर खोजें"
 msgid "{} of {} conversations chosen."
 msgstr "{1} में से {0} बातचीत चुनी गईं।"
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "1 message"
 msgstr "1 मैसेज"
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "{} messages"
 msgstr "{} मैसेज"
 
@@ -1929,7 +1953,7 @@ msgstr "पहला बैकअप लगभग उतना बड़ा ह�
 msgid "Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings."
 msgstr "बैकअप आम फ़ाइलें हैं, जब तक आप रीस्टोर में लॉक करें से उसे पासवर्ड न दें। निजता और लाइसेंस सेटिंग में हैं।"
 
-#: src/app/ui/docs.rs src/app/ui/viewer.rs
+#: src/app/ui/docs.rs src/app/ui/people_tab.rs src/app/ui/texts_tab.rs src/app/ui/viewer.rs
 msgid "Back"
 msgstr "वापस"
 
@@ -2213,6 +2237,254 @@ msgstr "Ctrl + 0"
 msgid "Back to the usual size"
 msgstr "वापस आम साइज़"
 
+#: src/app/ui/people_tab.rs
+msgid "On the phone only"
+msgstr "सिर्फ़ फ़ोन पर"
+
+#: src/app/ui/people_tab.rs
+msgid "1 contact"
+msgstr "1 संपर्क"
+
+#: src/app/ui/people_tab.rs
+msgid "{} contacts"
+msgstr "{} संपर्क"
+
+#: src/app/ui/people_tab.rs
+msgid "{} and {} more"
+msgstr "{} और {} और"
+
+#: src/app/ui/people_tab.rs
+msgid "A change here also reaches {}, and every device that uses it."
+msgstr "यहाँ किया बदलाव {} में और उसे इस्तेमाल करने वाले हर डिवाइस पर भी पहुँचता है।"
+
+#: src/app/ui/people_tab.rs
+msgid "Your contacts are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "आपके संपर्क Phone Backup Helper से पढ़े जाते हैं, जिसे इसके लिए फ़ोन पर डाला जाता है और बाद में हटा दिया जाता है।"
+
+#: src/app/ui/people_tab.rs
+msgid "Read the contacts"
+msgstr "संपर्क पढ़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "New contact"
+msgstr "नया संपर्क"
+
+#: src/app/ui/people_tab.rs
+msgid "Import…"
+msgstr "इंपोर्ट करें…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save to a file…"
+msgstr "फ़ाइल में सेव करें…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} to a file…"
+msgstr "{} फ़ाइल में सेव करें…"
+
+#: src/app/ui/people_tab.rs src/app/ui/tools_page.rs
+msgid "Find duplicates"
+msgstr "दोहरी खोजें"
+
+#: src/app/ui/people_tab.rs
+msgid "Join"
+msgstr "जोड़ें"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete…"
+msgstr "मिटाएँ…"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Put back…"
+msgstr "वापस लाएँ…"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Refresh"
+msgstr "रीफ़्रेश"
+
+#: src/app/ui/people_tab.rs
+msgid "Search by name, number or email"
+msgstr "नाम, नंबर या ईमेल से खोजें"
+
+#: src/app/ui/people_tab.rs
+msgid "There are no contacts on this phone."
+msgstr "इस फ़ोन पर कोई संपर्क नहीं है।"
+
+#: src/app/ui/people_tab.rs
+msgid "No contact matches."
+msgstr "कोई संपर्क नहीं मिला।"
+
+#: src/app/ui/people_tab.rs
+msgid "No name"
+msgstr "नाम नहीं"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete {} from the phone: {}?"
+msgstr "फ़ोन से {} मिटाएँ: {}?"
+
+#: src/app/ui/people_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back."
+msgstr "पहले एक कॉपी फ़ोन के बैकअप में जाती है, इसलिए इन्हें वापस लाया जा सकता है।"
+
+#: src/app/ui/people_tab.rs
+msgid "They also go from {}."
+msgstr "ये {} से भी हट जाएँगे।"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
+msgid "Delete from the phone"
+msgstr "फ़ोन से मिटाएँ"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} as:"
+msgstr "{} इस रूप में सेव करें:"
+
+#: src/app/ui/people_tab.rs
+msgid "Contact cards (.vcf)"
+msgstr "संपर्क कार्ड (.vcf)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Google Contacts (.csv)"
+msgstr "Google Contacts के लिए तालिका (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Outlook (.csv)"
+msgstr "Outlook के लिए तालिका (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Add to the phone"
+msgstr "फ़ोन में जोड़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "Keep in"
+msgstr "यहाँ रखें"
+
+#: src/app/ui/people_tab.rs
+msgid "No duplicates found."
+msgstr "कोई डुप्लीकेट नहीं मिला।"
+
+#: src/app/ui/people_tab.rs
+msgid "Each line looks like one person: the names agree, and a number or email is the same. Joined, the phone shows them as one contact, and nothing is lost. Untick what is not the same person."
+msgstr "हर लाइन एक ही व्यक्ति की लगती है: नाम मिलते हैं और कोई नंबर या ईमेल एक ही है। जोड़ने पर फ़ोन इन्हें एक संपर्क की तरह दिखाता है और कुछ नहीं खोता। जो एक ही व्यक्ति नहीं है, उसका टिक हटाएँ।"
+
+#: src/app/ui/people_tab.rs
+msgid "Join the ones ticked ({})"
+msgstr "टिक किए हुए जोड़ें ({})"
+
+#: src/app/ui/people_tab.rs
+msgid "Nothing was changed or deleted from here yet."
+msgstr "यहाँ से अब तक कुछ बदला या मिटाया नहीं गया।"
+
+#: src/app/ui/people_tab.rs
+msgid "Contacts as they were before each change made here. Those deleted are added again; those changed get their old details back."
+msgstr "संपर्क जैसे यहाँ के हर बदलाव से पहले थे। मिटाए गए फिर जुड़ जाते हैं; बदले गए अपनी पुरानी जानकारी वापस पाते हैं।"
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a delete"
+msgstr "{}, मिटाने से पहले"
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a change"
+msgstr "{}, बदलाव से पहले"
+
+#: src/app/ui/people_tab.rs
+msgid "Save on the phone"
+msgstr "फ़ोन पर सेव करें"
+
+#: src/app/ui/people_tab.rs
+msgid "Split into its parts"
+msgstr "हिस्सों में अलग करें"
+
+#: src/app/ui/people_tab.rs
+msgid "The app this contact belongs to takes no changes from others."
+msgstr "इस संपर्क का ऐप दूसरों के बदलाव नहीं लेता।"
+
+#: src/app/ui/people_tab.rs
+msgid "The contact's photo"
+msgstr "संपर्क की फ़ोटो"
+
+#: src/app/ui/people_tab.rs
+msgid "Choose a photo…"
+msgstr "फ़ोटो चुनें…"
+
+#: src/app/ui/people_tab.rs
+msgid "Pictures"
+msgstr "तस्वीरें"
+
+#: src/app/ui/people_tab.rs
+msgid "Remove the photo"
+msgstr "फ़ोटो हटाएँ"
+
+#: src/app/ui/people_tab.rs
+msgid "Groups"
+msgstr "ग्रुप"
+
+#: src/app/ui/people_tab.rs
+msgid "New group"
+msgstr "नया ग्रुप"
+
+#: src/app/ui/people_tab.rs
+msgid "Number"
+msgstr "नंबर"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a number"
+msgstr "नंबर जोड़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "Email"
+msgstr "ईमेल"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an email"
+msgstr "ईमेल जोड़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "Address"
+msgstr "पता"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an address"
+msgstr "पता जोड़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "Website"
+msgstr "वेबसाइट"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a website"
+msgstr "वेबसाइट जोड़ें"
+
+#: src/app/ui/people_tab.rs
+msgid "First name"
+msgstr "पहला नाम"
+
+#: src/app/ui/people_tab.rs
+msgid "Last name"
+msgstr "उपनाम"
+
+#: src/app/ui/people_tab.rs
+msgid "Company"
+msgstr "कंपनी"
+
+#: src/app/ui/people_tab.rs
+msgid "Job title"
+msgstr "पद"
+
+#: src/app/ui/people_tab.rs
+msgid "Birthday"
+msgstr "जन्मदिन"
+
+#: src/app/ui/people_tab.rs
+msgid "Note"
+msgstr "नोट"
+
+#: src/app/ui/people_tab.rs
+msgid "Other"
+msgstr "अन्य"
+
+#: src/app/ui/people_tab.rs
+msgid "Type of {}"
+msgstr "{} का प्रकार"
+
 #: src/app/ui/phone_page.rs
 msgid "Reading the phone's files…"
 msgstr "फ़ोन की फ़ाइलें पढ़ी जा रही हैं…"
@@ -2252,10 +2524,6 @@ msgstr "रुक रहा है…"
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "SD card {}"
 msgstr "SD कार्ड {}"
-
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Refresh"
-msgstr "रीफ़्रेश"
 
 #: src/app/ui/phone_page.rs src/app/ui/restore_tab.rs
 msgid "Rename"
@@ -2305,10 +2573,6 @@ msgstr "{} दूसरी जगह गईं।"
 msgid "Cancel move"
 msgstr "रहने दें"
 
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Delete…"
-msgstr "मिटाएँ…"
-
 #: src/app/ui/phone_page.rs
 msgid "Open the folder to move them to, then press Move here."
 msgstr "जिस फ़ोल्डर में ले जाना है उसे खोलें, फिर यहाँ लाएँ पर क्लिक करें।"
@@ -2324,10 +2588,6 @@ msgstr " और {} और"
 #: src/app/ui/phone_page.rs
 msgid " from the phone: {} in all. They do not go to a bin."
 msgstr " फ़ोन से: कुल {}। वे ट्रैश में नहीं जातीं।"
-
-#: src/app/ui/phone_page.rs
-msgid "Delete from the phone"
-msgstr "फ़ोन से मिटाएँ"
 
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "Deleted {}."
@@ -2424,6 +2684,10 @@ msgstr "सहेजें…"
 #: src/app/ui/phone_page.rs
 msgid "Saved {} to {}."
 msgstr "{} को {} में सहेजा गया।"
+
+#: src/app/ui/phone_page.rs
+msgid "Put back"
+msgstr "वापस लाएँ"
 
 #: src/app/ui/photos_page.rs
 msgid "January"
@@ -2765,7 +3029,7 @@ msgstr "{1} में से {0}"
 msgid "{} · {}/s"
 msgstr "{} · {}/से"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Picture message"
 msgstr "MMS"
 
@@ -2773,11 +3037,11 @@ msgstr "MMS"
 msgid "Show earlier ({})"
 msgstr "इससे पहले के दिखाएँ ({})"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Me"
 msgstr "मैं"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Them"
 msgstr "दूसरा व्यक्ति"
 
@@ -4337,6 +4601,146 @@ msgstr "{} इस्तेमाल में, {} ख़ाली"
 msgid "{} of files. This phone does not say how much room it has."
 msgstr "{} की फ़ाइलें। यह फ़ोन नहीं बताता कि उसमें कितनी जगह है।"
 
+#: src/app/ui/texts_tab.rs
+msgid "6 months"
+msgstr "6 महीने"
+
+#: src/app/ui/texts_tab.rs
+msgid "1 year"
+msgstr "1 साल"
+
+#: src/app/ui/texts_tab.rs
+msgid "2 years"
+msgstr "2 साल"
+
+#: src/app/ui/texts_tab.rs
+msgid "5 years"
+msgstr "5 साल"
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {}."
+msgstr "{} को भेजा गया।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {} people, one by one."
+msgstr "{} लोगों को भेजा गया, एक-एक करके।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Only the first part of the text went out to {}."
+msgstr "{} को मैसेज का सिर्फ़ पहला हिस्सा गया।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Not sent to {}: {}."
+msgstr "{} को नहीं भेजा गया: {}।"
+
+#: src/app/ui/texts_tab.rs
+msgid "The phone did not say whether the text to {} went out. Look on the phone before you send it again."
+msgstr "फ़ोन ने नहीं बताया कि {} को मैसेज गया या नहीं। दोबारा भेजने से पहले फ़ोन पर देख लें।"
+
+#: src/app/ui/texts_tab.rs
+msgid "checked in the backup, from every conversation"
+msgstr "बैकअप में जाँचे हुए, सभी बातचीत से"
+
+#: src/app/ui/texts_tab.rs
+msgid "Your messages are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "आपके मैसेज Phone Backup Helper से पढ़े जाते हैं, जिसे इसके लिए फ़ोन पर डाला जाता है और बाद में हटा दिया जाता है।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Read the messages"
+msgstr "मैसेज पढ़ें"
+
+#: src/app/ui/texts_tab.rs
+msgid "New message"
+msgstr "नया मैसेज"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete older ones…"
+msgstr "पुराने मिटाएँ…"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages on this phone."
+msgstr "इस फ़ोन पर कोई मैसेज नहीं है।"
+
+#: src/app/ui/texts_tab.rs
+msgid "No conversation matches."
+msgstr "कोई बातचीत नहीं मिली।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Unknown"
+msgstr "अनजान"
+
+#: src/app/ui/texts_tab.rs
+msgid "Choose messages"
+msgstr "मैसेज चुनें"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete {}…"
+msgstr "{} मिटाएँ…"
+
+#: src/app/ui/texts_tab.rs
+msgid "This sender takes no answers."
+msgstr "यह भेजने वाला जवाब नहीं लेता।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Write a text"
+msgstr "मैसेज लिखें"
+
+#: src/app/ui/texts_tab.rs
+msgid "Me, not sent"
+msgstr "मैं, नहीं भेजा गया"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send"
+msgstr "भेजें"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send to {} people"
+msgstr "{} लोगों को भेजें"
+
+#: src/app/ui/texts_tab.rs
+msgid "Goes out as {} texts to each person."
+msgstr "हर व्यक्ति को {} मैसेज बनकर जाता है।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages with {} older than:"
+msgstr "{} के साथ इससे पुराने मैसेज मिटाएँ:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of every conversation older than:"
+msgstr "हर बातचीत के इससे पुराने मैसेज मिटाएँ:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of the chosen conversations older than:"
+msgstr "चुनी हुई बातचीत के इससे पुराने मैसेज मिटाएँ:"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages that old."
+msgstr "इतने पुराने मैसेज नहीं हैं।"
+
+#: src/app/ui/texts_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back. The phone then asks to make Phone Backup Helper its messages app: say yes, and your own app is put back right after."
+msgstr "पहले एक कॉपी फ़ोन के बैकअप में जाती है, इसलिए इन्हें वापस लाया जा सकता है। फिर फ़ोन Phone Backup Helper को अपना मैसेज ऐप बनाने के लिए पूछता है: हाँ कहें, आपका अपना ऐप तुरंत बाद वापस आ जाता है।"
+
+#: src/app/ui/texts_tab.rs
+msgid "No messages were deleted from here yet."
+msgstr "यहाँ से अब तक कोई मैसेज नहीं मिटाया गया।"
+
+#: src/app/ui/texts_tab.rs
+msgid "Messages deleted from here. Those the phone still has are not added twice."
+msgstr "यहाँ से मिटाए गए मैसेज। जो फ़ोन पर अब भी हैं, वे दोबारा नहीं जुड़ते।"
+
+#: src/app/ui/texts_tab.rs
+msgid "A text goes to at most {} people at once."
+msgstr "एक मैसेज एक बार में ज़्यादा से ज़्यादा {} लोगों को जाता है।"
+
+#: src/app/ui/texts_tab.rs
+msgid "To: a name or number"
+msgstr "किसे: नाम या नंबर"
+
+#: src/app/ui/texts_tab.rs
+msgid "SIM card to send from"
+msgstr "भेजने के लिए सिम कार्ड"
+
 #: src/app/ui/tools_page.rs
 msgid "Read"
 msgstr "पढ़ें"
@@ -4598,8 +5002,8 @@ msgid "Import from other apps"
 msgstr "दूसरे ऐप से इंपोर्ट"
 
 #: src/app/ui/tools_page.rs
-msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
-msgstr "दूसरे ऐप ने जो सहेजा है उससे बैकअप बनाता है: SMS Backup & Restore की .xml फ़ाइलें, संपर्क (.vcf), कैलेंडर (.ics), या अनज़िप किया हुआ Google Takeout, उसके फ़ोटो के साथ। फिर आप उसे किसी भी बैकअप की तरह पढ़, खोज और रीस्टोर कर सकते हैं।"
+msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
+msgstr "दूसरे ऐप ने जो सेव किया उससे बैकअप बनाता है: SMS Backup & Restore की .xml फ़ाइलें, संपर्क (.vcf या .csv), कैलेंडर (.ics), या फ़ोटो के साथ अनज़िप किया हुआ Google Takeout। फिर आप उसे किसी भी दूसरे बैकअप की तरह पढ़, खोज और रीस्टोर कर सकते हैं।"
 
 #: src/app/ui/tools_page.rs
 msgid "It always makes a new backup. Your files and your other backups stay as they are."
@@ -4844,10 +5248,6 @@ msgstr "टिक की हुई कॉपी मिटाएँ…"
 #: src/app/ui/tools_page.rs
 msgid "Find again"
 msgstr "फिर से खोजें"
-
-#: src/app/ui/tools_page.rs
-msgid "Find duplicates"
-msgstr "दोहरी खोजें"
 
 #: src/app/ui/tools_page.rs
 msgid "Texts, calls, contacts and calendars"
@@ -5810,8 +6210,8 @@ msgid "Nothing could be read. {}"
 msgstr "कुछ नहीं पढ़ा जा सका। {}"
 
 #: src/app/lang/library.rs
-msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or the folder of an unpacked Google Takeout."
-msgstr "वहाँ इंपोर्ट करने को कुछ नहीं है। SMS Backup & Restore की .xml फ़ाइलें, संपर्क (.vcf), कैलेंडर (.ics), या अनज़िप किए हुए Google Takeout का फ़ोल्डर चुनें।"
+msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or the folder of an unpacked Google Takeout."
+msgstr "वहाँ इंपोर्ट करने के लिए कुछ नहीं है। SMS Backup & Restore की .xml फ़ाइलें, संपर्क (.vcf या .csv), कैलेंडर (.ics), या अनज़िप किए हुए Google Takeout का फ़ोल्डर चुनें।"
 
 #: src/app/lang/library.rs
 msgid "There is nothing to import there."
@@ -6640,3 +7040,327 @@ msgstr "{} के MMS नहीं पढ़े जा सके; सिर्�
 #: src/app/lang/library.rs
 msgid "Picture messages from {} could not be saved on this computer; only those saved in an earlier backup of it can move."
 msgstr "{} के MMS इस कंप्यूटर पर नहीं सहेजे जा सके; सिर्फ़ पिछले बैकअप वाले जा सकते हैं।"
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each contact is kept in the phone's backup before it is changed or deleted."
+msgstr "पहले इस फ़ोन का बैकअप लें: बदलने या मिटाने से पहले हर संपर्क की कॉपी उसमें रखी जाती है।"
+
+#: src/app/lang/library.rs
+msgid "This contact changed on the phone meanwhile, so nothing was changed. Look at it again first."
+msgstr "इस बीच यह संपर्क फ़ोन पर बदल गया, इसलिए कुछ नहीं बदला गया। पहले इसे फिर से देखें।"
+
+#: src/app/lang/library.rs
+msgid "This phone has no backup yet, so there is no copy to put back."
+msgstr "इस फ़ोन का अभी कोई बैकअप नहीं है, इसलिए वापस लाने के लिए कोई कॉपी नहीं है।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your contacts. Allow its permissions on the phone, then try again."
+msgstr "फ़ोन ने Phone Backup Helper को आपके संपर्क इस्तेमाल नहीं करने दिए। फ़ोन पर अनुमति दें, फिर दोबारा कोशिश करें।"
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so it is not known whether everything was changed. Plug it back in and press Refresh."
+msgstr "फ़ोन ने जवाब देना बंद कर दिया, इसलिए पता नहीं कि सब कुछ बदला या नहीं। उसे फिर से लगाएँ और रीफ़्रेश पर क्लिक करें।"
+
+#: src/app/lang/library.rs
+msgid "The phone refused."
+msgstr "फ़ोन ने मना कर दिया।"
+
+#: src/app/lang/library.rs
+msgid "The phone could not do it ({})."
+msgstr "फ़ोन यह नहीं कर सका ({})।"
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's contacts…"
+msgstr "फ़ोन के संपर्क पढ़े जा रहे हैं…"
+
+#: src/app/lang/library.rs
+msgid "Saving the contact…"
+msgstr "संपर्क सेव हो रहा है…"
+
+#: src/app/lang/library.rs
+msgid "Added the contact."
+msgstr "संपर्क जोड़ा गया।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not take the contact."
+msgstr "फ़ोन ने संपर्क नहीं लिया।"
+
+#: src/app/lang/library.rs
+msgid "Nothing was changed."
+msgstr "कुछ नहीं बदला गया।"
+
+#: src/app/lang/library.rs
+msgid "Saved the contact. A copy of the old one is in the phone's backup."
+msgstr "संपर्क सेव हुआ। पुराने की कॉपी फ़ोन के बैकअप में है।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not take every change to this contact. Look at it again."
+msgstr "फ़ोन ने इस संपर्क के सारे बदलाव नहीं लिए। इसे फिर से देखें।"
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: its app takes no changes from others."
+msgstr "1 संपर्क छोड़ा गया: उसका ऐप दूसरों के बदलाव नहीं लेता।"
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: their app takes no changes from others."
+msgstr "{} संपर्क छोड़े गए: उनका ऐप दूसरों के बदलाव नहीं लेता।"
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: it changed on the phone meanwhile."
+msgstr "1 संपर्क छोड़ा गया: वह इस बीच फ़ोन पर बदल गया।"
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: they changed on the phone meanwhile."
+msgstr "{} संपर्क छोड़े गए: वे इस बीच फ़ोन पर बदल गए।"
+
+#: src/app/lang/library.rs
+msgid "Nothing was deleted.{}"
+msgstr "कुछ नहीं मिटाया गया।{}"
+
+#: src/app/lang/library.rs
+msgid "Deleted {}. A copy is in the phone's backup.{}"
+msgstr "{} मिटाए गए। एक कॉपी फ़ोन के बैकअप में है।{}"
+
+#: src/app/lang/library.rs
+msgid "The phone did not delete {}."
+msgstr "फ़ोन ने {} नहीं मिटाए।"
+
+#: src/app/lang/library.rs
+msgid "Joining contacts…"
+msgstr "संपर्क जोड़े जा रहे हैं…"
+
+#: src/app/lang/library.rs
+msgid "Joined {} into {}."
+msgstr "{} को जोड़कर {} बनाए गए।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not join {}."
+msgstr "फ़ोन ने {} नहीं जोड़े।"
+
+#: src/app/lang/library.rs
+msgid "Splitting the contact…"
+msgstr "संपर्क अलग किया जा रहा है…"
+
+#: src/app/lang/library.rs
+msgid "Split it into {}."
+msgstr "{} में अलग किया गया।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not split the contact."
+msgstr "फ़ोन ने संपर्क अलग नहीं किया।"
+
+#: src/app/lang/library.rs
+msgid "Checking the contacts on the phone…"
+msgstr "फ़ोन के संपर्क जाँचे जा रहे हैं…"
+
+#: src/app/lang/library.rs
+msgid "Adding contacts: {} of {}"
+msgstr "संपर्क जोड़े जा रहे हैं: {} / {}"
+
+#: src/app/lang/library.rs
+msgid "Added {} of {}."
+msgstr "{} / {} जोड़े गए।"
+
+#: src/app/lang/library.rs
+msgid "On the phone already: {}."
+msgstr "पहले से फ़ोन पर: {}।"
+
+#: src/app/lang/library.rs
+msgid "The contacts are on the phone as they were already."
+msgstr "संपर्क फ़ोन पर पहले से वैसे ही हैं जैसे थे।"
+
+#: src/app/lang/library.rs
+msgid "Putting the contacts back…"
+msgstr "संपर्क वापस लाए जा रहे हैं…"
+
+#: src/app/lang/library.rs
+msgid "Put {} of {} back."
+msgstr "{} / {} वापस लाए गए।"
+
+#: src/app/lang/library.rs
+msgid "Mobile"
+msgstr "मोबाइल"
+
+#: src/app/lang/library.rs
+msgid "Home"
+msgstr "घर"
+
+#: src/app/lang/library.rs
+msgid "Work"
+msgstr "काम"
+
+#: src/app/lang/library.rs
+msgid "Main"
+msgstr "मुख्य"
+
+#: src/app/lang/library.rs
+msgid "Work fax"
+msgstr "काम का फ़ैक्स"
+
+#: src/app/lang/library.rs
+msgid "Home fax"
+msgstr "घर का फ़ैक्स"
+
+#: src/app/lang/library.rs
+msgid "Pager"
+msgstr "पेजर"
+
+#: src/app/lang/library.rs
+msgid "Write a name, a number or an email first."
+msgstr "पहले कोई नाम, नंबर या ईमेल लिखें।"
+
+#: src/app/lang/library.rs
+msgid "Write the birthday as year, month and day, such as 1990-05-12, or --05-12 without the year."
+msgstr "जन्मदिन साल, महीना और दिन में लिखें, जैसे 1990-05-12, या साल के बिना --05-12।"
+
+#: src/app/lang/library.rs
+msgid "This picture could not be read. Choose a JPG or PNG."
+msgstr "यह तस्वीर पढ़ी नहीं जा सकी। JPG या PNG चुनें।"
+
+#: src/app/lang/library.rs
+msgid "Cannot open the picture: {}"
+msgstr "तस्वीर नहीं खुल सकी: {}"
+
+#: src/app/lang/library.rs
+msgid "The copy kept first did not read back as written, so nothing on the phone was changed. Check the backup drive."
+msgstr "पहले रखी गई कॉपी वैसी नहीं पढ़ी गई जैसी लिखी गई थी, इसलिए फ़ोन पर कुछ नहीं बदला गया। बैकअप ड्राइव जाँचें।"
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing on the phone was changed."
+msgstr "पहले फ़ोन के बैकअप में कॉपी नहीं रखी जा सकी ({}), इसलिए फ़ोन पर कुछ नहीं बदला गया।"
+
+#: src/app/lang/library.rs
+msgid "Found {}."
+msgstr "{} मिले।"
+
+#: src/app/lang/library.rs
+msgid "There are none in {}."
+msgstr "{} में कोई नहीं है।"
+
+#: src/app/lang/library.rs
+msgid "There are no contacts in that file. Choose a .vcf file, or a .csv table saved by Google Contacts or Outlook."
+msgstr "उस फ़ाइल में कोई संपर्क नहीं है। .vcf फ़ाइल चुनें, या Google Contacts या Outlook से सेव की गई .csv तालिका।"
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each message is kept in the phone's backup before it is deleted."
+msgstr "पहले इस फ़ोन का बैकअप लें: मिटाने से पहले हर मैसेज की कॉपी उसमें रखी जाती है।"
+
+#: src/app/lang/library.rs
+msgid "Checking the backup…"
+msgstr "बैकअप की जाँच हो रही है…"
+
+#: src/app/lang/library.rs
+msgid "The backup did not pass its check, so nothing is deleted. {}"
+msgstr "बैकअप जाँच में पास नहीं हुआ, इसलिए कुछ नहीं मिटाया गया। {}"
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's messages…"
+msgstr "फ़ोन के मैसेज पढ़े जा रहे हैं…"
+
+#: src/app/lang/library.rs
+msgid "{} with pictures left on the phone: back up again first, so their pictures are saved."
+msgstr "तस्वीरों वाले {} फ़ोन पर छोड़े गए: पहले फिर से बैकअप लें, ताकि उनकी तस्वीरें सेव हो जाएँ।"
+
+#: src/app/lang/library.rs
+msgid "These messages are not on the phone any more."
+msgstr "ये मैसेज अब फ़ोन पर नहीं हैं।"
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was deleted."
+msgstr "रोका गया। कुछ नहीं मिटाया गया।"
+
+#: src/app/lang/library.rs
+msgid "Keeping a copy in the phone's backup…"
+msgstr "फ़ोन के बैकअप में कॉपी रखी जा रही है…"
+
+#: src/app/lang/library.rs
+msgid "Deleting…"
+msgstr "मिटाया जा रहा है…"
+
+#: src/app/lang/library.rs
+msgid "Deleted {} from the phone. A copy is in the phone's backup.{}"
+msgstr "फ़ोन से {} मिटाए गए। एक कॉपी फ़ोन के बैकअप में है।{}"
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing was deleted."
+msgstr "पहले फ़ोन के बैकअप में कॉपी नहीं रखी जा सकी ({}), इसलिए कुछ नहीं मिटाया गया।"
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your messages. Allow its permissions on the phone, then try again."
+msgstr "फ़ोन ने Phone Backup Helper को आपके मैसेज इस्तेमाल नहीं करने दिए। फ़ोन पर अनुमति दें, फिर दोबारा कोशिश करें।"
+
+#: src/app/lang/library.rs
+msgid "Phone Backup Helper stopped being the messages app, so the rest were left on the phone."
+msgstr "Phone Backup Helper अब मैसेज ऐप नहीं रहा, इसलिए बाकी फ़ोन पर छोड़ दिए गए।"
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering. Plug it back in and press Refresh to see what is there now."
+msgstr "फ़ोन ने जवाब देना बंद कर दिया। अब उसमें क्या है, यह देखने के लिए उसे फिर से लगाएँ और रीफ़्रेश पर क्लिक करें।"
+
+#: src/app/lang/library.rs
+msgid "{} is not a phone number."
+msgstr "{} फ़ोन नंबर नहीं है।"
+
+#: src/app/lang/library.rs
+msgid "Write a phone number first."
+msgstr "पहले फ़ोन नंबर लिखें।"
+
+#: src/app/lang/library.rs
+msgid "Write a text and choose who gets it first."
+msgstr "पहले मैसेज लिखें और चुनें कि वह किसे मिले।"
+
+#: src/app/lang/library.rs
+msgid "Sending…"
+msgstr "भेजा जा रहा है…"
+
+#: src/app/lang/library.rs
+msgid "Sending {} of {}…"
+msgstr "{} / {} भेजा जा रहा है…"
+
+#: src/app/lang/library.rs
+msgid "Nothing was sent: on the phone, allow Phone Backup Helper to send texts, then press Send again."
+msgstr "कुछ नहीं भेजा गया: फ़ोन पर Phone Backup Helper को मैसेज भेजने की अनुमति दें, फिर से भेजें पर क्लिक करें।"
+
+#: src/app/lang/library.rs
+msgid "This text is too long to send."
+msgstr "यह मैसेज भेजने के लिए बहुत लंबा है।"
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was sent."
+msgstr "रोका गया। कुछ नहीं भेजा गया।"
+
+#: src/app/lang/library.rs
+msgid "the phone is in flight mode"
+msgstr "फ़ोन फ़्लाइट मोड में है"
+
+#: src/app/lang/library.rs
+msgid "the phone has no signal"
+msgstr "फ़ोन में सिग्नल नहीं है"
+
+#: src/app/lang/library.rs
+msgid "the phone or its user refused it"
+msgstr "फ़ोन या उसके मालिक ने मना किया"
+
+#: src/app/lang/library.rs
+msgid "the network did not take it"
+msgstr "नेटवर्क ने इसे नहीं लिया"
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so no message was deleted."
+msgstr "फ़ोन ने जवाब देना बंद कर दिया, इसलिए कोई मैसेज नहीं मिटाया गया।"
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: on {}, Phone Backup Helper was not chosen as the messages app. Try again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
+msgstr "कोई मैसेज नहीं मिटाया गया: {} पर Phone Backup Helper को मैसेज ऐप नहीं चुना गया। दोबारा कोशिश करें और फ़ोन के पूछने पर इसे चुनें। फ़ोन न पूछे, तो सेटिंग में डिफ़ॉल्ट ऐप में इसे चुनें।"
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: the phone did not make Phone Backup Helper its messages app. Try again and choose it when the phone asks."
+msgstr "कोई मैसेज नहीं मिटाया गया: फ़ोन ने Phone Backup Helper को अपना मैसेज ऐप नहीं बनाया। दोबारा कोशिश करें और फ़ोन के पूछने पर इसे चुनें।"
+
+#: src/app/lang/library.rs
+msgid "it did not read back as written"
+msgstr "वह वैसी नहीं पढ़ी गई जैसी लिखी गई थी"
+
+#: src/app/lang/library.rs
+msgid "the backup's picture messages could not be read"
+msgstr "बैकअप के तस्वीर वाले मैसेज पढ़े नहीं जा सके"

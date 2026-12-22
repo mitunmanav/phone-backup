@@ -413,7 +413,7 @@ msgstr "Aplikasi"
 msgid "Without logins"
 msgstr "Tanpa akun"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Contacts"
 msgstr "Kontak"
 
@@ -429,7 +429,7 @@ msgstr "Panggilan"
 msgid "Calls in and out"
 msgstr "Masuk dan keluar"
 
-#: src/app/ui/backup_tab.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs src/app/ui/read_page.rs src/app/ui/restore_tab.rs
 msgid "Messages"
 msgstr "Pesan"
 
@@ -925,7 +925,7 @@ msgstr "Tanpa batas"
 msgid "Leave out"
 msgstr "Lewati"
 
-#: src/app/ui/backup_tab.rs src/app/ui/phone_page.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
 msgid "Remove"
 msgstr "Hapus"
 
@@ -933,7 +933,7 @@ msgstr "Hapus"
 msgid "*.tmp or Movies/Old/**"
 msgstr "*.tmp, atau Movies/Old/**"
 
-#: src/app/ui/backup_tab.rs
+#: src/app/ui/backup_tab.rs src/app/ui/people_tab.rs
 msgid "Add"
 msgstr "Tambah"
 
@@ -968,6 +968,18 @@ msgstr "Nomor yang diblokir"
 #: src/app/ui/backup_tab.rs
 msgid "About {} in {} will be backed up."
 msgstr "Mencadangkan sekitar {} di {}."
+
+#: src/app/ui/backup_tab.rs
+msgid "Messages older than {}"
+msgstr "Pesan yang lebih lama dari {}"
+
+#: src/app/ui/backup_tab.rs
+msgid "They can go from the phone now. The backup is checked first, then you see how many there are, and nothing goes without your yes."
+msgstr "Sekarang pesan itu bisa dihapus dari ponsel. Cadangannya diperiksa dulu, lalu Anda melihat jumlahnya, dan tidak ada yang dihapus tanpa izin Anda."
+
+#: src/app/ui/backup_tab.rs
+msgid "Check the backup and show them…"
+msgstr "Periksa cadangan dan tampilkan…"
 
 #: src/app/ui/backup_tab.rs
 msgid "1 phone was not backed up"
@@ -1048,6 +1060,18 @@ msgstr "Buka laporan"
 #: src/app/ui/backup_tab.rs
 msgid "Copy problem list"
 msgstr "Salin daftar masalah"
+
+#: src/app/ui/backup_tab.rs
+msgid "After a backup, offer to delete from the phone messages older than"
+msgstr "Setelah mencadangkan, tawarkan untuk menghapus dari ponsel pesan yang lebih lama dari"
+
+#: src/app/ui/backup_tab.rs
+msgid "Never"
+msgstr "Jangan pernah"
+
+#: src/app/ui/backup_tab.rs
+msgid "The backup is checked first, and nothing goes without your yes."
+msgstr "Cadangan diperiksa dulu, dan tidak ada yang dihapus tanpa izin Anda."
 
 #: src/app/ui/backup_tab.rs
 msgid "A phone is plugged in with USB debugging on, but this computer does not let you use it yet. Unplug the phone and plug it in again. Still nothing? Sign in at the computer itself: the rule that lets you use it works only for the person sitting at it, not for one signed in from afar."
@@ -1305,7 +1329,7 @@ msgstr "Sebelum Anda menghubungkan {}"
 msgid "I understand, connect"
 msgstr "Saya mengerti, hubungkan"
 
-#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs
+#: src/app/ui/cloud.rs src/app/ui/home_tool.rs src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/picker.rs src/app/ui/restore_tab.rs src/app/ui/texts_tab.rs
 msgid "Cancel"
 msgstr "Batal"
 
@@ -1441,7 +1465,7 @@ msgstr "Cadangan ini tidak punya pesan teks atau gambar."
 msgid "A picture message sent to several people goes with the first of them, as on the Read page. Conversations that start after this backup are left out until you tick them."
 msgstr "Pesan gambar yang dikirim ke beberapa orang masuk ke orang pertama, seperti di halaman Baca. Percakapan yang dimulai setelah cadangan ini tidak ikut sampai Anda mencentangnya."
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "Find a name or number"
 msgstr "Cari nama atau nomor"
 
@@ -1449,11 +1473,11 @@ msgstr "Cari nama atau nomor"
 msgid "{} of {} conversations chosen."
 msgstr "{} dari {} percakapan dipilih."
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "1 message"
 msgstr "1 pesan"
 
-#: src/app/ui/conversations.rs
+#: src/app/ui/conversations.rs src/app/ui/texts_tab.rs
 msgid "{} messages"
 msgstr "{} pesan"
 
@@ -1929,7 +1953,7 @@ msgstr "Cadangan pertama kira-kira sebesar isi ponsel."
 msgid "Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings."
 msgstr "Cadangan adalah file biasa, kecuali Anda memberinya kata sandi dengan Kunci di Pulihkan. Privasi dan lisensi ada di Setelan."
 
-#: src/app/ui/docs.rs src/app/ui/viewer.rs
+#: src/app/ui/docs.rs src/app/ui/people_tab.rs src/app/ui/texts_tab.rs src/app/ui/viewer.rs
 msgid "Back"
 msgstr "Kembali"
 
@@ -2213,6 +2237,254 @@ msgstr "Ctrl + 0"
 msgid "Back to the usual size"
 msgstr "Kembali ke ukuran biasa"
 
+#: src/app/ui/people_tab.rs
+msgid "On the phone only"
+msgstr "Hanya di ponsel"
+
+#: src/app/ui/people_tab.rs
+msgid "1 contact"
+msgstr "1 kontak"
+
+#: src/app/ui/people_tab.rs
+msgid "{} contacts"
+msgstr "{} kontak"
+
+#: src/app/ui/people_tab.rs
+msgid "{} and {} more"
+msgstr "{} dan {} lainnya"
+
+#: src/app/ui/people_tab.rs
+msgid "A change here also reaches {}, and every device that uses it."
+msgstr "Perubahan di sini juga sampai ke {} dan setiap perangkat yang memakainya."
+
+#: src/app/ui/people_tab.rs
+msgid "Your contacts are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "Kontak Anda dibaca lewat Phone Backup Helper, yang dipasang di ponsel untuk itu dan dihapus setelahnya."
+
+#: src/app/ui/people_tab.rs
+msgid "Read the contacts"
+msgstr "Baca kontak"
+
+#: src/app/ui/people_tab.rs
+msgid "New contact"
+msgstr "Kontak baru"
+
+#: src/app/ui/people_tab.rs
+msgid "Import…"
+msgstr "Impor…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save to a file…"
+msgstr "Simpan ke file…"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} to a file…"
+msgstr "Simpan {} ke file…"
+
+#: src/app/ui/people_tab.rs src/app/ui/tools_page.rs
+msgid "Find duplicates"
+msgstr "Cari duplikat"
+
+#: src/app/ui/people_tab.rs
+msgid "Join"
+msgstr "Gabungkan"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete…"
+msgstr "Hapus…"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Put back…"
+msgstr "Kembalikan…"
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/space_tab.rs src/app/ui/texts_tab.rs
+msgid "Refresh"
+msgstr "Segarkan"
+
+#: src/app/ui/people_tab.rs
+msgid "Search by name, number or email"
+msgstr "Cari nama, nomor, atau email"
+
+#: src/app/ui/people_tab.rs
+msgid "There are no contacts on this phone."
+msgstr "Tidak ada kontak di ponsel ini."
+
+#: src/app/ui/people_tab.rs
+msgid "No contact matches."
+msgstr "Tidak ada kontak yang cocok."
+
+#: src/app/ui/people_tab.rs
+msgid "No name"
+msgstr "Tanpa nama"
+
+#: src/app/ui/people_tab.rs src/app/ui/texts_tab.rs
+msgid "Delete {} from the phone: {}?"
+msgstr "Hapus {} dari ponsel: {}?"
+
+#: src/app/ui/people_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back."
+msgstr "Salinannya disimpan dulu di cadangan ponsel, jadi bisa dikembalikan."
+
+#: src/app/ui/people_tab.rs
+msgid "They also go from {}."
+msgstr "Kontak itu juga hilang dari {}."
+
+#: src/app/ui/people_tab.rs src/app/ui/phone_page.rs src/app/ui/texts_tab.rs
+msgid "Delete from the phone"
+msgstr "Hapus dari ponsel"
+
+#: src/app/ui/people_tab.rs
+msgid "Save {} as:"
+msgstr "Simpan {} sebagai:"
+
+#: src/app/ui/people_tab.rs
+msgid "Contact cards (.vcf)"
+msgstr "Kartu kontak (.vcf)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Google Contacts (.csv)"
+msgstr "Tabel untuk Google Kontak (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Table for Outlook (.csv)"
+msgstr "Tabel untuk Outlook (.csv)"
+
+#: src/app/ui/people_tab.rs
+msgid "Add to the phone"
+msgstr "Tambahkan ke ponsel"
+
+#: src/app/ui/people_tab.rs
+msgid "Keep in"
+msgstr "Simpan di"
+
+#: src/app/ui/people_tab.rs
+msgid "No duplicates found."
+msgstr "Tidak ada duplikat."
+
+#: src/app/ui/people_tab.rs
+msgid "Each line looks like one person: the names agree, and a number or email is the same. Joined, the phone shows them as one contact, and nothing is lost. Untick what is not the same person."
+msgstr "Setiap baris tampaknya satu orang: namanya cocok, dan ada nomor atau email yang sama. Setelah digabungkan, ponsel menampilkannya sebagai satu kontak, dan tidak ada yang hilang. Hapus centang yang bukan orang yang sama."
+
+#: src/app/ui/people_tab.rs
+msgid "Join the ones ticked ({})"
+msgstr "Gabungkan yang dicentang ({})"
+
+#: src/app/ui/people_tab.rs
+msgid "Nothing was changed or deleted from here yet."
+msgstr "Belum ada yang diubah atau dihapus dari sini."
+
+#: src/app/ui/people_tab.rs
+msgid "Contacts as they were before each change made here. Those deleted are added again; those changed get their old details back."
+msgstr "Kontak seperti sebelum setiap perubahan dari sini. Yang dihapus ditambahkan lagi; yang diubah mendapat kembali detail lamanya."
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a delete"
+msgstr "{}, sebelum penghapusan"
+
+#: src/app/ui/people_tab.rs
+msgid "{}, before a change"
+msgstr "{}, sebelum perubahan"
+
+#: src/app/ui/people_tab.rs
+msgid "Save on the phone"
+msgstr "Simpan di ponsel"
+
+#: src/app/ui/people_tab.rs
+msgid "Split into its parts"
+msgstr "Pisahkan bagian-bagiannya"
+
+#: src/app/ui/people_tab.rs
+msgid "The app this contact belongs to takes no changes from others."
+msgstr "Aplikasi pemilik kontak ini tidak menerima perubahan dari yang lain."
+
+#: src/app/ui/people_tab.rs
+msgid "The contact's photo"
+msgstr "Foto kontak"
+
+#: src/app/ui/people_tab.rs
+msgid "Choose a photo…"
+msgstr "Pilih foto…"
+
+#: src/app/ui/people_tab.rs
+msgid "Pictures"
+msgstr "Gambar"
+
+#: src/app/ui/people_tab.rs
+msgid "Remove the photo"
+msgstr "Hapus foto"
+
+#: src/app/ui/people_tab.rs
+msgid "Groups"
+msgstr "Grup"
+
+#: src/app/ui/people_tab.rs
+msgid "New group"
+msgstr "Grup baru"
+
+#: src/app/ui/people_tab.rs
+msgid "Number"
+msgstr "Nomor"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a number"
+msgstr "Tambah nomor"
+
+#: src/app/ui/people_tab.rs
+msgid "Email"
+msgstr "Email"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an email"
+msgstr "Tambah email"
+
+#: src/app/ui/people_tab.rs
+msgid "Address"
+msgstr "Alamat"
+
+#: src/app/ui/people_tab.rs
+msgid "Add an address"
+msgstr "Tambah alamat"
+
+#: src/app/ui/people_tab.rs
+msgid "Website"
+msgstr "Situs web"
+
+#: src/app/ui/people_tab.rs
+msgid "Add a website"
+msgstr "Tambah situs web"
+
+#: src/app/ui/people_tab.rs
+msgid "First name"
+msgstr "Nama depan"
+
+#: src/app/ui/people_tab.rs
+msgid "Last name"
+msgstr "Nama belakang"
+
+#: src/app/ui/people_tab.rs
+msgid "Company"
+msgstr "Perusahaan"
+
+#: src/app/ui/people_tab.rs
+msgid "Job title"
+msgstr "Jabatan"
+
+#: src/app/ui/people_tab.rs
+msgid "Birthday"
+msgstr "Ulang tahun"
+
+#: src/app/ui/people_tab.rs
+msgid "Note"
+msgstr "Catatan"
+
+#: src/app/ui/people_tab.rs
+msgid "Other"
+msgstr "Lainnya"
+
+#: src/app/ui/people_tab.rs
+msgid "Type of {}"
+msgstr "Jenis {}"
+
 #: src/app/ui/phone_page.rs
 msgid "Reading the phone's files…"
 msgstr "Membaca file di ponsel…"
@@ -2252,10 +2524,6 @@ msgstr "Berhenti…"
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "SD card {}"
 msgstr "Kartu SD {}"
-
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Refresh"
-msgstr "Segarkan"
 
 #: src/app/ui/phone_page.rs src/app/ui/restore_tab.rs
 msgid "Rename"
@@ -2305,10 +2573,6 @@ msgstr "{} dipindahkan."
 msgid "Cancel move"
 msgstr "Batal pindah"
 
-#: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
-msgid "Delete…"
-msgstr "Hapus…"
-
 #: src/app/ui/phone_page.rs
 msgid "Open the folder to move them to, then press Move here."
 msgstr "Buka folder tujuannya, lalu klik Pindahkan ke sini."
@@ -2324,10 +2588,6 @@ msgstr " dan {} lagi"
 #: src/app/ui/phone_page.rs
 msgid " from the phone: {} in all. They do not go to a bin."
 msgstr " dari ponsel: totalnya {}. Tidak masuk ke tempat sampah."
-
-#: src/app/ui/phone_page.rs
-msgid "Delete from the phone"
-msgstr "Hapus dari ponsel"
 
 #: src/app/ui/phone_page.rs src/app/ui/space_tab.rs
 msgid "Deleted {}."
@@ -2424,6 +2684,10 @@ msgstr "Simpan…"
 #: src/app/ui/phone_page.rs
 msgid "Saved {} to {}."
 msgstr "{} disimpan di {}."
+
+#: src/app/ui/phone_page.rs
+msgid "Put back"
+msgstr "Kembalikan"
 
 #: src/app/ui/photos_page.rs
 msgid "January"
@@ -2765,7 +3029,7 @@ msgstr "{} dari {}"
 msgid "{} · {}/s"
 msgstr "{} · {}/dtk"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Picture message"
 msgstr "Pesan gambar"
 
@@ -2773,11 +3037,11 @@ msgstr "Pesan gambar"
 msgid "Show earlier ({})"
 msgstr "Tampilkan sebelumnya ({})"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Me"
 msgstr "Saya"
 
-#: src/app/ui/read_page.rs
+#: src/app/ui/read_page.rs src/app/ui/texts_tab.rs
 msgid "Them"
 msgstr "Lawan bicara"
 
@@ -4337,6 +4601,146 @@ msgstr "{} terpakai, {} kosong"
 msgid "{} of files. This phone does not say how much room it has."
 msgstr "{} file. Ponsel ini tidak menyebutkan berapa ruang yang dimilikinya."
 
+#: src/app/ui/texts_tab.rs
+msgid "6 months"
+msgstr "6 bulan"
+
+#: src/app/ui/texts_tab.rs
+msgid "1 year"
+msgstr "1 tahun"
+
+#: src/app/ui/texts_tab.rs
+msgid "2 years"
+msgstr "2 tahun"
+
+#: src/app/ui/texts_tab.rs
+msgid "5 years"
+msgstr "5 tahun"
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {}."
+msgstr "Terkirim ke {}."
+
+#: src/app/ui/texts_tab.rs
+msgid "Sent to {} people, one by one."
+msgstr "Terkirim ke {} orang, satu per satu."
+
+#: src/app/ui/texts_tab.rs
+msgid "Only the first part of the text went out to {}."
+msgstr "Hanya bagian pertama pesan yang terkirim ke {}."
+
+#: src/app/ui/texts_tab.rs
+msgid "Not sent to {}: {}."
+msgstr "Tidak terkirim ke {}: {}."
+
+#: src/app/ui/texts_tab.rs
+msgid "The phone did not say whether the text to {} went out. Look on the phone before you send it again."
+msgstr "Ponsel tidak mengatakan apakah pesan ke {} terkirim. Lihat dulu di ponsel sebelum mengirimnya lagi."
+
+#: src/app/ui/texts_tab.rs
+msgid "checked in the backup, from every conversation"
+msgstr "sudah diperiksa di cadangan, dari semua percakapan"
+
+#: src/app/ui/texts_tab.rs
+msgid "Your messages are read through Phone Backup Helper, which is put on the phone for it and removed after."
+msgstr "Pesan Anda dibaca lewat Phone Backup Helper, yang dipasang di ponsel untuk itu dan dihapus setelahnya."
+
+#: src/app/ui/texts_tab.rs
+msgid "Read the messages"
+msgstr "Baca pesan"
+
+#: src/app/ui/texts_tab.rs
+msgid "New message"
+msgstr "Pesan baru"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete older ones…"
+msgstr "Hapus yang lama…"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages on this phone."
+msgstr "Tidak ada pesan di ponsel ini."
+
+#: src/app/ui/texts_tab.rs
+msgid "No conversation matches."
+msgstr "Tidak ada percakapan yang cocok."
+
+#: src/app/ui/texts_tab.rs
+msgid "Unknown"
+msgstr "Tidak dikenal"
+
+#: src/app/ui/texts_tab.rs
+msgid "Choose messages"
+msgstr "Pilih pesan"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete {}…"
+msgstr "Hapus {}…"
+
+#: src/app/ui/texts_tab.rs
+msgid "This sender takes no answers."
+msgstr "Pengirim ini tidak menerima balasan."
+
+#: src/app/ui/texts_tab.rs
+msgid "Write a text"
+msgstr "Tulis pesan"
+
+#: src/app/ui/texts_tab.rs
+msgid "Me, not sent"
+msgstr "Saya, tidak terkirim"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send"
+msgstr "Kirim"
+
+#: src/app/ui/texts_tab.rs
+msgid "Send to {} people"
+msgstr "Kirim ke {} orang"
+
+#: src/app/ui/texts_tab.rs
+msgid "Goes out as {} texts to each person."
+msgstr "Dikirim sebagai {} pesan untuk setiap orang."
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages with {} older than:"
+msgstr "Hapus pesan dengan {} yang lebih lama dari:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of every conversation older than:"
+msgstr "Hapus pesan semua percakapan yang lebih lama dari:"
+
+#: src/app/ui/texts_tab.rs
+msgid "Delete messages of the chosen conversations older than:"
+msgstr "Hapus pesan percakapan yang dipilih yang lebih lama dari:"
+
+#: src/app/ui/texts_tab.rs
+msgid "There are no messages that old."
+msgstr "Tidak ada pesan selama itu."
+
+#: src/app/ui/texts_tab.rs
+msgid "A copy goes into the phone's backup first, so they can be put back. The phone then asks to make Phone Backup Helper its messages app: say yes, and your own app is put back right after."
+msgstr "Salinannya disimpan dulu di cadangan ponsel, jadi bisa dikembalikan. Lalu ponsel meminta agar Phone Backup Helper menjadi aplikasi pesannya: setujui, dan aplikasi Anda sendiri kembali segera setelahnya."
+
+#: src/app/ui/texts_tab.rs
+msgid "No messages were deleted from here yet."
+msgstr "Belum ada pesan yang dihapus dari sini."
+
+#: src/app/ui/texts_tab.rs
+msgid "Messages deleted from here. Those the phone still has are not added twice."
+msgstr "Pesan yang dihapus dari sini. Yang masih ada di ponsel tidak ditambahkan dua kali."
+
+#: src/app/ui/texts_tab.rs
+msgid "A text goes to at most {} people at once."
+msgstr "Satu pesan dikirim ke paling banyak {} orang sekaligus."
+
+#: src/app/ui/texts_tab.rs
+msgid "To: a name or number"
+msgstr "Ke: nama atau nomor"
+
+#: src/app/ui/texts_tab.rs
+msgid "SIM card to send from"
+msgstr "Kartu SIM untuk mengirim"
+
 #: src/app/ui/tools_page.rs
 msgid "Read"
 msgstr "Baca"
@@ -4598,8 +5002,8 @@ msgid "Import from other apps"
 msgstr "Impor dari aplikasi lain"
 
 #: src/app/ui/tools_page.rs
-msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
-msgstr "Membuat cadangan dari yang disimpan aplikasi lain: file .xml dari SMS Backup & Restore, kontak (.vcf), kalender (.ics), atau Google Takeout yang sudah diekstrak dengan fotonya. Setelah itu Anda bisa membaca, mencari, dan memulihkannya seperti cadangan lain."
+msgid "Makes a backup out of what other apps saved: the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or an unpacked Google Takeout with its photos. Then you can read, search and restore it like any other."
+msgstr "Membuat cadangan dari yang disimpan aplikasi lain: file .xml dari SMS Backup & Restore, kontak (.vcf atau .csv), kalender (.ics), atau Google Takeout yang sudah diekstrak beserta fotonya. Setelah itu Anda bisa membaca, mencari, dan memulihkannya seperti yang lain."
 
 #: src/app/ui/tools_page.rs
 msgid "It always makes a new backup. Your files and your other backups stay as they are."
@@ -4844,10 +5248,6 @@ msgstr "Hapus salinan yang dicentang…"
 #: src/app/ui/tools_page.rs
 msgid "Find again"
 msgstr "Cari lagi"
-
-#: src/app/ui/tools_page.rs
-msgid "Find duplicates"
-msgstr "Cari duplikat"
 
 #: src/app/ui/tools_page.rs
 msgid "Texts, calls, contacts and calendars"
@@ -5810,8 +6210,8 @@ msgid "Nothing could be read. {}"
 msgstr "Tidak ada yang bisa dibaca. {}"
 
 #: src/app/lang/library.rs
-msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf), calendars (.ics), or the folder of an unpacked Google Takeout."
-msgstr "Tidak ada yang bisa diimpor di sana. Pilih file .xml dari SMS Backup & Restore, kontak (.vcf), kalender (.ics), atau folder Google Takeout yang sudah diekstrak."
+msgid "There is nothing to import there. Choose the .xml files of SMS Backup & Restore, contacts (.vcf or .csv), calendars (.ics), or the folder of an unpacked Google Takeout."
+msgstr "Tidak ada yang bisa diimpor di situ. Pilih file .xml dari SMS Backup & Restore, kontak (.vcf atau .csv), kalender (.ics), atau folder Google Takeout yang sudah diekstrak."
 
 #: src/app/lang/library.rs
 msgid "There is nothing to import there."
@@ -6640,3 +7040,327 @@ msgstr "Pesan gambar dari {} tidak bisa dibaca; hanya yang ada di cadangan sebel
 #: src/app/lang/library.rs
 msgid "Picture messages from {} could not be saved on this computer; only those saved in an earlier backup of it can move."
 msgstr "Pesan gambar dari {} tidak bisa disimpan di komputer ini; hanya yang ada di cadangan sebelumnya yang bisa pindah."
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each contact is kept in the phone's backup before it is changed or deleted."
+msgstr "Cadangkan ponsel ini dulu: salinan setiap kontak disimpan di sana sebelum diubah atau dihapus."
+
+#: src/app/lang/library.rs
+msgid "This contact changed on the phone meanwhile, so nothing was changed. Look at it again first."
+msgstr "Kontak ini berubah di ponsel sementara itu, jadi tidak ada yang diubah. Lihat lagi dulu."
+
+#: src/app/lang/library.rs
+msgid "This phone has no backup yet, so there is no copy to put back."
+msgstr "Ponsel ini belum punya cadangan, jadi tidak ada salinan untuk dikembalikan."
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your contacts. Allow its permissions on the phone, then try again."
+msgstr "Ponsel tidak mengizinkan Phone Backup Helper memakai kontak Anda. Izinkan di ponsel, lalu coba lagi."
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so it is not known whether everything was changed. Plug it back in and press Refresh."
+msgstr "Ponsel berhenti menjawab, jadi tidak diketahui apakah semuanya sudah diubah. Colokkan lagi dan klik Segarkan."
+
+#: src/app/lang/library.rs
+msgid "The phone refused."
+msgstr "Ponsel menolak."
+
+#: src/app/lang/library.rs
+msgid "The phone could not do it ({})."
+msgstr "Ponsel tidak bisa melakukannya ({})."
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's contacts…"
+msgstr "Membaca kontak ponsel…"
+
+#: src/app/lang/library.rs
+msgid "Saving the contact…"
+msgstr "Menyimpan kontak…"
+
+#: src/app/lang/library.rs
+msgid "Added the contact."
+msgstr "Kontak ditambahkan."
+
+#: src/app/lang/library.rs
+msgid "The phone did not take the contact."
+msgstr "Ponsel tidak menerima kontak itu."
+
+#: src/app/lang/library.rs
+msgid "Nothing was changed."
+msgstr "Tidak ada yang diubah."
+
+#: src/app/lang/library.rs
+msgid "Saved the contact. A copy of the old one is in the phone's backup."
+msgstr "Kontak disimpan. Salinan yang lama ada di cadangan ponsel."
+
+#: src/app/lang/library.rs
+msgid "The phone did not take every change to this contact. Look at it again."
+msgstr "Ponsel tidak menerima semua perubahan pada kontak ini. Lihat lagi."
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: its app takes no changes from others."
+msgstr "1 kontak dibiarkan: aplikasinya tidak menerima perubahan dari yang lain."
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: their app takes no changes from others."
+msgstr "{} kontak dibiarkan: aplikasinya tidak menerima perubahan dari yang lain."
+
+#: src/app/lang/library.rs
+msgid "1 contact was left: it changed on the phone meanwhile."
+msgstr "1 kontak dibiarkan: kontak itu berubah di ponsel sementara itu."
+
+#: src/app/lang/library.rs
+msgid "{} contacts were left: they changed on the phone meanwhile."
+msgstr "{} kontak dibiarkan: kontak itu berubah di ponsel sementara itu."
+
+#: src/app/lang/library.rs
+msgid "Nothing was deleted.{}"
+msgstr "Tidak ada yang dihapus.{}"
+
+#: src/app/lang/library.rs
+msgid "Deleted {}. A copy is in the phone's backup.{}"
+msgstr "{} dihapus. Salinannya ada di cadangan ponsel.{}"
+
+#: src/app/lang/library.rs
+msgid "The phone did not delete {}."
+msgstr "Ponsel tidak menghapus {}."
+
+#: src/app/lang/library.rs
+msgid "Joining contacts…"
+msgstr "Menggabungkan kontak…"
+
+#: src/app/lang/library.rs
+msgid "Joined {} into {}."
+msgstr "{} digabungkan menjadi {}."
+
+#: src/app/lang/library.rs
+msgid "The phone did not join {}."
+msgstr "Ponsel tidak menggabungkan {}."
+
+#: src/app/lang/library.rs
+msgid "Splitting the contact…"
+msgstr "Memisahkan kontak…"
+
+#: src/app/lang/library.rs
+msgid "Split it into {}."
+msgstr "Dipisahkan menjadi {}."
+
+#: src/app/lang/library.rs
+msgid "The phone did not split the contact."
+msgstr "Ponsel tidak memisahkan kontak itu."
+
+#: src/app/lang/library.rs
+msgid "Checking the contacts on the phone…"
+msgstr "Memeriksa kontak di ponsel…"
+
+#: src/app/lang/library.rs
+msgid "Adding contacts: {} of {}"
+msgstr "Menambahkan kontak: {} dari {}"
+
+#: src/app/lang/library.rs
+msgid "Added {} of {}."
+msgstr "{} dari {} ditambahkan."
+
+#: src/app/lang/library.rs
+msgid "On the phone already: {}."
+msgstr "Sudah ada di ponsel: {}."
+
+#: src/app/lang/library.rs
+msgid "The contacts are on the phone as they were already."
+msgstr "Kontak itu sudah ada di ponsel seperti semula."
+
+#: src/app/lang/library.rs
+msgid "Putting the contacts back…"
+msgstr "Mengembalikan kontak…"
+
+#: src/app/lang/library.rs
+msgid "Put {} of {} back."
+msgstr "{} dari {} dikembalikan."
+
+#: src/app/lang/library.rs
+msgid "Mobile"
+msgstr "Seluler"
+
+#: src/app/lang/library.rs
+msgid "Home"
+msgstr "Rumah"
+
+#: src/app/lang/library.rs
+msgid "Work"
+msgstr "Kantor"
+
+#: src/app/lang/library.rs
+msgid "Main"
+msgstr "Utama"
+
+#: src/app/lang/library.rs
+msgid "Work fax"
+msgstr "Faks kantor"
+
+#: src/app/lang/library.rs
+msgid "Home fax"
+msgstr "Faks rumah"
+
+#: src/app/lang/library.rs
+msgid "Pager"
+msgstr "Pager"
+
+#: src/app/lang/library.rs
+msgid "Write a name, a number or an email first."
+msgstr "Tulis dulu nama, nomor, atau email."
+
+#: src/app/lang/library.rs
+msgid "Write the birthday as year, month and day, such as 1990-05-12, or --05-12 without the year."
+msgstr "Tulis ulang tahun sebagai tahun, bulan, dan tanggal, misalnya 1990-05-12, atau --05-12 tanpa tahun."
+
+#: src/app/lang/library.rs
+msgid "This picture could not be read. Choose a JPG or PNG."
+msgstr "Gambar ini tidak bisa dibaca. Pilih JPG atau PNG."
+
+#: src/app/lang/library.rs
+msgid "Cannot open the picture: {}"
+msgstr "Gambar tidak bisa dibuka: {}"
+
+#: src/app/lang/library.rs
+msgid "The copy kept first did not read back as written, so nothing on the phone was changed. Check the backup drive."
+msgstr "Salinan yang disimpan dulu tidak terbaca seperti yang ditulis, jadi tidak ada yang diubah di ponsel. Periksa drive cadangan."
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing on the phone was changed."
+msgstr "Salinan tidak bisa disimpan dulu di cadangan ponsel ({}), jadi tidak ada yang diubah di ponsel."
+
+#: src/app/lang/library.rs
+msgid "Found {}."
+msgstr "Ditemukan {}."
+
+#: src/app/lang/library.rs
+msgid "There are none in {}."
+msgstr "Tidak ada satu pun di {}."
+
+#: src/app/lang/library.rs
+msgid "There are no contacts in that file. Choose a .vcf file, or a .csv table saved by Google Contacts or Outlook."
+msgstr "Tidak ada kontak di file itu. Pilih file .vcf, atau tabel .csv yang disimpan Google Kontak atau Outlook."
+
+#: src/app/lang/library.rs
+msgid "Back up this phone first: a copy of each message is kept in the phone's backup before it is deleted."
+msgstr "Cadangkan ponsel ini dulu: salinan setiap pesan disimpan di sana sebelum dihapus."
+
+#: src/app/lang/library.rs
+msgid "Checking the backup…"
+msgstr "Memeriksa cadangan…"
+
+#: src/app/lang/library.rs
+msgid "The backup did not pass its check, so nothing is deleted. {}"
+msgstr "Cadangan tidak lolos pemeriksaan, jadi tidak ada yang dihapus. {}"
+
+#: src/app/lang/library.rs
+msgid "Reading the phone's messages…"
+msgstr "Membaca pesan ponsel…"
+
+#: src/app/lang/library.rs
+msgid "{} with pictures left on the phone: back up again first, so their pictures are saved."
+msgstr "{} dengan gambar dibiarkan di ponsel: cadangkan lagi dulu, agar gambarnya tersimpan."
+
+#: src/app/lang/library.rs
+msgid "These messages are not on the phone any more."
+msgstr "Pesan ini sudah tidak ada di ponsel."
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was deleted."
+msgstr "Berhenti. Tidak ada yang dihapus."
+
+#: src/app/lang/library.rs
+msgid "Keeping a copy in the phone's backup…"
+msgstr "Menyimpan salinan di cadangan ponsel…"
+
+#: src/app/lang/library.rs
+msgid "Deleting…"
+msgstr "Menghapus…"
+
+#: src/app/lang/library.rs
+msgid "Deleted {} from the phone. A copy is in the phone's backup.{}"
+msgstr "{} dihapus dari ponsel. Salinannya ada di cadangan ponsel.{}"
+
+#: src/app/lang/library.rs
+msgid "A copy could not be kept in the phone's backup first ({}), so nothing was deleted."
+msgstr "Salinan tidak bisa disimpan dulu di cadangan ponsel ({}), jadi tidak ada yang dihapus."
+
+#: src/app/lang/library.rs
+msgid "The phone did not let Phone Backup Helper use your messages. Allow its permissions on the phone, then try again."
+msgstr "Ponsel tidak mengizinkan Phone Backup Helper memakai pesan Anda. Izinkan di ponsel, lalu coba lagi."
+
+#: src/app/lang/library.rs
+msgid "Phone Backup Helper stopped being the messages app, so the rest were left on the phone."
+msgstr "Phone Backup Helper tidak lagi menjadi aplikasi pesan, jadi sisanya dibiarkan di ponsel."
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering. Plug it back in and press Refresh to see what is there now."
+msgstr "Ponsel berhenti menjawab. Colokkan lagi dan klik Segarkan untuk melihat isinya sekarang."
+
+#: src/app/lang/library.rs
+msgid "{} is not a phone number."
+msgstr "{} bukan nomor telepon."
+
+#: src/app/lang/library.rs
+msgid "Write a phone number first."
+msgstr "Tulis dulu nomor telepon."
+
+#: src/app/lang/library.rs
+msgid "Write a text and choose who gets it first."
+msgstr "Tulis pesan dan pilih dulu siapa yang menerimanya."
+
+#: src/app/lang/library.rs
+msgid "Sending…"
+msgstr "Mengirim…"
+
+#: src/app/lang/library.rs
+msgid "Sending {} of {}…"
+msgstr "Mengirim {} dari {}…"
+
+#: src/app/lang/library.rs
+msgid "Nothing was sent: on the phone, allow Phone Backup Helper to send texts, then press Send again."
+msgstr "Tidak ada yang dikirim: di ponsel, izinkan Phone Backup Helper mengirim pesan, lalu klik Kirim lagi."
+
+#: src/app/lang/library.rs
+msgid "This text is too long to send."
+msgstr "Pesan ini terlalu panjang untuk dikirim."
+
+#: src/app/lang/library.rs
+msgid "Stopped. Nothing was sent."
+msgstr "Berhenti. Tidak ada yang dikirim."
+
+#: src/app/lang/library.rs
+msgid "the phone is in flight mode"
+msgstr "ponsel dalam mode pesawat"
+
+#: src/app/lang/library.rs
+msgid "the phone has no signal"
+msgstr "ponsel tidak mendapat sinyal"
+
+#: src/app/lang/library.rs
+msgid "the phone or its user refused it"
+msgstr "ponsel atau pemakainya menolak"
+
+#: src/app/lang/library.rs
+msgid "the network did not take it"
+msgstr "jaringan tidak menerimanya"
+
+#: src/app/lang/library.rs
+msgid "The phone stopped answering, so no message was deleted."
+msgstr "Ponsel berhenti menjawab, jadi tidak ada pesan yang dihapus."
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: on {}, Phone Backup Helper was not chosen as the messages app. Try again and choose it when the phone asks. If the phone does not ask, choose it in Settings, under Default apps."
+msgstr "Tidak ada pesan yang dihapus: di {}, Phone Backup Helper tidak dipilih sebagai aplikasi pesan. Coba lagi dan pilih saat ponsel bertanya. Jika ponsel tidak bertanya, pilih di Setelan, pada Aplikasi default."
+
+#: src/app/lang/library.rs
+msgid "No message was deleted: the phone did not make Phone Backup Helper its messages app. Try again and choose it when the phone asks."
+msgstr "Tidak ada pesan yang dihapus: ponsel tidak menjadikan Phone Backup Helper aplikasi pesannya. Coba lagi dan pilih saat ponsel bertanya."
+
+#: src/app/lang/library.rs
+msgid "it did not read back as written"
+msgstr "tidak terbaca seperti yang ditulis"
+
+#: src/app/lang/library.rs
+msgid "the backup's picture messages could not be read"
+msgstr "pesan bergambar di cadangan tidak bisa dibaca"
