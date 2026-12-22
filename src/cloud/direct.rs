@@ -25,16 +25,26 @@ pub struct Released {
 impl Released {
     pub fn line(&self) -> String {
         let mut line = match self.files {
-            0 => "Nothing was removed from this PC.".to_string(),
+            0 => crate::by_system!(
+                "Nothing was removed from this PC.",
+                "Nothing was removed from this computer."
+            )
+            .to_string(),
             n => format!(
-                "{} ({}) now kept only in the cloud were removed from this PC.",
+                crate::by_system!(
+                    "{} ({}) now kept only in the cloud were removed from this PC.",
+                    "{} ({}) now kept only in the cloud were removed from this computer."
+                ),
                 files(n),
                 size(self.bytes)
             ),
         };
         if self.kept > 0 {
             line += &format!(
-                " {} stayed on this PC: the cloud did not have the same copy.",
+                crate::by_system!(
+                    " {} stayed on this PC: the cloud did not have the same copy.",
+                    " {} stayed on this computer: the cloud did not have the same copy."
+                ),
                 files(self.kept)
             );
         }
@@ -71,11 +81,18 @@ fn trusted_record(cloud: &dyn Remote, root: &Path) -> Result<Holds, CloudError> 
     match read_record(cloud, &folder, root)? {
         Checked::Trusted(m) => Ok((m, prints)),
         Checked::None => Err(CloudError::Other(format!(
-            "{} has no record of this backup yet, so nothing was removed from this PC.",
+            crate::by_system!(
+                "{} has no record of this backup yet, so nothing was removed from this PC.",
+                "{} has no record of this backup yet, so nothing was removed from this computer."
+            ),
             cloud.kind().name()
         ))),
         Checked::Untrusted(why) => Err(CloudError::Other(format!(
-            "{why} Nothing was removed from this PC."
+            crate::by_system!(
+                "{why} Nothing was removed from this PC.",
+                "{why} Nothing was removed from this computer."
+            ),
+            why = why
         ))),
     }
 }
@@ -140,7 +157,8 @@ pub fn release_sent(root: &Path, clouds: &[&dyn Remote]) -> Result<Released, Clo
     }
     held.save(root).map_err(|e| {
         CloudError::Other(format!(
-            "Could not save the list of files kept in the cloud ({e}). Nothing was removed from this PC."
+            crate::by_system!("Could not save the list of files kept in the cloud ({e}). Nothing was removed from this PC.", "Could not save the list of files kept in the cloud ({e}). Nothing was removed from this computer."),
+            e = e
         ))
     })?;
     for f in going {
@@ -192,7 +210,10 @@ mod tests {
         assert!(line.contains("1 file stayed"), "{line}");
         assert_eq!(
             Released::default().line(),
-            "Nothing was removed from this PC."
+            crate::by_system!(
+                "Nothing was removed from this PC.",
+                "Nothing was removed from this computer."
+            )
         );
     }
 }

@@ -423,7 +423,7 @@ fn send_claimed(
     }
     if not_here > 0 {
         out.notes.push(format!(
-            "{} kept only in another cloud could not be sent: download the backup to this PC, then send again.",
+            crate::by_system!("{} kept only in another cloud could not be sent: download the backup to this PC, then send again.", "{} kept only in another cloud could not be sent: download the backup to this computer, then send again."),
             crate::words::files(not_here)
         ));
     }

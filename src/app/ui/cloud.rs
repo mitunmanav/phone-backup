@@ -232,7 +232,10 @@ pub(crate) fn sent_line(kind: Kind, when: Option<&(u64, String)>, now: u64) -> S
 }
 
 /// What unticking "Keep a copy on this PC" does.
-pub(crate) const KEEP_PC_NOTE: &str = "Straight to cloud (beta): after each backup, photos and files leave this PC once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first.";
+pub(crate) const KEEP_PC_NOTE: &str = phone_backup::by_system!(
+    "Straight to cloud (beta): after each backup, photos and files leave this PC once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first.",
+    "Straight to cloud (beta): after each backup, photos and files leave this computer once every connected cloud holds the same copy. The next backup copies only what is new. Restoring them needs a download from the cloud first."
+);
 
 /// A backup that keeps some files only in the cloud, on the Restore page.
 pub(crate) const CLOUD_ONLY_NOTE: &str = "Some photos and files of this backup are kept only in the cloud. Download it from Backups in your cloud before restoring them.";
@@ -258,16 +261,18 @@ pub(crate) fn before_lines(kind: Kind) -> Vec<String> {
             }
         ),
         format!(
-            "Your PC stays on. The phone's files travel phone to PC to {company}. The phone can be unplugged once its part is done, but the PC must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time."
+            phone_backup::by_system!("Your PC stays on. The phone's files travel phone to PC to {company}. The phone can be unplugged once its part is done, but the PC must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time.", "Your computer stays on. The phone's files travel phone to computer to {company}. The phone can be unplugged once its part is done, but the computer must stay on and online until the send finishes. The app keeps it awake while sending. Closing the app pauses; it carries on next time."),
+            company = company
         ),
         "Data plan: on a mobile hotspot or metered Wi-Fi the app asks first.".to_string(),
         format!(
             "Privacy: without Lock, {company} can read every file. With Lock, {company} still sees file names, sizes and dates."
         ),
         format!(
-            "{company}'s rules apply: your account, its space and its terms are {company}'s. Keep the copy on this PC too unless you are sure."
+            phone_backup::by_system!("{company}'s rules apply: your account, its space and its terms are {company}'s. Keep the copy on this PC too unless you are sure.", "{company}'s rules apply: your account, its space and its terms are {company}'s. Keep the copy on this computer too unless you are sure."),
+            company = company
         ),
-        "Getting it back means downloading it to a PC first, so you need free space there."
+        phone_backup::by_system!("Getting it back means downloading it to a PC first, so you need free space there.", "Getting it back means downloading it to a computer first, so you need free space there.")
             .to_string(),
     ];
     match kind {
@@ -421,9 +426,10 @@ impl App {
                         a.email
                     )),
                     Err(e) => Err(format!(
-                        "Signed out on this PC, but {} did not answer: {e} You can remove Phone Backup on {}.",
+                        phone_backup::by_system!("Signed out on this PC, but {} did not answer: {e} You can remove Phone Backup on {}.", "Signed out on this computer, but {} did not answer: {e} You can remove Phone Backup on {}."),
                         a.kind.company(),
-                        cloud::access_page(a.kind)
+                        cloud::access_page(a.kind),
+                        e = e
                     )),
                 });
             },
@@ -513,7 +519,11 @@ impl App {
                     }
                     if release && all_sent && !job::stopped() {
                         report(Msg::Status(
-                            "Checking each file in the cloud before it leaves this PC…".into(),
+                            phone_backup::by_system!(
+                                "Checking each file in the cloud before it leaves this PC…",
+                                "Checking each file in the cloud before it leaves this computer…"
+                            )
+                            .into(),
                         ));
                         let clouds: Vec<&dyn Remote> =
                             opened.iter().map(|(_, c)| c.as_ref()).collect();
@@ -695,7 +705,7 @@ impl App {
             ui.label(txt("Cloud", 13.0, 600.0, t.ink));
             ui.add(
                 egui::Label::new(txt(
-                    "Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this PC, sees only its own folder there, and keeps no account of its own.",
+                    phone_backup::by_system!("Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this PC, sees only its own folder there, and keeps no account of its own.", "Send backups to your own Google Drive, OneDrive or Dropbox. The app talks to the company straight from this computer, sees only its own folder there, and keeps no account of its own."),
                     12.0,
                     400.0,
                     t.muted,
@@ -799,7 +809,13 @@ impl App {
             ));
             ui.add_enabled(
                 can,
-                egui::Checkbox::new(&mut self.cloud.prefs.keep_pc, "Keep a copy on this PC"),
+                egui::Checkbox::new(
+                    &mut self.cloud.prefs.keep_pc,
+                    phone_backup::by_system!(
+                        "Keep a copy on this PC",
+                        "Keep a copy on this computer"
+                    ),
+                ),
             )
             .on_hover_text(KEEP_PC_NOTE);
         });
@@ -892,7 +908,7 @@ impl App {
                 |ui| {
                     ui.add(
                         egui::Label::new(format!(
-                            "The sign-in for {} is removed from this PC and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone.",
+                            phone_backup::by_system!("The sign-in for {} is removed from this PC and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone.", "The sign-in for {} is removed from this computer and {} is asked to cancel it. The backups already in {} stay there; delete them in {} if you want them gone."),
                             a.email,
                             a.kind.company(),
                             a.kind.folder(),
@@ -932,7 +948,7 @@ impl App {
                 |ui| {
                     ui.add(
                         egui::Label::new(
-                            "This PC is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page.",
+                            phone_backup::by_system!("This PC is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page.", "This computer is on a connection paid by the amount sent, such as a phone's hotspot. Sending a backup can use a lot of it. Not now: send it later from the Restore page."),
                         )
                         .wrap(),
                     );
@@ -1020,7 +1036,7 @@ impl App {
                                 .wrap(),
                             );
                             ui.horizontal_wrapped(|ui| {
-                            if quiet(ui, &t, "Download to this PC", !busy)
+                            if quiet(ui, &t, phone_backup::by_system!("Download to this PC", "Download to this computer"), !busy)
                                 .on_hover_text("Brings the backup back as a normal backup folder, each file checked.")
                                 .clicked()
                             {
@@ -1029,14 +1045,14 @@ impl App {
                             let here = self.dest.join(&l.folder).is_dir();
                             if quiet(ui, &t, "Check in cloud", !busy && here)
                                 .on_hover_text("Compares each file's fingerprint in the cloud with the one saved when it was sent. Downloads nothing.")
-                                .on_disabled_hover_text("Needs the same backup on this PC, for its password.")
+                                .on_disabled_hover_text(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password."))
                                 .clicked()
                             {
                                 act = Some((l.clone(), 1));
                             }
                             if quiet(ui, &t, "Check by downloading", !busy && here)
                                 .on_hover_text("Downloads every file and checks it here, without keeping it.")
-                                .on_disabled_hover_text("Needs the same backup on this PC, for its password.")
+                                .on_disabled_hover_text(phone_backup::by_system!("Needs the same backup on this PC, for its password.", "Needs the same backup on this computer, for its password."))
                                 .clicked()
                             {
                                 act = Some((l.clone(), 2));
