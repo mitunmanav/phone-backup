@@ -14,6 +14,7 @@ mod auto;
 mod backup;
 mod cloud;
 mod common;
+mod conversations;
 mod disk;
 mod drill;
 mod estimate;

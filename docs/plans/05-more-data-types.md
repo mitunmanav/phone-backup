@@ -78,7 +78,7 @@ one by one).
 
 ## Built for 2.6.0
 
-Built as `src/setup/` (`read.rs`, `put_back.rs`), kept in `data/setup.json`. Where the build
+Built as `src/setup/` (`read.rs`, `put_back.rs`, `helper_parts.rs`), kept in `data/setup.json`. Where the build
 differs from the design above:
 
 - **Settings:** a fixed safe list of 16 keys and dark mode (`cmd uimode night`), not
@@ -87,9 +87,14 @@ differs from the design above:
   sound is set when the phone's media store has a file at the same path.
 - **App details:** in the report only, not on the Read page.
 - **Wi-Fi names:** listed in the restore's result, not in a QR share.
-- **Not built yet:** blocked numbers (the helper must hold the messages role during a
-  backup) and wallpapers (the helper's `WallpaperManager`). The app does not list them as
-  impossible.
+- **Blocked numbers:** `src/setup/helper_parts.rs`, kept in `data/blocked.json`. Off by
+  default under Phone setup in Choose what to back up, as the phone asks to make the helper
+  its messages app for a moment, in a backup too. A restore adds only the numbers the phone
+  does not block yet, matched by their last ten digits.
+- **Wallpapers:** the home and lock screen pictures, kept as `data/wallpaper-home` and
+  `data/wallpaper-lock` with no extension, as the phone does not say the type. Phones that
+  keep them from apps (Android 13 and newer, most of them) are told apart by the helper's
+  refusal, and the result says so. Helper versionCode 11.
 - Contact photos and groups were built in 2.2.0.
 
 ## Not in this group

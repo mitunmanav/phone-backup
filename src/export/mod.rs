@@ -28,13 +28,14 @@ pub(crate) use calendar::duration_ms;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use calendar::fuzz_calendar;
-pub(crate) use format::{html_escape, page};
+pub(crate) use format::{html_escape, page, who};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use photos::fuzz_heif;
 #[cfg(test)]
 pub(crate) use photos::sort_photos_for_test;
-pub(crate) use text::{EVENT_KEYS, mms_tables, names, number_key, records};
+pub(crate) use read::picture_messages;
+pub(crate) use text::{EVENT_KEYS, filed_under, messages, mms_tables, names, number_key, records};
 
 use crate::job::{JobError, Msg};
 use crate::words::files;
@@ -42,11 +43,11 @@ use crate::{disk, job, password, store};
 use format::{
     calls_csv, calls_html, contacts_csv, contacts_html, messages_csv, messages_html, messages_txt,
 };
-use read::picture_messages;
+
 use std::fs;
 use std::io::ErrorKind;
 use std::path::Path;
-use text::{calls, messages, number_key_sorted};
+use text::{calls, number_key_sorted};
 
 /// The folder inside a backup that exports go to.
 pub const EXPORTS: &str = "exports";

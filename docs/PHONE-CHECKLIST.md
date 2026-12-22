@@ -837,7 +837,21 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      for: font size, dark mode and the ringtone are as on the first phone, the app has the
      camera without asking, and the result lists the default browser to pick and the Wi-Fi
      networks to join. Do it once on a Samsung phone.
-191. [manual] On Linux, do steps 187 to 190, once with the backup on an exFAT USB stick. Look
+191. [manual] Tick Blocked numbers under Phone setup and back up a phone that blocks two
+     numbers. Look for: the phone asks to make Phone Backup Helper the messages app, then to
+     switch back, and the result says "2 blocked numbers saved." Restore to a phone that
+     blocks one of them. Look for: only the other is added, and the messages app is yours
+     again.
+192. [manual] Back up a phone on Android 12 or older with a wallpaper of your own, and one on
+     Android 13 or newer. Look for: the first saves the wallpaper and a restore to another
+     phone sets it on the home and lock screen; the second says the phone does not share its
+     wallpaper. Do it once on a Samsung phone.
+193. [manual] Back up a phone with messages once, then in Choose what to back up tick "Only
+     the conversations I choose" and leave all but two unticked, with one that has picture
+     messages. Back up. Look for: the result says only 2 chosen conversations were saved,
+     the Read page shows only those two, and only their pictures are in data/mms. Restore
+     with Conversations set to one of them. Look for: only its messages are added.
+194. [manual] On Linux, do steps 187 to 193, once with the backup on an exFAT USB stick. Look
      for: the same results as on Windows, a pattern typed with \ such as Movies\Old\** works
      like one with /, and the app list in Choose what to back up reads while the phone is on
      Wi-Fi.

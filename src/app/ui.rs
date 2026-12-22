@@ -1,5 +1,6 @@
 mod backup_tab;
 mod cloud;
+mod conversations;
 mod courier;
 mod device;
 mod docs;
@@ -21,6 +22,7 @@ mod wifi;
 
 pub(crate) use backup_tab::AppList;
 pub(crate) use cloud::*;
+pub(crate) use conversations::*;
 pub(crate) use phone_page::Manage;
 pub(crate) use picker::*;
 pub(crate) use progress::{Speed, problems};

@@ -177,7 +177,13 @@ type Row<'a> = &'a dyn Fn(&mut egui::Ui, &mut bool, bool, String, Option<u64>) -
 /// The phone's apps for the choose dialog: None while they are read.
 pub(crate) type AppList = Option<Result<Vec<phone_backup::manage::AppInfo>, String>>;
 
-const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+const SETUP_NOTE: &str = "Saved with personal data: display, sound and accessibility settings, dark mode, ringtones, the wallpaper (Android 12 and older), default apps and Wi-Fi network names. Saved with apps: each app's version, where it came from and its permissions.";
+
+/// Where Messages is in `restore::PERSONAL` and so in `Pick::personal`.
+const MESSAGES_TILE: usize = 3;
+const MESSAGES_OFF: &str =
+    "Messages are not backed up. Turn on Messages on the page to choose conversations.";
+const BLOCKED_NOTE: &str = "With personal data. The phone asks to make Phone Backup Helper the messages app for a moment, then to switch back, as only the messages app may read and add blocked numbers.";
 
 const APPS_OFF: &str = "Apps are not backed up: Apps is turned off on the Backup page.";
 const APPS_NEED_DEBUGGING: &str = "Turn on USB debugging to choose apps.";
@@ -1678,8 +1684,16 @@ impl App {
             Some(Some(Err(e))) => Some(format!("Could not read the phone's folders: {e}")),
             _ => None,
         };
+        // Conversations come from this phone's last backup on this computer.
+        let convs_root = self.auto_folder();
+        let convs = convs_root
+            .as_ref()
+            .and_then(|root| self.conversations_of(root))
+            .cloned();
+        let mut read_convs = false;
         let pick = &mut self.pick;
         let typed = &mut self.skip_typed;
+        let conv_filter = &mut self.conversation_filter;
         let (saved, naming) = (&mut self.saved_picks, &mut self.naming_pick);
         let apps_read = self
             .app_list
@@ -1893,11 +1907,44 @@ impl App {
                     }
                 }
             }
+            heading(ui, "Messages");
+            if !pick.saves_personal() || !pick.personal[MESSAGES_TILE] {
+                ui.label(RichText::new(MESSAGES_OFF).color(t.muted));
+            } else {
+                let mut some = pick.conversations.is_some();
+                if ui
+                    .checkbox(&mut some, "Only the conversations I choose")
+                    .changed()
+                {
+                    pick.conversations = some.then(|| match &convs {
+                        // Every conversation ticked at first, so one can be left out.
+                        Some(Some(Ok(list))) => list.iter().map(|c| c.key.clone()).collect(),
+                        _ => BTreeSet::new(),
+                    });
+                }
+                if let Some(chosen) = &mut pick.conversations {
+                    match &convs {
+                        _ if convs_root.is_none() => {
+                            ui.add(
+                                egui::Label::new(RichText::new(NEEDS_A_BACKUP).color(t.muted))
+                                    .wrap(),
+                            );
+                        }
+                        None => read_convs = true,
+                        Some(list) => conversation_rows(ui, t, chosen, list.as_ref(), conv_filter),
+                    }
+                }
+            }
             heading(ui, "Checking");
             ui.checkbox(&mut pick.check_contents, "Check file contents");
             ui.label(RichText::new(check_contents_note(mtp.is_some())).color(t.muted));
             heading(ui, "Phone setup");
             ui.add(egui::Label::new(RichText::new(SETUP_NOTE).color(t.muted)).wrap());
+            ui.add_enabled(
+                pick.saves_personal(),
+                egui::Checkbox::new(&mut pick.blocked, "Blocked numbers"),
+            );
+            ui.add(egui::Label::new(RichText::new(BLOCKED_NOTE).color(t.muted)).wrap());
             ui.add(
                 egui::Label::new(RichText::new(phone_backup::setup::NOT_POSSIBLE).color(t.muted))
                     .wrap(),
@@ -1916,6 +1963,9 @@ impl App {
         }
         if read_apps && let Some(serial) = serial {
             self.read_app_list(serial);
+        }
+        if read_convs && let Some(root) = convs_root {
+            self.read_conversations(&root);
         }
         self.choosing = !close;
         if close {

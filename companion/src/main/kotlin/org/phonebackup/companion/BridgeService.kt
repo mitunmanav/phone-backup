@@ -1,10 +1,12 @@
 package org.phonebackup.companion
 
 import android.Manifest
+import android.annotation.TargetApi
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.Service
+import android.app.WallpaperManager
 import android.content.ContentProviderOperation
 import android.content.ContentValues
 import android.content.Intent
@@ -12,6 +14,8 @@ import android.content.pm.PackageManager
 import android.database.Cursor
 import android.net.Uri
 import android.os.Build
+import android.os.ParcelFileDescriptor
+import android.provider.BlockedNumberContract
 import android.provider.CalendarContract
 import android.provider.CallLog
 import android.provider.ContactsContract
@@ -229,6 +233,10 @@ class BridgeService : Service() {
                     }
                 }
                 "mms" -> listMms(each)
+                // Only the messages app may read these: anything else is refused with a
+                // SecurityException, which the PC hears as permission_denied.
+                "blocked" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) listBlocked(each)
+                "wallpaper" -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) listWallpaper(each)
                 else -> return false
             }
             return true
@@ -247,6 +255,8 @@ class BridgeService : Service() {
             // Works only while the helper is the phone's messages app; the provider files it by number.
             "sms" -> contentResolver.insert(Telephony.Sms.CONTENT_URI, smsRow(item).toValues()).added()
             "mms" -> addMms(item)
+            "blocked" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && addBlocked(item)
+            "wallpaper" -> Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && setWallpaper(item)
             else -> false
         }
 
@@ -262,6 +272,58 @@ class BridgeService : Service() {
     }
 
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
+
+    /** The numbers the user blocked, as typed and in international form. */
+    @TargetApi(Build.VERSION_CODES.N)
+    private fun listBlocked(each: (JSONObject) -> Unit) {
+        rows(
+            BlockedNumberContract.BlockedNumbers.CONTENT_URI,
+            arrayOf(
+                BlockedNumberContract.BlockedNumbers.COLUMN_ORIGINAL_NUMBER,
+                BlockedNumberContract.BlockedNumbers.COLUMN_E164_NUMBER,
+            ),
+            each = each,
+        )
+    }
+
+    @TargetApi(Build.VERSION_CODES.N)
+    private fun addBlocked(item: JSONObject): Boolean {
+        val number = item.optString(BlockedNumberContract.BlockedNumbers.COLUMN_ORIGINAL_NUMBER).trim()
+        if (number.isEmpty()) return false
+        val values = ContentValues().apply { put(BlockedNumberContract.BlockedNumbers.COLUMN_ORIGINAL_NUMBER, number) }
+        return contentResolver.insert(BlockedNumberContract.BlockedNumbers.CONTENT_URI, values) != null
+    }
+
+    /**
+     * The home and lock screen wallpapers, each copied to files/out for the PC to pull. None for a
+     * moving or built-in wallpaper, which has no file; the lock screen's only when it differs.
+     * Android 13 and newer refuse this to apps with a SecurityException.
+     */
+    @TargetApi(Build.VERSION_CODES.N)
+    private fun listWallpaper(each: (JSONObject) -> Unit) {
+        val out = getExternalFilesDir("out") ?: return
+        val manager = WallpaperManager.getInstance(this)
+        for ((which, flag) in listOf("home" to WallpaperManager.FLAG_SYSTEM, "lock" to WallpaperManager.FLAG_LOCK)) {
+            val file = File(out, "wallpaper-$which")
+            val size = manager.getWallpaperFile(flag)?.use { pfd ->
+                ParcelFileDescriptor.AutoCloseInputStream(pfd.dup()).use { input ->
+                    file.outputStream().use { input.copyTo(it) }
+                }
+            } ?: continue
+            each(JSONObject().put("which", which).put("file", file.absolutePath).put("size", size))
+        }
+    }
+
+    /** Sets the home or lock screen wallpaper from a file the PC put in files/in, then removes it. */
+    @TargetApi(Build.VERSION_CODES.N)
+    private fun setWallpaper(item: JSONObject): Boolean {
+        val inbox = getExternalFilesDir("in") ?: return false
+        val file = inboxFile(inbox, item.optString("file"))?.takeIf { it.isFile } ?: return false
+        val flag = if (item.optString("which") == "lock") WallpaperManager.FLAG_LOCK else WallpaperManager.FLAG_SYSTEM
+        val set = file.inputStream().use { WallpaperManager.getInstance(this).setStream(it, null, true, flag) }
+        file.delete()
+        return set != 0
+    }
 
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
     private fun rows(uri: Uri, columns: Array<String>, bytes: Set<String> = emptySet(), each: (JSONObject) -> Unit) {

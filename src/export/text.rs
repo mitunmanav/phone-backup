@@ -246,6 +246,23 @@ pub(crate) fn number_key(number: &str) -> String {
         .collect()
 }
 
+/// The person a picture message is filed under, of its people as (address, type) pairs: the
+/// sender (type 137) of one received, the first recipient (type 151) of one the owner sent, else
+/// the first person at all. A message to several people files under that one person, on the Read
+/// page and when single conversations are chosen alike. "" when it lists nobody.
+pub(crate) fn filed_under<'a>(received: bool, people: &[(&'a str, &'a str)]) -> &'a str {
+    let want = if received { "137" } else { "151" };
+    let real = || {
+        people
+            .iter()
+            .filter(|(address, _)| !address.is_empty() && *address != "insert-address-token")
+    };
+    real()
+        .find(|(_, kind)| kind.trim().starts_with(want))
+        .or_else(|| real().next())
+        .map_or("", |(address, _)| address)
+}
+
 /// Sorts messages by conversation, then oldest first; each conversation's key is worked out once.
 pub(crate) fn number_key_sorted(messages: &mut [Message]) {
     messages.sort_by_cached_key(|m| (number_key(&m.1), m.0));

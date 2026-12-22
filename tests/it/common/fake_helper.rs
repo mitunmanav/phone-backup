@@ -100,6 +100,15 @@ pub struct Personal {
     /// rows from an app; `content query` still lists them.
     pub hidden_mms: Vec<usize>,
     pub role: Role,
+    /// The numbers the user blocked, which only the messages app may read and add.
+    pub blocked: Vec<Value>,
+    /// The wallpapers the helper copies out for the PC: which screen, the phone file and its
+    /// size. The test puts the file on the phone too.
+    pub wallpapers: Vec<(String, String, u64)>,
+    /// The phone refuses the wallpaper to apps, as Android 13 and newer do.
+    pub wallpaper_refused: bool,
+    /// Each wallpaper the helper set: which screen and the picture's bytes.
+    pub wallpaper_set: Vec<(String, Vec<u8>)>,
 }
 
 /// What the user does when the helper asks to become the messages app.
@@ -425,6 +434,12 @@ impl Personal {
                 .filter(|(i, _)| !self.hidden_mms.contains(&(i + 1)))
                 .map(|(i, m)| mms_item(i + 1, m))
                 .collect(),
+            "blocked" => self.blocked.clone(),
+            "wallpaper" => self
+                .wallpapers
+                .iter()
+                .map(|(which, file, size)| json!({"which": which, "file": file, "size": size}))
+                .collect(),
             _ => return None,
         })
     }
@@ -478,6 +493,21 @@ impl Personal {
             "mms" => match mms(item, inbox) {
                 Some(m) => {
                     self.mms.push(m);
+                    true
+                }
+                None => false,
+            },
+            "blocked" => {
+                let number = field(item, "original_number");
+                if number.is_empty() {
+                    return false;
+                }
+                self.blocked.push(json!({"original_number": number}));
+                true
+            }
+            "wallpaper" => match inbox(&field(item, "file")) {
+                Some(bytes) => {
+                    self.wallpaper_set.push((field(item, "which"), bytes));
                     true
                 }
                 None => false,
@@ -830,6 +860,12 @@ fn answers(
     let error = |code: &str| vec![with_id(id, json!({"ok": false, "error": code}))];
     match request["op"].as_str().unwrap_or("") {
         "bye" => vec![with_id(id, json!({"ok": true}))],
+        "list" if request["kind"] == "blocked" && !personal.role.holder.is_empty() => {
+            error("permission_denied")
+        }
+        "list" if request["kind"] == "wallpaper" && personal.wallpaper_refused => {
+            error("permission_denied")
+        }
         "list" => match personal.list(request["kind"].as_str().unwrap_or("")) {
             Some(items) => {
                 let count = items.len();
@@ -845,10 +881,13 @@ fn answers(
         "insert" => {
             let kind = request["kind"].as_str().unwrap_or("");
             // Android drops messages from any app but the messages app while saying they were added.
-            if matches!(kind, "sms" | "mms") && !personal.role.holder.is_empty() {
+            if matches!(kind, "sms" | "mms" | "blocked") && !personal.role.holder.is_empty() {
                 return error("not_default_sms");
             }
-            if !matches!(kind, "contacts" | "calllog" | "calendar" | "sms" | "mms") {
+            if !matches!(
+                kind,
+                "contacts" | "calllog" | "calendar" | "sms" | "mms" | "blocked" | "wallpaper"
+            ) {
                 return error("unknown_kind");
             }
             let items = request["items"].as_array().cloned().unwrap_or_default();
