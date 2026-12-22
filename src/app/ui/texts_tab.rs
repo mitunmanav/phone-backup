@@ -3,7 +3,7 @@
 
 use super::bubbles::{Bubbles, Talk, guess_height};
 use super::people_tab::names_of;
-use super::phone_page::{copy_row, tick_row};
+use super::phone_page::{PhoneTab, copy_row, tick_row};
 use super::read_page::ROW;
 use crate::*;
 use phone_backup::people::{Halt, Phone};
