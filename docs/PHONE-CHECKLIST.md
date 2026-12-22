@@ -924,3 +924,46 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
      page pictures drawn in the same font, Save pictures… opens the desktop's own folder
      chooser and makes the Home screen folder there, and Arrange it for me stops at once when
      the phone is unplugged mid-way, leaving the icons moved so far where they are.
+
+## Version 2.8.0: find anything, clean up
+
+224. [auto: `what_fills_the_phone_is_read_and_cleaned_up`] On the emulator, the Phone page's
+     Space tab reads the storage and the apps' share, finds and deletes an empty folder, clears
+     a cache, and moves a big file off the phone only after its copy matched.
+225. [auto: `a_real_phone_says_what_a_sale_needs`] On the emulator, Ready to sell reads the
+     accounts and the memory card, and opens Accounts and Settings on the phone.
+226. [manual] Open Tools, Photos on a backup of a phone with thousands of photos, some HEIC, some
+     from WhatsApp. Look for: months in order with the newest first, no blank tiles, scrolling
+     stays smooth, and the second opening is much faster than the first. Open On this day. Look
+     for: photos of this date in earlier years, no screenshots.
+227. [manual] Lock a backup with a password for everything, open Photos and click a photo, then
+     step through with the arrow keys and press Save an unprotected copy. Look for: the photo
+     opens in the window, nothing new is in the computer's temporary folder until you save, and
+     the saved copy opens in another program.
+228. [manual] Search for a name in Tools, Search with three backups, one of them locked. Look for:
+     finds from each open backup under its own name, the locked one named as not searched, and a
+     click on a message opens its conversation at that message.
+229. [manual] Export a backup with picture messages, then open exports/messages/index.html in a
+     browser and press Print or save as PDF on one conversation. Look for: each conversation on
+     a page of its own, pictures in place, and a PDF without the button.
+230. [manual] On a phone, make a backup with SMS Backup & Restore (messages with pictures, and
+     calls) and export contacts as .vcf. Import the three files in Tools, Import. Look for: a new
+     backup named Imported and the date, every message, picture and call on the Read page, and a
+     restore of it to a second phone adds them once.
+231. [manual] Download a Google Takeout with Photos, Contacts and Calendar, unpack it and import
+     its folder. Look for: photos under the month they were taken, names from the contacts, and
+     events in the calendar at the right hour, also one from another time zone.
+232. [manual] On a Samsung and a Xiaomi phone, open Tools, Phone, Space. Look for: used and free
+     as the phone's own Settings say (a few GB apart is fine), the biggest files right, and no
+     folder of the phone's own among the empty ones. Tick two big videos and press Move to this
+     PC. Look for: both play on the PC and are gone from the phone and its gallery.
+233. [manual] Clear the caches on the Space tab with a photo gallery and a video app in use. Look
+     for: the space comes back, and both apps still show their pictures.
+234. [manual] Make small copies of ten photos, some HEIC and some taken sideways. Look for: they
+     open upright, are at most 2048 pixels long, keep their date, and show no place in the
+     file's properties.
+235. [manual] Go through Tools, Ready to sell with a phone you can reset, once each on a Pixel, a
+     Samsung and a Xiaomi phone. Look for: every Google, Samsung and Xiaomi account named and
+     masked, Accounts opens on the phone, a removed account goes from the list after Check the
+     phone again, the reset is where step 4 says, and the phone starts after it without asking
+     for an old account. The page still shows the steps once the phone is unplugged.
