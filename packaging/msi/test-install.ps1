@@ -18,9 +18,26 @@ $exe = Join-Path $folder 'phone-backup.exe'
 $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) 'Phone Backup.lnk'
 if (Test-Path $exe) { throw "Phone Backup is already installed in $folder. Remove it first." }
 
+# Where Windows keeps what Installed apps shows: for one user, for every user, and for 32-bit apps.
+$places = 'HKCU:\Software', 'HKCU:\Software\Wow6432Node', 'HKLM:\Software', 'HKLM:\Software\Wow6432Node' |
+    ForEach-Object { "$_\Microsoft\Windows\CurrentVersion\Uninstall" }
+
+# Each entry is read by itself: one that another program wrote badly must not hide the rest.
+function Entries {
+    foreach ($place in $places | Where-Object { Test-Path $_ }) {
+        foreach ($key in Get-ChildItem $place) {
+            [pscustomobject]@{
+                Place     = $key.Name
+                Name      = $key.GetValue('DisplayName')
+                Version   = $key.GetValue('DisplayVersion')
+                Publisher = $key.GetValue('Publisher')
+            }
+        }
+    }
+}
+
 function Entry {
-    Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*' -ErrorAction SilentlyContinue |
-        Where-Object { $_.DisplayName -eq 'Phone Backup' }
+    Entries | Where-Object { $_.Name -eq 'Phone Backup' } | Select-Object -First 1
 }
 
 function Run-Msi([string[]]$words) {
@@ -39,8 +56,14 @@ try {
     if (-not (Test-Path $exe)) { throw "No $exe after the install." }
     if (-not (Test-Path $shortcut)) { throw "No $shortcut in the Start menu." }
     $entry = Entry
-    if (-not $entry) { throw 'No entry in Installed apps.' }
-    Write-Host "Installed apps shows: $($entry.DisplayName) $($entry.DisplayVersion) by $($entry.Publisher)"
+    if (-not $entry) {
+        Entries | Format-Table Place, Name -AutoSize | Out-String -Width 220 | Out-Host
+        Get-Content (Join-Path $env:TEMP 'phone-backup-msi.log') | Select-String 'Uninstall|RegisterProduct|ALLUSERS|ARP' |
+            Select-Object -First 60 | Out-Host
+        throw 'No entry in Installed apps.'
+    }
+    Write-Host "Installed apps shows: $($entry.Name) $($entry.Version) by $($entry.Publisher)"
+    if ($entry.Place -notlike 'HKEY_CURRENT_USER*') { throw "The app is not installed for this user alone: $($entry.Place)" }
     if (Get-Process 'phone-backup' -ErrorAction SilentlyContinue) { throw 'A silent install must not open the app.' }
 
     Write-Host 'Starting the app from the Start menu...'
