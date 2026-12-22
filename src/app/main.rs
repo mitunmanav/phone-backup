@@ -631,6 +631,8 @@ struct App {
     wa_key: zeroize::Zeroizing<String>,
     /// Whose chats to save when a backup has both WhatsApp and WhatsApp Business.
     wa_app: whatsapp::App,
+    /// The Home screen tool's backup, shown once read.
+    home_view: Option<HomeView>,
     /// WhatsApp's chat backups on the connected phone, by its serial (None while they are
     /// looked for), shown before a backup. Looked for again after each backup.
     wa_phone: Option<(String, Option<Vec<whatsapp::Chats>>)>,
@@ -1047,6 +1049,7 @@ impl App {
             wa_found: None,
             wa_key: Default::default(),
             wa_app: whatsapp::App::WhatsApp,
+            home_view: None,
             wa_phone: None,
             dupes: None,
             ticked: HashSet::new(),

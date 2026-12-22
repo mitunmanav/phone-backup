@@ -409,6 +409,9 @@ impl App {
             tools::Done::Listed => {}
             tools::Done::Apps(Ok(apps)) => self.manage.apps = Some(apps),
             tools::Done::Apps(Err(e)) => self.tool_msg = Some((which, Err(e))),
+            done @ (tools::Done::HomeShown(_)
+            | tools::Done::HomePhone(_)
+            | tools::Done::HomeArranged(_)) => self.on_home(done),
             tools::Done::AppsSaid(said, apps) => {
                 self.tool_msg = Some((which, Ok(said)));
                 self.manage.apps = apps.ok();
@@ -474,6 +477,10 @@ fn tool_ended(done: &tools::Done) -> Option<bool> {
         tools::Done::Matched(_, _, Err(_)) | tools::Done::Book(Err(_)) => Some(false),
         tools::Done::Text(r) => Some(r.is_ok()),
         tools::Done::Opened(r) => Some(r.is_ok()),
+        // The map and the phone's read show on the tool itself.
+        tools::Done::HomeShown(Ok(_)) | tools::Done::HomePhone(Ok(_)) => None,
+        tools::Done::HomeShown(Err(_)) | tools::Done::HomePhone(Err(_)) => Some(false),
+        tools::Done::HomeArranged(r) => Some(r.is_ok()),
     }
 }
 

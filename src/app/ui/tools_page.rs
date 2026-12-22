@@ -19,7 +19,7 @@ const ICON_PHONE: &str = "\u{E8EA}";
 #[cfg(any(debug_assertions, test))]
 pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 
-const TOOLS: [Tool; 9] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         id: "read",
         short: "Read",
@@ -49,6 +49,16 @@ const TOOLS: [Tool; 9] = [
         safe: "The key is used only here and never saved. WhatsApp's backup stays as it is.",
         input: ("\u{E8BD}", "WhatsApp's chat backup"),
         output: ("\u{E736}", "Read here or web pages"),
+    },
+    Tool {
+        id: "home",
+        short: "Home screen",
+        name: "Home screen layout",
+        note: "Shows where each app, folder and widget sat on the backed-up phone's home screen, page by page, with the steps to put it back. On phones that allow it, the app can arrange the icons for you while you watch.",
+        glyph: "\u{E71D}",
+        safe: "Arranging only moves icons. It never removes or uninstalls an app, and it keeps the phone's own layout first, to put back.",
+        input: ("\u{E8B7}", "Your backup"),
+        output: ("\u{E71D}", "Your home screen"),
     },
     Tool {
         id: "dupes",
@@ -157,7 +167,8 @@ impl App {
         self.end_sizes_reading();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
-        self.lookout.set_busy(matches!(which, "phone" | "manage"));
+        self.lookout
+            .set_busy(matches!(which, "phone" | "manage" | "home"));
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());
@@ -520,6 +531,9 @@ impl App {
         {
             self.whatsapp_form(ui, t, f, running);
         }
+        if k.id == "home" {
+            self.home_body(ui, t, folder.as_deref());
+        }
         ui.add_space(12.0);
 
         ui.horizontal_wrapped(|ui| {
@@ -547,6 +561,10 @@ impl App {
                     }
                 }
                 "dupes" => self.dupes_buttons(ui, t, folder.clone(), can, ticked),
+                "home" => {
+                    let ready = serial.clone().filter(|_| !many);
+                    self.home_buttons(ui, t, folder.clone(), can, ready);
+                }
                 "manage" => {
                     if primary(ui, t, "Open", !running && serial.is_some() && !many) {
                         self.open_phone_page();

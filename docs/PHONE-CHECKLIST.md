@@ -873,3 +873,16 @@ app's IDs (docs/CLOUD-DEV.md) and a spare account at each company.
 199. [auto: `icons_are_moved_into_a_folder_on_another_page_and_put_back`] On the emulator,
      arranging moves an app to a new page and two into a folder named Test, then puts the home
      screen back as it was.
+200. [manual] On Tools, Home screen, choose the backup of step 196 and press Show, then Save
+     pictures… Look for: each page's picture shows with the arrows, the steps list every app,
+     the folder's apps and the widget, and the folder chosen gets a Home screen folder with one
+     picture per page. With a phone connected, press Check the phone. Look for: "x of y already
+     in place on the phone", with a tick beside each one that is.
+201. [manual] On a second phone of the same kind, after a restore with apps, press Arrange it
+     for me (beta), read the note and press Start arranging, with the phone unlocked on the
+     table. Look for: icons move one at a time, the folder is made and named, an icon in the
+     way goes to the last page, nothing is removed; then Put it back as it was brings back the
+     icons' old places. Touch the phone once mid-way. Look for: it stops and says why.
+202. [manual] Do step 201 once on a phone whose grid is smaller than the first phone's (such as
+     4 by 5 after 5 by 6). Look for: the steps say which apps got new places, and those are
+     where the steps say.

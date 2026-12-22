@@ -44,6 +44,23 @@ pub fn pictures(layout: &Layout) -> Result<Vec<Picture>, String> {
         .collect()
 }
 
+/// Writes the pictures of `layout` into `folder`, made if needed. What it did, in words for
+/// the user, or Err saying what went wrong.
+pub fn save_pictures(layout: &Layout, folder: &std::path::Path) -> Result<String, String> {
+    let pics = pictures(layout)?;
+    std::fs::create_dir_all(folder)
+        .map_err(|e| format!("Cannot make {}: {e}", folder.display()))?;
+    for pic in &pics {
+        let path = folder.join(&pic.name);
+        crate::disk::write_whole(&path, &pic.png)
+            .map_err(|e| format!("Cannot save {}: {e}", path.display()))?;
+    }
+    Ok(match pics.len() {
+        1 => format!("Saved 1 picture in {}.", folder.display()),
+        n => format!("Saved {n} pictures in {}.", folder.display()),
+    })
+}
+
 fn draw_page(layout: &Layout, page: u32, pages: u32, font: &FontRef) -> RgbaImage {
     let grid = layout.grid_or_least();
     let cell_w = (WIDTH - 2 * PAD) / grid.columns.max(1);
@@ -432,6 +449,17 @@ mod tests {
         assert_eq!(names, ["home-screen-page-1.png", "home-screen-page-2.png"]);
         let img = image::load_from_memory(&pics[0].png).unwrap();
         assert_eq!(img.width(), WIDTH);
+    }
+
+    #[test]
+    fn the_pictures_are_saved_in_the_folder_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let into = dir.path().join("Home screen");
+
+        let said = save_pictures(&sample(), &into).unwrap();
+
+        assert!(said.starts_with("Saved 2 pictures in "), "{said}");
+        assert!(into.join("home-screen-page-2.png").is_file());
     }
 
     #[test]

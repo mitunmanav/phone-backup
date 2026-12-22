@@ -75,6 +75,19 @@ pub enum Done {
     Apps(Result<Vec<crate::manage::AppInfo>, String>),
     /// What a change to an app did, and the phone's apps read again after it.
     AppsSaid(String, Result<Vec<crate::manage::AppInfo>, String>),
+    /// A backup's saved home screen and one picture per page, for the Home screen tool; Err in
+    /// words for the user.
+    HomeShown(Result<HomeShown, String>),
+    /// The connected phone's home screen, read to tick the guide's steps.
+    HomePhone(Result<crate::home_screen::Layout, String>),
+    /// What "Arrange it for me" did, or why it stopped and what it had done by then.
+    HomeArranged(Result<Box<crate::home_screen::Arranged>, Box<crate::home_screen::Stopped>>),
+}
+
+/// A backup's saved home screen with its pictures, as the Home screen tool shows it.
+pub struct HomeShown {
+    pub layout: crate::home_screen::Layout,
+    pub pictures: Vec<crate::home_screen::Picture>,
 }
 
 /// scrcpy.exe in this app's tools folders (or a `scrcpy` folder in one), then on PATH.

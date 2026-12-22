@@ -15,7 +15,7 @@ pub use arrange::{Arranged, Stopped, arrange};
 pub use fit::{Fitted, LeftOut, fit, placed_by_touch};
 pub use guide::{Step, guide, progress};
 pub use layout::{FILE, Grid, Item, Kind, Layout, Place, home_app_name, saved};
-pub use picture::{Picture, pictures};
+pub use picture::{Picture, pictures, save_pictures};
 pub use put_back::{PHONE_FOLDER, put_back, put_pictures};
 pub use read::{NO_HOME_APP, Read, read_home_screen};
 
