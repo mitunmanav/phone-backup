@@ -6,7 +6,7 @@ use phone_backup::cloud::{self, AppIds, CloudError, Kind, Parts, Remote, Vault};
 use std::collections::BTreeMap;
 
 /// One connected cloud account and what the user chose for it. The sign-in key itself is in
-/// Windows Credential Manager, never here.
+/// this computer's store of passwords (Credential Manager or the desktop's keyring), never here.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Account {
     pub(crate) kind: Kind,
@@ -188,7 +188,7 @@ impl CloudState {
             vault: if cfg!(test) {
                 Vault::in_memory()
             } else {
-                Vault::windows()
+                Vault::on_this_computer()
             },
             ids: AppIds::built_in(),
             busy: None,

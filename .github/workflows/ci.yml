@@ -214,6 +214,13 @@ jobs:
       - name: Check the adb download
         run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
 
+      # Cloud sign-ins are kept in the desktop's keyring on Linux: GNOME Keyring here, started
+      # unlocked in a D-Bus session of its own, as a desktop starts it at sign-in.
+      - name: Check the keyring keeps a sign-in
+        run: |
+          sudo apt-get install -y --no-install-recommends gnome-keyring dbus
+          dbus-run-session -- sh -c 'printf pw | gnome-keyring-daemon --unlock --components=secrets >/dev/null && cargo test --locked --lib -- --ignored cloud::keyring::'
+
       # For the Windows side of "Backups across systems" below to read.
       - name: Make a backup for Windows to read
         env:

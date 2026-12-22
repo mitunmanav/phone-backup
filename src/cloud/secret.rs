@@ -1,7 +1,7 @@
-//! Where a cloud sign-in is kept on this computer: Windows Credential Manager, under the user's
-//! own Windows login, never in a settings file, a log or a backup. The user can see each entry in
-//! Control Panel > Credential Manager > Windows Credentials, and deleting it there signs the app
-//! out.
+//! Where a cloud sign-in is kept on this computer, never in a settings file, a log or a backup.
+//! On Windows it is Credential Manager, under the user's own Windows login: the user can see each
+//! entry in Control Panel > Credential Manager > Windows Credentials, and deleting it there signs
+//! the app out. On Linux it is the desktop's keyring (`keyring.rs`).
 
 use std::collections::BTreeMap;
 use std::io;
@@ -17,7 +17,7 @@ const MOST_PER_ENTRY: usize = 2560;
 const PART: usize = 2048;
 
 /// The raw store of named byte strings under the vault.
-trait Blobs: Send + Sync {
+pub(super) trait Blobs: Send + Sync {
     fn put(&self, target: &str, blob: &[u8]) -> io::Result<()>;
     /// The blob, or None when there is no entry of that name.
     fn get(&self, target: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>>;
@@ -32,11 +32,15 @@ pub struct Vault {
 }
 
 impl Vault {
-    /// Windows Credential Manager. Elsewhere, a vault that keeps nothing and says so.
-    pub fn windows() -> Vault {
-        Vault {
-            blobs: Arc::new(WinCred),
-        }
+    /// This computer's own store of passwords: Credential Manager on Windows, the desktop's
+    /// keyring on Linux. Elsewhere, and in the library built without the window, a vault that
+    /// keeps nothing and says so.
+    pub fn on_this_computer() -> Vault {
+        #[cfg(all(target_os = "linux", feature = "gui"))]
+        let blobs: Arc<dyn Blobs> = Arc::new(super::keyring::Keyring);
+        #[cfg(not(all(target_os = "linux", feature = "gui")))]
+        let blobs: Arc<dyn Blobs> = Arc::new(WinCred);
+        Vault { blobs }
     }
 
     /// A vault kept in memory alone, with Credential Manager's size limit, for tests.
@@ -88,9 +92,9 @@ impl Vault {
     pub fn delete(&self, name: &str) -> Result<(), String> {
         let target = target(name);
         let count = self.count(&target).unwrap_or(1);
-        self.blobs.remove(&target).map_err(|e| {
-            format!("Could not remove the saved sign-in from Credential Manager: {e}.")
-        })?;
+        self.blobs
+            .remove(&target)
+            .map_err(|e| format!("Could not remove the saved sign-in from {STORE}: {e}."))?;
         for n in 2..=count {
             let _ = self.blobs.remove(&part_name(&target, n));
         }
@@ -119,8 +123,14 @@ fn split_count(first: &[u8]) -> Option<(usize, &[u8])> {
     (count >= 1).then_some((count, &first[end + 1..]))
 }
 
+/// This computer's store of passwords, as the user knows it.
+#[cfg(not(target_os = "linux"))]
+const STORE: &str = "Windows Credential Manager";
+#[cfg(target_os = "linux")]
+const STORE: &str = "the desktop's keyring";
+
 fn cannot_save(e: io::Error) -> String {
-    format!("Could not save the sign-in in Windows Credential Manager: {e}.")
+    format!("Could not save the sign-in in {STORE}: {e}.")
 }
 
 /// Entries in memory, refusing what Credential Manager would refuse.
@@ -150,6 +160,7 @@ impl Blobs for Memory {
 }
 
 /// Windows Credential Manager, as generic credentials kept on this computer only.
+#[cfg_attr(all(target_os = "linux", feature = "gui"), allow(dead_code))]
 struct WinCred;
 
 #[cfg(windows)]
@@ -230,7 +241,9 @@ fn wide(text: &str) -> Vec<u16> {
 #[cfg(not(windows))]
 impl Blobs for WinCred {
     fn put(&self, _: &str, _: &[u8]) -> io::Result<()> {
-        Err(io::Error::other("saved sign-ins are kept on Windows only"))
+        Err(io::Error::other(
+            "this copy of the app has no place to keep a sign-in",
+        ))
     }
 
     fn get(&self, _: &str) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
@@ -327,7 +340,7 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn credential_manager_keeps_and_removes_an_entry() {
-        let vault = Vault::windows();
+        let vault = Vault::on_this_computer();
         let name = format!("test/{}", std::process::id());
 
         vault.save(&name, &"x".repeat(3000)).unwrap();

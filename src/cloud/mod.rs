@@ -10,6 +10,8 @@ mod fetch;
 mod gdrive;
 mod hash;
 mod http;
+#[cfg(all(target_os = "linux", feature = "gui"))]
+mod keyring;
 mod kind;
 mod manifest;
 mod metered;
