@@ -3,6 +3,7 @@
 // Tests build their made-up backups and phones with plain writes; the app writes through src/disk.
 #![cfg_attr(test, allow(clippy::disallowed_methods))]
 
+pub mod apple_backup;
 pub mod auto;
 pub mod backup;
 pub mod cloud;

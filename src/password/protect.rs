@@ -529,6 +529,9 @@ fn protect_paused(
         return Err(JobError::Locked.into());
     }
     let lock = lock_of(root)?.ok_or("This backup has no password.")?;
+    if crate::apple_backup::holds_plain_apple_copy(root) {
+        return Err(crate::apple_backup::PLAIN_APPLE_COPY.into());
+    }
     set_pending(root, Some(Pending::Protect))?;
     let done = convert(root, Some(lock.scope), report, stop, paused)?;
     set_pending(root, None)?;

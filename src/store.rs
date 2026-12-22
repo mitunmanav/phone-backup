@@ -27,7 +27,9 @@ fn latest_rel(rel: &str) -> &str {
 pub fn protects(scope: Scope, rel: &str) -> bool {
     let rel = latest_rel(rel);
     let top = rel.split('/').next().unwrap_or_default();
-    if !rel.contains('/') {
+    // Apple's own backup of an iPhone is kept exactly as the iPhone wrote it, encrypted by the
+    // iPhone's backup password when the backup has a password of its own (see apple_backup).
+    if !rel.contains('/') || top == crate::apple_backup::APPLE_FOLDER {
         return false;
     }
     match scope {
@@ -784,6 +786,49 @@ fn copy_with(
     })
 }
 
+/// Counts the bytes read through it.
+struct Counted<'a> {
+    from: &'a mut dyn Read,
+    read: u64,
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.from.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+
+/// What `from` reads, written to `dst`, sealed with `seal` (then as `dst.pbenc`), under a
+/// staging name: ready to commit in place, so a stop, a cut-off stream or a power cut never
+/// leaves half a file under the real name. Read a chunk at a time, so a large video is never
+/// held in memory. Returns the staged copy, where it goes and how many plain bytes it holds.
+pub fn stage_stream(
+    from: &mut dyn Read,
+    dst: &Path,
+    seal: Option<&crypt::Key>,
+) -> io::Result<(Staged, PathBuf, u64)> {
+    let target = match seal {
+        Some(_) => crypt::sealed_path(dst),
+        None => dst.to_path_buf(),
+    };
+    if let Some(dir) = target.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    let mut staged = Staged::new(&target)?;
+    let mut r = Counted { from, read: 0 };
+    {
+        let mut w = BufWriter::with_capacity(1 << 18, staged.file()?);
+        match seal {
+            None => io::copy(&mut r, &mut w).map(|_| ())?,
+            Some(k) => crypt::seal(&LEAVE, k, &place_of(&target)?, &mut r, &mut w).map(|_| ())?,
+        }
+        w.flush()?;
+    }
+    Ok((staged, target, r.read))
+}
+
 /// Moves the file at `at`, sealed for `home`, to `to`, a sealed name in the same backup, sealed
 /// again for that place: renamed as it is, it would no longer open there. Written whole beside
 /// `to`; the file where it was is removed once the new one is in place. Err `AlreadyExists`,
@@ -1290,6 +1335,7 @@ mod tests {
             ("report.txt", false, false),
             ("encryption.json", false, false),
             ("exports/messages.html", false, false),
+            ("apple/00008110-ABC/Manifest.db", false, false),
             ("data", false, false),
         ] {
             assert_eq!(protects(Scope::Data, rel), data, "{rel}");

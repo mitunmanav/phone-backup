@@ -25,7 +25,7 @@ pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<Pat
 
 /// [`keep_data`] for any bytes. Also says whether the file was written: false when the copy
 /// there already held these bytes.
-pub(super) fn keep_bytes(
+pub(crate) fn keep_bytes(
     rec: &Recorder,
     path: &Path,
     plain: &[u8],

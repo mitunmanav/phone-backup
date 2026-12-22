@@ -10,6 +10,7 @@
     clippy::panic
 )]
 
+mod apple_backup;
 mod auto;
 mod backup;
 mod cloud;

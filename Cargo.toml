@@ -58,6 +58,13 @@ flate2 = { version = "1.1.10", default-features = false, features = ["zlib-rs"] 
 # traffic recorded today stays unreadable later). No async runtime: it runs on the job's thread.
 ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+# Apple backups (src/apple_backup): Apple's settings files (property lists), and the pieces that
+# open a backup the iPhone encrypted with its backup password: AES, PBKDF2 over SHA-256 and
+# SHA-1. AES, PBKDF2 and SHA-1 are already in the build through zip; plist is MIT.
+plist = { version = "1.8", default-features = false }
+aes = "0.9"
+pbkdf2 = { version = "0.13", default-features = false, features = ["hmac"] }
+sha1 = "0.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Devices_DeviceAndDriverInstallation", "Win32_Storage_FileSystem", "Win32_Storage_Packaging_Appx","Win32_Media_Audio", "Win32_NetworkManagement_IpHelper", "Win32_Networking_WinSock","Win32_System_SystemInformation", "Win32_System_Power", "Win32_System_Time", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Security_Cryptography", "Win32_Security_Cryptography_Catalog", "Win32_Security_Cryptography_Sip", "Win32_Security_Credentials", "Win32_Security_WinTrust", "Win32_System_Com", "Win32_System_DataExchange", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
@@ -72,12 +79,11 @@ wgpu = { version = "30.0.1", default-features = false, features = ["dx12", "gles
 
 # Linux asks the system about its drives (free space, what kind of drive) through rustix, a
 # safe wrapper of the system calls. Already in the build through nusb, which mtp-rs uses.
-# sha1 checks Google's adb download against the SHA-1 sum Google's SDK list gives for it; it is
-# in the build already, through zip. nusb tells when a USB device comes or goes; it is in the
+# sha1 (named above for every system) also checks Google's adb download against the SHA-1 sum
+# Google's SDK list gives for it. nusb tells when a USB device comes or goes; it is in the
 # build already, through mtp-rs.
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1", features = ["fs"] }
-sha1 = "0.11"
 nusb = "0.2"
 
 # Asks the desktop itself to keep the computer awake during a job (see `keep_awake` in

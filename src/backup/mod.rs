@@ -39,12 +39,13 @@ pub use checksums::{
 };
 pub(crate) use checksums::{load_names_counted, save_names, update_sums_with};
 pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
-pub(crate) use data::{SavedFile, saved_attachments};
+pub(crate) use data::{PARTS as MMS_PARTS, SavedFile, keep_bytes, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
 pub use mtp::{mtp_backup, mtp_folders};
 #[doc(hidden)]
 pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
+pub(crate) use report::write_report;
 pub use report::{
     CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
