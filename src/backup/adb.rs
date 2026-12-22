@@ -747,6 +747,23 @@ pub fn adb_backup_run(
             }
         }
     }
+    // The phone's own setup beside its personal data, and each app's details beside the apps.
+    let setup = if pick.saves_personal() || pick.apps {
+        status("Reading how the phone is set up…".into());
+        match crate::setup::read_setup(phone, pick.saves_personal(), pick.apps) {
+            Ok(setup) if !setup.is_empty() => {
+                notes.extend(setup.saved_line());
+                Some(setup.to_json())
+            }
+            Ok(_) => None,
+            Err(why) => {
+                notes.push(why);
+                None
+            }
+        }
+    } else {
+        None
+    };
     if stopped() {
         return Err(JobError::Stopped.into());
     }
@@ -861,6 +878,16 @@ pub fn adb_backup_run(
         .flat_map(|list| [crypt::sealed_path(&list), list])
         .collect();
     let mut lists = Vec::new();
+    if let Some(text) = setup {
+        let path = root.at(&BackupRel::fixed(crate::setup::FILE));
+        match keep_data(&rec, &path, &text) {
+            Ok(saved) => lists.push(saved),
+            Err(e) => problems.push(format!(
+                "How the phone is set up could not be saved in {} ({e}).",
+                path.display()
+            )),
+        }
+    }
     for (path, text) in lists_to_save {
         match keep_data(&rec, &path, &text) {
             Ok(saved) => lists.push(saved),

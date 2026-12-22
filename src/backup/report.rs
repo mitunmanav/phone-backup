@@ -155,6 +155,10 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
         n => format!("\n{head} ({}):\n{}\n", count(n), items.join("\n")),
     };
     body += &list("Problems", s.problems.clone());
+    if s.pick.apps {
+        let apps = crate::setup::saved(&s.root).map_or_else(Vec::new, |setup| setup.app_lines());
+        body += &list("Apps on the phone", apps);
+    }
     body += &list("Could not copy", s.errors.clone());
     body += &list(
         "Copied",

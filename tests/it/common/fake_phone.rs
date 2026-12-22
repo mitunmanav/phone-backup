@@ -59,6 +59,9 @@ struct State {
     /// The keyboard and the home screen, texting and phone apps in use, as the phone prints
     /// them: a keyboard as `package/service`.
     in_use: Vec<String>,
+    /// How the phone is set up: its settings, sounds, default apps, Wi-Fi names and the
+    /// permissions its apps were given.
+    setup: Setup,
     /// Other Android users beside the main user 0, such as a work profile: id and name.
     extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
@@ -621,6 +624,76 @@ impl FakePhone {
         self.state().system_apps.insert(package.into());
     }
 
+    /// Sets the setting `key` in `space` (system, secure or global) to `value`.
+    pub fn set_setting(&self, space: &str, key: &str, value: &str) {
+        self.state()
+            .setup
+            .settings
+            .insert((space.into(), key.into()), value.into());
+    }
+
+    /// The value of the setting `key` in `space`, None when it is not set.
+    pub fn setting(&self, space: &str, key: &str) -> Option<String> {
+        self.state()
+            .setup
+            .settings
+            .get(&(space.to_string(), key.to_string()))
+            .cloned()
+    }
+
+    /// Turns dark mode to `mode`: yes, no or auto.
+    pub fn set_night(&self, mode: &str) {
+        self.state().setup.night = Some(mode.into());
+    }
+
+    pub fn night(&self) -> Option<String> {
+        self.state().setup.night.clone()
+    }
+
+    /// Adds a sound file to the media store, as the phone's id `id`, and returns its address.
+    pub fn add_sound(&self, id: u64, path: &str, title: &str) -> String {
+        let volume = if path.starts_with("/system/") {
+            "internal"
+        } else {
+            "external"
+        };
+        self.state()
+            .setup
+            .media
+            .push((id, volume.into(), path.into(), title.into()));
+        format!("content://media/{volume}/audio/media/{id}")
+    }
+
+    /// The app holding the default role `role`, such as BROWSER.
+    pub fn set_default_app(&self, role: &str, app: &str) {
+        self.state().setup.roles.push((role.into(), app.into()));
+    }
+
+    /// The Wi-Fi networks the phone knows, by name.
+    pub fn know_wifi(&self, names: &[&str]) {
+        self.state().setup.wifi = names.iter().map(|n| n.to_string()).collect();
+    }
+
+    /// The user gave the installed app `package` the permissions `perms`.
+    pub fn grant(&self, package: &str, perms: &[&str]) {
+        self.state()
+            .setup
+            .granted
+            .entry(package.into())
+            .or_default()
+            .extend(perms.iter().map(|p| p.to_string()));
+    }
+
+    /// The permissions the app `package` was given.
+    pub fn granted(&self, package: &str) -> Vec<String> {
+        self.state()
+            .setup
+            .granted
+            .get(package)
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
     /// The phone uses `apps` as its keyboard (`package/service`) and its home screen, texting
     /// or phone app.
     pub fn uses(&self, apps: &[&str]) {
@@ -1085,6 +1158,9 @@ impl FakePhone {
                 }
                 _ => "Unknown command\n".into(),
             });
+        }
+        if let Some(out) = setup_answer(&mut s, line) {
+            return Ok(out);
         }
         if line.starts_with("settings get secure default_input_method;") {
             return Ok(s.in_use.iter().map(|a| format!("{a}\n")).collect());
@@ -1963,4 +2039,144 @@ fn dumpsys_helper(version: u32, granted: bool) -> String {
     format!(
         "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode={version} minSdk=23 targetSdk=36\n    versionName=0.1\n    requested permissions:\n      android.permission.READ_CONTACTS\n      android.permission.READ_SMS\n    User 0: ceDataInode=0 installed=true hidden=false\n      runtime permissions:\n{perms}"
     )
+}
+
+/// How a fake phone is set up.
+#[derive(Default)]
+struct Setup {
+    settings: BTreeMap<(String, String), String>,
+    night: Option<String>,
+    /// Sounds in the media store: id, volume, file and title.
+    media: Vec<(u64, String, String, String)>,
+    roles: Vec<(String, String)>,
+    wifi: Vec<String>,
+    granted: BTreeMap<String, BTreeSet<String>>,
+}
+
+/// The fake phone's answer to the setup's own commands; None for any other line.
+fn setup_answer(s: &mut State, line: &str) -> Option<String> {
+    if line.contains("stay_on_while_plugged_in") {
+        return None;
+    }
+    let apps_line = line.contains("do echo \"__pb_app $p\"");
+    let setup_line = line.starts_with("echo \"__pb_set ")
+        || line.starts_with("settings put ")
+        || line.starts_with("cmd uimode night ")
+        || line.starts_with("pm grant ")
+        || (line.starts_with("content query --uri ") && line.contains("audio/media"))
+        || line == "pm list packages -3; echo __pb_end"
+        || apps_line;
+    if !setup_line {
+        return None;
+    }
+    let mut out = String::new();
+    if apps_line {
+        for app in s.apps.clone() {
+            out += &format!(
+                "__pb_app {app}\n    versionName=1.0\n    firstInstallTime=2024-03-01 10:22:11\n    installerPackageName=com.android.vending\n    runtime permissions:\n"
+            );
+            for perm in s.setup.granted.get(&app).cloned().unwrap_or_default() {
+                out += &format!("      {perm}: granted=true, flags=[ USER_SET ]\n");
+            }
+        }
+        return Some(out + "__pb_end\n");
+    }
+    if line == "pm list packages -3; echo __pb_end" {
+        for app in &s.apps {
+            out += &format!("package:{app}\n");
+        }
+        return Some(out + "__pb_end\n");
+    }
+    for step in line.split("; ") {
+        let w = words(step);
+        let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
+        if let Some(rest) = step.strip_prefix("echo \"__pb_set ") {
+            let mut parts = rest.split(' ');
+            let (space, key) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
+            let value = s
+                .setup
+                .settings
+                .get(&(space.to_string(), key.to_string()))
+                .cloned()
+                .unwrap_or_else(|| "null".into());
+            out += &format!("__pb_set {space} {key} {value}\n");
+        } else if step.starts_with("echo \"__pb_night ") {
+            let mode = s.setup.night.clone().unwrap_or_else(|| "no".into());
+            out += &format!("__pb_night Night mode: {mode}\n");
+        } else if let Some(rest) = step.strip_prefix("echo \"__pb_sound ") {
+            let key = rest.split(' ').next().unwrap_or("");
+            let value = s
+                .setup
+                .settings
+                .get(&("system".to_string(), key.to_string()))
+                .cloned()
+                .unwrap_or_else(|| "null".into());
+            out += &format!("__pb_sound {key} {value}\n");
+        } else if let Some(rest) = step.strip_prefix("echo \"__pb_role ") {
+            let role = rest.split(' ').next().unwrap_or("");
+            let app = s
+                .setup
+                .roles
+                .iter()
+                .find(|(r, _)| r == role)
+                .map_or(String::new(), |(_, a)| format!("{a} "));
+            out += &format!("__pb_role {role} {app}\n");
+        } else if step.starts_with("cmd wifi list-networks") {
+            out += "__pb_wifi Network Id      SSID                         Security type\n";
+            for (i, name) in s.setup.wifi.iter().enumerate() {
+                out +=
+                    &format!("__pb_wifi {i}               {name}                     wpa2-psk\n");
+            }
+        } else if step.starts_with("settings put ") {
+            s.setup
+                .settings
+                .insert((arg(2).into(), arg(3).into()), arg(4).into());
+            if step.contains("&& echo __pb_done") {
+                out += "__pb_done\n";
+            }
+        } else if step.starts_with("cmd uimode night ") {
+            s.setup.night = Some(arg(3).into());
+        } else if step.starts_with("pm grant ") {
+            if s.apps.contains(arg(2)) {
+                s.setup
+                    .granted
+                    .entry(arg(2).into())
+                    .or_default()
+                    .insert(arg(3).into());
+            } else {
+                out += "__pb_no\n";
+            }
+        } else if step.starts_with("content query --uri ") {
+            // A search by file names it after --where; a reading of one sound names its id.
+            match w.iter().position(|a| a == "--where") {
+                Some(at) => {
+                    let wanted = w.get(at + 1).map(String::as_str).unwrap_or("");
+                    let path = wanted
+                        .trim_start_matches("_data=")
+                        .trim_matches('\'')
+                        .replace("''", "'");
+                    match s.setup.media.iter().find(|m| m.2 == path) {
+                        Some((id, ..)) => out += &format!("Row: 0 _id={id}\n"),
+                        None => out += "No result found.\n",
+                    }
+                }
+                None => {
+                    let id: u64 = arg(3)
+                        .rsplit('/')
+                        .next()
+                        .and_then(|i| i.parse().ok())
+                        .unwrap_or(0);
+                    match s.setup.media.iter().find(|m| m.0 == id) {
+                        Some((_, _, path, title)) => {
+                            out += &format!("Row: 0 _data={path}, title={title}\n")
+                        }
+                        None => out += "No result found.\n",
+                    }
+                }
+            }
+        } else if step.starts_with("echo __pb_end") {
+            out += "__pb_end\n";
+        }
+    }
+    Some(out)
 }

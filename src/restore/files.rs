@@ -1765,6 +1765,18 @@ pub(crate) fn restore_in(
         result = restore_personal((device, phone), root, pick.personal, version, check, report)
             .map(&mut keep);
     }
+    // Last, so the sounds' files and the apps are on the phone when they are set.
+    if (pick.data || pick.apps) && result.is_ok() {
+        if !check {
+            report(Msg::Status("Putting the phone's setup back…".into()));
+        }
+        keep(crate::setup::put_back(
+            device,
+            root,
+            (pick.data, pick.apps),
+            check,
+        ));
+    }
     let mut result = match result {
         Ok(()) => Ok((
             said.into_iter()

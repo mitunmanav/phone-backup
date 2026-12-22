@@ -24,5 +24,6 @@ mod manage;
 mod password;
 mod phone;
 mod restore;
+mod setup;
 mod tools;
 mod whatsapp;
