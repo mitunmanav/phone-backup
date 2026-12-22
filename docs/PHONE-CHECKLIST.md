@@ -656,8 +656,9 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 143. [manual] Delete a backup. Look for: it goes to the Trash (on a USB drive, that drive's own
      Trash), the file manager can put it back, and the app finds it again after that.
 144. [manual] Restore to the phone: files, contacts, messages and the calendar.
-145. [manual] Auto backup on plug-in, once the 2.2.0 auto backup is in this build: plug the phone
-     in with the app open. Look for: the backup starts by itself.
+145. [manual] Backup on plug-in: do step 160 on Linux, once with the phone on a USB port and once
+     over Wi-Fi debugging. Look for: the same as on Windows; a phone this user may not open
+     ("no permissions") starts nothing and the Backup page says how to allow it.
 146. [manual] Show in folder from the backup result, the Restore page and the file picker. Look for:
      the file manager opens at the file.
 147. [manual] Recovery key: copy it. Look for: KDE's Klipper and GNOME's clipboard history do not
