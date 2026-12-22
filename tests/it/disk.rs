@@ -140,3 +140,341 @@ fn the_drive_under_the_temporary_folder_is_told_apart() {
     assert_eq!(phone_backup::disk::name_count(&tmp), count, "{kind}");
     assert_eq!(phone_backup::disk::ignores_case(&tmp), fat, "{kind}");
 }
+
+/// Timing runs: `cargo speed`. This one counts bytes, not seconds: how much a job writes to the
+/// drive for each byte it saves, which is what wears an SSD.
+#[cfg(windows)]
+mod speed {
+    use crate::common::{FakeMtp, FakePhone, back_up, files_only};
+    use phone_backup::backup::{adb_backup, mtp_backup, verify};
+    use phone_backup::job::Msg;
+    use phone_backup::password::{Scope, forget, protect, set_password, unprotect};
+    use phone_backup::restore::restore_files;
+    use std::fs::{self, File};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
+    use std::time::Duration;
+    use tempfile::TempDir;
+    use windows_sys::Win32::System::IO::DeviceIoControl;
+    use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    };
+
+    const MB: f64 = 1_000_000.0;
+
+    fn quiet(_: Msg) {}
+
+    /// Bytes and writes so far: what this process asked Windows to write, and what Windows sent
+    /// to the drive, for any program. The second holds the file system's own records too.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Written {
+        asked: (u64, u64),
+        drive: (u64, u64),
+    }
+
+    /// The drive the backups go to, asked how much was written to it.
+    struct Meter {
+        dir: PathBuf,
+        drive: File,
+    }
+
+    impl Meter {
+        /// Backups go in `PB_WRITES_DIR`, on a drive nothing else writes to while this runs, or
+        /// in the temporary folder.
+        fn new() -> Meter {
+            let dir =
+                std::env::var_os("PB_WRITES_DIR").map_or_else(std::env::temp_dir, PathBuf::from);
+            let letter: String = dir.to_string_lossy().chars().take(2).collect();
+            let drive = File::options()
+                .access_mode(0)
+                .share_mode(3)
+                .open(format!(r"\\.\{letter}"))
+                .expect("PB_WRITES_DIR starts with a drive letter");
+            Meter { dir, drive }
+        }
+
+        fn folder(&self) -> TempDir {
+            tempfile::tempdir_in(&self.dir).unwrap()
+        }
+
+        fn now(&self) -> Written {
+            let mut mine = IO_COUNTERS::default();
+            // SAFETY: the handle is this process's own, and `mine` outlives the call.
+            assert_ne!(
+                unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut mine) },
+                0
+            );
+            let mut all = DISK_PERFORMANCE::default();
+            let mut got = 0;
+            // SAFETY: the handle is open, `all` is as long as the length given with it, and
+            // the call is not overlapped.
+            let ok = unsafe {
+                DeviceIoControl(
+                    self.drive.as_raw_handle(),
+                    IOCTL_DISK_PERFORMANCE,
+                    std::ptr::null(),
+                    0,
+                    (&raw mut all).cast(),
+                    size_of::<DISK_PERFORMANCE>() as u32,
+                    &mut got,
+                    std::ptr::null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+            Written {
+                asked: (mine.WriteTransferCount, mine.WriteOperationCount),
+                drive: (all.BytesWritten as u64, u64::from(all.WriteCount)),
+            }
+        }
+
+        /// Waits until nothing was written to the drive for 8 seconds: Windows writes the file
+        /// system's records a few seconds after a job. Gives up after a minute and a half.
+        fn settled(&self) -> Written {
+            let mut last = self.now();
+            let mut still = 0;
+            for _ in 0..90 {
+                std::thread::sleep(Duration::from_secs(1));
+                let now = self.now();
+                still = if now.drive == last.drive {
+                    still + 1
+                } else {
+                    0
+                };
+                last = now;
+                if still == 8 {
+                    break;
+                }
+            }
+            last
+        }
+
+        /// Runs `job`, which saves `new` bytes, and prints what it wrote.
+        fn count<T>(&self, name: &str, new: usize, job: impl FnOnce() -> T) -> T {
+            let before = self.settled();
+            let done = job();
+            let after = self.settled();
+            let asked = (after.asked.0 - before.asked.0) as f64;
+            let drive = (after.drive.0 - before.drive.0) as f64;
+            let times = |bytes: f64| match new {
+                0 => "-".to_string(),
+                _ => format!("{:.3}x", bytes / new as f64),
+            };
+            println!(
+                "writes: {name}: new {:.3} MB; app {:.3} MB {} in {}; drive {:.3} MB {} in {}",
+                new as f64 / MB,
+                asked / MB,
+                times(asked),
+                after.asked.1 - before.asked.1,
+                drive / MB,
+                times(drive),
+                after.drive.1 - before.drive.1,
+            );
+            done
+        }
+    }
+
+    /// `len` bytes that no drive can shrink, other ones for each `seed`.
+    fn noise(seed: u64, len: usize) -> Vec<u8> {
+        let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let mut out = Vec::with_capacity(len + 8);
+        while out.len() < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            out.extend_from_slice(&x.to_le_bytes());
+        }
+        out.truncate(len);
+        out
+    }
+
+    /// Made-up files: a name, how many, and the size of each.
+    const SETS: [(&str, usize, usize); 3] = [
+        ("5,000 files of 8 KB", 5_000, 8_000),
+        ("100 photos of 3 MB", 100, 3_000_000),
+        ("1 video of 300 MB", 1, 300_000_000),
+    ];
+
+    fn at(i: usize) -> String {
+        format!("DCIM/D{:02}/IMG_{i:06}.jpg", i / 1000)
+    }
+
+    fn fill(phone: &FakePhone, many: usize, len: usize) {
+        for i in 0..many {
+            phone.put(&format!("/sdcard/{}", at(i)), noise(i as u64, len));
+        }
+    }
+
+    /// A backup in `dest` of a phone with one small file, protected with a password.
+    fn protected(phone: &FakePhone, dest: &Path) -> PathBuf {
+        phone.put("/sdcard/DCIM/first.jpg", "first");
+        let root = back_up(phone, dest);
+        set_password(&root, "pw", Scope::All).unwrap();
+        protect(&root, &quiet).unwrap();
+        root
+    }
+
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_by_backups_over_usb_debugging() {
+        let meter = Meter::new();
+        meter.count("nothing at all, for 10 s", 0, || {
+            std::thread::sleep(Duration::from_secs(10));
+        });
+        for (set, many, len) in SETS {
+            let phone = FakePhone::new();
+            fill(&phone, many, len);
+            let dest = meter.folder();
+            let root = meter.count(&format!("{set}, first backup"), many * len, || {
+                back_up(&phone, dest.path())
+            });
+            meter.count(&format!("{set}, again, nothing changed"), 0, || {
+                back_up(&phone, dest.path())
+            });
+            let changed = many.div_ceil(20);
+            for i in 0..changed {
+                let path = format!("/sdcard/{}", at(i));
+                phone.put_at(&path, noise(i as u64 + 1_000_000, len), 1_800_000_000);
+            }
+            meter.count(&format!("{set}, {changed} changed"), changed * len, || {
+                back_up(&phone, dest.path())
+            });
+            meter.count(&format!("{set}, Verify"), 0, || {
+                verify(&root, &quiet).unwrap()
+            });
+            meter.count(&format!("{set}, restore"), 0, || {
+                restore_files(&FakePhone::new(), &root, None, None, false, &quiet).unwrap()
+            });
+        }
+    }
+
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_with_a_password() {
+        let meter = Meter::new();
+        for (set, many, len) in SETS {
+            let phone = FakePhone::new();
+            let dest = meter.folder();
+            let root = protected(&phone, dest.path());
+            fill(&phone, many, len);
+            meter.count(&format!("{set}, password, backup"), many * len, || {
+                back_up(&phone, dest.path())
+            });
+            meter.count(&format!("{set}, password, restore"), 0, || {
+                restore_files(&FakePhone::new(), &root, None, None, false, &quiet).unwrap()
+            });
+            meter.count(&format!("{set}, password off"), many * len, || {
+                unprotect(&root, &quiet).unwrap();
+            });
+            set_password(&root, "pw", Scope::All).unwrap();
+            meter.count(&format!("{set}, password on"), many * len, || {
+                protect(&root, &quiet).unwrap();
+            });
+            forget(&root);
+        }
+    }
+
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_in_file_transfer_mode() {
+        let meter = Meter::new();
+        for (set, many, len) in SETS {
+            for password in [false, true] {
+                let phone = FakeMtp::new(&["Internal shared storage"]);
+                phone.put(0, &[("DCIM/first.jpg", "first")]);
+                let dest = meter.folder();
+                let run = || {
+                    let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+                    assert!(s.errors.is_empty(), "{:?}", s.errors);
+                    (s.root, s.copied)
+                };
+                let (root, _) = run();
+                if password {
+                    set_password(&root, "pw", Scope::All).unwrap();
+                    protect(&root, &quiet).unwrap();
+                }
+                for i in 0..many {
+                    let path = phone.storage(0).join(at(i));
+                    fs::create_dir_all(path.parent().unwrap()).unwrap();
+                    fs::write(path, noise(i as u64, len)).unwrap();
+                }
+                let how = if password { ", password" } else { "" };
+                let (_, copied) =
+                    meter.count(&format!("{set}, File transfer{how}"), many * len, run);
+                assert_eq!(copied, many);
+                forget(&root);
+            }
+        }
+    }
+
+    /// The least 5,000 files of 8 KB can cost this drive with nothing of the app around them:
+    /// written plainly, then written beside, flushed one by one and renamed, as a backup must so
+    /// that a power cut leaves no half file under a real name.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_for_small_files_without_the_app() {
+        let (_, many, len) = SETS[0];
+        let meter = Meter::new();
+        for (safely, how) in [(false, "written plainly"), (true, "flushed and renamed")] {
+            let dest = meter.folder();
+            meter.count(&format!("floor, 5,000 files, {how}"), many * len, || {
+                for i in 0..many {
+                    let to = dest.path().join(at(i));
+                    fs::create_dir_all(to.parent().unwrap()).unwrap();
+                    let bytes = noise(i as u64, len);
+                    match safely {
+                        true => phone_backup::disk::write_whole(&to, &bytes).unwrap(),
+                        false => fs::write(to, bytes).unwrap(),
+                    }
+                }
+            });
+        }
+    }
+
+    /// The everyday case: a backup that already holds many files gains one photo, then one of
+    /// its files changes.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_when_a_big_backup_gains_one_photo() {
+        const PHOTO: usize = 3_000_000;
+        let meter = Meter::new();
+        for (many, password) in [(1_000, false), (20_000, false), (20_000, true)] {
+            let phone = FakePhone::new();
+            let dest = meter.folder();
+            for i in 0..many {
+                phone.put(&format!("/sdcard/{}", at(i)), format!("photo {i}"));
+            }
+            let root = if password {
+                protected(&phone, dest.path())
+            } else {
+                back_up(&phone, dest.path())
+            };
+            let how = if password { ", password" } else { "" };
+            meter.count(&format!("backup of {many}{how}, nothing new"), 0, || {
+                back_up(&phone, dest.path())
+            });
+            phone.put("/sdcard/DCIM/new.jpg", noise(7, PHOTO));
+            meter.count(
+                &format!("backup of {many}{how}, 1 new photo"),
+                PHOTO,
+                || back_up(&phone, dest.path()),
+            );
+            phone.put_at("/sdcard/DCIM/new.jpg", noise(8, PHOTO), 1_800_000_000);
+            meter.count(
+                &format!("backup of {many}{how}, 1 changed photo"),
+                PHOTO,
+                || {
+                    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+                    assert_eq!(s.copied, 1);
+                },
+            );
+            let sums = fs::metadata(root.join("checksums.sha256")).unwrap().len();
+            println!(
+                "writes: backup of {many}{how}: its checksum file is {:.3} MB",
+                sums as f64 / MB
+            );
+            forget(&root);
+        }
+    }
+}
