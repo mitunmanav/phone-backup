@@ -13,6 +13,7 @@ pub mod estimate;
 pub mod export;
 pub mod gallery;
 pub mod home_screen;
+pub mod import;
 pub mod job;
 pub mod library;
 pub mod manage;

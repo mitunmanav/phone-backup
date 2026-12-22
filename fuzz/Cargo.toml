@@ -109,6 +109,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "imports"
+path = "fuzz_targets/imports.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "devices"
 path = "fuzz_targets/devices.rs"
 test = false

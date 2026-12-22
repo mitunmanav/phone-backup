@@ -17,6 +17,7 @@ mod survey;
 #[doc(hidden)]
 pub use archive::fuzz_zip;
 pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+pub(crate) use archive::{move_into_place, reserve_unpack_folder};
 pub use held::{HELD, Held, HeldFile};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

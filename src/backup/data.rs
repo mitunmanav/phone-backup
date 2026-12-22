@@ -213,7 +213,7 @@ pub(crate) fn saved_attachments(
 }
 
 /// [`PARTS`] as text.
-fn parts_text(list: &BTreeMap<u64, SavedPart>) -> String {
+pub(crate) fn parts_text(list: &BTreeMap<u64, SavedPart>) -> String {
     list.iter()
         .map(|(id, p)| format!("{id}\t{}\t{}\t{}\t{}\n", p.mid, p.date, p.size, p.file))
         .collect()

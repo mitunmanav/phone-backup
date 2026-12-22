@@ -755,7 +755,7 @@ fn unpack_name(pid: u32, id: &str) -> String {
 
 /// Reserves a new, empty staging folder in `dest` for an unpack. Off Windows it is for this user
 /// alone, as every backup folder is: it becomes the backup.
-fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
+pub(crate) fn reserve_unpack_folder(dest: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(dest)?;
     for _ in 0..16 {
         let id = hex(&crypt::random::<8>());
@@ -790,7 +790,7 @@ fn own_folder(at: &Path) -> io::Result<()> {
 }
 
 /// Renames the whole unpack to `stem`, or "stem (2)" and so on when that name is taken.
-fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBuf> {
+pub(crate) fn move_into_place(staging: &Path, dest: &Path, stem: &str) -> io::Result<PathBuf> {
     let named = |name: &str| {
         BackupRel::new(name).map(|n| dest.at(&n)).ok_or_else(|| {
             io::Error::new(

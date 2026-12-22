@@ -21,6 +21,7 @@ mod estimate;
 mod export;
 mod gallery;
 mod home_screen;
+mod import;
 mod layout;
 mod library;
 mod manage;

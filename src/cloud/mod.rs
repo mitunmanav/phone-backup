@@ -31,6 +31,7 @@ pub use dropbox::{DROPBOX_PORT, Dropbox, DropboxEndpoints};
 pub use error::CloudError;
 pub use fetch::{CloudCheck, Parts, check_cloud, download_backup, download_place};
 pub use gdrive::{GoogleDrive, GoogleEndpoints};
+pub(crate) use hash::base64;
 pub use kind::{AppIds, Kind};
 pub use manifest::{
     Checked, MANIFEST, MANIFEST_SIG, Manifest, Record, check_manifest, sign_manifest,
