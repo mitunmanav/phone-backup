@@ -315,9 +315,9 @@ fn seen_paths(
 
 /// The room the copies of `jobs` take on the backup drive: each file's size, plus the old copies
 /// history keeps of each one it replaces on a drive without hard links (FAT, exFAT), where each
-/// copy is made by copying the whole file. A protected file is longer once it is sealed, and is
-/// there plain too until its sealed copy is whole. [`pull`] seals one file at a time, so only the
-/// largest counts twice.
+/// copy is made by copying the whole file. A protected file is longer once it is sealed. One that
+/// adb.exe has to copy, which can be any of them, is there plain too until its sealed copy is
+/// whole; [`pull`] seals those one at a time, so only the largest counts twice.
 fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) -> u64 {
     let kept = jobs
         .iter()
@@ -1872,8 +1872,9 @@ mod tests {
         assert_eq!(room_needed(&jobs, stamp, true), 320 + sealing);
     }
 
-    /// A protected file is there plain and sealed until its sealed copy is whole, one file at a
-    /// time: with room for one copy and not for two, the backup is refused before it starts.
+    /// A protected file that adb.exe copies is there plain and sealed until its sealed copy is
+    /// whole, one file at a time, and adb.exe may have to copy any file: with room for one copy
+    /// and not for two, the backup is refused before it starts.
     #[test]
     fn a_protected_file_needs_room_for_its_plain_and_its_sealed_copy() {
         const GB: u64 = 1_000_000_000;

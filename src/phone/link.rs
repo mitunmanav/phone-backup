@@ -876,12 +876,12 @@ fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<
 
 /// What a stream of the files `part` of `files` (one of `count`) asks for, each with where its
 /// copy goes in `to`, and each one's place in `files`.
-fn tar_wants(
+fn tar_wants<'a>(
     part: &[usize],
-    files: &[Listed<'_>],
+    files: &[Listed<'a>],
     count: usize,
     to: &Path,
-) -> (Vec<tar::Want>, Vec<usize>) {
+) -> (Vec<tar::Want<'a>>, Vec<usize>) {
     let mut wants = Vec::with_capacity(part.len());
     let mut at = Vec::with_capacity(part.len());
     for &i in part {
@@ -897,6 +897,7 @@ fn tar_wants(
             size: file.size,
             mtime: file.mtime,
             dest,
+            seal: file.seal,
         });
         at.push(i);
     }

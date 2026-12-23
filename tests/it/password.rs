@@ -357,7 +357,8 @@ fn a_backup_with_a_password_checks_clean_after_another_backup() {
 const OPEN_BYTES: &str = "the file's own bytes, open to anyone";
 
 /// Phone files of each kind that reaches a backup its own way, each holding [`OPEN_BYTES`]:
-/// photos of one folder, a big video, one whose name Windows cannot keep, and an app.
+/// photos of one folder, a big video, small files enough for one stream, one whose name Windows
+/// cannot keep, and an app.
 fn secrets(phone: &FakePhone) -> Vec<String> {
     let bytes = |many: usize| format!("{OPEN_BYTES}\n").repeat(many);
     let files = [
@@ -365,6 +366,11 @@ fn secrets(phone: &FakePhone) -> Vec<String> {
         ("/sdcard/DCIM/b.jpg", 300),
         ("/sdcard/DCIM/long video.mp4", 40_000),
         ("/sdcard/Notes/to: me.txt", 1),
+        ("/sdcard/Notes/1.txt", 1),
+        ("/sdcard/Notes/2.txt", 2),
+        ("/sdcard/Notes/3.txt", 200),
+        ("/sdcard/Notes/4.txt", 3000),
+        ("/sdcard/Notes/5.txt", 4),
     ];
     for (path, many) in files {
         phone.put(path, bytes(many));
@@ -429,11 +435,14 @@ fn open_copies_during_a_backup(phone: &FakePhone, dest: &Path) -> (PathBuf, Vec<
     assert!(open_to_anyone(&root).is_empty(), "left behind");
     // What the backup holds is what the phone has, and its list agrees.
     let kept = contents(&root);
-    assert_eq!(kept.len(), 5);
-    for name in ["a.jpg", "b.jpg", "long video.mp4"] {
-        let on_phone = phone.file(&format!("/sdcard/DCIM/{name}")).unwrap();
+    assert_eq!(kept.len(), 10);
+    for path in all
+        .iter()
+        .filter(|p| !p.contains(':') && !p.contains("/app/"))
+    {
+        let name = path.rsplit('/').next().unwrap();
         let copy = kept.iter().find(|(at, _)| at.ends_with(name)).unwrap();
-        assert!(copy.1 == on_phone, "{name}");
+        assert!(copy.1 == phone.file(path).unwrap(), "{name}");
     }
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
     forget(&root);
@@ -448,6 +457,7 @@ fn a_backup_with_a_password_never_has_an_open_copy_of_a_file_on_the_drive() {
     let (_, open) = open_copies_during_a_backup(&phone, dest.path());
 
     assert!(open.is_empty(), "open on the drive: {open:?}");
+    assert!(phone.streams() > 1, "no small files came in one stream");
 }
 
 /// adb.exe writes the files it copies itself, so those are open until they are locked: in the

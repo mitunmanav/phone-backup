@@ -1056,6 +1056,8 @@ pub(crate) mod tests {
     enum Way {
         /// Each asked for alone, through the adb server: sealed as it comes.
         Alone,
+        /// All in one `tar` stream through the adb server: sealed as they come.
+        Streamed,
         /// Copied by adb.exe: plain, then sealed.
         AdbExe,
     }
@@ -1096,9 +1098,15 @@ pub(crate) mod tests {
         }
         let files = FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes()));
         let fake = FakeServer::start(&files, true);
-        fake.tar_is(Tar::Missing);
+        if way == Way::Alone {
+            fake.tar_is(Tar::Missing);
+        }
         let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
-        pull_four_as(&phone, root, Some(&key))
+        let got = pull_four_as(&phone, root, Some(&key));
+        let lines = fake.lines.lock().unwrap();
+        let streamed = lines.iter().any(|l| l.starts_with("tar -cf -"));
+        assert_eq!(streamed, way == Way::Streamed);
+        got
     }
 
     /// Each file of [`FOUR`] in `root` is its older copy sealed (or not there), or the whole new
@@ -1132,7 +1140,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
         use crate::disk::{After, cut_off};
-        for way in [Way::Alone, Way::AdbExe] {
+        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
             for after in [After::Works, After::Fails] {
                 for n in 0.. {
                     let dir = tempfile::tempdir().unwrap();
@@ -1159,7 +1167,7 @@ pub(crate) mod tests {
     /// The same, killed at any step as a crash would end it.
     #[test]
     fn a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        let ways = [Way::Alone, Way::AdbExe];
+        let ways = [Way::Alone, Way::Streamed, Way::AdbExe];
         let app = crate::disk::Killable::new(
             "backup::pull::tests::a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
             |root| {
@@ -1204,7 +1212,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_pull_has_no_plain_copy_on_the_drive_unless_adb_exe_made_it() {
         use std::rc::Rc;
-        for way in [Way::Alone, Way::AdbExe] {
+        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             four_old_sealed(root);
@@ -1218,7 +1226,7 @@ pub(crate) mod tests {
 
             assert_eq!(got.arrived.len(), FOUR.len(), "{:?}", got.errors);
             let seen = seen.borrow();
-            assert_eq!(seen.is_empty(), way == Way::Alone, "{way:?}: {seen:?}");
+            assert_eq!(seen.is_empty(), way != Way::AdbExe, "{way:?}: {seen:?}");
             for open in seen.iter() {
                 assert!(open.starts_with(pulling(root)), "{}", open.display());
             }
@@ -1230,7 +1238,7 @@ pub(crate) mod tests {
     /// sealed afterwards is.
     #[test]
     fn a_file_sealed_as_it_comes_has_the_phones_time_and_its_sum() {
-        for way in [Way::Alone, Way::AdbExe] {
+        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             four_old_sealed(root);
@@ -2203,7 +2211,8 @@ pub(crate) mod tests {
         let new: Vec<Vec<u8>> = (0..5u8)
             .map(|i| vec![i + 1; 1000 + usize::from(i)])
             .collect();
-        for tar in [
+        let key = crypt::Key::random();
+        let ways = [
             Tar::Vanished,
             Tar::CutMidFile,
             Tar::NoEnd,
@@ -2216,13 +2225,17 @@ pub(crate) mod tests {
             Tar::Garbage,
             Tar::Twice,
             Tar::Link,
-        ] {
+        ];
+        for (tar, seal) in ways.into_iter().flat_map(|t| [(t, None), (t, Some(&key))]) {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            in_a_backup_with_a_password(root);
+            let ext = if seal.is_some() { ".pbenc" } else { "" };
+            let at = |i: usize| format!("D/{i}.bin{ext}");
             fs::create_dir_all(root.join("D")).unwrap();
             let remotes: Vec<String> = (0..5).map(|i| format!("/sdcard/D/{i}.bin")).collect();
             for i in 0..5 {
-                fs::write(root.join(format!("D/{i}.bin")), "old").unwrap();
+                fs::write(root.join(at(i)), "old").unwrap();
             }
             let on_phone: Vec<(&str, &[u8])> = remotes
                 .iter()
@@ -2235,14 +2248,14 @@ pub(crate) mod tests {
             let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
             let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
             let jobs = (0..5)
-                .map(|i| job(root, &remotes[i], &format!("D/{i}.bin"), new[i].len()))
+                .map(|i| job(root, &remotes[i], &at(i), new[i].len()))
                 .collect();
 
             let got = pull(
                 &phone,
                 jobs,
                 root,
-                None,
+                seal,
                 &|_| {},
                 &|_, _| true,
                 &quiet,
@@ -2253,10 +2266,16 @@ pub(crate) mod tests {
             // Only a stream with no end brings every file whole.
             assert_eq!(got.errors.is_empty(), tar == Tar::NoEnd, "{tar:?}");
             for (i, bytes) in new.iter().enumerate() {
-                let now = fs::read(root.join(format!("D/{i}.bin"))).unwrap();
+                let now = fs::read(root.join(at(i))).unwrap();
                 let arrived = got.arrived.iter().any(|j| j.remote == remotes[i]);
+                let own = match seal.filter(|_| arrived) {
+                    Some(key) => crate::store::open_bytes(key, &root.join(at(i)), &now)
+                        .unwrap()
+                        .to_vec(),
+                    None => now,
+                };
                 let want = if arrived { bytes.as_slice() } else { b"old" };
-                assert_eq!(now, want, "{tar:?}: {i}");
+                assert_eq!(own, want, "{tar:?}: {i}");
             }
             assert!(!root.join("extra.jpg").exists() && !dir.path().join("0.bin").exists());
         }

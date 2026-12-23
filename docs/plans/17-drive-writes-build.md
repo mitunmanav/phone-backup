@@ -81,7 +81,7 @@ After F1 a file is no longer there twice, except when adb.exe copies it. F13 is 
    and of the locked bytes. Dropped without that call, it leaves a file that does not open. Tests: same result as today's sealing for sizes 0, 1, one chunk less one, one chunk, one chunk more one, many; cut at every step.
 2. **File transfer (built)** (`src/backup/mtp.rs` `download`): writes through it. Size and second look at the phone come before "finished". Its room check now counts one copy, not two.
 3. **USB debugging, one file at a time (built)** (`src/phone/link.rs` `fetch_on`, `src/backup/pull.rs`): the final place, and so the key's place, is passed down. adb.exe's own copies: as today.
-4. **USB debugging, the stream of small files** (`src/phone/tar.rs` `land`): the same.
+4. **USB debugging, the stream of small files (built)** (`src/phone/tar.rs` `land`): the same. The room check of USB debugging (F13) still counts the largest protected file twice, as adb.exe may have to copy any file.
 5. **Importing a protected archive** (`src/library/archive.rs`, F21 with it): read the mark first, lock each file as it is unpacked with the scope the mark claims, and hash the plain bytes on the way for the archive's own
    checks. The mark is proven at the end as today; when it is false, everything is locked before the folder takes its name. Run records are then saved once, with every file's old, short and final name known.
 

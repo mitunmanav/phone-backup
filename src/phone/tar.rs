@@ -1,6 +1,6 @@
 //! Reading the tar stream a phone's `tar -cf -` sends, as it arrives, so a folder of small files
 //! comes in one stream instead of one request per file. The stream is only a way to carry the
-//! files: each one is written as a plain file, and no archive is ever kept.
+//! files: each one is written as a file of its own, and no archive is ever kept.
 //!
 //! The format is the one Android's toybox `tar` writes, as its source shows
 //! (<https://android.googlesource.com/platform/external/toybox/+/refs/tags/android-14.0.0_r1/toys/posix/tar.c>,
@@ -67,8 +67,8 @@
     )
 )]
 
-use crate::phone::Landed;
-use crate::store::Tee;
+use crate::phone::{Landed, Seal};
+use crate::store::Incoming;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -423,24 +423,27 @@ pub(crate) fn probe_passed(stream: &[u8]) -> bool {
 }
 
 /// A file asked for from a stream: its name in the archive, the size and time the phone's
-/// listing gave, and where its copy goes (a new file in a staging folder).
+/// listing gave, where its copy goes (a new file in a staging folder), and how it is sealed as
+/// it arrives, if it is.
 #[derive(Clone, Debug)]
-pub(crate) struct Want {
+pub(crate) struct Want<'a> {
     pub(crate) name: Vec<u8>,
     pub(crate) size: u64,
     pub(crate) mtime: i64,
     pub(crate) dest: PathBuf,
+    pub(crate) seal: Option<Seal<'a>>,
 }
 
-/// Splits the tar stream `from` into the files `wants` asks for, each written to its `dest` and
-/// hashed as it arrives, with its time. `landed` gets, for each want in order, its copy, still
-/// open: only for a plain file whose name, size and time are the listing's and whose data came
-/// whole. A want left None was not in the stream, or not as listed, and is to be copied alone.
-/// Err when the stream broke off or sent what was not asked for, a name that climbs out, or a
-/// file twice: nothing after that is read, and a file it cut short is not left at its `dest`.
+/// Splits the tar stream `from` into the files `wants` asks for, each written to its `dest`,
+/// sealed when it says how, and hashed as it arrives, with its time. `landed` gets, for each
+/// want in order, its copy, still open: only for an ordinary file whose name, size and time are
+/// the listing's and whose data came whole. A want left None was not in the stream, or not as
+/// listed, and is to be copied alone. Err when the stream broke off or sent what was not asked
+/// for, a name that climbs out, or a file twice: nothing after that is read, and a file it cut
+/// short is not left at its `dest`.
 pub(crate) fn split(
     from: impl Read,
-    wants: &[Want],
+    wants: &[Want<'_>],
     landed: &mut [Option<Landed>],
 ) -> Result<(), String> {
     let by_name: HashMap<&[u8], usize> = wants
@@ -483,11 +486,11 @@ pub(crate) fn split(
     }
 }
 
-/// Writes the current entry's data to `want`'s `dest`, hashing it as it is written, and gives
-/// the copy, still open, with its time set. None, with nothing left at `dest`, when its data
-/// looks like what a tar sends for a file it could not read. Err, with nothing left at `dest`,
-/// when the stream broke off.
-fn land<R: Read>(reader: &mut Reader<R>, want: &Want) -> io::Result<Option<Landed>> {
+/// Writes the current entry's data to `want`'s `dest`, sealed on the way when `want` says how,
+/// hashing it as it is written, and gives the copy, still open, with its time set. None, with
+/// nothing left at `dest`, when its data looks like what a tar sends for a file it could not
+/// read. Err, with nothing left at `dest`, when the stream broke off.
+fn land<R: Read>(reader: &mut Reader<R>, want: &Want<'_>) -> io::Result<Option<Landed>> {
     let time = u64::try_from(want.mtime)
         .ok()
         .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
@@ -495,26 +498,22 @@ fn land<R: Read>(reader: &mut Reader<R>, want: &Want) -> io::Result<Option<Lande
         // A time no file here can have: copied alone, as adb copies it.
         return Ok(None);
     };
-    let mut copy = Tee::new(crate::disk::create_copy(&want.dest)?, true);
-    let read = reader.read_data(&mut copy);
-    let (file, sum) = copy.finish();
-    let kept = match read {
-        Ok(false) => file.set_modified(time).map(|()| {
-            Some(Landed {
-                file,
-                sum: sum.unwrap_or_default(),
-                sealed: false,
-            })
-        }),
-        Ok(true) => {
-            drop(file);
-            Ok(None)
+    let file = crate::disk::create_copy(&want.dest)?;
+    let write = || {
+        let mut copy = Incoming::new(file, want.seal, false)?;
+        if reader.read_data(&mut copy)? {
+            return Ok(None);
         }
-        Err(e) => {
-            drop(file);
-            Err(e)
-        }
+        // All of its data came, and it is the file's own: only now does a sealed copy get its end.
+        let (file, sums) = copy.finish()?;
+        file.set_modified(time)?;
+        Ok(Some(Landed {
+            file,
+            sum: sums.sum,
+            sealed: want.seal.is_some(),
+        }))
     };
+    let kept: io::Result<Option<Landed>> = write();
     if !matches!(kept, Ok(Some(_))) {
         let _ = fs::remove_file(&want.dest);
     }
