@@ -671,7 +671,8 @@ pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result
 /// file. See [`drop_sums`] and [`give_back_sums`].
 pub(crate) type Held = HashMap<PathBuf, String>;
 
-/// Takes the sums of the `replacing` files, and of the plain copy beside each sealed one, out
+/// Takes the sums of the `replacing` files, and of the copy each moves aside in its other form (a
+/// plain one beside a sealed one, or a sealed one that [`crate::store::locked_beside`] finds), out
 /// of `sums`, and saves the rest in one write, so a run cut off after a replace never leaves an
 /// old sum beside a new copy and `sha256sum -c` still passes. What it takes goes in `held`,
 /// for [`give_back_sums`]. True when it wrote; a failed write leaves `sums` and `held` as they
@@ -684,7 +685,11 @@ pub(crate) fn drop_sums(
 ) -> io::Result<bool> {
     let mut taken = Vec::new();
     for path in replacing {
-        for p in [path.to_path_buf(), crate::store::plain_path(path)] {
+        let sealed = crate::password::crypt::sealed_path(path);
+        let listed = backup_rel(root, &sealed).is_some_and(|k| sums.contains_key(&k));
+        let locked = listed.then(|| crate::store::locked_beside(path)).flatten();
+        let plain = crate::store::plain_path(path);
+        for p in [path.to_path_buf(), plain].into_iter().chain(locked) {
             if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
                 taken.push((p, key, sum));
             }

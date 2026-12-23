@@ -27,7 +27,9 @@ use crate::job::{Cancel, JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{TWO_MTP, is_phone};
-use crate::store::{Incoming, Sums, Tee, plain_path, plain_size, sealing_adds, stored};
+use crate::store::{
+    Incoming, Sums, Tee, locked_beside, plain_path, plain_size, sealing_adds, stored,
+};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
@@ -1234,8 +1236,12 @@ enum Got {
 /// history. The change is in the run's log already, so a crash right after still finds it in
 /// this run. A copy moved into history comes back when the download cannot take its place.
 fn take_place(ready: Staged, local: &Path, sealed: bool, rec: &Recorder) -> io::Result<()> {
-    let plain = plain_path(local);
-    rec.replace(local, sealed.then_some(plain.as_path()), || ready.commit())
+    // The copy left in the other form by a password change that was cut short.
+    let aside = match sealed {
+        true => Some(plain_path(local)),
+        false => locked_beside(local),
+    };
+    rec.replace(local, aside.as_deref(), || ready.commit())
 }
 
 /// The bytes received once a `chunk` more of a file listed at `size` has arrived after `got`.
@@ -2970,6 +2976,17 @@ mod tests {
             }
         }
 
+        /// The other way round: its older copies are locked still, and new ones are to be open, as
+        /// when opening them was cut short.
+        fn beside_locked() -> Changed {
+            use crate::password::{Scope, set_scope};
+            let mut made = Changed::with(true, true);
+            set_scope(&made.root, Scope::Data).unwrap();
+            made.kept = tempfile::tempdir().unwrap();
+            copy_backups(made.dest.path(), made.kept.path());
+            made
+        }
+
         /// The backup as it was before the phone's photos changed.
         fn again(&self) {
             fs::remove_dir_all(&self.root).unwrap();
@@ -3094,6 +3111,41 @@ mod tests {
         }
     }
 
+    /// The other way round: the older copies are locked still, and each new one is open. Whether
+    /// it comes or not, the version that had the older copy keeps it, also once opening the files
+    /// is done again.
+    #[test]
+    fn open_copies_beside_locked_ones_keep_them_in_the_older_version() {
+        let made = Changed::beside_locked();
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                made.again();
+                let at = format!("step {n}, {after:?}");
+
+                let (done, cut) = cut_off(n, after, || back_up(made.dest.path(), true));
+
+                let (new, aside) = photos_after_a_cut(&made.root, false, &at);
+                let most = usize::from(after == After::Fails);
+                assert!(aside <= most, "{at}: {aside} photos only in history");
+                if !cut {
+                    assert_eq!((new, done.unwrap().copied), (4, 4));
+                    let run = runs(&made.root).pop().unwrap();
+                    assert_eq!((run.added.len(), run.replaced.len()), (4, 2));
+                    for name in four_names() {
+                        let locked = made.root.join(format!("files/{name}.pbenc"));
+                        assert!(!locked.exists(), "{name} is there twice");
+                    }
+                    assert!(crate::backup::verify(&made.root, &|_| {}).is_ok());
+                    crate::password::protect(&made.root, &|_| {}).unwrap();
+                    photos_after_a_cut(&made.root, false, &format!("{at}, then the change"));
+                    let history = crate::library::verify_history(&made.root, &|_| {});
+                    assert_eq!((history.no_sum, history.lines), (0, vec![]), "{at}");
+                    break;
+                }
+            }
+        }
+    }
+
     /// New photos of one folder are named in the run's log in one write, as replaced ones are.
     #[test]
     fn the_new_files_of_a_folder_share_one_log_write() {
@@ -3115,21 +3167,38 @@ mod tests {
     /// The same, killed at each step as a crash would end it; the next backup then finishes.
     #[test]
     fn a_batch_killed_at_any_step_leaves_each_photo_and_each_version_whole() {
+        batch_killed_at_any_step(
+            "backup::mtp::tests::a_batch_killed_at_any_step_leaves_each_photo_and_each_version_whole",
+            true,
+        );
+    }
+
+    #[test]
+    fn open_copies_killed_beside_locked_ones_keep_them_in_the_older_version() {
+        batch_killed_at_any_step(
+            "backup::mtp::tests::open_copies_killed_beside_locked_ones_keep_them_in_the_older_version",
+            false,
+        );
+    }
+
+    /// The test of the full name `test`, in a backup whose older copies are locked and new ones
+    /// are `sealed` or open.
+    fn batch_killed_at_any_step(test: &'static str, sealed: bool) {
         // The backups and the phone's ID file are in the folder the killed run is given.
         fn root_in(dir: &Path) -> PathBuf {
             let root = fs::read_dir(dir.join("backups")).unwrap().next();
             root.unwrap().unwrap().path()
         }
-        let app = Killable::new(
-            "backup::mtp::tests::a_batch_killed_at_any_step_leaves_each_photo_and_each_version_whole",
-            |dir| {
-                let phone = Phone::new();
-                copy_backups(&dir.join("phone"), phone.dir.path());
-                crate::password::unlock(&root_in(dir), "pw").unwrap();
-                back_up(&dir.join("backups"), true).unwrap();
-            },
-        );
-        let made = Changed::new(true);
+        let app = Killable::new(test, |dir| {
+            let phone = Phone::new();
+            copy_backups(&dir.join("phone"), phone.dir.path());
+            crate::password::unlock(&root_in(dir), "pw").unwrap();
+            back_up(&dir.join("backups"), true).unwrap();
+        });
+        let made = match sealed {
+            true => Changed::new(true),
+            false => Changed::beside_locked(),
+        };
         let mut versions = 0;
         for n in 0.. {
             let dir = tempfile::tempdir().unwrap();
@@ -3141,7 +3210,12 @@ mod tests {
             let killed = app.run(n, dir.path());
 
             let at = format!("killed at step {n}");
-            right_after_a_cut(&root, true, &at);
+            let (_, aside) = photos_after_a_cut(&root, sealed, &at);
+            // A locked copy moves into history just before the open one takes its place.
+            assert!(
+                aside <= usize::from(!sealed),
+                "{at}: {aside} only in history"
+            );
             // What the killed run left is a version of its own, when it is listed as one.
             let photos = |version: Option<&crate::library::AsOf>| -> Vec<Option<Vec<u8>>> {
                 let file = |name: &String| {
@@ -3160,7 +3234,7 @@ mod tests {
             if killed {
                 let s = back_up(&dir.path().join("backups"), true).unwrap();
                 assert!(s.errors.is_empty(), "{at}: {:?}", s.errors);
-                assert_eq!(right_after_a_cut(&root, true, &at), 4, "{at}");
+                assert_eq!(right_after_a_cut(&root, sealed, &at), 4, "{at}");
                 assert_eq!(staged_in(&root), Vec::<PathBuf>::new(), "{at}");
                 if let Some(run) = cut_run {
                     let version = crate::library::as_of(&root, &run.name).unwrap();

@@ -3171,14 +3171,17 @@ mod tests {
 
     /// The backup `root` after [`copy_again`] was cut off `at` a moment: every line of its
     /// checksum file is right, and the version `r1` shows its two files as they were and neither
-    /// of the others. With `came`, only the files whose new copy has not come are looked at.
-    fn r1_is_whole(root: &Path, way: Way, came: bool, step: &str) {
+    /// of the others.
+    fn r1_is_whole(root: &Path, way: Way, step: &str) {
         assert_eq!(wrong_sums(root), Vec::<String>::new(), "{step}");
+        r1_shows_its_files(root, way, step);
+    }
+
+    /// [`r1_is_whole`], but for the checksum file, whose lines wait for the end of a password
+    /// change.
+    fn r1_shows_its_files(root: &Path, way: Way, step: &str) {
         let version = crate::library::as_of(root, "r1").unwrap();
         for (i, (_, local)) in way.files().iter().enumerate() {
-            if came && at(root, local).exists() {
-                continue;
-            }
             let copy = crate::library::file_in(root, Some(&version), local);
             let held = copy.map(|copy| crate::store::read_file(&copy).unwrap().to_vec());
             let had = (i < 2).then(|| b"1st".to_vec());
@@ -3186,80 +3189,164 @@ mod tests {
         }
     }
 
-    /// Older copies still open in a backup with a password: each new one is locked, and counts as
-    /// new under its locked name. One announced that never came must not take the older copy out
-    /// of the version that had it, whichever way the files come.
-    fn copies_cut_off_beside_open_ones_stay_in_the_older_version(way: Way) {
+    /// Finishes the password change of the backup `root` that was cut short: the version `r1` is
+    /// whole after it, and every checksum, those of the older copies too, is right. Returns how many
+    /// older copies have none.
+    fn change_finishes(root: &Path, way: Way, step: &str) -> usize {
+        crate::password::protect(root, &|_| {}).unwrap_or_else(|e| panic!("{step}: {e}"));
+        r1_is_whole(root, way, step);
+        let history = crate::library::verify_history(root, &|_| {});
+        assert_eq!(history.lines, Vec::<String>::new(), "{step}");
+        let sealed = crate::password::lock_of(root).unwrap().unwrap().scope;
+        let other = crate::disk::every_file(root).into_iter().find(|f| {
+            let rel = crate::backup::rel(root, f);
+            ["files/", "apps/", "history/"]
+                .iter()
+                .any(|top| rel.starts_with(top))
+                && !rel.ends_with("/run.json")
+                && !rel.ends_with("/run.log")
+                && crate::store::is_sealed(f) != (sealed == crate::password::Scope::All)
+        });
+        assert_eq!(other, None, "{step}: not changed");
+        history.no_sum
+    }
+
+    /// Older copies that are the other way round than new ones: open still where those are
+    /// `sealed`, or locked still where those are open. Each new one counts as new under its name.
+    /// Neither one announced that never came nor one that did may take the older copy out of the
+    /// version that had it, whichever way the files come.
+    fn copies_cut_off_beside_older_ones_stay_in_the_older_version(way: Way, sealed: bool) {
         use crate::disk::{After, cut_off};
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            made_before(root, way, true);
-            let step = format!("{way:?}, step {n}");
+        let (dir, kept) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path();
+        made_before(root, way, sealed);
+        put_folder(root, kept.path());
+        // One failure alone, after which the older copies come back, for open copies that go one by
+        // one and for those that go together.
+        let alone = !sealed && matches!(way, Way::Streamed | Way::App);
+        let ways = [After::Fails, After::Works];
+        for after in ways.into_iter().take(if alone { 2 } else { 1 }) {
+            for n in 0.. {
+                put_folder(kept.path(), root);
+                let step = format!("{way:?}, sealed: {sealed}, step {n}, {after:?}");
 
-            let (done, cut) = cut_off(n, After::Fails, || copy_again(root, way));
+                let (done, cut) = cut_off(n, after, || copy_again(root, way));
 
-            r1_is_whole(root, way, false, &step);
-            if !cut {
-                assert_eq!(done, Ok(()), "{step}");
-                let run = crate::library::runs(root).pop().unwrap();
-                assert_eq!((run.added.len(), run.replaced.len()), (4, 2), "{step}");
-                for (_, local) in way.files() {
-                    let now = crypt::sealed_path(&at(root, &local));
-                    assert_eq!(*crate::store::read_file(&now).unwrap(), *b"2nd one");
-                    assert!(!at(root, &local).exists(), "{step}: {local} is open");
+                r1_is_whole(root, way, &step);
+                for (_, local) in &way.files()[..2] {
+                    let there = crate::store::stored(&at(root, local)).is_some();
+                    // With the drive gone, a copy moved aside cannot come back.
+                    assert!(there || after == After::Fails, "{step}: no {local}");
+                }
+                if !cut {
+                    assert_eq!(done, Ok(()), "{step}");
+                    let run = crate::library::runs(root).pop().unwrap();
+                    assert_eq!((run.added.len(), run.replaced.len()), (4, 2), "{step}");
+                    assert!(run.replaced.iter().all(|r| r.sum.is_some()), "{step}");
+                    for (_, local) in way.files() {
+                        let (open, locked) =
+                            (at(root, &local), crypt::sealed_path(&at(root, &local)));
+                        let (now, other) = if sealed {
+                            (locked, open)
+                        } else {
+                            (open, locked)
+                        };
+                        assert_eq!(*crate::store::read_file(&now).unwrap(), *b"2nd one");
+                        assert!(!other.exists(), "{step}: {local} is there twice");
+                    }
+                    assert!(crate::backup::verify(root, &|_| {}).is_ok(), "{step}");
+                }
+                // What a cut leaves does not depend on the way the files came: one way finishes
+                // the change after each.
+                if !cut || way == Way::Streamed {
+                    let no_sum = change_finishes(root, way, &format!("{step}, then the change"));
+                    // The change keeps no sum of a copy kept by a run cut off before it saved its
+                    // record.
+                    assert!(cut || no_sum == 0, "{step}: {no_sum} without a sum");
+                }
+                if !cut {
+                    break;
                 }
             }
-            crate::password::forget(root);
-            if !cut {
-                break;
-            }
         }
+        crate::password::forget(root);
     }
 
     #[test]
     fn files_copied_alone_and_cut_off_beside_open_ones_stay_in_the_older_version() {
-        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Alone);
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Alone, true);
     }
 
     #[test]
     fn files_copied_in_a_stream_and_cut_off_beside_open_ones_stay_in_the_older_version() {
-        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Streamed);
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Streamed, true);
     }
 
     #[test]
     fn renamed_files_cut_off_beside_open_ones_stay_in_the_older_version() {
-        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Renamed);
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Renamed, true);
     }
 
     #[test]
     fn files_copied_by_adb_exe_and_cut_off_beside_open_ones_stay_in_the_older_version() {
-        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::AdbExe);
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::AdbExe, true);
     }
 
     #[test]
     fn pieces_of_an_app_cut_off_beside_open_ones_stay_in_the_older_version() {
-        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::App);
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::App, true);
     }
 
-    /// The same, killed at any step as a crash would end it.
     #[test]
-    fn copies_killed_beside_open_ones_stay_in_the_older_version() {
-        let app = crate::disk::Killable::new(
-            "backup::adb::tests::copies_killed_beside_open_ones_stay_in_the_older_version",
-            |root| {
-                crate::password::unlock(root, "pw").unwrap();
-                copy_again(root, Way::Streamed).unwrap();
-            },
-        );
+    fn open_files_copied_alone_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Alone, false);
+    }
+
+    #[test]
+    fn open_files_copied_in_a_stream_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Streamed, false);
+    }
+
+    #[test]
+    fn open_renamed_files_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::Renamed, false);
+    }
+
+    #[test]
+    fn open_files_copied_by_adb_exe_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::AdbExe, false);
+    }
+
+    #[test]
+    fn open_pieces_of_an_app_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_cut_off_beside_older_ones_stay_in_the_older_version(Way::App, false);
+    }
+
+    /// The same, killed at any step as a crash would end it, by the test of the full name `test`.
+    fn copies_killed_beside_older_ones(test: &'static str, sealed: bool) {
+        let app = crate::disk::Killable::new(test, |root| {
+            crate::password::unlock(root, "pw").unwrap();
+            copy_again(root, Way::Streamed).unwrap();
+        });
         for n in 0.. {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
-            made_before(root, Way::Streamed, true);
+            made_before(root, Way::Streamed, sealed);
 
             let killed = app.run(n, root);
 
-            r1_is_whole(root, Way::Streamed, false, &format!("killed at step {n}"));
+            r1_is_whole(root, Way::Streamed, &format!("killed at step {n}"));
+            // The next backup ends with every new copy, and the older version keeps its own.
+            copy_again(root, Way::Streamed).unwrap();
+            r1_is_whole(
+                root,
+                Way::Streamed,
+                &format!("killed at step {n}, then again"),
+            );
+            for (_, local) in Way::Streamed.files() {
+                let now = crate::store::read_file(&at(root, &local)).unwrap();
+                assert_eq!(*now, *b"2nd one", "killed at step {n}: {local}");
+            }
             crate::password::forget(root);
             if !killed {
                 break;
@@ -3267,24 +3354,156 @@ mod tests {
         }
     }
 
-    /// The other way round: the older copies are locked still, and each new one is open. One that
-    /// never came must not take the older copy out of the version that had it.
     #[test]
-    fn open_copies_cut_off_beside_locked_ones_keep_them_in_the_older_version() {
-        use crate::disk::{After, cut_off};
+    fn copies_killed_beside_open_ones_stay_in_the_older_version() {
+        copies_killed_beside_older_ones(
+            "backup::adb::tests::copies_killed_beside_open_ones_stay_in_the_older_version",
+            true,
+        );
+    }
+
+    #[test]
+    fn open_copies_killed_beside_locked_ones_keep_them_in_the_older_version() {
+        copies_killed_beside_older_ones(
+            "backup::adb::tests::open_copies_killed_beside_locked_ones_keep_them_in_the_older_version",
+            false,
+        );
+    }
+
+    /// Opening a backup's files that was cut short, done again after a backup moved the locked
+    /// older copies into history, and killed at any step: no version loses a photo, and done once
+    /// more it ends.
+    #[test]
+    fn a_change_killed_after_a_backup_keeps_the_locked_copies_in_history() {
+        let app = crate::disk::Killable::new(
+            "backup::adb::tests::a_change_killed_after_a_backup_keeps_the_locked_copies_in_history",
+            |root| {
+                crate::password::unlock(root, "pw").unwrap();
+                crate::password::protect(root, &|_| {}).unwrap();
+            },
+        );
         for n in 0.. {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             made_before(root, Way::Streamed, false);
+            copy_again(root, Way::Streamed).unwrap();
 
-            let (_, cut) = cut_off(n, After::Fails, || copy_again(root, Way::Streamed));
+            let killed = app.run(n, root);
 
-            r1_is_whole(root, Way::Streamed, true, &format!("step {n}"));
+            let step = format!("killed at step {n}");
+            r1_shows_its_files(root, Way::Streamed, &step);
+            let no_sum = change_finishes(root, Way::Streamed, &format!("{step}, then again"));
+            assert_eq!(no_sum, 0, "{step}");
             crate::password::forget(root);
-            if !cut {
+            if !killed {
+                assert!(n > 5, "only {n} steps");
                 break;
             }
         }
+    }
+
+    /// A backup an earlier version of the app left with a locked older copy beside the open new
+    /// one, whose run says the photo was new. The locked copy stays where it is while the open one
+    /// is replaced: both in one version's history, the password change could never end. That
+    /// change then keeps it as an older version, and no copy is lost.
+    #[test]
+    fn a_locked_copy_left_beside_an_open_one_is_never_lost() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        made_before(root, Way::Alone, false);
+        let (_, name) = &Way::Alone.files()[0];
+        let (open, locked) = (at(root, name), crypt::sealed_path(&at(root, name)));
+        let old = fs::File::options().write(true).open(&locked).unwrap();
+        old.set_modified(std::time::UNIX_EPOCH).unwrap();
+        drop(old);
+        let rec = Recorder::start(root, "test").unwrap();
+        fs::write(&open, "between").unwrap();
+        rec.added(&open, 7);
+        let hit = rec.finish().map_or_else(
+            || crate::library::runs(root).pop().unwrap().name,
+            |e| panic!("{e}"),
+        );
+        let mut sums = load_sums(root).unwrap();
+        sums.insert(BackupRel::new(name).unwrap(), sha256(&open).unwrap());
+        write_sums(root, &sums).unwrap();
+
+        copy_again(root, Way::Alone).unwrap();
+
+        assert_eq!(*crate::store::read_file(&locked).unwrap(), *b"1st");
+        assert_eq!(fs::read(&open).unwrap(), b"2nd one");
+        assert_eq!(wrong_sums(root), Vec::<String>::new());
+        let key = BackupRel::new(&format!("{name}.pbenc")).unwrap();
+        assert!(
+            load_sums(root).unwrap().contains_key(&key),
+            "its sum is lost"
+        );
+        let version = crate::library::as_of(root, &hit).unwrap();
+        let shown = crate::library::file_in(root, Some(&version), name).unwrap();
+        assert_eq!(fs::read(shown).unwrap(), b"between");
+
+        crate::password::protect(root, &|_| {}).unwrap();
+
+        assert!(!locked.exists());
+        assert_eq!(fs::read(&open).unwrap(), b"2nd one");
+        assert!(crate::backup::verify(root, &|_| {}).is_ok());
+        let history = crate::library::verify_history(root, &|_| {});
+        assert_eq!((history.no_sum, history.lines), (0, vec![]));
+        for text in ["1st", "between"] {
+            let kept = crate::disk::every_file(&at(root, "history"));
+            let kept = kept.iter().filter(|f| f.ends_with(name));
+            let mut kept = kept.map(|f| fs::read(f).unwrap());
+            assert!(kept.any(|bytes| bytes == text.as_bytes()), "{text} is lost");
+        }
+        crate::password::forget(root);
+    }
+
+    /// The whole backup of a phone's apps, with the older pieces and their lists locked and new
+    /// ones open: the version from before keeps both, the piece its app has lost since too.
+    #[test]
+    fn apps_backed_up_open_beside_locked_ones_keep_their_lists_in_the_older_version() {
+        use crate::password::{Scope, protect, set_password, set_scope};
+        let dir = tempfile::tempdir().unwrap();
+        let run = |later: bool| {
+            let pick = Pick {
+                files: false,
+                ..Pick::default()
+            };
+            adb_backup(&talker(later), "Pixel", dir.path(), pick, &|_| {}).unwrap()
+        };
+        let root = run(false).root;
+        set_password(&root, "pw", Scope::All).unwrap();
+        protect(&root, &|_| {}).unwrap();
+        set_scope(&root, Scope::Data).unwrap();
+        let first = crate::library::runs(&root).remove(0).name;
+        let shown = |step: &str| {
+            let version = crate::library::as_of(&root, &first).unwrap();
+            for (name, text) in [
+                ("com.x/base.apk", "base"),
+                ("com.x/split.apk", "split"),
+                ("com.x/pieces.txt", "base.apk\t4\nsplit.apk\t5\n"),
+                ("com.y/base.apk", "other"),
+                ("com.y/pieces.txt", "base.apk\t5\n"),
+            ] {
+                let at = crate::library::file_in(&root, Some(&version), &format!("apps/{name}"));
+                let at = at.unwrap_or_else(|| panic!("{step}: {name} is gone"));
+                let held = crate::store::read_file(&at).unwrap();
+                assert_eq!(String::from_utf8_lossy(&held), text, "{step}: {name}");
+            }
+            assert_eq!(wrong_sums(&root), Vec::<String>::new(), "{step}");
+        };
+
+        let again = run(true);
+
+        assert!(again.problems.is_empty(), "{:?}", again.problems);
+        shown("after the backup");
+        let left = crate::disk::every_file(&at(&root, "apps"));
+        assert!(!left.iter().any(|f| crate::store::is_sealed(f)), "{left:?}");
+        protect(&root, &|_| {}).unwrap();
+        shown("after the change");
+        assert!(crate::backup::verify(&root, &|_| {}).is_ok());
+        let history = crate::library::verify_history(&root, &|_| {});
+        assert_eq!((history.no_sum, history.lines), (0, vec![]));
+        crate::password::forget(&root);
     }
 
     #[test]

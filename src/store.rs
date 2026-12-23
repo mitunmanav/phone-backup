@@ -76,6 +76,30 @@ pub fn plain_path(path: &Path) -> PathBuf {
     }
 }
 
+/// The other name a file kept at `path` can have: plain for a sealed one, sealed for a plain one.
+pub(crate) fn other_form(path: &Path) -> PathBuf {
+    match is_sealed(path) {
+        true => plain_path(path),
+        false => crypt::sealed_path(path),
+    }
+}
+
+/// The locked copy left beside `path`, the open name of a file whose new copy is about to take its
+/// place: it moves into history then, or every older version would lose it. Left by a password
+/// change that was cut short, when the password now leaves the file open. None when an open copy
+/// is there too: that one is replaced, and the locked one stays until the change is finished, as
+/// a version whose history held both could not be changed. Only in a backup with a password:
+/// elsewhere such a name can be a phone file's own. A copy that cannot be looked at counts as
+/// there, so moving it fails and nothing takes its place.
+pub(crate) fn locked_beside(path: &Path) -> Option<PathBuf> {
+    let sealed = crypt::sealed_path(path);
+    let there = !is_sealed(path)
+        && sealed.try_exists().unwrap_or(true)
+        && !path.try_exists().unwrap_or(true)
+        && root_of(path).is_some();
+    there.then_some(sealed)
+}
+
 /// Where the copy of `path` is kept: `path` itself, or its sealed copy. None when neither is.
 pub fn stored(path: &Path) -> Option<PathBuf> {
     if path.exists() {
@@ -1944,5 +1968,23 @@ mod tests {
         assert_eq!(fs::read(&opened.path).unwrap(), b"photo");
         assert_eq!(opened.folder.as_deref(), opened.path.parent());
         fs::remove_dir_all(opened.folder.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_locked_copy_moves_aside_only_for_an_open_one_that_is_not_there_yet() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.jpg");
+        let sealed = crypt::sealed_path(&photo);
+        fs::write(&sealed, "locked").unwrap();
+        // With no password the name is a phone file's own.
+        assert_eq!(locked_beside(&photo), None);
+        fs::write(dir.path().join(LOCK), "{}").unwrap();
+        assert_eq!(locked_beside(&photo), Some(sealed.clone()));
+        assert_eq!(locked_beside(&sealed), None);
+        fs::write(&photo, "open").unwrap();
+        assert_eq!(locked_beside(&photo), None);
+        fs::remove_file(&photo).unwrap();
+        fs::remove_file(&sealed).unwrap();
+        assert_eq!(locked_beside(&photo), None);
     }
 }

@@ -12,7 +12,7 @@ use crate::disk::{
 use crate::password::{
     ListCheck, Scope, check_list, crypt, key_of, lock_of, save_all_signed, save_signed,
 };
-use crate::store::{plain_path, protects, stored};
+use crate::store::{locked_beside, plain_path, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -909,8 +909,8 @@ impl Recorder {
     }
 
     /// Puts a new copy in the place of `path` with `commit`, once the copy there is kept in
-    /// history. `aside`, a plain copy left beside a sealed one, moves into history too, so the
-    /// backup never holds the file both plain and sealed. When a step fails after a copy has
+    /// history. `aside`, a copy left in the other form (plain or sealed), moves into history too, so
+    /// the backup never holds the file both plain and sealed. When a step fails after a copy has
     /// moved, every copy this call moved comes back from history: the latest folder holds the
     /// file as it was, and the run lists no copy that nothing replaced.
     pub(crate) fn replace(
@@ -1026,7 +1026,7 @@ impl Recorder {
 
     /// Announces a batch of `files` about to take their place, each with its size and whether
     /// it is new in the backup, in one write and one sync of the run's log: the copies they
-    /// replace (a plain copy beside a sealed one too) and the files they add. Each change of the
+    /// replace (one left in the other form too) and the files they add. Each change of the
     /// batch then needs no sync of its own, and its line is still on the drive before it. A
     /// file announced that never arrives changes nothing: its kept copy is not there, and a
     /// version before this run never had it.
@@ -1039,12 +1039,12 @@ impl Recorder {
                 keys.push((false, key));
             }
             let plain = plain_path(path);
-            let olds = if plain == *path {
-                vec![*path]
+            let aside = if plain == *path {
+                locked_beside(path)
             } else {
-                vec![*path, plain.as_path()]
+                Some(plain)
             };
-            for old in olds {
+            for old in [Some(*path), aside.as_deref()].into_iter().flatten() {
                 let Ok(meta) = fs::metadata(old) else {
                     continue;
                 };

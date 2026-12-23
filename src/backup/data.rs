@@ -58,8 +58,10 @@ fn keep_bytes(
         Some(_) => crypt::sealed_path(path),
         None => path.to_path_buf(),
     };
-    // A plain copy left from before the password moves aside too, so only one copy is latest.
-    let aside = key.is_some().then_some(path);
+    // A plain copy left from before the password moves aside too, so only one copy is latest. So
+    // does a sealed one the password no longer asks for, such as the list of an app's pieces.
+    let locked = store::locked_beside(path).filter(|_| key.is_none());
+    let aside = key.map_or(locked.as_deref(), |_| Some(path));
     let named = |at: &Path| others.iter().any(|other| other == at);
     let other_name = |other: &Path, at: &Path| !named(at) && one_file(other, at);
     let older: Vec<&Path> = others
@@ -1281,6 +1283,51 @@ mod tests {
             }
             if !cut {
                 break;
+            }
+        }
+    }
+
+    /// An app's list of pieces, which a password for personal data alone leaves open, beside its
+    /// older one, locked still as when opening the files was cut short.
+    #[test]
+    fn an_open_list_saved_beside_a_locked_one_keeps_that_in_the_older_version() {
+        use crate::password::{Scope, protect, set_password, set_scope};
+        let name = "apps/com.x/pieces.txt";
+        for after in [After::Fails, After::Works] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                let list = root.join(name);
+                let rec = Recorder::named(root, "r1", 1);
+                keep_data(&rec, &list, "old").unwrap();
+                rec.finish();
+                set_password(root, "pw", Scope::All).unwrap();
+                protect(root, &|_| {}).unwrap();
+                set_scope(root, Scope::Data).unwrap();
+                let rec = Recorder::named(root, "r2", 2);
+
+                let (saved, cut) = cut_off(n, after, || {
+                    let saved = keep_data(&rec, &list, "new");
+                    rec.finish();
+                    saved
+                });
+
+                let step = format!("step {n}, {after:?}");
+                let version = crate::library::as_of(root, "r1").unwrap();
+                let older = file_in(root, Some(&version), name).unwrap();
+                assert_eq!(*read_text(&older).unwrap(), "old", "{step}");
+                let sealed = crypt::sealed_path(&list);
+                if saved.is_ok() {
+                    assert_eq!(fs::read_to_string(&list).unwrap(), "new", "{step}");
+                    assert!(!sealed.exists(), "{step}: it is there twice");
+                } else {
+                    assert!(!list.exists(), "{step}");
+                    assert!(sealed.exists() || after == After::Fails, "{step}");
+                }
+                crate::password::forget(root);
+                if !cut {
+                    break;
+                }
             }
         }
     }

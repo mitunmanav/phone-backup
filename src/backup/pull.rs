@@ -192,7 +192,7 @@ pub(crate) fn pull(
                     PIECE_PUT_BACK
                 } else {
                     out.not_put_back.push(job.local.clone());
-                    out.not_put_back.push(crate::store::plain_path(&job.local));
+                    out.not_put_back.push(crate::store::other_form(&job.local));
                     PIECE_NOT_PUT_BACK
                 };
                 out.errors.push(failure(job, why));
@@ -541,9 +541,8 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
     } else {
         fs::remove_file(&job.local).is_ok()
     };
-    // A sealed piece may have moved a plain copy aside too.
-    let plain = crate::store::plain_path(&job.local);
-    local && (plain == job.local || keep(&plain, Keep::PutBack))
+    // A sealed piece may have moved a plain copy aside too, and a plain one a sealed copy.
+    local && keep(&crate::store::other_form(&job.local), Keep::PutBack)
 }
 
 /// Puts all of `ready` in their places with one rename, when they are a folder the backup `root`
@@ -665,7 +664,12 @@ fn take_place(
     // adb named the file, so it is staged in `pulling` rather than beside its place. [`pull`]
     // flushed it to the drive already, with the rest of its batch: as `Staged::commit` does,
     // before the rename.
-    if !keep(&job.local, Keep::Replaced) {
+    // A sealed copy left from before the password's change moves aside too. It is only there when
+    // no plain one is, so at most one older copy moves.
+    let locked = crate::store::locked_beside(&job.local);
+    let kept = keep(&job.local, Keep::Replaced)
+        && locked.as_ref().is_none_or(|old| keep(old, Keep::Removed));
+    if !kept {
         let _ = fs::remove_file(pulled);
         return Err("the older copy could not be moved into history".into());
     }
@@ -675,7 +679,7 @@ fn take_place(
         .map(|()| None)
         .map_err(|e| {
             let _ = fs::remove_file(pulled);
-            match keep(&job.local, Keep::PutBack) {
+            match keep(locked.as_ref().unwrap_or(&job.local), Keep::PutBack) {
                 true => e.to_string(),
                 false => format!("{e}; the older copy is in this run's history"),
             }
@@ -2372,6 +2376,51 @@ pub(crate) mod tests {
         assert_eq!(read("apps/com.x/base.apk"), "old base");
         assert_eq!(read("apps/com.x/split.apk"), "old split");
         assert!(!root.join("apps/com.x/extra.apk").exists());
+    }
+
+    /// The same, when the older pieces are locked still and the new ones are open.
+    #[test]
+    fn an_app_whose_open_piece_cannot_take_its_place_gets_its_locked_pieces_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        in_a_backup_with_a_password(root);
+        let aside = root.join("aside");
+        fs::create_dir_all(root.join("apps/com.x")).unwrap();
+        fs::create_dir_all(&aside).unwrap();
+        fs::write(root.join("apps/com.x/base.apk.pbenc"), "old base").unwrap();
+        fs::write(root.join("apps/com.x/split.apk.pbenc"), "old split").unwrap();
+        let phone = FakePhone::new(&[
+            ("/data/app/com.x/base.apk", "new base"),
+            ("/data/app/com.x/split.apk", "new split"),
+        ]);
+        let jobs = vec![
+            job(root, "/data/app/com.x/base.apk", "apps/com.x/base.apk", 8),
+            job(root, "/data/app/com.x/split.apk", "apps/com.x/split.apk", 9),
+        ];
+        // History here is the folder `aside`; split.apk's older copy cannot be moved there.
+        let moved = RefCell::new(Vec::new());
+        let keep = |p: &Path, how: Keep| {
+            let kept = aside.join(p.file_name().unwrap());
+            match how {
+                Keep::Replaced => !p.exists(),
+                Keep::Removed => {
+                    moved.borrow_mut().push(p.to_path_buf());
+                    !p.ends_with("split.apk.pbenc") && fs::rename(p, &kept).is_ok()
+                }
+                Keep::PutBack => !kept.exists() || fs::rename(&kept, p).is_ok(),
+            }
+        };
+
+        let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+
+        assert!(got.arrived.is_empty());
+        assert_eq!(got.errors.len(), 2, "{:?}", got.errors);
+        assert_eq!(moved.borrow().len(), 2);
+        let read = |p: &str| fs::read_to_string(root.join(p)).unwrap();
+        assert_eq!(read("apps/com.x/base.apk.pbenc"), "old base");
+        assert_eq!(read("apps/com.x/split.apk.pbenc"), "old split");
+        assert!(!root.join("apps/com.x/base.apk").exists());
+        assert!(!root.join("apps/com.x/split.apk").exists());
     }
 
     #[test]
