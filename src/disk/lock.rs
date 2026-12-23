@@ -152,9 +152,42 @@ pub struct BackupLock {
     key: PathBuf,
 }
 
-/// How many holds jobs of this run have on each lock file this run made.
-static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, usize>> =
+/// What jobs of this run have on each lock file this run made.
+static HELD: std::sync::Mutex<std::collections::BTreeMap<PathBuf, Held>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// The holds of this run's jobs on one backup folder.
+#[derive(Default)]
+struct Held {
+    holds: usize,
+    /// Called with the folder just before its lock goes ([`at_unlock`]).
+    at_end: Option<fn(&Path)>,
+}
+
+/// What [`at_unlock`] found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AtUnlock {
+    /// No job of this run holds the folder, so nothing will be called.
+    NotHeld,
+    /// It will be called; nothing was asked for since the folder was locked.
+    First,
+    /// It will be called, as was asked before.
+    Again,
+}
+
+/// Has `end` called with the backup folder `root` when the last hold of this run's jobs on it is
+/// dropped, just before its lock goes, so no other run is in the folder yet. Not when the lock
+/// was lost to another run. One call for each folder, however often it is asked for. `end` must
+/// not lock a folder.
+pub(crate) fn at_unlock(root: &Path, end: fn(&Path)) -> AtUnlock {
+    let key = fs::canonicalize(root).map_or_else(|_| lock_path(root), |r| lock_path(&r));
+    let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
+    match held.get_mut(&key).map(|h| h.at_end.replace(end)) {
+        None => AtUnlock::NotHeld,
+        Some(None) => AtUnlock::First,
+        Some(Some(_)) => AtUnlock::Again,
+    }
+}
 
 /// Makes the backup folder `root` when it is not there yet. Off Windows it is for this user
 /// alone: there a backup on a second internal drive can otherwise be read by every account on
@@ -214,8 +247,8 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
         match held {
             None => {}
             Some(Some(h)) if h.pid == me.pid && h.here() => match held_here.get_mut(&key) {
-                Some(holds) => {
-                    *holds = holds.saturating_add(1);
+                Some(held) => {
+                    held.holds = held.holds.saturating_add(1);
                     return Ok(BackupLock { path, key });
                 }
                 // Left by an earlier process that had this number: no job here holds it.
@@ -229,8 +262,8 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
             Ok(()) => {
                 // Counted with the jobs that held it before its file was deleted from outside:
                 // the lock stays until the last of them is done.
-                let holds = held_here.entry(key.clone()).or_insert(0);
-                *holds = holds.saturating_add(1);
+                let held = held_here.entry(key.clone()).or_default();
+                held.holds = held.holds.saturating_add(1);
                 return Ok(BackupLock { path, key });
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
@@ -328,17 +361,15 @@ impl BackupLock {
 impl Drop for BackupLock {
     fn drop(&mut self) {
         let mut held = HELD.lock().unwrap_or_else(|e| e.into_inner());
-        let last = match held.get_mut(&self.key) {
-            Some(holds) if *holds > 1 => {
-                *holds = holds.saturating_sub(1);
-                false
+        let ended = match held.get_mut(&self.key) {
+            Some(h) if h.holds > 1 => {
+                h.holds = h.holds.saturating_sub(1);
+                None
             }
-            Some(_) => {
-                held.remove(&self.key);
-                true
-            }
-            None => false,
+            Some(_) => held.remove(&self.key),
+            None => None,
         };
+        let last = ended.is_some();
         // Only a lock that still names this run: one taken over as left behind is another's.
         let mine = || {
             fs::read_to_string(&self.path)
@@ -347,6 +378,9 @@ impl Drop for BackupLock {
                 .is_some_and(|h| h.pid == std::process::id() && h.here())
         };
         if last && mine() {
+            if let (Some(end), Some(root)) = (ended.and_then(|h| h.at_end), self.path.parent()) {
+                end(root);
+            }
             let _ = fs::remove_file(&self.path);
         }
         // Linux keeps writes to a USB drive in memory for a while: once no job uses the backup,
@@ -523,7 +557,7 @@ mod tests {
                 let (a, b) = (s.spawn(take), s.spawn(take));
                 [a.join().unwrap(), b.join().unwrap()]
             });
-            let holds = |l: &BackupLock| HELD.lock().unwrap().get(&l.key).copied();
+            let holds = |l: &BackupLock| HELD.lock().unwrap().get(&l.key).map(|h| h.holds);
             let [Ok(a), Ok(b)] = &owners else {
                 panic!("{owners:?}")
             };
