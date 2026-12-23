@@ -1105,6 +1105,15 @@ pub struct Opened {
 /// it is, a sealed one copied out plain to a temporary folder emptied when the app closes. The
 /// copy is made only when `room` accepts its size in bytes.
 pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::Result<Opened> {
+    open_copy_in(&open_dir(), path, room)
+}
+
+/// [`open_copy`] with the copy's folder made in `base`.
+fn open_copy_in(
+    base: &Path,
+    path: &Path,
+    room: impl FnOnce(u64) -> io::Result<()>,
+) -> io::Result<Opened> {
     let file = locate(path).ok_or(io::ErrorKind::NotFound)?;
     let Some((at, _)) = file.sealed_home() else {
         return Ok(Opened {
@@ -1113,9 +1122,15 @@ pub fn open_copy(path: &Path, room: impl FnOnce(u64) -> io::Result<()>) -> io::R
         });
     };
     room(fs::metadata(at)?.len())?;
-    let dir = open_slot()?;
+    let dir = open_slot_in(base)?;
     let name = plain_path(at);
-    let path = file.copy_to(&dir.join(name.file_name().unwrap_or_default()), None)?;
+    let path = file
+        .copy_to(&dir.join(name.file_name().unwrap_or_default()), None)
+        // Only while empty: the copy's own drop has removed what came of it. The copy's
+        // error is the one told.
+        .inspect_err(|_| {
+            let _ = fs::remove_dir(&dir);
+        })?;
     Ok(Opened {
         path,
         folder: Some(dir),
@@ -1968,6 +1983,21 @@ mod tests {
         assert_eq!(fs::read(&opened.path).unwrap(), b"photo");
         assert_eq!(opened.folder.as_deref(), opened.path.parent());
         fs::remove_dir_all(opened.folder.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn a_copy_that_fails_leaves_no_folder_behind() {
+        let root = Protected::new(Scope::All);
+        let (sealed, _out) = sealed_and_plain(&root, "files/a.jpg", b"photo");
+        let mut bytes = fs::read(&sealed).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&sealed, bytes).unwrap();
+        let base = tempfile::tempdir().unwrap();
+
+        let failed = open_copy_in(base.path(), &sealed, |_| Ok(()));
+
+        assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
     }
 
     #[test]
