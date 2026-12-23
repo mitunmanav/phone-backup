@@ -278,6 +278,54 @@ mod budget {
         }
     }
 
+    /// Photos replaced in File transfer mode in a backup of many small files. Their size and time
+    /// stay, so "Check file contents" finds them, each only once it came.
+    fn photos_replaced_in_file_transfer_mode() {
+        for password in [false, true] {
+            let phone = FakeMtp::new(&["Internal shared storage"]);
+            let put = |name: &str, bytes: Vec<u8>| {
+                let at = phone.storage(0).join(name);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(&at, bytes).unwrap();
+                let file = fs::File::options().write(true).open(at).unwrap();
+                let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+                file.set_modified(time).unwrap();
+            };
+            for i in 0..SMALL {
+                put(&format!("Notes/{i:06}.txt"), format!("{i}").into_bytes());
+            }
+            let photos = |from: usize| {
+                for i in 0..PHOTOS {
+                    put(&format!("DCIM/{i}.jpg"), noise((from + i) as u64, PHOTO));
+                }
+            };
+            photos(0);
+            let dest = folder();
+            let run = |check_contents: bool| {
+                let pick = Pick {
+                    check_contents,
+                    ..files_only()
+                };
+                let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+                assert!(s.errors.is_empty(), "{:?}", s.errors);
+                (s.root, s.copied)
+            };
+            let (root, _) = run(false);
+            if password {
+                set_password(&root, "pw", Scope::All).unwrap();
+                protect(&root, &quiet).unwrap();
+            }
+            photos(PHOTOS);
+            // The list is saved twice, however many photos there are: without their sums before
+            // the first is replaced, and with the new ones at the end.
+            let more = 2 * list_len(&root) + RECORDS;
+            let name = format!("replaced photos, File transfer, password: {password}");
+            let (_, copied) = within(&name, PHOTOS * PHOTO, more, || run(true));
+            assert_eq!(copied, PHOTOS);
+            forget(&root);
+        }
+    }
+
     /// A backup of many small files, messages and apps: again with nothing changed, then with
     /// one new photo.
     fn an_everyday_backup() {
@@ -326,6 +374,7 @@ mod budget {
         if std::env::var_os(ALONE).is_some() {
             photos_over_usb_debugging();
             photos_in_file_transfer_mode();
+            photos_replaced_in_file_transfer_mode();
             an_everyday_backup();
             return;
         }

@@ -169,6 +169,8 @@ pub struct Staged {
     part: PathBuf,
     dest: PathBuf,
     file: Option<File>,
+    /// All that was written is on the drive already ([`flush_staged`]).
+    flushed: bool,
 }
 
 impl Staged {
@@ -181,6 +183,7 @@ impl Staged {
             part,
             dest: dest.to_path_buf(),
             file: Some(file),
+            flushed: false,
         })
     }
 
@@ -191,6 +194,7 @@ impl Staged {
 
     /// The open staging file, for writing in this process.
     pub fn file(&mut self) -> io::Result<&mut File> {
+        self.flushed = false;
         let file = match self.file.take() {
             Some(file) => file,
             None => fs::OpenOptions::new().write(true).open(&self.part)?,
@@ -201,8 +205,8 @@ impl Staged {
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.
     /// On error the destination is unchanged and the staging file is removed.
     pub fn commit(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
-            .and_then(|()| self.sync())
+        let result = self
+            .sync()
             .and_then(|()| rename_patiently(&self.part, &self.dest));
         if result.is_err() {
             self.file = None;
@@ -217,8 +221,8 @@ impl Staged {
     /// even one that took it a moment ago, it is left as it is and this fails with
     /// `AlreadyExists`. On any error the staging file is removed.
     pub fn commit_new(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
-            .and_then(|()| self.sync())
+        let result = self
+            .sync()
             .and_then(|()| reach(Step::Rename))
             .and_then(|()| {
                 patiently(std::time::Duration::from_millis(100), || {
@@ -233,8 +237,13 @@ impl Staged {
         result
     }
 
-    /// Syncs the staging file, opening it first when an outside tool wrote it by path.
+    /// Syncs the staging file, opening it first when an outside tool wrote it by path. Not once
+    /// more when [`flush_staged`] did it and nothing was written since.
     fn sync(&mut self) -> io::Result<()> {
+        if self.flushed {
+            return Ok(());
+        }
+        reach(Step::Sync)?;
         match self.file.take() {
             Some(file) => file.sync_all(),
             // Writing access is needed to flush on Windows.
@@ -379,6 +388,18 @@ pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<
         if let Some(slot) = done.get_mut(i) {
             *slot = result;
         }
+    }
+    done
+}
+
+/// [`flush_all`] for `copies` that wait to take their places together: each that was flushed is
+/// closed, and its [`Staged::commit`] then only renames it. One that was not must be dropped.
+pub fn flush_staged(copies: &mut [&mut Staged], threads: usize) -> Vec<io::Result<()>> {
+    let open: Vec<Option<File>> = copies.iter_mut().map(|c| c.file.take()).collect();
+    let files = copies.iter().map(|c| c.part.as_path()).zip(open).collect();
+    let done = flush_all_open(files, threads);
+    for (copy, flushed) in copies.iter_mut().zip(&done) {
+        copy.flushed = flushed.is_ok();
     }
     done
 }
@@ -1185,6 +1206,31 @@ mod tests {
 
     /// Each flush is a step a test can cut off, counted in order whatever thread does it: the
     /// file cut off, alone, fails.
+    #[test]
+    fn copies_flushed_together_are_only_renamed_unless_written_to_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let places = [dir.path().join("a"), dir.path().join("b")];
+        let mut copies = places.each_ref().map(|p| Staged::new(p).unwrap());
+        for copy in &mut copies {
+            copy.file().unwrap().write_all(b"whole").unwrap();
+        }
+
+        let done = flush_staged(&mut copies.each_mut(), 4);
+        assert!(done.iter().all(Result::is_ok), "{done:?}");
+        let [a, mut b] = copies;
+        b.file().unwrap().set_len(3).unwrap();
+
+        // With every flush failing, only the copy changed since is refused.
+        fail_at(Some(Step::Sync));
+        let placed = (a.commit(), b.commit());
+        fail_at(None);
+
+        assert!(placed.0.is_ok() && placed.1.is_err(), "{placed:?}");
+        assert_eq!(fs::read(&places[0]).unwrap(), b"whole");
+        let left: Vec<_> = fs::read_dir(dir.path()).unwrap().collect();
+        assert_eq!(left.len(), 1, "{left:?}");
+    }
+
     #[test]
     fn a_flush_cut_off_fails_that_file_alone() {
         let dir = tempfile::tempdir().unwrap();

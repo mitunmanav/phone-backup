@@ -19,11 +19,11 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
 use crate::backup::{Pick, Summary, is_junk};
 use crate::disk::{
-    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
-    name_count, safe_name, stale_staging_note,
+    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, flush_staged, flush_threads,
+    fold_case, free_on, lock_backup, name_count, no_link_to_write, safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
-use crate::job::{JobError, Msg, hold, stopped};
+use crate::job::{Cancel, JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{TWO_MTP, is_phone};
@@ -167,33 +167,67 @@ impl Walked {
         Ok(())
     }
 
-    /// Puts the download `ready`, with checksum `sum`, in the place of `f`'s copy. A copy the
-    /// quick check called the same was only to be compared, so its sum is still in the checksum
-    /// file: it goes first, in its own write, so a run cut off after the replace never leaves the
-    /// old sum beside the new copy. A copy that cannot take its place is a problem of the run;
-    /// only a sum that cannot be dropped stops the walk.
-    fn replace(
+    /// Puts the downloads of `batch` in the places of their copies, and leaves it empty. All are
+    /// flushed to the drive first. A copy the quick check called the same was only to be
+    /// compared, so its sum is still in the checksum file: those go next, in one write, so a run
+    /// cut off after a replace never leaves an old sum beside a new copy. Then one write of the
+    /// run's log names them all, and only then does each take its place. A copy that cannot take
+    /// its place is a problem of the run; only sums that cannot be dropped stop the walk, and
+    /// then the downloads are removed.
+    fn place(
         &mut self,
         root: &Path,
         sums: &mut BTreeMap<BackupRel, String>,
-        f: Wanted<'_>,
-        ready: Staged,
-        sum: String,
+        batch: &mut Batch<'_>,
         rec: &Recorder,
     ) -> Result<(), String> {
-        if f.same.is_some() {
-            self.drop_sums(root, sums, &[&f.local])?;
-        }
-        let new = f.had.is_none();
-        if let Err(e) = place(ready, &f.local, f.seal.is_some(), f.obj.size, new, rec) {
-            self.errors.push(format!("{}: {e}", f.local.display()));
+        let mut files = std::mem::take(batch).files;
+        if files.is_empty() {
             return Ok(());
         }
-        if new {
-            rec.added(&f.local, f.obj.size);
+        let mut copies: Vec<&mut Staged> = files.iter_mut().map(|(_, ready, _)| ready).collect();
+        // Asked only for several: what the drive is does not change how one is flushed.
+        let threads = if copies.len() > 1 {
+            flush_threads(root)
+        } else {
+            1
+        };
+        let mut flushed = flush_staged(&mut copies, threads).into_iter();
+        files.retain(|(f, ..)| {
+            let why = match flushed.next() {
+                Some(Ok(())) => return true,
+                Some(Err(e)) => e.to_string(),
+                None => "it was not flushed to the drive".into(),
+            };
+            self.errors.push(format!("{}: {why}", f.local.display()));
+            false
+        });
+        let compared: Vec<&Path> = files
+            .iter()
+            .filter(|(f, ..)| f.same.is_some())
+            .map(|(f, ..)| f.local.as_path())
+            .collect();
+        self.drop_sums(root, sums, &compared)?;
+        let ahead: Vec<(&Path, u64, bool)> = files
+            .iter()
+            .map(|(f, ..)| (f.local.as_path(), f.obj.size, f.had.is_none()))
+            .collect();
+        rec.expect(&ahead);
+        for (f, ready, sum) in files {
+            // Looked at again for every file: a link may have come since it was downloaded.
+            let placed = no_link_to_write(root, &f.local).and_then(|()| {
+                take_place(ready, &f.local, f.seal.is_some(), rec).map_err(|e| e.to_string())
+            });
+            if let Err(e) = placed {
+                self.errors.push(format!("{}: {e}", f.local.display()));
+                continue;
+            }
+            if f.had.is_none() {
+                rec.added(&f.local, f.obj.size);
+            }
+            self.sums.insert(f.local.clone(), sum);
+            self.copied.push(f.local);
         }
-        self.sums.insert(f.local.clone(), sum);
-        self.copied.push(f.local);
         Ok(())
     }
 
@@ -809,49 +843,124 @@ async fn walk(
             if !wanted.is_empty() {
                 journals.save_first(root, names, cards)?;
             }
-            for f in wanted {
-                // The sum of a copy the quick check calls the same; with none, the download
-                // replaces the copy.
-                let same_as = f.same.and_then(|_| backup_sum(&f.local));
-                // Pause waits between files, never inside a download.
-                if hold() {
-                    return Err(JobError::Stopped.into());
-                }
-                if let Err(e) = crate::disk::no_link_to_write(root, &f.local) {
-                    w.errors.push(format!("{}: {e}", f.local.display()));
-                    continue;
-                }
-                // The walk copies as it lists, so room is checked file by file.
-                let kept_copy = kept_bytes(f.had, disk.fat);
-                let needed = room_needed(f.obj.size, &f.local, kept_copy);
-                if let Some(full) = no_room(&f.local, needed, free_on(root)) {
-                    return Err(full);
-                }
-                let got = download(
-                    storage,
-                    f.obj.handle,
-                    f.obj.size,
-                    f.phone_time,
-                    &f.local,
-                    f.seal,
-                    same_as.as_deref(),
-                );
-                match got.await {
-                    Ok(Got::Kept(sum)) => {
-                        if let Some(sum) = sum {
-                            w.sums.insert(f.local.clone(), sum);
-                        }
-                        keep(&f.local, f.same, f.phone_time, disk.fat, w);
-                    }
-                    Ok(Got::Ready(ready, sum)) => w.replace(root, sums, f, ready, sum, rec)?,
-                    Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
-                    Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
-                    Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", f.local.display())),
-                }
-            }
+            let mut batch = Batch::default();
+            let copied = copy_folder(storage, root, disk, rec, wanted, sums, &mut batch, w).await;
+            // Whatever ended the folder's downloads (its last file, Stop, an unplug, a full
+            // drive), those that came whole take their places, as each one did when it came
+            // alone.
+            let placed = w.place(root, sums, &mut batch, rec);
+            copied.and(placed)?;
         }
     }
     Ok(())
+}
+
+/// Downloads the `wanted` files of one folder. Those that replace a copy gather in `batch` and
+/// take their places when it is full; the last ones are still in it at the end, however that
+/// came, and are for the caller to place.
+#[allow(clippy::too_many_arguments)]
+async fn copy_folder<'k>(
+    storage: &Storage,
+    root: &Path,
+    disk: &Disk,
+    rec: &Recorder,
+    wanted: Vec<Wanted<'k>>,
+    sums: &mut BTreeMap<BackupRel, String>,
+    batch: &mut Batch<'k>,
+    w: &mut Walked,
+) -> Result<(), String> {
+    for f in wanted {
+        // The sum of a copy the quick check calls the same; with none, the download
+        // replaces the copy.
+        let same_as = f.same.and_then(|_| backup_sum(&f.local));
+        // Asked before it is downloaded, so a big file goes alone. Nothing waits through a pause.
+        if !batch.takes(f.obj.size) || Cancel::current().paused() {
+            w.place(root, sums, batch, rec)?;
+        }
+        // Pause waits between files, never inside a download.
+        if hold() {
+            return Err(JobError::Stopped.into());
+        }
+        if let Err(e) = no_link_to_write(root, &f.local) {
+            w.errors.push(format!("{}: {e}", f.local.display()));
+            continue;
+        }
+        // The walk copies as it lists, so room is checked file by file.
+        let kept_copy = kept_bytes(f.had, disk.fat).unwrap_or(0);
+        let needed = batch.room_needed(f.obj.size, &f.local, kept_copy);
+        if let Some(full) = no_room(&f.local, needed, free_on(root)) {
+            return Err(full);
+        }
+        let got = download(
+            storage,
+            f.obj.handle,
+            f.obj.size,
+            f.phone_time,
+            &f.local,
+            f.seal,
+            same_as.as_deref(),
+        );
+        match got.await {
+            Ok(Got::Kept(sum)) => {
+                if let Some(sum) = sum {
+                    w.sums.insert(f.local.clone(), sum);
+                }
+                keep(&f.local, f.same, f.phone_time, disk.fat, w);
+            }
+            // A new file takes its place at once.
+            Ok(Got::Ready(ready, sum)) if f.had.is_none() => {
+                let mut alone = Batch::default();
+                alone.add(f, ready, sum, kept_copy);
+                w.place(root, sums, &mut alone, rec)?;
+            }
+            Ok(Got::Ready(ready, sum)) => batch.add(f, ready, sum, kept_copy),
+            Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
+            Err(Fail::Stopped) => return Err(JobError::Stopped.into()),
+            Err(Fail::Other(e)) => w.errors.push(format!("{}: {e}", f.local.display())),
+        }
+    }
+    Ok(())
+}
+
+/// Most files of one [`Batch`].
+const BATCH_FILES: usize = 200;
+/// Most bytes of one [`Batch`], as the phone lists them: what is downloaded again when the app is
+/// killed before they take their places.
+const BATCH_BYTES: u64 = 64 << 20;
+
+/// Whole downloads of one folder's files, each waiting beside its place, to take their places
+/// together (see [`Walked::place`]): their sums leave the checksum file in one save, and one
+/// write of the run's log names them. Dropped instead, the downloads are removed.
+#[derive(Default)]
+struct Batch<'k> {
+    /// Each file with its download and the checksum of that.
+    files: Vec<(Wanted<'k>, Staged, String)>,
+    /// The files' bytes on the phone.
+    bytes: u64,
+    /// The bytes history will take to keep the copies they replace.
+    kept: u64,
+}
+
+impl<'k> Batch<'k> {
+    /// True when a file of `size` bytes may join. An empty batch takes any, so a file bigger
+    /// than a whole batch goes alone.
+    fn takes(&self, size: u64) -> bool {
+        self.files.is_empty()
+            || self.files.len() < BATCH_FILES && self.bytes.saturating_add(size) <= BATCH_BYTES
+    }
+
+    fn add(&mut self, f: Wanted<'k>, ready: Staged, sum: String, kept_copy: u64) {
+        self.bytes = self.bytes.saturating_add(f.obj.size);
+        self.kept = self.kept.saturating_add(kept_copy);
+        self.files.push((f, ready, sum));
+    }
+
+    /// The room on this computer that a download of `size` bytes for `local` needs beside this
+    /// batch. The batch's own downloads are on the drive already, so its free room is without
+    /// them, but the copies history will keep of what they replace are not.
+    fn room_needed(&self, size: u64, local: &Path, kept_copy: u64) -> u64 {
+        room_needed(size, local, Some(self.kept.saturating_add(kept_copy)))
+    }
 }
 
 /// The journals of the two lists of renamed files, which the walk adds to before each folder's
@@ -921,7 +1030,7 @@ struct Wanted<'k> {
 
 /// The copies of a folder's `wanted` files sure to be replaced, whose sums leave the checksum
 /// file before the folder's downloads. A copy the quick check calls the same is only compared
-/// ("check contents"): its sum stays unless its download differs (see `Walked::replace`), so a
+/// ("check contents"): its sum stays unless its download differs (see `Walked::place`), so a
 /// folder in which nothing changed leaves the checksum file alone.
 fn sure_to_change<'a>(wanted: &'a [Wanted<'_>]) -> Vec<&'a Path> {
     wanted
@@ -1019,7 +1128,7 @@ impl From<mtp_rs::Error> for Fail {
 }
 
 /// Downloads one file beside its place and, once it is whole, hands it back ready to take it
-/// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`: then the
+/// (see `Walked::place`). `local` ends in `.pbenc` when it is sealed with `seal`: then the
 /// bytes are sealed as they arrive, and never reach the drive open. The copy keeps `phone_time`,
 /// the file's time on the phone, when the phone gave one.
 ///
@@ -1081,6 +1190,10 @@ async fn receive(
     phone_time: Option<i64>,
     out: &mut impl Write,
 ) -> Result<(), Fail> {
+    #[cfg(test)]
+    if tests::UNPLUGGED.get() {
+        return Err(Fail::Lost);
+    }
     let mut dl = storage.download(handle, ByteRange::Full).await?;
     let mut got = 0;
     while let Some(chunk) = dl.next_chunk().await {
@@ -1113,23 +1226,14 @@ async fn receive(
 enum Got {
     /// It held what the backup's copy holds, so that copy stays.
     Kept(Option<String>),
-    /// It differs, and waits beside the copy to take its place (see `Walked::replace`).
+    /// It differs, and waits beside the copy to take its place (see `Walked::place`).
     Ready(Staged, String),
 }
 
-/// Puts the whole download `ready` in its place at `local`, `size` bytes on the phone, after
-/// the older copy has moved into history; `new` when the backup had no copy of it. The change
-/// is in the run's log before it happens, so a crash right after still finds it in this run.
-/// A copy moved into history comes back when the download cannot take its place.
-fn place(
-    ready: Staged,
-    local: &Path,
-    sealed: bool,
-    size: u64,
-    new: bool,
-    rec: &Recorder,
-) -> io::Result<()> {
-    rec.expect(&[(local, size, new)]);
+/// Puts the whole download `ready` in its place at `local`, after the older copy has moved into
+/// history. The change is in the run's log already, so a crash right after still finds it in
+/// this run. A copy moved into history comes back when the download cannot take its place.
+fn take_place(ready: Staged, local: &Path, sealed: bool, rec: &Recorder) -> io::Result<()> {
     let plain = plain_path(local);
     rec.replace(local, sealed.then_some(plain.as_path()), || ready.commit())
 }
@@ -1325,6 +1429,22 @@ mod tests {
         staged
     }
 
+    /// Places the download `ready` of `local`, new in the backup or not, as a batch of its own.
+    fn place(ready: Staged, local: &Path, new: bool, rec: &Recorder) -> io::Result<()> {
+        let root = local.ancestors().find(|p| p.join("files").is_dir());
+        let mut f = compared(local);
+        f.same = None;
+        if new {
+            f.had = None;
+        }
+        let mut batch = Batch::default();
+        batch.add(f, ready, String::new(), 0);
+        let mut w = Walked::default();
+        w.place(root.unwrap(), &mut BTreeMap::new(), &mut batch, rec)
+            .map_err(io::Error::other)?;
+        w.errors.pop().map_or(Ok(()), |e| Err(io::Error::other(e)))
+    }
+
     fn time_of(path: &Path) -> std::time::SystemTime {
         fs::metadata(path).unwrap().modified().unwrap()
     }
@@ -1340,9 +1460,7 @@ mod tests {
             let rec = Recorder::named(root, "r1", 1);
             let ready = downloaded(&local, b"new");
 
-            let (placed, cut) = cut_off(n, After::Works, || {
-                place(ready, &local, false, 3, false, &rec)
-            });
+            let (placed, cut) = cut_off(n, After::Works, || place(ready, &local, false, &rec));
             rec.finish();
 
             let kept = root.join("history/r1/files/a.jpg");
@@ -1405,15 +1523,7 @@ mod tests {
 
         let replacing: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
         w.drop_sums(root, &mut sums, &replacing).unwrap();
-        place(
-            downloaded(&paths[0], b"new"),
-            &paths[0],
-            false,
-            3,
-            false,
-            &rec,
-        )
-        .unwrap();
+        place(downloaded(&paths[0], b"new"), &paths[0], false, &rec).unwrap();
         w.sums.insert(paths[0].clone(), sha256(&paths[0]).unwrap());
         w.copied.push(paths[0].clone());
         // Stopped here: b and c were never downloaded.
@@ -1502,7 +1612,9 @@ mod tests {
                         let mut staged = Staged::new(&f.local)?;
                         staged.file()?.write_all(b"new")?;
                         let sum = hex(&sha2::Sha256::digest(b"new"));
-                        w.replace(root, &mut sums, f, staged, sum, &rec)
+                        let mut batch = Batch::default();
+                        batch.add(f, staged, sum, 0);
+                        w.place(root, &mut sums, &mut batch, &rec)
                             .map_err(io::Error::other)?;
                     }
                     w.save_sums(root, sums.clone(), false, &disk, &rec, &|_| {})?;
@@ -1536,7 +1648,7 @@ mod tests {
         let rec = Recorder::named(root, "r1", 1);
 
         drop_sums(root, &mut sums, &[&local], &mut Held::default()).unwrap();
-        place(downloaded(&local, b"new"), &local, false, 3, false, &rec).unwrap();
+        place(downloaded(&local, b"new"), &local, false, &rec).unwrap();
         // The app ends here. The next run finds the copy up to date, so it is only kept.
         drop(rec);
         update_sums(root, &[], std::slice::from_ref(&local), &|_| {}).unwrap();
@@ -1595,7 +1707,7 @@ mod tests {
                     for path in &all {
                         let mut staged = Staged::new(path)?;
                         staged.file()?.write_all(b"new")?;
-                        place(staged, path, false, 3, false, &rec)?;
+                        place(staged, path, false, &rec)?;
                     }
                     update_sums(root, &all, &all, &|_| {})?;
                     Ok(())
@@ -1655,7 +1767,7 @@ mod tests {
                     if placed == cut {
                         break 'walk;
                     }
-                    place(downloaded(local, b"new"), local, false, 3, false, &rec).unwrap();
+                    place(downloaded(local, b"new"), local, false, &rec).unwrap();
                     placed += 1;
                 }
             }
@@ -1717,8 +1829,7 @@ mod tests {
             |root| {
                 let local = root.join("files/b.jpg");
                 let rec = Recorder::named(root, "r1", 1);
-                place(downloaded(&local, b"new"), &local, false, 3, true, &rec).unwrap();
-                rec.added(&local, 3);
+                place(downloaded(&local, b"new"), &local, true, &rec).unwrap();
                 rec.finish();
             },
         );
@@ -2706,6 +2817,382 @@ mod tests {
                 break;
             }
         }
+    }
+
+    thread_local! {
+        /// While true, the phone is gone: no download starts (see [`receive`]).
+        pub(super) static UNPLUGGED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Saves on `phone` the photos `names`, each made of its name and `what`, always with the same
+    /// time and for one length of `what` the same size.
+    fn put_all(phone: &Path, names: &[String], what: &str) {
+        for name in names {
+            let at = phone.join(name);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(&at, format!("{name} {what} {OPEN_BYTES}")).unwrap();
+            let at = fs::File::options().write(true).open(at).unwrap();
+            at.set_modified(system_time(PHONE_TIME).unwrap()).unwrap();
+        }
+    }
+
+    /// How often a backup of `phone` saves the checksum list, and how often it adds to the run's
+    /// log, with what the backup did.
+    fn saves(dest: &Path, root: &Path, check_contents: bool) -> (usize, usize, Summary) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let list = |root: &Path| fs::read_to_string(root.join(CHECKSUMS)).unwrap_or_default();
+        let seen = Rc::new(RefCell::new((vec![list(root)], HashSet::new())));
+        let last = RefCell::new(String::new());
+        let (at, looks) = (root.to_path_buf(), Rc::clone(&seen));
+        let look = move || {
+            let mut seen = looks.borrow_mut();
+            let now = list(&at);
+            if seen.0.last() != Some(&now) {
+                seen.0.push(now);
+            }
+            for run in fs::read_dir(at.join("history")).into_iter().flatten() {
+                let log = fs::read_to_string(run.unwrap().path().join("run.log"));
+                // One seen at a single step is still being added to.
+                if let Ok(log) = log
+                    && last.replace(log.clone()) == log
+                    && !log.is_empty()
+                {
+                    seen.1.insert(log);
+                }
+            }
+        };
+        let s = at_each_step(look, || back_up(dest, check_contents)).unwrap();
+        let mut seen = seen.borrow_mut();
+        let now = list(root);
+        if seen.0.last() != Some(&now) {
+            seen.0.push(now);
+        }
+        (seen.0.len() - 1, seen.1.len(), s)
+    }
+
+    /// 200 photos of one folder replaced, and three of another: each folder's go together. Found by
+    /// their contents alone, or by their size.
+    #[test]
+    fn the_replaced_files_of_a_folder_share_one_list_save_and_one_log_write() {
+        let mut names: Vec<String> = (0..200).map(|i| format!("DCIM/{i:03}.jpg")).collect();
+        names.extend(["a", "b", "c"].map(|n| format!("Pictures/{n}.jpg")));
+        for (check_contents, what) in [(true, "2nd"), (false, "2nd, longer")] {
+            let phone = Phone::new();
+            put_all(phone.dir.path(), &names, "1st");
+            let dest = tempfile::tempdir().unwrap();
+            let root = back_up(dest.path(), false).unwrap().root;
+            put_all(phone.dir.path(), &names, what);
+
+            let (lists, logs, s) = saves(dest.path(), &root, check_contents);
+
+            assert!(s.errors.is_empty() && s.copied == 203, "{:?}", s.errors);
+            println!("contents checked: {check_contents}: {lists} list saves, {logs} log writes");
+            // The sums of each folder leave the list in one save, and the new ones go in it at
+            // the end.
+            assert_eq!((lists, logs), (3, 2), "contents checked: {check_contents}");
+            assert_eq!(refused_by_sha256sum(&root), None);
+        }
+    }
+
+    #[test]
+    fn a_batch_ends_at_200_files_or_64_mb_and_a_bigger_file_goes_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let mb = 1 << 20;
+        let batch_of = |sizes: &[u64]| {
+            let mut batch = Batch::default();
+            for (i, size) in sizes.iter().enumerate() {
+                let local = dir.path().join(format!("{i}.jpg"));
+                let mut f = compared(&local);
+                f.obj.size = *size;
+                batch.add(f, Staged::new(&local).unwrap(), String::new(), 10);
+            }
+            batch
+        };
+
+        assert!(batch_of(&[]).takes(u64::MAX));
+        assert!(!batch_of(&[65 * mb]).takes(0));
+        assert!(batch_of(&[60 * mb]).takes(4 * mb));
+        assert!(!batch_of(&[60 * mb]).takes(4 * mb + 1));
+        assert!(batch_of(&[1; 199]).takes(1));
+        assert!(!batch_of(&[1; 200]).takes(1));
+        // On a drive without hard links history will also copy what the batch replaces.
+        let plain = Path::new("a.jpg");
+        assert_eq!(batch_of(&[5, 5]).room_needed(100, plain, 30), 150);
+        assert_eq!(batch_of(&[]).room_needed(100, plain, 0), 100);
+    }
+
+    /// Photos of one folder: the first two are in the backup and differ on the phone, by their
+    /// contents alone; the last is new.
+    fn three_names() -> Vec<String> {
+        ["a", "b", "c"].map(|n| format!("DCIM/{n}.jpg")).to_vec()
+    }
+
+    /// A phone with [`three_names`] as they are now, its backup from when it had the first two
+    /// as they were, and a copy of that backup's folder.
+    struct Changed {
+        phone: Phone,
+        dest: tempfile::TempDir,
+        root: PathBuf,
+        kept: tempfile::TempDir,
+    }
+
+    impl Changed {
+        fn new(password: bool) -> Changed {
+            use crate::password::{Scope, protect, set_password};
+            let phone = Phone::new();
+            put_all(phone.dir.path(), &three_names()[..2], "1st");
+            let dest = tempfile::tempdir().unwrap();
+            let root = back_up(dest.path(), false).unwrap().root;
+            if password {
+                set_password(&root, "pw", Scope::All).unwrap();
+                protect(&root, &|_| {}).unwrap();
+            }
+            put_all(phone.dir.path(), &three_names(), "2nd");
+            let kept = tempfile::tempdir().unwrap();
+            copy_backups(dest.path(), kept.path());
+            Changed {
+                phone,
+                dest,
+                root,
+                kept,
+            }
+        }
+
+        /// The backup as it was before the phone's photos changed.
+        fn again(&self) {
+            fs::remove_dir_all(&self.root).unwrap();
+            copy_backups(self.kept.path(), self.dest.path());
+        }
+    }
+
+    impl Drop for Changed {
+        fn drop(&mut self) {
+            crate::password::forget(&self.root);
+        }
+    }
+
+    /// The backup `root` of [`Changed`] after a run that was cut off `at` a moment: every photo
+    /// is whole, as it was or as it is now, `sha256sum -c` passes, the version from before shows
+    /// what it showed, and nothing is open that must not be. Returns how many photos are as they
+    /// are now.
+    fn right_after_a_cut(root: &Path, password: bool, at: &str) -> usize {
+        let holds = |copy: &Path, name: &str, what: &str| {
+            let copy = crate::store::stored(copy).unwrap_or_else(|| panic!("{at}: {name} is gone"));
+            *crate::store::read_file(&copy).unwrap()
+                == format!("{name} {what} {OPEN_BYTES}").into_bytes()
+        };
+        assert_eq!(sha256sum_c_fails(root), Vec::<String>::new(), "{at}");
+        let first = runs(root).into_iter().find(|r| r.finished).unwrap().name;
+        let before = crate::library::as_of(root, &first).unwrap();
+        let mut new = 0;
+        for (i, name) in three_names().iter().enumerate() {
+            let (rel, now) = (format!("files/{name}"), root.join("files").join(name));
+            let there = crate::store::stored(&now).is_some();
+            if i == 2 {
+                // The version from before never had it, whether it is there now or not.
+                assert!(
+                    !there || before.file(root, &rel).is_none(),
+                    "{at}: {name} counts as older"
+                );
+                if !there {
+                    continue;
+                }
+            } else {
+                let old = before.file(root, &rel).unwrap();
+                assert!(holds(&old, name, "1st"), "{at}: the older {name}");
+            }
+            if holds(&now, name, "2nd") {
+                new += 1;
+            } else {
+                assert!(i != 2 && holds(&now, name, "1st"), "{at}: a mixed {name}");
+            }
+        }
+        let open = files_holding(root, OPEN_BYTES);
+        assert!(!password || open.is_empty(), "{at}: {open:?}");
+        new
+    }
+
+    /// The staging files under `root`.
+    fn staged_in(root: &Path) -> Vec<PathBuf> {
+        let mut files = every_file(root);
+        files.retain(|f| crate::disk::is_staging(&f.file_name().unwrap().to_string_lossy()));
+        files
+    }
+
+    /// Several photos that go together, in a backup cut off at each step, alone or with nothing
+    /// working after: the flushes, the save of the list, the log, and each rename.
+    #[test]
+    fn a_batch_cut_off_at_any_step_leaves_each_photo_and_each_version_whole() {
+        for password in [false, true] {
+            let made = Changed::new(password);
+            for after in [After::Works, After::Fails] {
+                for n in 0.. {
+                    made.again();
+                    let at = format!("step {n}, {after:?}, password: {password}");
+
+                    let (done, cut) = cut_off(n, after, || back_up(made.dest.path(), true));
+
+                    let new = right_after_a_cut(&made.root, password, &at);
+                    assert_eq!(staged_in(&made.root), Vec::<PathBuf>::new(), "{at}");
+                    if !cut {
+                        assert_eq!((new, done.unwrap().copied), (3, 3));
+                        assert!(n > 15, "only {n} steps");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, killed at each step as a crash would end it; the next backup then finishes.
+    #[test]
+    fn a_batch_killed_at_any_step_leaves_each_photo_and_each_version_whole() {
+        // The backups and the phone's ID file are in the folder the killed run is given.
+        fn root_in(dir: &Path) -> PathBuf {
+            let root = fs::read_dir(dir.join("backups")).unwrap().next();
+            root.unwrap().unwrap().path()
+        }
+        let app = Killable::new(
+            "backup::mtp::tests::a_batch_killed_at_any_step_leaves_each_photo_and_each_version_whole",
+            |dir| {
+                let phone = Phone::new();
+                copy_backups(&dir.join("phone"), phone.dir.path());
+                crate::password::unlock(&root_in(dir), "pw").unwrap();
+                back_up(&dir.join("backups"), true).unwrap();
+            },
+        );
+        let made = Changed::new(true);
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            copy_backups(made.kept.path(), &dir.path().join("backups"));
+            copy_backups(made.phone.dir.path(), &dir.path().join("phone"));
+            let root = root_in(dir.path());
+            crate::password::unlock(&root, "pw").unwrap();
+
+            let killed = app.run(n, dir.path());
+
+            let at = format!("killed at step {n}");
+            right_after_a_cut(&root, true, &at);
+            if killed {
+                let s = back_up(&dir.path().join("backups"), true).unwrap();
+                assert!(s.errors.is_empty(), "{at}: {:?}", s.errors);
+                assert_eq!(right_after_a_cut(&root, true, &at), 3, "{at}");
+                assert_eq!(staged_in(&root), Vec::<PathBuf>::new(), "{at}");
+            }
+            crate::password::forget(&root);
+            if !killed {
+                assert!(n > 15, "only {n} steps");
+                break;
+            }
+        }
+    }
+
+    /// Stop, or an unplugged phone, at each step of a backup: the photos that came whole before
+    /// it take their places, and nothing is left waiting.
+    #[test]
+    fn a_batch_ended_by_stop_or_an_unplug_takes_its_place() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        let made = Changed::new(false);
+        for unplug in [false, true] {
+            let mut some = 0;
+            for n in 0.. {
+                made.again();
+                let at = format!("step {n}, unplug: {unplug}");
+                let cancel = Cancel::default();
+                let job = cancel.enter();
+                let step = Rc::new(Cell::new(0));
+                let steps = Rc::clone(&step);
+                let look = move || {
+                    if steps.replace(steps.get() + 1) != n {
+                        return;
+                    }
+                    match unplug {
+                        true => UNPLUGGED.set(true),
+                        false => cancel.stop(),
+                    }
+                };
+
+                let done = at_each_step(look, || back_up(made.dest.path(), true));
+                drop(job);
+                UNPLUGGED.set(false);
+
+                let new = right_after_a_cut(&made.root, false, &at);
+                assert_eq!(staged_in(&made.root), Vec::<PathBuf>::new(), "{at}");
+                some += usize::from(done.is_err() && (1..3).contains(&new));
+                if step.get() <= n {
+                    break;
+                }
+            }
+            assert!(some > 0, "no run ended in the middle of the batch");
+        }
+    }
+
+    /// Pause while downloads wait: they take their places before the pause begins, so nothing
+    /// waits half done for as long as it lasts.
+    #[test]
+    fn nothing_waits_in_a_batch_while_the_backup_is_paused() {
+        use std::time::{Duration, Instant};
+        let made = Changed::new(false);
+        let cancel = Cancel::default();
+        let _job = cancel.enter();
+        let (root, paused) = (made.root.clone(), cancel.clone());
+        let look = move || {
+            // Once: when the second photo is about to be saved, the first one waits.
+            if staged_in(&root.join("files")).len() == 1 && !paused.paused() {
+                paused.pause(true);
+            }
+        };
+        let (root, buttons) = (made.root.clone(), cancel.clone());
+        let user = std::thread::spawn(move || {
+            let by = Instant::now() + Duration::from_secs(60);
+            // No photo is opened meanwhile: that could hold up its replacing.
+            let mut placed = false;
+            while !placed && Instant::now() < by {
+                placed = buttons.paused() && staged_in(&root.join("files")).is_empty();
+                std::thread::yield_now();
+            }
+            buttons.stop();
+            placed
+        });
+
+        let done = at_each_step(look, || back_up(made.dest.path(), true));
+
+        assert!(user.join().unwrap(), "photos waited through the pause");
+        assert!(done.is_err());
+        assert_eq!(right_after_a_cut(&made.root, false, "paused"), 2);
+    }
+
+    /// A link swapped in for the folder while a batch takes its places: each later file looks at
+    /// the folders on its way again, so none is written through it.
+    #[test]
+    fn a_link_swapped_in_while_a_batch_takes_its_places_refuses_the_later_files() {
+        let made = Changed::new(false);
+        back_up(made.dest.path(), true).unwrap();
+        // Now all three are replaced together.
+        put_all(made.phone.dir.path(), &three_names(), "3rd");
+        let outside = tempfile::tempdir().unwrap();
+        let folder = made.root.join("files").join("DCIM");
+        let to = outside.path().to_path_buf();
+        let look = {
+            let folder = folder.clone();
+            move || {
+                let a = fs::read(folder.join("a.jpg")).unwrap_or_default();
+                if a.starts_with(b"DCIM/a.jpg 3rd") && !crate::disk::is_link(&folder) {
+                    // Windows moves no folder that holds an open file; the batch's are closed.
+                    fs::rename(&folder, folder.with_file_name("moved")).unwrap();
+                    crate::disk::link_folder(&to, &folder);
+                }
+            }
+        };
+
+        let s = at_each_step(look, || back_up(made.dest.path(), true)).unwrap();
+
+        assert!(!outside.path().join("c.jpg").exists());
+        let refused = |e: &String| e.contains("c.jpg") && e.contains(crate::a_link!());
+        assert!(s.errors.iter().any(refused), "{:?}", s.errors);
+        assert!(made.root.join("files/moved/a.jpg").exists());
     }
 
     /// Against a real phone, plugged in with USB debugging and File transfer both on. On Linux

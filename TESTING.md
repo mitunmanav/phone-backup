@@ -210,9 +210,9 @@ drive.
 ## The write budget
 
 `each_kind_of_job_writes_no_more_than_its_budget` in `tests/it/disk.rs` holds each kind of job to
-the bytes it may ask Windows to write: the files it saves, their checksum list once, and 10,000
-bytes for its lock, log, record and report. A backup with nothing changed may write only those
-10,000. The count is Windows' own, of a whole process, so the test does its jobs in a process
+the bytes it may ask Windows to write: the files it saves, their checksum list once (twice when
+files were replaced), and 10,000 bytes for its lock, log, record and report. A backup with nothing
+changed may write only those 10,000. The count is Windows' own, of a whole process, so the test does its jobs in a process
 of its own: other tests and programs, and the drive, do not change it. It runs on Windows only. With
 `--nocapture` it prints each number. When it fails, a change made the app write more: find the
 write before raising a limit.
