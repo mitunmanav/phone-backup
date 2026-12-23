@@ -80,6 +80,8 @@ pub(crate) struct Picker {
     pub(crate) fetch: Option<Fetch>,
     /// Phone files already copied here, by their place on the phone.
     pub(crate) fetched: HashMap<PathBuf, PathBuf>,
+    /// Files being opened now: a second click on one of them does nothing.
+    pub(crate) opening: HashSet<PathBuf>,
     /// Folders of copies made for opening, deleted when the picker closes.
     pub(crate) copies: Vec<PathBuf>,
     /// The place in `rows` of the file last ticked or unticked by a click: Shift+click ticks from
@@ -746,9 +748,16 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
         std::io::ErrorKind::StorageFull => e.to_string(),
         _ => format!("It could not be opened: {e}"),
     })?;
-    phone::start_alone(phone::explorer().arg(&opened.path))
-        .map_err(|e| format!("It could not be opened: {e}"))?;
+    start_viewer(&opened.path).map_err(|e| format!("It could not be opened: {e}"))?;
     Ok(opened.folder)
+}
+
+/// Starts the program Windows has for the file at `path`. A test starts none.
+fn start_viewer(path: &Path) -> std::io::Result<()> {
+    if cfg!(test) {
+        return Ok(());
+    }
+    phone::start_alone(phone::explorer().arg(path))
 }
 
 /// The order the picker shows its files in.
@@ -1019,6 +1028,7 @@ impl App {
             said: None,
             fetch: None,
             fetched: HashMap::new(),
+            opening: HashSet::new(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1074,6 +1084,7 @@ impl App {
             said: None,
             fetch: None,
             fetched: HashMap::new(),
+            opening: HashSet::new(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1361,11 +1372,21 @@ impl App {
     /// Opens `file` in the program Windows has for it, off the window's thread.
     fn play(&mut self, file: PathBuf) {
         if let Some(p) = &mut self.picker {
+            if !p.opening.insert(file.clone()) {
+                return;
+            }
             p.said = None;
         }
+        let asked = file.clone();
         self.later(
             move || open_plain(&file),
-            |app, r| app.played(r.and_then(|r| r)),
+            move |app, r| {
+                // However it ended, the file may be clicked again.
+                if let Some(p) = &mut app.picker {
+                    p.opening.remove(&asked);
+                }
+                app.played(r.and_then(|r| r));
+            },
         );
     }
 
@@ -1638,6 +1659,7 @@ mod tests {
             said: None,
             fetch: None,
             fetched: HashMap::new(),
+            opening: HashSet::new(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1734,6 +1756,84 @@ mod tests {
         app.on_event(done.expect("the copy was never removed"));
 
         assert!(!dir.exists());
+    }
+
+    /// Waits for every job the window started to end, and takes its answer.
+    fn finish_jobs(app: &mut App) {
+        let (tx, rx) = mpsc::channel();
+        // Only the jobs still hold the old sender: its channel closes when the last one ends.
+        app.tx = tx;
+        let answers = std::mem::replace(&mut app.rx, rx);
+        while let Ok(ev) = answers.recv_timeout(Duration::from_secs(30)) {
+            app.on_event(ev);
+        }
+    }
+
+    /// A window with a picker open on a backup with a password, holding the videos `names`.
+    fn picker_on_locked(names: &[&str]) -> (App, tempfile::TempDir, Vec<PathBuf>) {
+        let root = tempfile::tempdir().unwrap();
+        password::set_password(root.path(), "pw", password::Scope::All).unwrap();
+        let videos = root.path().join("files");
+        fs::create_dir_all(&videos).unwrap();
+        let sealed: Vec<PathBuf> = names
+            .iter()
+            .map(|n| store::write_file(root.path(), &videos.join(n), n.as_bytes()).unwrap())
+            .collect();
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.picker = Some(picker_of(Vec::new()));
+        (app, root, sealed)
+    }
+
+    /// Removes the copies the picker holds, and forgets the backup's key.
+    fn close(app: App, root: tempfile::TempDir) {
+        for dir in &app.picker.as_ref().unwrap().copies {
+            fs::remove_dir_all(dir).unwrap();
+        }
+        password::forget(root.path());
+    }
+
+    #[test]
+    fn a_second_click_while_a_file_is_copied_out_makes_no_second_copy() {
+        let (mut app, root, sealed) = picker_on_locked(&["a.mp4", "b.mp4"]);
+
+        app.play(sealed[0].clone());
+        app.play(sealed[0].clone());
+        app.play(sealed[1].clone());
+        finish_jobs(&mut app);
+
+        let p = app.picker.as_ref().unwrap();
+        assert!(p.said.is_none(), "{:?}", p.said);
+        let mut copied: Vec<_> = p
+            .copies
+            .iter()
+            .flat_map(|dir| fs::read_dir(dir).unwrap())
+            .map(|f| f.unwrap().file_name().into_string().unwrap())
+            .collect();
+        copied.sort();
+        assert_eq!(copied, ["a.mp4", "b.mp4"]);
+        close(app, root);
+    }
+
+    #[test]
+    fn a_file_that_could_not_be_copied_out_can_be_clicked_again() {
+        let (mut app, root, sealed) = picker_on_locked(&["a.mp4"]);
+        let whole = fs::read(&sealed[0]).unwrap();
+        fs::write(&sealed[0], &whole[..whole.len() - 1]).unwrap();
+        app.play(sealed[0].clone());
+        finish_jobs(&mut app);
+        assert!(app.picker.as_ref().unwrap().said.is_some());
+
+        fs::write(&sealed[0], whole).unwrap();
+        app.play(sealed[0].clone());
+        finish_jobs(&mut app);
+
+        let p = app.picker.as_ref().unwrap();
+        assert!(p.said.is_none(), "{:?}", p.said);
+        assert_eq!(p.copies.len(), 1);
+        close(app, root);
     }
 
     #[test]
