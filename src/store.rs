@@ -549,15 +549,11 @@ pub(crate) fn seal_staged_hashed(
 /// and whoever made the staging file removes it.
 pub(crate) struct SealingWriter<W: Write>(Tee<crypt::Sealer<Tee<BufWriter<W>>>>);
 
-/// The SHA-256 of a file sealed by a [`SealingWriter`].
-pub(crate) struct SealedSums {
-    /// Of its own bytes, when asked for.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "for downloads and archives sealed as they arrive")
-    )]
+/// The SHA-256 of a file written by a [`SealingWriter`] or an [`Incoming`].
+pub(crate) struct Sums {
+    /// Of its own bytes. For a sealed copy only when asked for.
     pub own: Option<String>,
-    /// Of the sealed bytes, as `checksums.sha256` lists the copy.
+    /// Of the bytes as stored, as `checksums.sha256` lists the copy.
     pub sum: String,
 }
 
@@ -577,12 +573,71 @@ impl<W: Write> SealingWriter<W> {
 
     /// The whole file was written: seals its end, and gives back what was written to with the
     /// sums. Not flushed to the drive yet.
-    pub(crate) fn finish(self) -> io::Result<(W, SealedSums)> {
+    pub(crate) fn finish(self) -> io::Result<(W, Sums)> {
         let (sealer, own) = self.0.finish();
         let (out, sum) = sealer.finish()?.finish();
         let w = out.into_inner().map_err(|e| e.into_error())?;
-        let sum = sum.ok_or_else(|| io::Error::other("no sum was made"))?;
-        Ok((w, SealedSums { own, sum }))
+        let sum = sum.ok_or_else(no_sum)?;
+        Ok((w, Sums { own, sum }))
+    }
+}
+
+fn no_sum() -> io::Error {
+    io::Error::other("no sum was made")
+}
+
+/// Where a file's own bytes go as they arrive, a piece at a time: into its copy as they are, or
+/// sealed on the way. Hashed as they pass, so the copy is not read again for its checksum.
+pub(crate) enum Incoming<W: Write> {
+    Plain(Tee<BufWriter<W>>),
+    Sealed(Box<SealingWriter<W>>),
+}
+
+impl<W: Write> Incoming<W> {
+    /// Writes into `w`, a staging file, sealed when `seal` gives the key and the sealed copy's
+    /// place. `hash_own` as in [`SealingWriter::new`]; a plain copy's own bytes always are.
+    pub(crate) fn new(
+        w: W,
+        seal: Option<(&crypt::Key, &Path)>,
+        hash_own: bool,
+    ) -> io::Result<Incoming<W>> {
+        Ok(match seal {
+            Some((key, sealed)) => {
+                Incoming::Sealed(Box::new(SealingWriter::new(w, key, sealed, hash_own)?))
+            }
+            None => Incoming::Plain(Tee::new(BufWriter::new(w), true)),
+        })
+    }
+
+    /// The whole file was written, and every check of the transfer passed: ends the copy, and
+    /// gives back what was written to with the sums. Not flushed to the drive yet. Without this
+    /// a sealed copy does not open.
+    pub(crate) fn finish(self) -> io::Result<(W, Sums)> {
+        match self {
+            Incoming::Plain(tee) => {
+                let (out, sum) = tee.finish();
+                let w = out.into_inner().map_err(|e| e.into_error())?;
+                let sum = sum.ok_or_else(no_sum)?;
+                let own = Some(sum.clone());
+                Ok((w, Sums { own, sum }))
+            }
+            Incoming::Sealed(w) => w.finish(),
+        }
+    }
+}
+
+impl<W: Write> Write for Incoming<W> {
+    fn write(&mut self, plain: &[u8]) -> io::Result<usize> {
+        match self {
+            Incoming::Plain(w) => w.write(plain),
+            Incoming::Sealed(w) => w.write(plain),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Incoming::Plain(w) => w.flush(),
+            Incoming::Sealed(w) => w.flush(),
+        }
     }
 }
 

@@ -488,6 +488,9 @@ thread_local! {
     static FAIL_AT: std::cell::Cell<Option<Step>> = const { std::cell::Cell::new(None) };
     /// The cut [`cut_off`] has asked for.
     static CUT: std::cell::Cell<Option<Cut>> = const { std::cell::Cell::new(None) };
+    /// What [`at_each_step`] calls.
+    static LOOK: std::cell::RefCell<Option<std::rc::Rc<dyn Fn()>>> =
+        const { std::cell::RefCell::new(None) };
     /// How many times [`flush_drive`] ran on this thread.
     #[cfg(target_os = "linux")]
     static FLUSHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -602,8 +605,50 @@ pub(crate) fn fail_at(step: Option<Step>) {
     FAIL_AT.with(|f| f.set(step));
 }
 
+/// Runs `job` with `look` called just before each of its steps on this thread, to look at the
+/// drive as a power cut there would leave it. Tests only.
+#[cfg(test)]
+pub(crate) fn at_each_step<T>(look: impl Fn() + 'static, job: impl FnOnce() -> T) -> T {
+    LOOK.set(Some(std::rc::Rc::new(look)));
+    let done = job();
+    LOOK.set(None);
+    done
+}
+
+/// Every file under `dir`, unfinished copies and staging folders too. Tests only.
+#[cfg(test)]
+pub(crate) fn every_file(dir: &Path) -> Vec<PathBuf> {
+    let (mut files, mut todo) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            match entry.file_type() {
+                Ok(t) if t.is_dir() => todo.push(entry.path()),
+                _ => files.push(entry.path()),
+            }
+        }
+    }
+    files
+}
+
+/// The files under `dir`, unfinished ones too, that hold `text`: a protected file's own bytes,
+/// open to anyone. Tests only.
+#[cfg(test)]
+pub(crate) fn files_holding(dir: &Path, text: &str) -> Vec<PathBuf> {
+    let mut files = every_file(dir);
+    files.retain(|f| {
+        let bytes = fs::read(f).unwrap_or_default();
+        // The library's own search is quick in a test build too.
+        String::from_utf8_lossy(&bytes).contains(text)
+    });
+    files
+}
+
 /// Ok, except in a test that asked for a failure at `step`.
 fn reach(step: Step) -> io::Result<()> {
+    #[cfg(test)]
+    if let Some(look) = LOOK.with_borrow(Clone::clone) {
+        look();
+    }
     #[cfg(test)]
     if FAIL_AT.with(std::cell::Cell::get) == Some(step) || cut_here() {
         return Err(io::Error::other(format!(

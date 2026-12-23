@@ -25,16 +25,15 @@ use crate::disk::{
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
 use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
-use crate::password::{crypt, hex, locked};
+use crate::password::{crypt, locked};
 use crate::phone::{TWO_MTP, is_phone};
-use crate::store::{plain_path, plain_size, seal_staged_hashed};
+use crate::store::{Incoming, Sums, plain_path, plain_size, sealing_adds};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{
     ByteRange, MtpDevice, MtpDeviceInfo, NewObjectInfo, ObjectHandle, Storage, StorageType,
 };
-use sha2::Digest;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
@@ -824,7 +823,7 @@ async fn walk(
                 }
                 // The walk copies as it lists, so room is checked file by file.
                 let kept_copy = kept_bytes(f.had, disk.fat);
-                let needed = room_needed(f.obj.size, f.seal.is_some(), kept_copy);
+                let needed = room_needed(f.obj.size, &f.local, kept_copy);
                 if let Some(full) = no_room(&f.local, needed, free_on(root)) {
                     return Err(full);
                 }
@@ -1020,9 +1019,10 @@ impl From<mtp_rs::Error> for Fail {
 }
 
 /// Downloads one file beside its place and, once it is whole, hands it back ready to take it
-/// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`. The copy keeps
-/// `phone_time`, the file's time on the phone, when the phone gave one. When the download has
-/// the SHA-256 `same_as` (the backup's copy's), it is dropped and the copy stays.
+/// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`: then the
+/// bytes are sealed as they arrive, and never reach the drive open. The copy keeps `phone_time`,
+/// the file's time on the phone, when the phone gave one. When the download has the SHA-256
+/// `same_as` (the backup's copy's), it is dropped and the copy stays.
 async fn download(
     storage: &Storage,
     handle: ObjectHandle,
@@ -1032,29 +1032,26 @@ async fn download(
     seal: Option<&crypt::Key>,
     same_as: Option<&str>,
 ) -> Result<Got, Fail> {
-    let plain = plain_path(local);
-    if let Some(dir) = plain.parent() {
+    if let Some(dir) = local.parent() {
         fs::create_dir_all(dir)?;
     }
-    let mut staged = Staged::new(&plain)?;
+    let mut staged = Staged::new(local)?;
     let mut dl = storage.download(handle, ByteRange::Full).await?;
     let mut got = 0;
-    // Hashed as it arrives, so the copy is not read again for its checksum.
-    let mut hasher = sha2::Sha256::new();
-    {
-        let mut out = std::io::BufWriter::new(staged.file()?);
-        while let Some(chunk) = dl.next_chunk().await {
-            if stopped() {
-                return Err(Fail::Stopped);
-            }
-            let chunk = chunk?;
-            got = counted(got, chunk.len(), size)?;
-            hasher.update(&chunk);
-            out.write_all(&chunk)?;
+    let mut out = Incoming::new(
+        staged.file()?,
+        seal.map(|key| (key, local)),
+        same_as.is_some(),
+    )?;
+    while let Some(chunk) = dl.next_chunk().await {
+        if stopped() {
+            return Err(Fail::Stopped);
         }
-        out.flush()?;
+        let chunk = chunk?;
+        got = counted(got, chunk.len(), size)?;
+        out.write_all(&chunk)?;
     }
-    let plain_sum = hex(&hasher.finalize());
+    out.flush()?;
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }
@@ -1069,14 +1066,17 @@ async fn download(
     if !unchanged_during_copy((size, phone_time), after) {
         return Err(Fail::Other(CHANGED.into()));
     }
-    if let Some(sum) = same_as
-        && plain_sum.eq_ignore_ascii_case(sum)
+    // Only now is the copy ended: one that failed a check above does not open when it is sealed.
+    let (_, Sums { own, sum }) = out.finish()?;
+    if let Some(same_as) = same_as
+        && own.is_some_and(|own| own.eq_ignore_ascii_case(same_as))
     {
-        // The plain copy's checksum is the download's; a sealed copy's is of its sealed bytes.
-        return Ok(Got::Kept(seal.is_none().then_some(plain_sum)));
+        // The plain copy's checksum is the download's; a sealed copy's is of its sealed bytes,
+        // which differ each time.
+        return Ok(Got::Kept(seal.is_none().then_some(sum)));
     }
-    let (ready, sum) = ready_copy(staged, &plain_sum, local, seal, phone_time)?;
-    Ok(Got::Ready(ready, sum))
+    date(&mut staged, phone_time)?;
+    Ok(Got::Ready(staged, sum))
 }
 
 /// What became of a whole download, with the checksum of the copy the backup keeps, as
@@ -1130,12 +1130,11 @@ fn no_room(local: &Path, needed: u64, free: Option<u64>) -> Option<String> {
     ))
 }
 
-/// The room on this computer a download of `size` bytes takes while it is made: the download
-/// itself, its sealed copy beside it while it is `sealed`, and the `kept_copy` bytes of a full
+/// The room on this computer a download of `size` bytes for `local` takes while it is made: the
+/// one copy that is written, with what sealing adds to it, and the `kept_copy` bytes of a full
 /// copy that history keeps of the file it replaces, on a drive without hard links (FAT, exFAT).
-fn room_needed(size: u64, sealed: bool, kept_copy: Option<u64>) -> u64 {
-    let sealed_copy = if sealed { size } else { 0 };
-    size.saturating_add(sealed_copy)
+fn room_needed(size: u64, local: &Path, kept_copy: Option<u64>) -> u64 {
+    size.saturating_add(sealing_adds(local, size).unwrap_or(0))
         .saturating_add(kept_copy.unwrap_or(0))
 }
 
@@ -1145,38 +1144,13 @@ fn unchanged_during_copy(before: (u64, Option<i64>), after: (u64, Option<i64>)) 
     before == after
 }
 
-/// The whole download in `staged`, made ready to take its place at `local`: sealed with `seal`
-/// when given, and dated with the phone's time when the phone gave one, as a copy over USB
-/// debugging is. Without a phone time a plain copy keeps its own and a sealed one is dated now.
-/// Also the checksum of the copy as stored: `plain_sum`, the download's, for a plain copy, and
-/// that of the sealed bytes, made as they are written, for a sealed one.
-fn ready_copy(
-    mut staged: Staged,
-    plain_sum: &str,
-    local: &Path,
-    seal: Option<&crypt::Key>,
-    phone_time: Option<i64>,
-) -> std::io::Result<(Staged, String)> {
-    match seal {
-        Some(key) => {
-            let now = || {
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_secs() as i64)
-            };
-            let (mut sealed, sum) = seal_staged_hashed(staged.path(), local, key)?;
-            if let Some(t) = system_time(phone_time.unwrap_or_else(now)) {
-                sealed.file()?.set_modified(t)?;
-            }
-            Ok((sealed, sum))
-        }
-        None => {
-            if let Some(t) = phone_time.and_then(system_time) {
-                staged.file()?.set_modified(t)?;
-            }
-            Ok((staged, plain_sum.to_string()))
-        }
+/// Dates the whole download in `staged` with the phone's time when the phone gave one, as a copy
+/// over USB debugging is. Without one it keeps its own, the moment it was written.
+fn date(staged: &mut Staged, phone_time: Option<i64>) -> std::io::Result<()> {
+    if let Some(t) = phone_time.and_then(system_time) {
+        staged.file()?.set_modified(t)?;
     }
+    Ok(())
 }
 
 /// Gives a copy already in the backup the phone's time, when the phone gave one and the copy's
@@ -1253,7 +1227,9 @@ fn phone_moment(
 mod tests {
     use super::*;
     use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
-    use crate::disk::{After, Killable, cut_off};
+    use crate::disk::{After, Killable, at_each_step, cut_off, every_file, files_holding};
+    use crate::password::hex;
+    use sha2::Digest;
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
     /// on 25 October.
@@ -1738,69 +1714,45 @@ mod tests {
     }
 
     #[test]
-    fn an_mtp_copy_keeps_the_phone_file_time() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
-        let plain = dir.path().join("a.jpg");
-        let sealed = dir.path().join("b.jpg.pbenc");
-        let key = crypt::Key::random();
+    fn a_copy_plain_or_sealed_keeps_the_phones_time_and_is_listed_by_its_own_sum() {
+        use crate::password::{Scope, forget, set_password};
+        let phone = Phone::new();
+        let dest = tempfile::tempdir().unwrap();
+        let dated = |name: &str| {
+            phone.put(name, name);
+            let photo = phone.dir.path().join("DCIM").join(name);
+            let photo = fs::File::options().write(true).open(photo).unwrap();
+            photo
+                .set_modified(system_time(PHONE_TIME).unwrap())
+                .unwrap();
+        };
+        let kept_right = |root: &Path, rel: &str| {
+            let (at, sums) = (root.join(rel), load_sums(root).unwrap());
+            assert_eq!(Some(time_of(&at)), system_time(PHONE_TIME), "{rel}");
+            assert_eq!(sums[rel], sha256(&at).unwrap(), "{rel}");
+        };
+        dated("a.jpg");
+        let root = back_up(dest.path(), false).unwrap().root;
+        kept_right(&root, "files/DCIM/a.jpg");
 
-        ready_copy(
-            downloaded(&plain, b"photo"),
-            "",
-            &plain,
-            None,
-            Some(PHONE_TIME),
-        )
-        .unwrap()
-        .0
-        .commit()
-        .unwrap();
-        let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
-        ready_copy(staged, "", &sealed, Some(&key), Some(PHONE_TIME))
-            .unwrap()
-            .0
-            .commit()
-            .unwrap();
+        set_password(&root, "pw", Scope::All).unwrap();
+        let s = back_up(dest.path(), false).unwrap();
 
-        assert_eq!(Some(time_of(&plain)), system_time(PHONE_TIME));
-        assert_eq!(Some(time_of(&sealed)), system_time(PHONE_TIME));
-    }
-
-    #[test]
-    fn the_checksum_made_while_downloading_is_the_one_of_the_copy_kept() {
-        let dir = tempfile::tempdir().unwrap();
-        crate::backup::pull::tests::in_a_backup_with_a_password(dir.path());
-        let plain = dir.path().join("a.jpg");
-        let sealed = dir.path().join("b.jpg.pbenc");
-        let key = crypt::Key::random();
-        let photo_sum = hex(&sha2::Sha256::digest(b"photo"));
-
-        let (staged, plain_sum) =
-            ready_copy(downloaded(&plain, b"photo"), &photo_sum, &plain, None, None).unwrap();
-        staged.commit().unwrap();
-        let staged = downloaded(&dir.path().join("b.jpg"), b"photo");
-        let (staged, sealed_sum) =
-            ready_copy(staged, &photo_sum, &sealed, Some(&key), None).unwrap();
-        staged.commit().unwrap();
-
-        assert_eq!(plain_sum, sha256(&plain).unwrap());
-        assert_eq!(sealed_sum, sha256(&sealed).unwrap());
-        assert_ne!(sealed_sum, photo_sum);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        kept_right(&root, "files/DCIM/a.jpg.pbenc");
+        assert!(!root.join("files/DCIM/a.jpg").exists());
+        forget(&root);
     }
 
     #[test]
     fn an_unknown_phone_time_leaves_the_copy_time_alone() {
         let dir = tempfile::tempdir().unwrap();
         let local = dir.path().join("a.jpg");
-        let staged = downloaded(&local, b"photo");
+        let mut staged = downloaded(&local, b"photo");
         let written = time_of(staged.path());
 
-        ready_copy(staged, "", &local, None, None)
-            .unwrap()
-            .0
-            .commit()
-            .unwrap();
+        date(&mut staged, None).unwrap();
+        staged.commit().unwrap();
 
         assert_eq!(time_of(&local), written);
     }
@@ -2234,13 +2186,15 @@ mod tests {
 
     #[test]
     fn a_download_needs_room_for_every_copy_it_makes_at_once() {
-        assert_eq!(room_needed(100, false, None), 100);
-        // Plain and sealed staging copies side by side.
-        assert_eq!(room_needed(100, true, None), 200);
+        let (plain, sealed) = (Path::new("a.jpg"), Path::new("a.jpg.pbenc"));
+        assert_eq!(room_needed(100, plain, None), 100);
+        // A sealed copy is sealed as it arrives, so there is one copy, a little longer.
+        let sealed_100 = crypt::sealed_len(100);
+        assert_eq!(room_needed(100, sealed, None), sealed_100);
         // A drive without hard links keeps a full copy of the file it replaces.
-        assert_eq!(room_needed(100, false, Some(80)), 180);
-        assert_eq!(room_needed(100, true, Some(80)), 280);
-        assert_eq!(room_needed(u64::MAX, true, Some(1)), u64::MAX);
+        assert_eq!(room_needed(100, plain, Some(80)), 180);
+        assert_eq!(room_needed(100, sealed, Some(80)), sealed_100 + 80);
+        assert_eq!(room_needed(u64::MAX, sealed, Some(1)), u64::MAX);
     }
 
     #[test]
@@ -2315,6 +2269,239 @@ mod tests {
         assert!(lost(&mtp_rs::Error::Timeout));
         assert!(!lost(&mtp_rs::Error::AccessDenied));
         assert!(!lost(&mtp_rs::Error::NotFound));
+    }
+
+    /// In every photo of [`Phone`], so a plain copy of one is known wherever it is.
+    const OPEN_BYTES: &str = "the photo's own bytes, open to anyone";
+
+    /// The MTP library's own pretend phone, seen by backups on this thread alone.
+    struct Phone {
+        location: u64,
+        dir: tempfile::TempDir,
+        _only: std::sync::MutexGuard<'static, ()>,
+    }
+
+    impl Phone {
+        fn new() -> Phone {
+            use mtp_rs::virtual_device::{
+                VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
+            };
+            // A backup refuses two phones at once, and the library lists every one there is.
+            static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+            let only = ONE.lock().unwrap_or_else(|e| e.into_inner());
+            let dir = tempfile::tempdir().unwrap();
+            let listed = register_virtual_device(&VirtualDeviceConfig {
+                manufacturer: "Google".into(),
+                model: "Pixel".into(),
+                serial: "UNITTEST0001".into(),
+                storages: vec![VirtualStorageConfig {
+                    description: "Internal shared storage".into(),
+                    capacity: 1 << 30,
+                    backing_dir: dir.path().to_path_buf(),
+                    read_only: false,
+                }],
+                // A time with no zone is known on Windows only.
+                dates_include_offset: true,
+                watch_backing_dirs: false,
+                event_poll_interval: std::time::Duration::ZERO,
+                ..Default::default()
+            });
+            let location = listed.location_id;
+            mtp_lists_only(Some(vec![listed]));
+            Phone {
+                location,
+                dir,
+                _only: only,
+            }
+        }
+
+        /// Saves the photo `name` on the phone, its bytes made of `what`.
+        fn put(&self, name: &str, what: &str) {
+            let at = self.dir.path().join("DCIM").join(name);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::write(at, photo(what)).unwrap();
+        }
+    }
+
+    impl Drop for Phone {
+        fn drop(&mut self) {
+            mtp_lists_only(None);
+            mtp_rs::virtual_device::unregister_virtual_device(self.location);
+        }
+    }
+
+    /// The bytes of a photo made of `what`: enough for several pieces of a download.
+    fn photo(what: &str) -> Vec<u8> {
+        format!("{what}: {OPEN_BYTES}\n").repeat(1_500).into_bytes()
+    }
+
+    fn files_only(check_contents: bool) -> Pick {
+        Pick {
+            files: true,
+            apps: false,
+            data: false,
+            check_contents,
+            ..Pick::default()
+        }
+    }
+
+    /// Backs `phone` up into `dest` and gives the backup's folder.
+    fn back_up(dest: &Path, check_contents: bool) -> Result<Summary, String> {
+        mtp_backup(dest, &files_only(check_contents), &|_| {})
+    }
+
+    /// A backup of `phone` in `dest` with a password: a.jpg and b.jpg as they were, before the
+    /// phone changed a.jpg and got c.jpg. Returns its folder.
+    fn protected_backup(phone: &Phone, dest: &Path) -> PathBuf {
+        use crate::password::{Scope, protect, set_password};
+        phone.put("a.jpg", "old a");
+        phone.put("b.jpg", "the b");
+        let root = back_up(dest, false).unwrap().root;
+        set_password(&root, "pw", Scope::All).unwrap();
+        protect(&root, &|_| {}).unwrap();
+        phone.put("a.jpg", "new, longer a");
+        phone.put("c.jpg", "the c");
+        root
+    }
+
+    #[test]
+    fn a_backup_with_a_password_never_has_a_plain_photo_on_the_drive() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let phone = Phone::new();
+        let dest = tempfile::tempdir().unwrap();
+        let root = protected_backup(&phone, dest.path());
+        let seen = Rc::new(RefCell::new((0, Vec::new())));
+        // Then again with "Check file contents", where every photo is downloaded.
+        for check_contents in [false, true] {
+            let (at, looks) = (dest.path().to_path_buf(), Rc::clone(&seen));
+            let look = move || {
+                let mut seen = looks.borrow_mut();
+                seen.0 += 1;
+                seen.1.extend(files_holding(&at, OPEN_BYTES));
+            };
+            let s = at_each_step(look, || back_up(dest.path(), check_contents)).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            assert_eq!(s.copied, if check_contents { 0 } else { 2 });
+        }
+        let seen = seen.borrow();
+        assert!(seen.0 > 8, "looked only {} times", seen.0);
+        assert!(seen.1.is_empty(), "plain on the drive: {:?}", seen.1);
+        for (name, what) in [("a", "new, longer a"), ("b", "the b"), ("c", "the c")] {
+            let at = root.join(format!("files/DCIM/{name}.jpg.pbenc"));
+            assert!(
+                *crate::store::read_file(&at).unwrap() == photo(what),
+                "{name}"
+            );
+            let sum = &load_sums(&root).unwrap()[&backup_rel(&root, &at).unwrap()];
+            assert_eq!(*sum, sha256(&at).unwrap(), "{name}");
+        }
+        crate::password::forget(&root);
+    }
+
+    /// Copies the backups folder `from` to `to`, with every file's time.
+    fn copy_backups(from: &Path, to: &Path) {
+        for f in every_file(from) {
+            let at = to.join(f.strip_prefix(from).unwrap());
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::copy(&f, &at).unwrap();
+            let copy = fs::File::options().write(true).open(&at).unwrap();
+            copy.set_modified(time_of(&f)).unwrap();
+        }
+    }
+
+    /// The backup `root` after a run cut off `at` a step: each photo is as it was or whole and
+    /// new, none is open to anyone, and the next run ends with all of them.
+    fn whole_after_a_cut(dest: &Path, root: &Path, at: &str) {
+        let now = |name: &str| {
+            let sealed = root.join(format!("files/DCIM/{name}.jpg.pbenc"));
+            sealed
+                .exists()
+                .then(|| crate::store::read_file(&sealed).unwrap().to_vec())
+        };
+        let a = now("a").expect("a photo is gone");
+        assert!(a == photo("old a") || a == photo("new, longer a"), "{at}");
+        assert!(now("b") == Some(photo("the b")), "{at}");
+        assert!(now("c").is_none_or(|c| c == photo("the c")), "{at}");
+        let open = files_holding(dest, OPEN_BYTES);
+        assert!(open.is_empty(), "{at}: plain on the drive: {open:?}");
+
+        let s = back_up(dest, false).unwrap();
+        assert!(s.errors.is_empty(), "{at}: {:?}", s.errors);
+        assert!(now("a") == Some(photo("new, longer a")), "{at}");
+        assert!(now("c") == Some(photo("the c")), "{at}");
+    }
+
+    #[test]
+    fn a_backup_with_a_password_cut_off_at_any_step_leaves_each_photo_whole() {
+        let phone = Phone::new();
+        let base = tempfile::tempdir().unwrap();
+        let made = protected_backup(&phone, base.path());
+        let name = made.file_name().unwrap();
+        crate::password::forget(&made);
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dest = tempfile::tempdir().unwrap();
+                copy_backups(base.path(), dest.path());
+                let root = dest.path().join(name);
+                crate::password::unlock(&root, "pw").unwrap();
+                let at = format!("step {n}, {after:?}");
+
+                let (_, cut) = cut_off(n, after, || back_up(dest.path(), false));
+
+                whole_after_a_cut(dest.path(), &root, &at);
+                crate::password::forget(&root);
+                if !cut {
+                    assert!(n > 8, "only {n} steps");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_backup_with_a_password_killed_at_any_step_leaves_each_photo_whole() {
+        // The phone and the backup made before, in the folder the killed run is given.
+        fn run(dir: &Path) -> (Phone, PathBuf) {
+            let phone = Phone::new();
+            phone.put("a.jpg", "new, longer a");
+            phone.put("b.jpg", "the b");
+            phone.put("c.jpg", "the c");
+            copy_backups(&dir.join("tag"), phone.dir.path());
+            let root = fs::read_dir(dir.join("backups")).unwrap().next();
+            let root = root.unwrap().unwrap().path();
+            crate::password::unlock(&root, "pw").unwrap();
+            (phone, root)
+        }
+        let app = Killable::new(
+            "backup::mtp::tests::a_backup_with_a_password_killed_at_any_step_leaves_each_photo_whole",
+            |dir| {
+                let _phone = run(dir);
+                back_up(&dir.join("backups"), false).unwrap();
+            },
+        );
+        let base = tempfile::tempdir().unwrap();
+        let phone = Phone::new();
+        crate::password::forget(&protected_backup(&phone, base.path()));
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            copy_backups(base.path(), &dir.path().join("backups"));
+            // The phone as it is now, without its photos: it knows the backup by its ID.
+            copy_backups(phone.dir.path(), &dir.path().join("tag"));
+            let _ = fs::remove_dir_all(dir.path().join("tag/DCIM"));
+
+            let killed = app.run(n, dir.path());
+
+            let dest = dir.path().join("backups");
+            let name = fs::read_dir(&dest).unwrap().next().unwrap().unwrap();
+            crate::password::unlock(&name.path(), "pw").unwrap();
+            whole_after_a_cut(&dest, &name.path(), &format!("step {n}"));
+            crate::password::forget(&name.path());
+            if !killed {
+                assert!(n > 8, "only {n} steps");
+                break;
+            }
+        }
     }
 
     /// Against a real phone, plugged in with USB debugging and File transfer both on. On Linux

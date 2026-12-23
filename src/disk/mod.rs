@@ -33,8 +33,8 @@ pub(crate) use staging::drive_flushes;
 pub use staging::flush_drive;
 #[cfg(test)]
 pub(crate) use staging::{
-    After, Killable, Step as WriteStep, count_walk, cut_here, cut_off, fail_at as fail_writes_at,
-    opened_under, walks,
+    After, Killable, Step as WriteStep, at_each_step, count_walk, cut_here, cut_off, every_file,
+    fail_at as fail_writes_at, files_holding, opened_under, walks,
 };
 pub use staging::{
     PREFIX as STAGING_PREFIX, Staged, append_synced, copy_whole, create_copy, delete, flush_all,
