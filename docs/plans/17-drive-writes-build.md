@@ -53,7 +53,8 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 |---|---|---|
 | 1 | built and reviewed on 23 December 2026 | As before, as expected: this group protects. A backup with nothing new makes 3 writes in place of 5; with messages and apps 7.86 MB (7.89 before); 60 MB of locked photos on the stick 122.07 MB (122.06 before) |
 | 2 | built and reviewed on 23 December 2026 | 60 MB of locked photos: the app asks for 60.01 MB in place of 120.01; the stick receives 61.65 MB in place of 122.07; the SSD 60.67 in place of about 60.95. Without a password as before. One thread locks big files at about 1,350 MB/s, 3 MB photos at 950 and files of 20 KB at 285, on a computer with AES and SHA instructions |
-| 3 | next | |
+| 3 | built and reviewed on 23 December 2026 | SSD, 20,000 files with nothing changed: with messages 0.09 MB (4.0 before), with messages and apps 0.08 MB (7.9 before). "Check file contents" with nothing changed, stick: a 300 MB video 0.07 MB (319.2 before), 60 MB of photos 0.07 MB (64.3 before), 1,000 small files 0.08 MB (26.7 before); SSD: small files 0.5 to 0.7 MB (3.8 before), the rest 0.1 to 0.2 MB (0.4 before) |
+| 4 | next | |
 
 **Ideas found on the way** (not approved, not built):
 
@@ -65,6 +66,8 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 - Older than this work, seen on the way: on Linux, a protected archive with names too long for the drive is opened with "settings do not match", though they do. Everything is then locked, so it errs on the safe side.
 - Older than this work, seen on the way: a file that had gone bad in a backup before it was saved as an archive by an older version gets a fresh sum on import, so the damage no longer shows.
 - Older than this work, seen on the way, not tried: a made-up archive with a file `encryption.json` inside a `history` run could make that run's locked copies unreadable.
+- An app update saves the checksum list twice before the end: for the installers, then for the app's list of pieces. Dropping both sums together would save one.
+- Older than this work, a real fault, waiting for the owner's answer: on Windows, a new picture of a picture message that reuses an old part number, with a file name that differs only in capitals, is saved and then deleted as "the older file", while the backup says all were saved. The next backup reads it again. Place: `save_attachments` in `src/backup/data.rs`, the loop over `by_id`. In the same loop, an older picture that cannot be moved away is left there without a word.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
 ## Group 1: protect first
