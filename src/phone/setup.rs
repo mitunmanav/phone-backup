@@ -79,11 +79,22 @@ pub fn get_adb() -> Result<(), String> {
         "This app's folder cannot be found.",
         "Your home folder cannot be found."
     ))?;
-    let got = make_tools_dir(&dir).and_then(|()| get_adb_into(&dir));
+    let got = get_adb_in(&dir, get_adb_into);
     if got.is_err() {
         crate::disk::check_tools_dir_again();
     }
     got
+}
+
+/// Makes the tools folder `dir`, then has `download` put adb into it.
+fn get_adb_in(
+    dir: &Path,
+    download: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    make_tools_dir(dir)?;
+    // Refused now: the download would be for nothing.
+    free_target(dir)?;
+    download(dir)
 }
 
 fn make_tools_dir(dir: &Path) -> Result<(), String> {
@@ -551,9 +562,9 @@ fn install_adb(
     move_into_place(&kept, dir)
 }
 
-/// Moves the checked `platform-tools` folder `unpacked` into the tools folder `dir`, where
-/// `adb_path` looks.
-fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
+/// Where adb goes in the tools folder `dir`, as long as nothing is there: a folder that is may
+/// be the user's own.
+fn free_target(dir: &Path) -> Result<PathBuf, String> {
     let target = dir.join("platform-tools");
     if target.exists() {
         return Err(format!(
@@ -562,6 +573,14 @@ fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
             ADB
         ));
     }
+    Ok(target)
+}
+
+/// Moves the checked `platform-tools` folder `unpacked` into the tools folder `dir`, where
+/// `adb_path` looks.
+fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
+    // Asked again: the folder may have appeared during the download.
+    let target = free_target(dir)?;
     // A virus scanner may hold the new files for a moment while it looks at them.
     // On the same drive, a folder rename is all or nothing.
     let moved = retried(5, Duration::from_millis(500), || {
@@ -619,6 +638,25 @@ mod tests {
         // Moving the program helps only where the tools folder can sit beside it.
         let moving_helps = cfg!(not(target_os = "linux")) && !crate::disk::is_packaged();
         assert_eq!(text.contains("Move this app"), moving_helps, "{text}");
+    }
+
+    #[test]
+    fn nothing_is_downloaded_when_the_folder_for_adb_is_already_there() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        let mine = dir.join("platform-tools").join("mine.txt");
+        fs::create_dir_all(dir.join("platform-tools")).unwrap();
+        fs::write(&mine, "").unwrap();
+        let downloads = std::cell::Cell::new(0);
+
+        let said = get_adb_in(&dir, |_| {
+            downloads.set(downloads.get() + 1);
+            Ok(())
+        });
+
+        assert_eq!(downloads.get(), 0);
+        assert!(said.unwrap_err().contains("already exists without"));
+        assert!(mine.is_file());
     }
 
     /// Zips the `platform-tools` folder inside `src` into `zip`, as Google ships it.
