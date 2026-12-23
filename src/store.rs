@@ -609,9 +609,9 @@ fn no_sum() -> io::Error {
     io::Error::other("no sum was made")
 }
 
-/// How much [`Gather`] hands on at once. Far more than the 64 KB a phone sends at a time, and as
-/// much as one sealed chunk, which this app holds in memory anyway.
-const GATHERED: usize = 1 << 20;
+/// How much [`Gather`] hands on at once: enough for most photos to be one write. A USB stick wrote
+/// about 1% more with 1 MB than with the 64 KB a phone sends at a time, and least with this.
+const GATHERED: usize = 4 << 20;
 
 /// Gathers small pieces before they are written, so a drive gets few long writes and not many
 /// short ones. The memory grows with what comes, so a small file never takes a whole [`GATHERED`].
@@ -1278,12 +1278,11 @@ mod tests {
     }
 
     #[test]
-    fn bytes_that_arrive_in_small_pieces_reach_the_file_a_mebibyte_at_a_time() {
+    fn bytes_that_arrive_in_small_pieces_reach_the_file_in_few_long_writes() {
         let root = Protected::new(Scope::All);
         let at = root.path().join("files/a.jpg.pbenc");
         let key = key(root.path()).unwrap();
-        let mib = 1 << 20;
-        for (len, whole) in [(5 * mib + 7, 5), (20_000, 0)] {
+        for (len, whole) in [(2 * GATHERED + 7, 2), (3_000_000, 0), (20_000, 0)] {
             let plain = vec![7; len];
             for seal in [None, Some((&key, &*at))] {
                 let mut w = Incoming::new(Counted::default(), seal, false).unwrap();
@@ -1296,8 +1295,8 @@ mod tests {
                     Some(_) => crypt::sealed_len(len as u64) as usize,
                     None => len,
                 };
-                let mut wanted = vec![mib; whole];
-                wanted.push(stored - whole * mib);
+                let mut wanted = vec![GATHERED; whole];
+                wanted.push(stored - whole * GATHERED);
                 assert_eq!(writes.0, wanted, "sealed: {}", seal.is_some());
             }
         }
@@ -1332,7 +1331,7 @@ mod tests {
     /// A small file takes little memory, and a big one no more than what is written at once.
     #[test]
     fn what_is_gathered_takes_no_more_memory_than_the_file_needs() {
-        for (len, most) in [(100, 100), (20_000, 20_000), (3_000_000, GATHERED)] {
+        for (len, most) in [(100, 100), (20_000, 20_000), (9_000_000, GATHERED)] {
             let mut w = Gather::new(io::sink());
             for piece in vec![7; len].chunks(60_000) {
                 w.write_all(piece).unwrap();
@@ -1349,7 +1348,7 @@ mod tests {
         let root = Protected::new(Scope::All);
         let at = root.path().join("files/a.jpg.pbenc");
         let key = key(root.path()).unwrap();
-        for len in [100, 20_000, 1 << 20, (2 << 20) + 100] {
+        for len in [100, 20_000, GATHERED, 2 * GATHERED + 100] {
             let plain = vec![7; len];
             for seal in [None, Some((&key, &*at))] {
                 for room in [0, 10, 99, len - 1] {
@@ -1365,7 +1364,7 @@ mod tests {
                         .filter(|part| w.write_all(part).is_err())
                         .count();
                     let what = format!("{len} bytes, {room} of room, sealed: {}", seal.is_some());
-                    assert_eq!(failed > 0, len > 1 << 20 && room < 1 << 20, "{what}");
+                    assert_eq!(failed > 0, len > GATHERED && room < GATHERED, "{what}");
                     let flushed = w.flush();
                     assert!(seal.is_some() || flushed.is_err(), "{what}");
                     assert!(w.finish().is_err(), "{what}");
