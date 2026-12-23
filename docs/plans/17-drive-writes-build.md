@@ -56,6 +56,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 3 | built and reviewed on 23 December 2026 | SSD, 20,000 files with nothing changed: with messages 0.09 MB (4.0 before), with messages and apps 0.08 MB (7.9 before). "Check file contents" with nothing changed, stick: a 300 MB video 0.07 MB (319.2 before), 60 MB of photos 0.07 MB (64.3 before), 1,000 small files 0.08 MB (26.7 before); SSD: small files 0.5 to 0.7 MB (3.8 before), the rest 0.1 to 0.2 MB (0.4 before) |
 | 4 | built and reviewed on 23 December 2026 | SSD, File transfer mode, groups 2 to 4 together: 5,000 files of 8 KB 91 MB (170 before), locked 92 MB (202 before); 100 photos of 3 MB 301.6 MB (303.7 before). Stick, 20 photos over USB debugging, in pieces of 64 KB as a phone sends them, with F31 at 4 MB: locked 61.03 MB (61.65 before group 4), open 60.88 MB (61.00 before group 4), see below |
 | 5 | F18, F19, F8 and F5 built and reviewed on 23 December 2026; F24 left out, see below | Before and after, two rounds that agree. 1,000 files of 8 KB in 40 new folders over USB debugging: stick 28.8 MB (41.8 before), SSD 18.5 MB (20.8 before). The same unpacked from an archive: SSD 15.7 MB (20.5 before), stick as before (26.8), where files are flushed one at a time. Ten older versions removed, password: stick 0.27 MB (0.51 before), SSD 0.21 MB (0.46 before), 2 writes by the app in place of 22. One tiny new file, password: stick 0.289 MB (0.301 before) |
+| 6 | built and reviewed on 23 December 2026 | Not measured in bytes: tests show that each file is not written at all when nothing in it changed. The gain is the size of those files, a small one |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -85,6 +86,10 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 - Older than this work, seen on the way: when a run is cut off before its record is saved, a later password change drops the sums of the copies it kept. The photos stay right, but Verify counts them as not checked.
 - Older than this work, seen on the way, not tried: a crash while a password is being set can leave older versions that count as changed for good.
 - F5: the rename that refuses a taken name was not looked at with very long Windows paths; when it fails, the files go one by one as before.
+- Older than this work, waiting for the owner's answer: a copy that a crashed run left half written is known by the number of its process. When Windows has given that number to another program, `remove_if_stale` in `src/disk/staging.rs` takes the copy for one
+  in use and leaves it, without a word, for up to 24 hours. After a crash while a password was removed, that can be an open copy of a protected file, and setting the password again says all is protected. Found by reading, after
+  `a_password_turned_off_and_killed_at_any_step_can_be_finished_or_undone` failed once in many runs with such a copy; that this was the cause is likely, not shown. A process that started after the copy was last written cannot be its writer.
+- `a_command_that_prints_too_much_is_ended` runs into its time limit when many test programs run side by side. It passes alone and with all tests of `phone::`.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
@@ -150,10 +155,10 @@ commit of its own, before the one for new files; with it no version changes.
 
 | Fix | Change | What still protects | Test |
 |---|---|---|---|
-| F22 | `src/export/mod.rs`: skip a text export whose file holds the same bytes. Calendar: only valid `DTSTAMP` values may differ | A link is never read as the file | Export twice, time unchanged; a broken stamp is written again |
-| F23 | `src/tools/contacts.rs`: skip only when the form the password asks for is there with the same text and the other form is not | One form only | `a_plain_copy_left_in_a_protected_backup_is_removed` |
-| F40 | `src/library/manage.rs`: `save_names` in place of `write_whole` | Same text, still saved whole | Merge without renamed files writes no list |
-| F47 | `src/restore/publish.rs`: compare the pending list before saving | A changed list is saved as today | Nothing sent: no save |
+| F22 **(built)** | `src/export/mod.rs`: skip a text export whose file holds the same bytes. Calendar: only valid `DTSTAMP` values may differ | A link is never read as the file | Export twice, time unchanged; a broken stamp is written again |
+| F23 **(built)** | `src/tools/contacts.rs`: skip only when the form the password asks for is there with the same text and the other form is not | One form only | `a_plain_copy_left_in_a_protected_backup_is_removed` |
+| F40 **(built)** | `src/library/manage.rs`: `save_names` in place of `write_whole` | Same text, still saved whole | Merge without renamed files writes no list |
+| F47 **(built)** | `src/restore/publish.rs`: compare the pending list before saving | A changed list is saved as today | Nothing sent: no save |
 
 ## Group 7: photos and odd files
 
