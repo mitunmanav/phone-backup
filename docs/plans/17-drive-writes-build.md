@@ -78,9 +78,11 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 - Older than this work, **fixed on 23 December 2026** with the owner's yes, before group 5: a new picture of a picture message was deleted when its name differed from an older one's only in capitals (commit f19fcc5), and a
   USB debugging backup that broke off could take a photo out of the older versions when it was still open in a backup with a password (commit e4477aa).
 - Older than this work, seen on the way: in `save_attachments` in `src/backup/data.rs`, an older picture that cannot be moved away is left there without a word.
-- Older than this work, to be fixed before group 6, with the owner's yes of 23 December 2026: the other way round, with older copies still locked and new ones open, even a backup that ends well hides those photos from the older versions. The locked copy stays on the
-  drive beside the new one, but the run notes the photo as added, so `as_of_in` in `src/library/history.rs` takes it for one the older versions never had. It can come about when changing the password from everything to personal
-  data only is cut short. Measured over USB debugging before e4477aa, which does not change it; File transfer mode reads the same way and was not tried.
+- Older than this work, **fixed on 23 December 2026** with the owner's yes, before group 6: the other way round, with older copies still locked and new ones open, even a backup that ended well hid those photos from the older versions,
+  in both ways of connecting (commit 7fc09fc).
+- Left from that fault, waiting for the owner's answer: a backup it already hit is not repaired. Nothing is lost, but the oldest version does not show the photo, and once the password change is finished the version just before "Password change"
+  shows the old photo in place of its own. `settle_both` in `src/password/protect.rs` could put the locked copy into the history of the run that wrongly noted the photo as added, when that run is still kept.
+- Older than this work, seen on the way: when a run is cut off before its record is saved, a later password change drops the sums of the copies it kept. The photos stay right, but Verify counts them as not checked.
 - Older than this work, seen on the way, not tried: a crash while a password is being set can leave older versions that count as changed for good.
 - F5: the rename that refuses a taken name was not looked at with very long Windows paths; when it fails, the files go one by one as before.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
