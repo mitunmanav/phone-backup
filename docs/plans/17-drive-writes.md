@@ -44,7 +44,7 @@ Verify, restores or frees up space. Its time limit (about a minute to start with
 | One new photo of 3 MB, 20,000 files | 4.92 MB | as today: the photo and the list once |
 | Photos and videos without a password; Verify | 1.00 times; nothing | as today |
 
-**Where a check does cost writing, the check wins:** the flush of each file (F7, F8, made cheaper below), both saves of the signatures (F18), the flush of a copy opened in another program (F12), and the list
+**Where a check does cost writing, the check wins:** the flush of each file (F7, F8, made cheaper below), the saves of the signatures (F18, made cheaper below), the flush of a copy opened in another program (F12), and the list
 saved before a file is replaced. These cost most with thousands of tiny files, and little with photos and videos.
 
 ## What the second check of the numbers changed
@@ -74,7 +74,7 @@ cards and old drives, and in time.
 | Photos and videos with a password | reachable | Trial, 60 MB on a USB stick: 60.96 MB of waste became 0.51 MB (119x), so half the writing in all. A 300 MB video over USB debugging makes the SSD write 583.6 MB today |
 | Repeat backup, messages and apps unchanged | at least 56x less writing in all | Measured: 7.89 MB at 20,000 files, against 0.12 to 0.14 MB for files only |
 | "Check file contents", nothing changed | reachable on a slow drive | Measured: every file is saved again, then deleted. 319.2 MB on the stick for a 300 MB video, 0.4 MB on the SSD |
-| Photos and videos without a password | nothing left to gain | The drive writes 1.00 to 1.01 times the data |
+| Photos and videos without a password | little left to gain | The drive writes 1.00 to 1.01 times the data. F31 may take part of the rest on a stick |
 | One new photo in a big backup | not with today's list | `checksums.sha256` is written whole each time: 1.92 MB at 20,000 files |
 | Tiny files, kept as normal files | not reachable | Windows alone, with no safety steps, wastes only 2.5 to 2.7x less than a USB debugging backup |
 | Tiny files in one ZIP or pack file | 50x and more, at a price | See the second trial |
@@ -125,7 +125,7 @@ Tiny files of 8,000 bytes: 40 MB on the SSD, 8 MB on the stick. Every file was r
 5. **Last:** F9, F11, F19, F33, F39, F41, F42. Agreed as safe, but they touch passwords, damaged records and the removal of old versions, and
    save almost nothing. They stay on the list, as every true finding does, one change at a time.
 
-6. **From the third look:** F36, F8, F43 with F26, F52, F5, F24. Then the nine that save time or reading, each after its test.
+6. **From the third look:** F36, F8, F43 with F26, F52, F5, F24. Then F31 and F18, then those that save time or reading, each after its test.
 
 The write budget test comes with group 2. The little check at every backup is a change of its own, after group 2.
 
@@ -176,7 +176,7 @@ Before any code: a build plan, one review of it by a second reader, then the own
 
 ## Third look: the same check for less (proposed, not reviewed yet)
 
-The review left 24 findings as they are and dropped one (N4). The owner asked to look at each again: not "is it a check?" but "can the same check cost less?". Sixteen can. These designs are
+The review left 24 findings as they are and dropped one (N4). The owner asked to look at each again: not "is it a check?" but "can the same check cost less?". Sixteen can, and seven of the last nine as well. These designs are
 new: each needs the plan review and its own cut-off tests before it is built.
 
 **Saves writing (7)**
@@ -207,18 +207,27 @@ The adb steps are in [adb_install.cpp](https://raw.githubusercontent.com/Lineage
 | F17 | A plain photo's preview is read alone once the little check at every backup finds damage instead. Locked photos: as today | The little check |
 | F10 | The marker is skipped only when a look first finds no file, list, leftover or old password file to change | Last: two tiny files on a rare press |
 
-**Stays: nothing worth gaining (9)**
+**The last nine: seven more have a way**
 
-- F12: the flush of a copy opened in another program. A 300 MB copy looked at for ten seconds: 300 MB with the flush, 104 MB without it. Windows writes the rest when it is open for longer, and
-  the flush is what reports a failed write.
-- F18: both saves of the signatures. F2, F4 and F19 make them rare.
-- F31: no wasted byte is proven. F32: four small looks per command guard the adb signature. F35: adb's own copies must be read once to get a sum.
-- F44: a few KB for each restore. F50: a walk that only reads. F56: a few small looks. F59: one short question that must stay the last one.
+| Id | How the check stays | Gain |
+|---|---|---|
+| F31 | Bytes from the phone are gathered to 1 MB before they are written. They are hashed as they come, and the buffer is emptied before the flush, so a failed write still shows | Measured, 60 MB in pieces of 60,000 bytes: the stick received 62.37 MB before and 60.20 after (12 times less waste, 1,055 and 87 writes), the SSD 300.36 and 300.22 of 300 MB. The app wastes at most 0.84 MB there today, so the real gain is smaller. The pieces a phone sends must be looked at |
+| F18 | The old signature of one list goes in the same save that adds the next list's new one; the last goes at the end of the job, also after an error. Between two lists both signatures are there, which is what a crash between today's two saves leaves too | Measured, 10 lists: a third less, 0.80 and 0.54 MB on the stick |
+| F35 | When the direct way fails, it is tried once more on a new connection before adb.exe takes over. A copy adb.exe still makes is read once for its sum, as today | Fewer second reads, and with a password fewer plain copies. How often is not known |
+| F32 | The adb this app downloaded is held open so that no program can change, delete or rename it, checked once after that, and let go before the app updates it. An adb of another program: as today, or it could not be updated while this app runs | Tried on a copy of adb: it starts, and every change is refused. Safer than today, which compares only the time. The time saved is nothing: 0.06 ms for each command |
+| F59 | One line on the phone asks which app is the messages app and removes the helper only after a whole answer that does not name it; otherwise it closes the notice. No time is left between the question and the removal | Safer, and up to three phone commands fewer at the end of a restore. A phone test |
+| F50 | Only the files just deleted or set aside are asked about, old names included, as `update_sums_before` already does for a backup. Other lines stay, so a file missing for another reason is still reported by Verify | No walk of the whole backup |
+| F56 | A list read less than ten seconds ago is used again when the app changed nothing since. A page left open is older than that today | A few small looks |
 
-So 55 of the 64 get a fix and 9 stay.
+**Needs the owner:** F12. The flush stays for a copy opened in another program: 300 MB looked at for ten seconds is 300 MB with it and 104 MB without, but it is what reports a failed write. A photo shown
+in the app's own window would need no plain copy at all, which is also more private. That is a new screen, so it is a choice of its own. Videos: as today.
+
+**Stays:** F44, the restore report. It is one small file for each restore, and leaving it out would lose the record.
+
+So 62 of the 64 have a fix, one (F12) waits for a choice and one (F44) stays.
 
 Measured on 23 December with made-up files, two rounds on each drive, every file read back and equal: 1,000 (SSD) and 200 (stick) renamed files of 8 KB, 2,000 and 400 unpacked files of 8 KB,
-500 and 100 photos of 100 KB. It is a stand-in, not the app.
+500 and 100 photos of 100 KB, one file of 300 and 60 MB, 10 lists. It is a stand-in, not the app.
 
 ## Small faults found on the way
 
@@ -231,5 +240,6 @@ Measured on 23 December with made-up files, two rounds on each drive, every file
 
 - N1: should backups that changed nothing stop counting as versions? Advice: yes.
 - F57: scroll places and open sections would start fresh at each start. Advice: fine.
+- F12: a window in the app to look at a locked photo, so no plain copy is made? It is a new screen.
 - The little check at every backup: build it? Advice: yes, after group 2.
 - "Carry on where it stopped" for big files, after these fixes.
