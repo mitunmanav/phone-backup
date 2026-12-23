@@ -381,7 +381,7 @@ pub fn create_copy(path: &Path) -> io::Result<File> {
 static OPENED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
 
 /// Counts an open of `path` for [`opened_under`].
-pub(super) fn count_open(path: &Path) {
+pub(crate) fn count_open(path: &Path) {
     #[cfg(test)]
     OPENED
         .lock()

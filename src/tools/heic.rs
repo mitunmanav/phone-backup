@@ -361,7 +361,10 @@ fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, Strin
             let mtime = fs::metadata(&at).and_then(|m| m.modified()).ok();
             let sealed = store::copy_plain(&at, &at, Some(&k)).map_err(|e| e.to_string())?;
             fs::remove_file(&at).map_err(|e| e.to_string())?;
-            if let Some(t) = mtime {
+            // The copy was made with this time; it is set only when the drive did not keep it.
+            if let Some(t) = mtime
+                && fs::metadata(&sealed).and_then(|m| m.modified()).ok() != Some(t)
+            {
                 set_time(&sealed, t);
             }
             Ok(true)
@@ -407,6 +410,7 @@ fn same_time(a: &Path, b: &Path) -> bool {
 }
 
 fn set_time(path: &Path, t: std::time::SystemTime) {
+    crate::disk::count_open(path);
     if let Ok(f) = fs::File::options().write(true).open(path) {
         let _ = f.set_modified(t);
     }
@@ -766,13 +770,22 @@ mod tests {
         password::set_password(root, "pw", password::Scope::All).unwrap();
         let src = put(root, "files/x.heic", b"heic");
         let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_time(&src, made);
+        set_time(&dst, made);
+        let jpgs = root.join("jpg");
+        let opened = crate::disk::opened_under(&jpgs);
 
         let before = converted_before(root, &src, &dst);
         password::forget(root);
 
         assert_eq!(before, Ok(true));
         assert!(!dst.exists());
-        assert!(store::stored(&dst).is_some_and(|p| store::is_sealed(&p)));
+        let sealed = store::stored(&dst).unwrap();
+        assert!(store::is_sealed(&sealed));
+        assert_eq!(fs::metadata(&sealed).unwrap().modified().unwrap(), made);
+        // The copy got its time as it was made, so it is not opened again to set it.
+        assert_eq!(crate::disk::opened_under(&jpgs), opened);
     }
 
     #[test]

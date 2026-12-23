@@ -31,7 +31,7 @@ pub use settings::{
 pub(crate) use staging::drive_flushes;
 #[cfg(target_os = "linux")]
 pub use staging::flush_drive;
-pub(crate) use staging::rename_new_folder;
+pub(crate) use staging::{count_open, rename_new_folder};
 #[cfg(test)]
 pub(crate) use staging::{
     After, Killable, Step as WriteStep, at_each_step, count_walk, cut_here, cut_off, every_file,
