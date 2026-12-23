@@ -1,9 +1,10 @@
 //! Merging duplicate contacts into a second contacts file, and undoing it.
 
+use crate::disk::Inside;
 use crate::{password, store, words};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 /// Writes `data/contacts-merged.vcf` with contacts of the same name that share a phone number
@@ -29,9 +30,11 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
     let out = folder.join("data").join(MERGED);
     // Writing it also removes a copy of the other kind, left from before the backup's password
     // changed, so the file just written is the only one: a plain copy left in a protected
-    // backup would be a leak.
-    store::write_file(folder, &out, merged.as_bytes())
-        .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
+    // backup would be a leak. Nothing is written when it is the only one already.
+    if !already_saved(folder, &out, merged.as_bytes()) {
+        store::write_file(folder, &out, merged.as_bytes())
+            .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
+    }
     Ok(if before == after {
         format!(
             "No duplicates among {} contacts. {MERGED} is a plain copy.",
@@ -44,6 +47,28 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
             words::count(after)
         )
     })
+}
+
+/// True when `path` in backup `root` already holds `bytes` in the form [`store::write_file`]
+/// would give it, and is not there in the other form, so it need not be written again. A file
+/// that is a link, cannot be read or does not open with the backup's key does not hold them.
+fn already_saved(root: &Path, path: &Path, bytes: &[u8]) -> bool {
+    let Ok(seal) = store::seal_in(root, path) else {
+        return false;
+    };
+    let at = match seal {
+        Some(_) => password::crypt::sealed_path(path),
+        None => path.to_path_buf(),
+    };
+    let one_form = fs::symlink_metadata(store::other_form(&at))
+        .is_err_and(|e| e.kind() == ErrorKind::NotFound);
+    let mut stored = Vec::new();
+    one_form
+        && Inside::new(root)
+            .open(&at)
+            .and_then(|mut file| file.read_to_end(&mut stored))
+            .is_ok()
+        && store::holds(seal.as_ref(), &at, &stored, bytes)
 }
 
 pub const MERGED: &str = "contacts-merged.vcf";
@@ -342,6 +367,7 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::UNIX_EPOCH;
 
     fn card(lines: &str) -> String {
         format!(
@@ -423,6 +449,78 @@ mod tests {
         assert!(sealed_only);
         assert!(undone.is_ok());
         assert!(store::stored(&out).is_none());
+    }
+
+    /// Dates the file at `path` long ago, so that saving it again shows.
+    fn date_long_ago(path: &Path) {
+        let file = fs::File::options().write(true).open(path).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    }
+
+    fn saved_again(path: &Path) -> bool {
+        fs::metadata(path).unwrap().modified().unwrap() != UNIX_EPOCH
+    }
+
+    #[test]
+    fn merging_again_with_nothing_new_leaves_the_merged_file_as_it_is() {
+        for scope in [None, Some(password::Scope::Data)] {
+            let dir = backup_with_contacts(scope);
+            let root = dir.path();
+            let first = merge_contacts(root).unwrap();
+            let out = store::stored(&root.join("data").join(MERGED)).unwrap();
+            date_long_ago(&out);
+
+            let again = merge_contacts(root).unwrap();
+            password::forget(root);
+
+            assert_eq!(again, first);
+            assert!(!saved_again(&out), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_merged_file_that_is_damaged_or_holds_other_contacts_is_saved_again() {
+        for scope in [None, Some(password::Scope::Data)] {
+            let dir = backup_with_contacts(scope);
+            let root = dir.path();
+            merge_contacts(root).unwrap();
+            let name = root.join("data").join(MERGED);
+            let out = store::stored(&name).unwrap();
+            let right = store::read_file(&name).unwrap();
+            let whole = fs::read(&out).unwrap();
+            let mut damaged = whole.clone();
+            *damaged.last_mut().unwrap() ^= 1;
+            let cut = whole[..whole.len() - 1].to_vec();
+
+            for changed in [damaged, cut] {
+                fs::write(&out, changed).unwrap();
+                merge_contacts(root).unwrap();
+                assert_eq!(store::read_file(&name).unwrap(), right, "{scope:?}");
+            }
+            store::write_file(root, &name, card("FN:Bob").as_bytes()).unwrap();
+            merge_contacts(root).unwrap();
+            assert_eq!(store::read_file(&name).unwrap(), right, "{scope:?}");
+            password::forget(root);
+        }
+    }
+
+    /// The form the password does not ask for goes, also when the other one holds the same.
+    #[test]
+    fn a_merged_file_kept_in_both_forms_is_left_in_one() {
+        for scope in [None, Some(password::Scope::Data)] {
+            let dir = backup_with_contacts(scope);
+            let root = dir.path();
+            merge_contacts(root).unwrap();
+            let name = root.join("data").join(MERGED);
+            let right = store::stored(&name).unwrap();
+            let other = store::other_form(&right);
+            fs::write(&other, "left from before").unwrap();
+
+            merge_contacts(root).unwrap();
+            password::forget(root);
+
+            assert!(right.exists() && !other.exists(), "{scope:?}");
+        }
     }
 
     #[test]
