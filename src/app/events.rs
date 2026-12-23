@@ -107,8 +107,16 @@ impl App {
                 let before = self.phones.as_deref().map(adb_serials);
                 let now = adb_serials(&p);
                 let plugged = auto::arrived(before.as_deref(), &now);
-                // What became of a plug-in is about a phone that is gone.
-                if now.is_empty() {
+                // Words go once none of the phones listed before is still here; "More than one
+                // phone" also goes once at most one is left. This runs before `plugged_in`, so
+                // words about a new plug-in are not cleared.
+                let more_phones = auto::Wait::MorePhones.words("");
+                let none_left = before
+                    .as_deref()
+                    .is_none_or(|before| !before.iter().any(|serial| now.contains(serial)));
+                if none_left
+                    || (now.len() <= 1 && self.auto_said.as_deref() == Some(more_phones.as_str()))
+                {
                     self.auto_said = None;
                 }
                 self.phones = Some(p);

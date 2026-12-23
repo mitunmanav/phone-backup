@@ -32,11 +32,13 @@ pub(crate) fn backup_outcome(
     }
 }
 
-/// What `plugged_in`'s look found: the look itself, and the sizes it read when it got that far.
-type LookAnswer = (
-    Result<Option<auto::Look>, String>,
-    Option<Result<Measured, String>>,
-);
+/// What `plugged_in`'s look found: the look itself, the chosen folders that were not there when
+/// it found none, and the sizes it read when it got that far.
+pub(crate) struct LookAnswer {
+    look: Result<Option<auto::Look>, String>,
+    missing: Vec<PathBuf>,
+    sizes: Option<Result<Measured, String>>,
+}
 
 /// Jobs that read or write a phone; phone detection waits while one runs.
 fn uses_phone(job: Job) -> bool {
@@ -178,6 +180,17 @@ impl App {
                 _ => None,
             })
             .collect();
+        if adb.len() > 1 {
+            if let Some((_, model, _)) = adb.iter().find(|(serial, ..)| plugged.contains(serial)) {
+                let wait = if self.running() {
+                    auto::Wait::Busy
+                } else {
+                    auto::Wait::MorePhones
+                };
+                self.auto_said = Some(wait.words(model));
+            }
+            return;
+        }
         let [(serial, model, battery)] = adb.as_slice() else {
             return;
         };
@@ -212,7 +225,7 @@ impl App {
                 let phone = phone::AdbDevice::new(asked.as_str());
                 let pick_for = |root: &Path| picks.get(root).cloned();
                 let mut sizes = None;
-                let looked = auto::look(&phone, &named, &dests, pick_for, || {
+                let look = auto::look(&phone, &named, &dests, pick_for, || {
                     let answer = {
                         let _reading = cancel.enter();
                         backup::read_sizes(&phone)
@@ -224,7 +237,15 @@ impl App {
                     sizes = Some(answer);
                     list
                 });
-                (looked, sizes)
+                let missing = match &look {
+                    Ok(None) => auto::missing_folders(&named, picks.keys()),
+                    _ => Vec::new(),
+                };
+                LookAnswer {
+                    look,
+                    missing,
+                    sizes,
+                }
             },
             move |app, r| {
                 app.looked(&serial, &model, battery, plugged_at, reading, r);
@@ -233,8 +254,9 @@ impl App {
     }
 
     /// Takes what the look at a plugged-in phone found: keeps the sizes it read, and starts the
-    /// backup by itself if it still may. When a backup was started since the plug-in, nothing
-    /// starts and nothing is said: it backed up this phone too, or the user stopped it.
+    /// backup by itself if it still may; a look that found no folder chosen for this phone, or
+    /// could not tell, says why nothing started. When a backup was started since the plug-in,
+    /// nothing starts and nothing is said: it backed up this phone too, or the user stopped it.
     pub(crate) fn looked(
         &mut self,
         serial: &str,
@@ -244,16 +266,33 @@ impl App {
         reading: u64,
         r: Result<LookAnswer, String>,
     ) {
-        let (looked, sizes) = match r {
-            Ok((look, sizes)) => (look.ok().flatten(), sizes),
-            Err(_) => (None, None),
+        let answer = match r {
+            Ok(answer) => answer,
+            Err(why) => LookAnswer {
+                look: Err(why),
+                missing: Vec::new(),
+                sizes: None,
+            },
         };
-        self.take_sizes_answer(reading, serial, plugged_at, sizes);
-        if self.backup_id > plugged_at {
+        self.take_sizes_answer(reading, serial, plugged_at, answer.sizes);
+        // A look overtaken by a newer one, after the phone went and came back, must not decide
+        // or say anything: the newest look does. The sizes answer already ignores it too.
+        if self.backup_id > plugged_at || reading != self.sizes_asked {
             return;
         }
-        if let Some(look) = looked {
-            self.back_up_by_itself(serial, model, battery, &look);
+        // A phone unplugged while it was looked at is gone: nothing is said to it. With a second
+        // phone connected meanwhile, what was said about more than one phone stays.
+        let only_phone = self.connected().0.len() == 1 && self.has_adb_phone(serial);
+        match answer.look {
+            Ok(Some(look)) => self.back_up_by_itself(serial, model, battery, &look),
+            Ok(None) if !answer.missing.is_empty() && only_phone => {
+                self.auto_said = Some(auto::Wait::NotThere(answer.missing).words(model));
+            }
+            Ok(None) => {}
+            Err(why) if only_phone => {
+                self.auto_said = Some(auto::Wait::NotRead(why).words(model));
+            }
+            Err(_) => {}
         }
     }
 
@@ -269,8 +308,16 @@ impl App {
         let Some(&last) = self.auto.get(&look.root) else {
             return;
         };
-        // Unplugged, swapped for another phone, or a second phone plugged in, while the folder
-        // was read.
+        if self.connected().0.len() > 1 {
+            let wait = if self.running() {
+                auto::Wait::Busy
+            } else {
+                auto::Wait::MorePhones
+            };
+            self.auto_said = Some(wait.words(model));
+            return;
+        }
+        // Unplugged or swapped for another phone while the folder was read.
         if self.connected().0.len() != 1 || self.adb_phone().is_none_or(|(s, _)| s != serial) {
             return;
         }
@@ -454,7 +501,7 @@ impl App {
     }
 
     /// Whether the ADB phone with this serial is connected.
-    fn has_adb_phone(&self, serial: &str) -> bool {
+    pub(crate) fn has_adb_phone(&self, serial: &str) -> bool {
         self.phones
             .iter()
             .flatten()
@@ -1102,6 +1149,29 @@ mod tests {
         app
     }
 
+    fn adb_phone(serial: &str, model: &str) -> Phone {
+        Phone::Adb {
+            serial: serial.into(),
+            model: model.into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        }
+    }
+
+    fn answer(
+        look: Result<Option<auto::Look>, String>,
+        sizes: Option<Result<Measured, String>>,
+    ) -> Result<LookAnswer, String> {
+        Ok(LookAnswer {
+            look,
+            missing: Vec::new(),
+            sizes,
+        })
+    }
+
     fn look(root: &Path) -> auto::Look {
         auto::Look {
             root: root.to_path_buf(),
@@ -1223,7 +1293,7 @@ mod tests {
                 None,
                 plugged_at,
                 reading,
-                Ok((Ok(Some(look(&root))), None)),
+                answer(Ok(Some(look(&root))), None),
             );
 
             assert_eq!(app.auto_said, None, "{state}: nothing is said");
@@ -1255,7 +1325,7 @@ mod tests {
             None,
             plugged_at,
             reading,
-            Ok((Ok(Some(look(&root))), None)),
+            answer(Ok(Some(look(&root))), None),
         );
 
         let said = app.auto_said.clone().unwrap_or_default();
@@ -1286,7 +1356,7 @@ mod tests {
             None,
             plugged_at,
             reading,
-            Ok((Ok(Some(look(&root))), None)),
+            answer(Ok(Some(look(&root))), None),
         );
 
         assert!(
@@ -1313,7 +1383,7 @@ mod tests {
             None,
             plugged_at,
             reading,
-            Ok((Ok(Some(look(&root))), Some(Ok(sizes.clone())))),
+            answer(Ok(Some(look(&root))), Some(Ok(sizes.clone()))),
         );
 
         assert!(app.running(), "the look starts the backup");
@@ -1951,6 +2021,459 @@ mod tests {
         app.on_msg(Msg::Phones(Vec::new()));
 
         assert_eq!(app.auto_said, None);
+    }
+
+    #[test]
+    fn a_look_that_found_no_folder_says_which_is_not_there_or_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        let tab = app.tab;
+        let missing = vec![root.clone()];
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: missing.clone(),
+                sizes: None,
+            }),
+        );
+
+        assert_eq!(
+            app.auto_said,
+            Some(auto::Wait::NotThere(missing).words("Galaxy A14"))
+        );
+        assert!(!app.running());
+        assert_eq!(app.job_id, plugged_at);
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+        assert!(app.tab == tab, "the tab stays");
+
+        // With no missing folder nothing is said: the phone was never chosen.
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: Vec::new(),
+                sizes: None,
+            }),
+        );
+        assert_eq!(app.auto_said, None);
+        assert!(!app.running());
+        assert_eq!(app.job_id, plugged_at);
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+    }
+
+    #[test]
+    fn a_look_that_could_not_tell_says_so_for_an_error_or_a_crash() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Backups").join("Galaxy A14_R58M");
+        let why = "The folder could not be read, then press Try again.";
+        let crashed = "Stopped because of an internal error (boom). Please report it.";
+        let cases = [
+            (
+                Ok(LookAnswer {
+                    look: Err(why.into()),
+                    missing: Vec::new(),
+                    sizes: None,
+                }),
+                why,
+            ),
+            (Err(crashed.into()), crashed),
+        ];
+        for (r, why) in cases {
+            let mut app = plugged(None, &root, 0);
+            let plugged_at = app.job_id;
+            let (reading, _) = app.begin_sizes_reading("R58M");
+            let tab = app.tab;
+
+            app.looked("R58M", "Galaxy A14", None, plugged_at, reading, r);
+
+            assert_eq!(
+                app.auto_said,
+                Some(auto::Wait::NotRead(why.into()).words("Galaxy A14"))
+            );
+            assert!(!app.running());
+            assert_eq!(app.job_id, plugged_at);
+            assert_eq!(app.auto[&root], 0);
+            assert!(app.auto_tries.is_empty());
+            assert!(app.tab == tab, "the tab stays");
+        }
+    }
+
+    #[test]
+    fn a_look_says_nothing_when_its_phone_is_gone_or_another_phone_is_the_only_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups").join("Galaxy A14_R58M");
+        let why = "The folder could not be read, then press Try again.";
+        let missing = vec![root.clone()];
+        let cases = || -> Vec<Result<LookAnswer, String>> {
+            vec![
+                Ok(LookAnswer {
+                    look: Ok(None),
+                    missing: missing.clone(),
+                    sizes: None,
+                }),
+                Ok(LookAnswer {
+                    look: Err(why.into()),
+                    missing: Vec::new(),
+                    sizes: None,
+                }),
+                Err("Stopped because of an internal error (boom). Please report it.".into()),
+            ]
+        };
+        for phones in [Vec::new(), vec![adb_phone("X1", "Pixel 8")]] {
+            for r in cases() {
+                let mut app = plugged(None, &root, 0);
+                app.phones = Some(phones.clone());
+                let plugged_at = app.job_id;
+                let (reading, _) = app.begin_sizes_reading("R58M");
+                let tab = app.tab;
+
+                app.looked("R58M", "Galaxy A14", None, plugged_at, reading, r);
+
+                assert_eq!(app.auto_said, None);
+                assert!(!app.running());
+                assert_eq!(app.job_id, plugged_at);
+                assert_eq!(app.auto[&root], 0);
+                assert!(app.auto_tries.is_empty());
+                assert!(app.tab == tab, "the tab stays");
+            }
+        }
+    }
+
+    #[test]
+    fn a_look_that_found_no_folder_keeps_the_words_about_more_than_one_phone() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let not_there = LookAnswer {
+            look: Ok(None),
+            missing: vec![root.clone()],
+            sizes: None,
+        };
+        for r in [Ok(not_there), Err("The folder could not be read.".into())] {
+            let mut app = plugged(None, &root, 0);
+            let plugged_at = app.job_id;
+            let (reading, _) = app.begin_sizes_reading("R58M");
+            app.phones
+                .as_mut()
+                .unwrap()
+                .push(adb_phone("X1", "Pixel 8"));
+            app.plugged_in(&["X1".into()]);
+
+            app.looked("R58M", "Galaxy A14", None, plugged_at, reading, r);
+
+            assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+            assert!(!app.running());
+        }
+    }
+
+    #[test]
+    fn an_older_look_says_and_starts_nothing_but_the_newest_still_works() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let why = "The folder could not be read, then press Try again.";
+        let cases = || -> Vec<Result<LookAnswer, String>> {
+            vec![
+                Ok(LookAnswer {
+                    look: Err(why.into()),
+                    missing: Vec::new(),
+                    sizes: None,
+                }),
+                Ok(LookAnswer {
+                    look: Ok(None),
+                    missing: vec![root.clone()],
+                    sizes: None,
+                }),
+                answer(Ok(Some(look(&root))), None),
+            ]
+        };
+        for older in cases() {
+            let mut app = plugged(None, &root, 0);
+            let plugged_at = app.job_id;
+            let (old_reading, _) = app.begin_sizes_reading("R58M");
+            let (new_reading, _) = app.begin_sizes_reading("R58M");
+            let tab = app.tab;
+
+            app.looked("R58M", "Galaxy A14", None, plugged_at, old_reading, older);
+
+            assert_eq!(app.auto_said, None, "an older look says nothing");
+            assert!(!app.running(), "an older look starts nothing");
+            assert_eq!(app.job_id, plugged_at);
+            assert_eq!(app.auto[&root], 0);
+            assert!(app.auto_tries.is_empty());
+            assert!(app.tab == tab, "the tab stays");
+
+            app.looked(
+                "R58M",
+                "Galaxy A14",
+                None,
+                plugged_at,
+                new_reading,
+                Ok(LookAnswer {
+                    look: Ok(None),
+                    missing: vec![root.clone()],
+                    sizes: None,
+                }),
+            );
+            assert_eq!(
+                app.auto_said,
+                Some(auto::Wait::NotThere(vec![root.clone()]).words("Galaxy A14")),
+                "the newest look still says why"
+            );
+            assert!(!app.running());
+            assert_eq!(app.job_id, plugged_at);
+        }
+    }
+
+    #[test]
+    fn a_look_after_a_backup_started_says_nothing() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let why = "The folder could not be read, then press Try again.";
+        let missing = vec![root.clone()];
+        let answers: Vec<Result<LookAnswer, String>> = vec![
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing,
+                sizes: None,
+            }),
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: Vec::new(),
+                sizes: None,
+            }),
+            Ok(LookAnswer {
+                look: Err(why.into()),
+                missing: Vec::new(),
+                sizes: None,
+            }),
+            Err("Stopped because of an internal error (boom). Please report it.".into()),
+        ];
+        for r in answers {
+            let mut app = plugged(None, &root, 0);
+            let plugged_at = app.job_id;
+            let (reading, _) = app.begin_sizes_reading("R58M");
+            let tab = app.tab;
+            app.start_with(file.path().join("backups"), Pick::default());
+            let backup = app.job_id;
+            assert!(backup > plugged_at);
+
+            app.looked("R58M", "Galaxy A14", None, plugged_at, reading, r);
+
+            assert_eq!(app.auto_said, None);
+            assert_eq!(app.job_id, backup, "no second backup starts");
+            assert_eq!(app.auto[&root], 0, "no backup day is written");
+            assert!(app.auto_tries.is_empty(), "no try is counted");
+            assert!(app.tab == tab, "the tab stays");
+            wait_for_end(&mut app, backup);
+        }
+    }
+
+    #[test]
+    fn more_than_one_phone_at_the_plug_in_says_none_back_up_by_itself() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        let job = app.job_id;
+        let tab = app.tab;
+
+        app.plugged_in(&["R58M".into()]);
+
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.running(), "no job starts with two phones");
+        assert_eq!(app.job_id, job);
+        assert!(app.tab == tab, "the tab stays");
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+
+        // Neither of the two was just plugged in: nothing is said.
+        app.auto_said = None;
+        app.plugged_in(&[]);
+        assert_eq!(app.auto_said, None);
+
+        // While another job runs, that is said of the phone just plugged in.
+        app.busy.store(true, Ordering::Relaxed);
+        app.plugged_in(&["X1".into()]);
+        assert_eq!(app.auto_said, Some(auto::Wait::Busy.words("Pixel 8")));
+        assert_eq!(app.job_id, job);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_second_phone_connected_meanwhile_says_none_back_up_by_itself() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        app.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        let job = app.job_id;
+        let tab = app.tab;
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            answer(Ok(Some(look(&root))), None),
+        );
+
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.running());
+        assert_eq!(app.job_id, job);
+        assert!(app.tab == tab, "the tab stays");
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+    }
+
+    #[test]
+    fn two_phones_while_a_job_runs_say_busy_not_more_phones() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        let job = app.job_id;
+        app.busy.store(true, Ordering::Relaxed);
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        assert_eq!(app.auto_said, Some(auto::Wait::Busy.words("Galaxy A14")));
+        assert_eq!(app.job_id, job);
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+        app.busy.store(false, Ordering::Relaxed);
+
+        app.auto_said = None;
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.running());
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+    }
+
+    #[test]
+    fn words_about_a_phone_go_when_it_is_swapped_but_stay_while_it_stays() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let first = adb_phone("R58M", "Galaxy A14");
+        let second = adb_phone("X1", "Pixel 8");
+
+        // No folder is chosen, so the new phone starts no worker.
+        let mut app = plugged(None, &root, 0);
+        app.auto.clear();
+        app.phones = Some(vec![first.clone()]);
+        app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
+        app.on_msg(Msg::Phones(vec![second.clone()]));
+        assert_eq!(app.auto_said, None, "a swap clears the old phone's words");
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![first.clone(), second.clone()]);
+        app.auto_said = Some("Still about R58M.".into());
+        app.on_msg(Msg::Phones(vec![first.clone()]));
+        assert_eq!(
+            app.auto_said.as_deref(),
+            Some("Still about R58M."),
+            "words stay while the phone they are about is still there"
+        );
+
+        let mut app = plugged(None, &root, 0);
+        app.auto.clear();
+        app.phones = Some(Vec::new());
+        app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
+        app.on_msg(Msg::Phones(vec![first]));
+        assert_eq!(app.auto_said, None, "Gone goes once a phone is plugged in");
+    }
+
+    #[test]
+    fn the_more_phones_word_goes_when_one_phone_is_left_but_other_words_stay() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let first = adb_phone("R58M", "Galaxy A14");
+        let second = adb_phone("X1", "Pixel 8");
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![first.clone(), second.clone()]);
+        app.auto_said = Some(auto::Wait::MorePhones.words(""));
+        app.on_msg(Msg::Phones(vec![first.clone()]));
+        assert_eq!(app.auto_said, None, "the more-phones word goes");
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![first.clone(), second.clone()]);
+        app.auto_said = Some("Another word.".into());
+        app.on_msg(Msg::Phones(vec![first.clone()]));
+        assert_eq!(app.auto_said.as_deref(), Some("Another word."));
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![first.clone(), second.clone()]);
+        app.auto_said = Some(auto::Wait::MorePhones.words(""));
+        app.on_msg(Msg::Phones(vec![first, second]));
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+    }
+
+    #[test]
+    fn after_the_password_a_gone_or_swapped_phone_says_gone_and_a_second_says_more_phones() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups").join("Galaxy A14_R58M");
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: look(&root),
+        };
+        let first = adb_phone("R58M", "Galaxy A14");
+        let other = adb_phone("X1", "Pixel 8");
+
+        for phones in [Vec::new(), vec![other.clone()]] {
+            let mut app = plugged(None, &root, 0);
+            app.phones = Some(phones);
+            let job = app.job_id;
+            let tab = app.tab;
+
+            app.unlocked(Some(Rerun::ByItself(Box::new(by.clone()))));
+
+            assert_eq!(app.auto_said, Some(auto::Wait::Gone.words("Galaxy A14")));
+            assert!(!app.running());
+            assert_eq!(app.job_id, job);
+            assert!(app.tab == tab, "the tab stays");
+            assert!(app.auto_running.is_none());
+            assert_eq!(app.auto[&root], 0);
+            assert!(app.auto_tries.is_empty());
+        }
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![first, other]);
+        let job = app.job_id;
+        let tab = app.tab;
+
+        app.unlocked(Some(Rerun::ByItself(Box::new(by))));
+
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.running());
+        assert_eq!(app.job_id, job);
+        assert!(app.tab == tab, "the tab stays");
+        assert!(app.auto_running.is_none());
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
     }
 
     /// The file counts among `out`.

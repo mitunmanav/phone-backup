@@ -2,6 +2,7 @@
 
 use crate::estimate::Room;
 use crate::export::time::local;
+use std::path::PathBuf;
 
 /// Below this battery level, on a phone that is not charging, a backup waits: a long copy could
 /// empty it.
@@ -25,6 +26,14 @@ pub enum Wait {
     LowBattery(u8),
     /// The backup drive has no room for what is new.
     NoRoom(String),
+    /// The chosen backup folders are not there now, most likely this phone's.
+    NotThere(Vec<PathBuf>),
+    /// The backup folder could not be looked at, and why.
+    NotRead(String),
+    /// More than one phone is connected, so none backs up by itself.
+    MorePhones,
+    /// The phone that asked for its password is not connected now.
+    Gone,
 }
 
 impl Wait {
@@ -46,8 +55,62 @@ impl Wait {
                 "{model} did not back up by itself: its battery is at {level}%. Charge it, or press Back up now."
             ),
             Wait::NoRoom(why) => format!("{model} did not back up by itself. {why}"),
+            Wait::NotThere(folders) => {
+                let shown: Vec<String> = folders
+                    .iter()
+                    .take(3)
+                    .map(|folder| folder.display().to_string())
+                    .collect();
+                format!(
+                    "{model} did not start a backup by itself. If it should have: {} is not there now. Plug in its drive, then plug in the phone again.",
+                    crate::words::or_list(&shown)
+                )
+            }
+            Wait::NotRead(why) => {
+                let why = why.replace(", then press Try again", "");
+                let why = why.trim_end();
+                let why = if why.ends_with('.') {
+                    why.to_string()
+                } else {
+                    format!("{why}.")
+                };
+                format!(
+                    "Phone Backup could not tell whether {model} backs itself up, so nothing started. {why} Then plug the phone in again, or press Back up now."
+                )
+            }
+            Wait::MorePhones => {
+                "With more than one phone connected, none backs up by itself. Press Back up now to back up all of them, or leave only one connected and plug it in again."
+                    .to_string()
+            }
+            Wait::Gone => format!(
+                "{model} is not connected now, so its backup did not start. Plug it in again to start it."
+            ),
         }
     }
+}
+
+/// The chosen backup folders that are not there now, most likely `model`'s: when any is named
+/// after the model, as its backup folder is, only those; otherwise all that are missing.
+pub fn missing_folders<'a>(
+    model: &str,
+    chosen: impl IntoIterator<Item = &'a PathBuf>,
+) -> Vec<PathBuf> {
+    let missing: Vec<PathBuf> = chosen
+        .into_iter()
+        .filter(|folder| !crate::disk::is_plain_dir(folder))
+        .cloned()
+        .collect();
+    let prefix = crate::disk::safe_name(&format!("{model}_"));
+    let named: Vec<PathBuf> = missing
+        .iter()
+        .filter(|folder| {
+            folder
+                .file_name()
+                .is_some_and(|name| name.to_string_lossy().starts_with(&prefix))
+        })
+        .cloned()
+        .collect();
+    if named.is_empty() { missing } else { named }
 }
 
 /// The USB-debugging phones in `now` that `before` did not list, by serial. With no earlier
@@ -244,5 +307,127 @@ mod tests {
                 "{words}"
             );
         }
+    }
+
+    #[test]
+    fn each_new_wait_says_its_exact_words() {
+        let one = PathBuf::from("Backups").join("Galaxy A14_R58M");
+        let two = PathBuf::from("Backups").join("Pixel 8_X1");
+        let three = PathBuf::from("Other").join("Galaxy A14_R58M");
+        let four = PathBuf::from("Elsewhere").join("Galaxy A14_R58M");
+
+        assert_eq!(
+            Wait::NotThere(vec![one.clone()]).words("Galaxy A14"),
+            format!(
+                "Galaxy A14 did not start a backup by itself. If it should have: {} is not there now. Plug in its drive, then plug in the phone again.",
+                one.display()
+            )
+        );
+        assert_eq!(
+            Wait::NotThere(vec![one.clone(), two.clone()]).words("Galaxy A14"),
+            format!(
+                "Galaxy A14 did not start a backup by itself. If it should have: {} or {} is not there now. Plug in its drive, then plug in the phone again.",
+                one.display(),
+                two.display()
+            )
+        );
+        assert_eq!(
+            Wait::NotThere(vec![one.clone(), two.clone(), three.clone(), four.clone()])
+                .words("Galaxy A14"),
+            format!(
+                "Galaxy A14 did not start a backup by itself. If it should have: {}, {} or {} is not there now. Plug in its drive, then plug in the phone again.",
+                one.display(),
+                two.display(),
+                three.display()
+            )
+        );
+        assert_eq!(
+            Wait::MorePhones.words("Galaxy A14"),
+            "With more than one phone connected, none backs up by itself. Press Back up now to back up all of them, or leave only one connected and plug it in again."
+        );
+        assert_eq!(
+            Wait::Gone.words("Galaxy A14"),
+            "Galaxy A14 is not connected now, so its backup did not start. Plug it in again to start it."
+        );
+    }
+
+    #[test]
+    fn not_read_drops_try_again_and_ends_with_a_full_stop() {
+        let said = "Phone Backup could not tell whether Galaxy A14 backs itself up, so nothing started. The folder could not be read. Then plug the phone in again, or press Back up now.";
+        for why in [
+            "The folder could not be read, then press Try again.",
+            "The folder could not be read.",
+            "The folder could not be read",
+        ] {
+            assert_eq!(Wait::NotRead(why.into()).words("Galaxy A14"), said, "{why}");
+        }
+    }
+
+    #[test]
+    fn not_read_takes_try_again_out_of_the_middle_too() {
+        let why = "The phone did not give its serial number, which names its backup folder. Check that it is unlocked, then press Try again, or connect it with a USB cable.";
+        assert_eq!(
+            Wait::NotRead(why.into()).words("Galaxy A14"),
+            "Phone Backup could not tell whether Galaxy A14 backs itself up, so nothing started. The phone did not give its serial number, which names its backup folder. Check that it is unlocked, or connect it with a USB cable. Then plug the phone in again, or press Back up now."
+        );
+    }
+
+    #[test]
+    fn missing_folders_choose_the_ones_most_likely_this_phones() {
+        let dir = tempfile::tempdir().unwrap();
+        let there = dir.path().join("Backups").join("Galaxy A14_R58M");
+        std::fs::create_dir_all(&there).unwrap();
+        let mine = dir.path().join("Unplugged").join("Galaxy A14_R58M");
+        let other = dir.path().join("Unplugged").join("Pixel 8_X1");
+        let renamed = dir.path().join("Unplugged").join("Holiday");
+
+        assert!(
+            missing_folders("Galaxy A14", [&there]).is_empty(),
+            "nothing missing says nothing"
+        );
+        assert_eq!(
+            missing_folders("Galaxy A14", [&mine, &other, &there]),
+            vec![mine.clone()],
+            "this model's missing folder is kept over another model's"
+        );
+        assert_eq!(
+            missing_folders("Galaxy A14", [&renamed]),
+            [renamed],
+            "a missing folder renamed away from the model's name is still kept"
+        );
+        assert_eq!(
+            missing_folders("Galaxy A14", [&there, &other]),
+            [other],
+            "a folder that is there is never named"
+        );
+    }
+
+    #[test]
+    fn missing_folders_do_not_follow_links_and_keep_numbered_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("Real");
+        std::fs::create_dir(&real).unwrap();
+        let unplugged = dir.path().join("Unplugged");
+        std::fs::create_dir(&unplugged).unwrap();
+        let linked = unplugged.join("Galaxy A14_R58M");
+        crate::disk::link_folder(&real, &linked);
+        assert_eq!(
+            missing_folders("Galaxy A14", [&linked]),
+            vec![linked.clone()],
+            "a link to a folder is not a backup folder that is there"
+        );
+
+        let numbered = unplugged.join("Galaxy A14_R58M_2");
+        let other = unplugged.join("Pixel 8_X1");
+        assert_eq!(
+            missing_folders("Galaxy A14", [&numbered, &other]),
+            vec![numbered.clone()],
+            "a numbered folder of this model is kept over another model's"
+        );
+        assert_eq!(
+            missing_folders("Galaxy A14", [&linked, &numbered, &other]),
+            [linked, numbered],
+            "two missing folders of this model are both kept"
+        );
     }
 }

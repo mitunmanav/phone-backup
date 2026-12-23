@@ -1769,7 +1769,13 @@ impl App {
     fn run_unlocked(&mut self, job: Rerun) {
         match job {
             Rerun::Job(Job::Backup) => self.start(),
-            Rerun::ByItself(by) => self.back_up_by_itself(&by.serial, &by.model, None, &by.look),
+            Rerun::ByItself(by) => {
+                if !self.has_adb_phone(&by.serial) {
+                    self.auto_said = Some(auto::Wait::Gone.words(&by.model));
+                } else {
+                    self.back_up_by_itself(&by.serial, &by.model, None, &by.look);
+                }
+            }
             Rerun::Job(_) => {}
         }
     }
