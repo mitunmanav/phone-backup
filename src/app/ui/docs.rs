@@ -153,7 +153,7 @@ impl App {
                     (
                         "\u{E88E}",
                         "The helper on your phone",
-                        "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends. If the phone is unplugged first, the next backup removes it. It sends data only to your computer, over the USB debugging connection.",
+                        "When a backup includes contacts, call history, messages and the calendar, the app puts a small helper app on the phone to read them, and removes it when the backup ends, or on the next backup if the phone was unplugged first, unless Settings keeps it between backups. It sends data only to your computer, over the USB debugging connection.",
                     ),
                     (
                         "\u{E8B7}",
