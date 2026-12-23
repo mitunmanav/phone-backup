@@ -315,13 +315,26 @@ fn seen_paths(
 
 /// The room the copies of `jobs` take on the backup drive: each file's size, plus the old copies
 /// history keeps of each one it replaces on a drive without hard links (FAT, exFAT), where each
-/// copy is made by copying the whole file.
+/// copy is made by copying the whole file. A protected file is longer once it is sealed, and is
+/// there plain too until its sealed copy is whole. [`pull`] seals one file at a time, so only the
+/// largest counts twice.
 fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) -> u64 {
     let kept = jobs
         .iter()
         .filter_map(|j| kept_bytes(stamp(&j.local), fat))
         .fold(0u64, u64::saturating_add);
-    jobs_size(jobs).saturating_add(kept)
+    let sealed = || {
+        jobs.iter()
+            .filter(|j| crate::store::is_sealed(&j.local))
+            .map(|j| j.size)
+    };
+    let longer = sealed()
+        .map(|size| crypt::sealed_len(size).saturating_sub(size))
+        .fold(0u64, u64::saturating_add);
+    jobs_size(jobs)
+        .saturating_add(kept)
+        .saturating_add(longer)
+        .saturating_add(sealed().max().unwrap_or(0))
 }
 
 /// The files of one storage's listing, as (path inside it, size). A listing the phone did not
@@ -1854,8 +1867,48 @@ mod tests {
             }
         };
 
-        assert_eq!(room_needed(&jobs, stamp, false), 250);
-        assert_eq!(room_needed(&jobs, stamp, true), 320);
+        // Besides, what sealing c.jpg takes.
+        let sealing = crypt::sealed_len(100);
+        assert_eq!(room_needed(&jobs, stamp, false), 250 + sealing);
+        assert_eq!(room_needed(&jobs, stamp, true), 320 + sealing);
+    }
+
+    /// A protected file is there plain and sealed until its sealed copy is whole, one file at a
+    /// time: with room for one copy and not for two, the backup is refused before it starts.
+    #[test]
+    fn a_protected_file_needs_room_for_its_plain_and_its_sealed_copy() {
+        const GB: u64 = 1_000_000_000;
+        const VIDEO: usize = 4_000_000_000;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let none = |_: &Path| None;
+        let video = |to: &str| vec![job(root, "/sdcard/v.mp4", to, VIDEO)];
+        let (plain, sealed) = (video("files/v.mp4"), video("files/v.mp4.pbenc"));
+        let refused = |jobs: &[Job], free| !fits(room_needed(jobs, none, false), Some(free));
+
+        assert!(!refused(&plain, 6 * GB));
+        assert!(refused(&sealed, 6 * GB));
+        assert!(!refused(&sealed, 9 * GB));
+        // Exactly both copies: the plain one and the sealed one, with what sealing adds.
+        assert_eq!(
+            room_needed(&sealed, none, false),
+            4 * GB + crypt::sealed_len(4 * GB)
+        );
+    }
+
+    #[test]
+    fn only_the_largest_protected_file_counts_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jobs = [
+            job(root, "/sdcard/a.jpg", "files/a.jpg.pbenc", 300),
+            job(root, "/sdcard/b.jpg", "files/b.jpg.pbenc", 500),
+            job(root, "/sdcard/c.jpg", "files/c.jpg.pbenc", 400),
+            job(root, "/sdcard/d.apk", "apps/d/d.apk", 9_000),
+        ];
+        let sealed = [300, 500, 400].map(crypt::sealed_len).iter().sum::<u64>();
+
+        assert_eq!(room_needed(&jobs, |_| None, false), sealed + 9_000 + 500);
     }
 
     /// On a FAT32 drive a file of 4 GB or more is left out, named, instead of failing at copy

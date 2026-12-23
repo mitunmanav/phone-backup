@@ -63,7 +63,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | F58 **(built)** | Settings no code reads are not in the new file, and are taken out of eframe's old one | An old file that has them still loads | Load an old file, save, look at the keys |
 | N3, N2 **(built)** | `src/disk/lock.rs`: under `HELD`, read the lock first; when it is this run's, add to the count and write nothing. Lock file gone while the count is above zero: make it again and add to the count | The lock goes only with the last job | Delete the lock with two jobs, end one, lock still there; a second job makes no flush |
 | N1 **(built)** | `src/library/history.rs`, `prune.rs`: a run that changed nothing saves no record; prune counts real versions only. Such runs of older versions are not counted either | The newest real version is always kept; a run's folder goes only when truly empty | Ten empty backups push nothing out |
-| F13 | `src/backup/adb.rs` `room_needed`: add the size of the largest protected file and what locking adds | The check gets stricter, never looser | Free room between one and two copies: refused before anything is copied |
+| F13 **(built)** | `src/backup/adb.rs` `room_needed`: add the size of the largest protected file and what locking adds | The check gets stricter, never looser | Free room between one and two copies: refused before anything is copied |
 | F54 | `read_page.rs` uses the picker's `no_room` | A check is added | Too little room: a clear message, no file |
 
 After F1 a file is no longer there twice, except when adb.exe copies it. F13 is then looked at again in group 2, and stays for that case.
