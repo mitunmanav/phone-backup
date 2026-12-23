@@ -59,11 +59,15 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 6 | built and reviewed on 23 December 2026 | Not measured in bytes: tests show that each file is not written at all when nothing in it changed. The gain is the size of those files, a small one |
 | 7 | built and reviewed on 23 December 2026 | Not measured in bytes, as the gain is small and rare. Shown by tests: a stream with three odd files and a normal one makes 1 file in place of 4 (an odd file cost at most 512 KB); a sealed JPG is not opened a second time for its time; when the third of eight JPGs cannot be saved, 7 are saved in place of 2 |
 | 8 | built and reviewed on 23 December 2026 | Not measured on a drive; what is spared is one plain copy, as large as the file, for each repeated click. Shown by tests: two clicks on one locked file and one on another make 2 copies in place of 3; a locked file opened again makes no second copy; a second click on a phone file no longer starts its copy again. An open that uses the old copy reads that copy and the locked file whole, so it is not faster |
+| 9 | F25, F27, F28 and F29 built and reviewed on 23 December 2026; F32 left out, see below. F28 with Google's own zip and F29 on **Linux** still have to pass in the checks on GitHub | Not measured in bytes; nothing here writes to the backup drive. Shown by tests: the tools folder is tried once in place of at every look; a folder that is there already is refused before the download of about 8 MB; only the three files that are kept are unpacked |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
 
 **F24 is left out:** its condition was not met. Microsoft's FAT driver does nothing when a folder other than the top one is flushed, and nothing was found that settles it for NTFS or exFAT. Photo export stays as it was.
+
+**F32 is left out:** it could not be made as safe as today. A held file cannot be written, and its folder cannot be renamed, but a junction higher up could be pointed elsewhere while the file was held, and the same path then gave another file. Today's look at the times
+would likely notice that and check the signature again. Holding would also stop the user from replacing adb while the app runs. It spares no writing, only four small looks for each command.
 
 **Limits of group 5:** F5 is for files that are not kept locked, and for the first 200 files of a folder. F18: the old signature of the last list saved counts until the job ends, not only until the list is flushed. A first signing cut off while a password is set is not finished by the next job, so that loop still saves once for each version.
 
@@ -97,6 +101,7 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 - After a JPG that cannot be saved, the conversion still ends with that batch of at most eight photos. When a folder has a JPG's name for good, each run so adds at most seven photos. It could go on with the later batches and name the failed one at the end. A choice for the owner; nothing is lost.
 - Stop is asked between the saves of a batch since F38, so up to seven photos already converted are converted again the next time.
 - A phone copy that fails or is cancelled leaves its empty folder until the list of files closes, as a locked file's copy did before F55. No bytes, only an empty folder.
+- Since F25, an app folder that turns read-only while the app runs is noticed only by "Get adb" or after a restart. Until then adb is not searched in the tools folder under LocalAppData. No file of the user is touched by this.
 - `a_command_that_prints_too_much_is_ended` runs into its time limit when many test programs run side by side. It passes alone and with all tests of `phone::`.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
@@ -189,11 +194,11 @@ commit of its own, before the one for new files; with it no version changes.
 
 | Fix | Change | What still protects | Test |
 |---|---|---|---|
-| F25 | `src/disk/package.rs`: remember that the tools folder can be written; ask again after a failed write | Same question when it matters | Folder made read-only later |
-| F27 | `src/phone/setup.rs`: look at the target folder before the download too | The later look stays | Folder there: refused, nothing downloaded |
-| F28 | Unpack only the three needed files | The signature check is unchanged | A zip without one of them is refused |
-| F29 | Linux: read the list from curl's output, up to a size limit | Size and SHA-1 check of the zip unchanged | Existing list test |
-| F32 | `src/phone/adb.rs`: the app's own adb and its DLLs are opened with `disk::hold`, **then** their signature is checked, and they stay held. Any other adb: as today | Nothing can swap them while held. If they cannot be held: as today | Held: a change is refused, adb starts; let go: it can be replaced |
+| F25 **(built)** | `src/disk/package.rs`: remember that the tools folder can be written; ask again after a failed write | Same question when it matters | Folder made read-only later |
+| F27 **(built)** | `src/phone/setup.rs`: look at the target folder before the download too | The later look stays | Folder there: refused, nothing downloaded |
+| F28 **(built)** | Unpack only the three needed files | The signature check is unchanged | A zip without one of them is refused |
+| F29 **(built)** | Linux: read the list from curl's output, up to a size limit | Size and SHA-1 check of the zip unchanged | Existing list test |
+| F32 **(left out)** | `src/phone/adb.rs`: the app's own adb and its DLLs are opened with `disk::hold`, **then** their signature is checked, and they stay held. Any other adb: as today | Nothing can swap them while held. If they cannot be held: as today | Held: a change is refused, adb starts; let go: it can be replaced |
 
 ## Group 10: helper and apps (phone)
 
