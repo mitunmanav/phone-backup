@@ -7,10 +7,13 @@
 //! [`Staged`] is the only writer that makes them: [`write_whole`] and [`write_streamed`] are
 //! short ways to use it, so every half-written copy has the same name scheme.
 
+use std::collections::BTreeSet;
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Start of every staging file name.
 pub const PREFIX: &str = ".phone-backup-";
@@ -18,6 +21,34 @@ pub const PREFIX: &str = ".phone-backup-";
 pub const SUFFIX: &str = ".part";
 
 static NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// The names of the staging files this run is using.
+static IN_USE: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+
+/// A name in [`IN_USE`], there until this is dropped.
+#[derive(Debug)]
+pub(super) struct InUse(String);
+
+impl InUse {
+    fn new(name: String) -> InUse {
+        let mut names = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        names.insert(name.clone());
+        InUse(name)
+    }
+}
+
+impl Drop for InUse {
+    fn drop(&mut self) {
+        let mut names = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+        names.remove(&self.0);
+    }
+}
+
+/// True when this run is using the staging file `name`. Letter case does not count.
+fn in_use_here(name: &str) -> bool {
+    let names = IN_USE.lock().unwrap_or_else(|e| e.into_inner());
+    names.contains(&name.to_ascii_lowercase())
+}
 
 /// The staging file or folder `.phone-backup-<what>.part` in `dir`, for work that must not show as a
 /// file of the backup until it is done. Only ASCII letters, digits and `-` of `what` are kept,
@@ -59,14 +90,38 @@ fn staged_by(name: &str) -> Option<u32> {
 
 /// How long a copy of a process that still seems to run is left alone with nothing written to
 /// it. After a crash Windows may give the run's number to another program, which would
-/// otherwise keep the copy for as long as it runs.
-const STAGING_KEPT: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+/// otherwise keep the copy for as long as it runs, where the times do not show that it is not
+/// the writer ([`made_before`]).
+const STAGING_KEPT: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// How much older than it is a copy can look beside the start of a process: a FAT or exFAT
+/// drive cuts its creation time down to 10 ms, and Windows' clock moves in steps of up to 16 ms.
+/// No longer than that, as Windows can give a process's number away again within a second.
+const ROUNDED: Duration = Duration::from_millis(30);
+
+/// The end of 1980, in Unix time. A drive that keeps no creation time gives the first day it
+/// can name, 1601 or 1980.
+const NO_DATE: Duration = Duration::from_secs(347_155_200);
+
+/// True when a file created at `made` was there before a process that started at `started`, which
+/// then cannot have made it. False when a time is not known, or when the process seems to start
+/// after `now`: the clock was set back since, so its times say nothing.
+fn made_before(made: Option<SystemTime>, started: Option<SystemTime>, now: SystemTime) -> bool {
+    let (Some(made), Some(started)) = (made, started) else {
+        return false;
+    };
+    made.duration_since(UNIX_EPOCH).is_ok_and(|t| t > NO_DATE)
+        && started <= now
+        && made.checked_add(ROUNDED).is_some_and(|t| t < started)
+}
 
 /// Removes the copies other runs left half written under `root`: files named as [`Staged`]
 /// names them (or as older versions did), by another process that is no longer running, so it
-/// was killed or crashed, or that nothing wrote to for [`STAGING_KEPT`]. A fresh copy of a
-/// process still running is left alone. Links are never followed, and other staging folders (a
-/// pull or an unpack under way) are left alone. Returns the files that could not be removed.
+/// was killed or crashed, or that nothing wrote to for [`STAGING_KEPT`]. On Windows also those
+/// made before the process that has the writer's number now, this one too, was started: the
+/// number was given away again. A fresh copy of a process still running is left alone, and so is
+/// every one this run is using. Links are never followed, and other staging folders (a pull or
+/// an unpack under way) are left alone. Returns the files that could not be removed.
 pub fn remove_stale_staging(root: &Path) -> Vec<PathBuf> {
     #[cfg(test)]
     count_walk();
@@ -97,8 +152,16 @@ pub fn remove_if_stale(entry: &fs::DirEntry, name: &str) -> Option<PathBuf> {
             .and_then(|m| m.modified())
             .is_ok_and(|t| t.elapsed().is_ok_and(|age| age >= STAGING_KEPT))
     };
-    let stale = staged_by(name).is_some_and(|pid| {
-        pid != std::process::id() && (!super::process_alive(pid) || untouched())
+    // By its creation time: a copy still being written can have the phone's own old date as its
+    // modified time already.
+    let older_than = |pid| {
+        let made = entry.metadata().and_then(|m| m.created()).ok();
+        made_before(made, super::process_started(pid), SystemTime::now())
+    };
+    let stale = staged_by(name).is_some_and(|pid| match pid == std::process::id() {
+        // The times alone are not enough here: a photo moved aside keeps its own old one.
+        true => !in_use_here(name) && older_than(pid),
+        false => !super::process_alive(pid) || untouched() || older_than(pid),
     });
     (stale && fs::remove_file(entry.path()).is_err()).then(|| entry.path())
 }
@@ -136,21 +199,27 @@ pub fn stale_staging_note(left: &[PathBuf]) -> Option<String> {
 
 /// Creates a new, empty file with a staging name in `dest`'s folder and returns its path: a name
 /// no other file had, owned by the caller from then on. A file renamed onto it is hidden from
-/// every walk and replaces nothing but the empty file.
+/// every walk and replaces nothing but the empty file. It counts as in use until this run ends.
 pub fn reserve(dest: &Path) -> io::Result<PathBuf> {
-    reserve_beside(dest).map(|(path, _)| path)
+    let (path, _, in_use) = reserve_beside(dest)?;
+    std::mem::forget(in_use);
+    Ok(path)
 }
 
-pub(super) fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File)> {
+/// [`reserve`], with the new file open, and in use until the last part is dropped.
+pub(super) fn reserve_beside(dest: &Path) -> io::Result<(PathBuf, File, InUse)> {
     let parent = dest
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
     for _ in 0..128 {
         let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let part = parent.join(format!("{PREFIX}{}-{id}{SUFFIX}", std::process::id()));
+        let name = format!("{PREFIX}{}-{id}{SUFFIX}", std::process::id());
+        let part = parent.join(&name);
+        // In use before it is there, so no walk ever finds it unknown.
+        let in_use = InUse::new(name);
         match File::create_new(&part) {
-            Ok(file) => return Ok((part, file)),
+            Ok(file) => return Ok((part, file, in_use)),
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e),
         }
@@ -171,6 +240,7 @@ pub struct Staged {
     file: Option<File>,
     /// All that was written is on the drive already ([`flush_staged`]).
     flushed: bool,
+    _in_use: InUse,
 }
 
 impl Staged {
@@ -178,12 +248,13 @@ impl Staged {
     /// process and is never one that already exists, so another writer's file is never reused.
     pub fn new(dest: &Path) -> io::Result<Self> {
         reach(Step::Reserve)?;
-        let (part, file) = reserve_beside(dest)?;
+        let (part, file, in_use) = reserve_beside(dest)?;
         Ok(Self {
             part,
             dest: dest.to_path_buf(),
             file: Some(file),
             flushed: false,
+            _in_use: in_use,
         })
     }
 
@@ -1038,6 +1109,155 @@ mod tests {
         assert!(left.is_empty(), "{left:?}");
         assert!(!old.exists());
         assert!(fresh.exists());
+    }
+
+    /// Another process that runs until it is dropped.
+    #[cfg(windows)]
+    struct Other(std::process::Child);
+
+    #[cfg(windows)]
+    impl Other {
+        fn start() -> Other {
+            let started = std::process::Command::new("cmd")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::null())
+                .spawn();
+            Other(started.unwrap())
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Other {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    /// Gives the file at `path` the creation time `made` and the modified time `changed`.
+    #[cfg(windows)]
+    fn set_dates(path: &Path, made: SystemTime, changed: SystemTime) {
+        use std::os::windows::fs::FileTimesExt;
+        let dates = fs::FileTimes::new().set_created(made).set_modified(changed);
+        let file = File::options().write(true).open(path).unwrap();
+        file.set_times(dates).unwrap();
+    }
+
+    /// Windows gave the number of a run that crashed to another program.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_made_before_the_process_with_its_number_started_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = Other::start();
+        let now = SystemTime::now();
+        for name in ["", "write-"] {
+            let left = format!(".phone-backup-{name}{}-0.part", other.0.id());
+            let left = dir.path().join(left);
+            fs::write(&left, "an open copy").unwrap();
+            set_dates(&left, now - Duration::from_secs(3600), now);
+        }
+
+        let left = remove_stale_staging(dir.path());
+
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(every_file(dir.path()), Vec::<PathBuf>::new());
+    }
+
+    /// A copy gets the phone's own old date before it is renamed: that says nothing about when
+    /// it was made.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_made_after_its_process_started_stays_whatever_its_modified_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = Other::start();
+        let theirs = format!(".phone-backup-{}-0.part", other.0.id());
+        let theirs = dir.path().join(theirs);
+        fs::write(&theirs, "x").unwrap();
+        // Before that process started, and not yet the day after which any copy goes.
+        let now = SystemTime::now();
+        set_dates(&theirs, now, now - Duration::from_secs(2 * 3600));
+        // Of this process, with a number it never gave out, so only the times speak for it.
+        let mine = format!(".phone-backup-{}-4000000000.part", std::process::id());
+        let mine = dir.path().join(mine);
+        fs::write(&mine, "x").unwrap();
+        set_dates(&mine, now, UNIX_EPOCH + Duration::from_secs(1_000_000_000));
+
+        let left = remove_stale_staging(dir.path());
+
+        assert!(left.is_empty(), "{left:?}");
+        assert!(theirs.exists());
+        assert!(mine.exists());
+    }
+
+    /// Windows gave the number of a run that crashed to this very run.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_an_earlier_process_with_this_ones_number_left_goes() {
+        let dir = tempfile::tempdir().unwrap();
+        let left = format!(".phone-backup-{}-4000000000.part", std::process::id());
+        let left = dir.path().join(left);
+        fs::write(&left, "an open copy").unwrap();
+        let now = SystemTime::now();
+        set_dates(&left, now - Duration::from_secs(2 * 86_400), now);
+
+        assert!(remove_stale_staging(dir.path()).is_empty());
+
+        assert!(!left.exists());
+    }
+
+    /// A copy this run is using stays though its creation time is from before the run: a photo
+    /// moved aside keeps its own, Windows gives a file made again under the same name the old
+    /// one, and the clock can be set back.
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_this_run_is_using_stays_even_when_it_looks_older_than_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let photo = dir.path().join("a.jpg");
+        let long_ago = SystemTime::now() - Duration::from_secs(30 * 86_400);
+        fs::write(&photo, "the only copy").unwrap();
+        set_dates(&photo, long_ago, long_ago);
+        let aside = reserve(&photo).unwrap();
+        rename_patiently(&photo, &aside).unwrap();
+        let staged = Staged::new(&photo).unwrap();
+        let part = staged.path().to_path_buf();
+        set_dates(&part, long_ago, long_ago);
+
+        assert!(remove_stale_staging(dir.path()).is_empty());
+
+        assert_eq!(fs::read(&aside).unwrap(), b"the only copy");
+        assert!(part.exists());
+        drop(staged);
+
+        // Done with: the same name now is one an earlier run left.
+        fs::write(&part, "x").unwrap();
+        set_dates(&part, long_ago, long_ago);
+        assert!(remove_stale_staging(dir.path()).is_empty());
+        assert!(!part.exists());
+        assert!(aside.exists());
+    }
+
+    #[test]
+    fn only_times_that_can_be_trusted_tell_that_a_copy_is_older_than_a_process() {
+        let at = |ms: u64| Some(UNIX_EPOCH + Duration::from_millis(1_790_000_000_000 + ms));
+        let now = at(100_000).unwrap();
+        let started = at(50_000);
+
+        assert!(made_before(at(0), started, now));
+        // Its number was in use again within a tenth of a second.
+        assert!(made_before(at(49_900), started, now));
+        // Made as the process started or later. A drive and Windows' clock round down, so a
+        // copy can look a little older than it is.
+        assert!(!made_before(at(49_975), started, now));
+        assert!(!made_before(started, started, now));
+        assert!(!made_before(at(60_000), started, now));
+        // One of the times cannot be read, or the drive keeps no creation time.
+        assert!(!made_before(None, started, now));
+        assert!(!made_before(at(0), None, now));
+        assert!(!made_before(Some(UNIX_EPOCH), started, now));
+        let first_day_of_fat = UNIX_EPOCH + Duration::from_secs(315_532_800);
+        assert!(!made_before(Some(first_day_of_fat), started, now));
+        // The clock was set back to before the process started.
+        assert!(!made_before(at(0), started, at(40_000).unwrap()));
     }
 
     #[test]

@@ -1197,6 +1197,44 @@ pub fn process_alive(pid: u32) -> bool {
     !proc.join("self").exists() || proc.join(pid.to_string()).exists()
 }
 
+/// When process `pid` was started, by this computer's clock then. None when it is not there, may
+/// not be looked at or does not say.
+#[cfg(windows)]
+pub(crate) fn process_started(pid: u32) -> Option<std::time::SystemTime> {
+    use std::time::{Duration, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut started, mut ended, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the handle is checked before use and closed once; the times outlive the call.
+    let ok = unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if handle.is_null() {
+            return None;
+        }
+        let ok = GetProcessTimes(handle, &mut started, &mut ended, &mut kernel, &mut user);
+        CloseHandle(handle);
+        ok
+    };
+    // FILETIME counts 100 ns steps from 1601.
+    let steps = u64::from(started.dwHighDateTime) << 32 | u64::from(started.dwLowDateTime);
+    let since_1601 = Duration::from_micros(steps / 10);
+    let since_1970 = since_1601.checked_sub(Duration::from_secs(11_644_473_600))?;
+    (ok != 0).then(|| UNIX_EPOCH.checked_add(since_1970))?
+}
+
+/// Never known here: Linux gives it in ticks since the computer was started, which cannot be
+/// set beside a file's time for certain once the clock was changed.
+#[cfg(not(windows))]
+pub(crate) fn process_started(_pid: u32) -> Option<std::time::SystemTime> {
+    None
+}
+
 /// Total bytes of the files in a folder and the folders inside it. Stop ends the walk early,
 /// with the bytes counted so far.
 pub fn folder_size(path: &Path) -> u64 {
@@ -1387,6 +1425,31 @@ mod tests {
     use proptest::prelude::*;
     #[cfg(target_os = "linux")]
     use std::path::PathBuf;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_process_says_when_it_was_started() {
+        let before = std::time::SystemTime::now();
+        let mut other = std::process::Command::new("cmd")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let (theirs, mine) = (
+            process_started(other.id()),
+            process_started(std::process::id()),
+        );
+        let _ = other.kill();
+        let _ = other.wait();
+
+        assert!(mine.unwrap() <= before);
+        // Windows' clock moves in steps.
+        let step = std::time::Duration::from_millis(30);
+        assert!(theirs.unwrap() + step >= before);
+        assert!(theirs.unwrap() <= std::time::SystemTime::now() + step);
+        // The number Windows never gives a process a program can open.
+        assert_eq!(process_started(0), None);
+    }
 
     #[cfg(windows)]
     #[test]

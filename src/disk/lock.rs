@@ -280,7 +280,7 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
 /// empty by a crash.
 fn make_whole(path: &Path, text: &str) -> io::Result<()> {
     count_open(path);
-    let (aside, mut file) = reserve_beside(path)?;
+    let (aside, mut file, _in_use) = reserve_beside(path)?;
     let written = file
         .write_all(text.as_bytes())
         .and_then(|()| file.sync_all());
