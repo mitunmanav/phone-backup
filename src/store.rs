@@ -1160,7 +1160,7 @@ impl Copies {
     }
 
     /// [`open_copy`], handing out the copy made before while it still stands for the file. Reads
-    /// that copy whole to know, so not on the window's thread.
+    /// that copy and the file whole to know, so not on the window's thread.
     pub fn open(
         &self,
         path: &Path,
@@ -1184,7 +1184,7 @@ impl Copies {
         };
         // None for a file too damaged to have a head: making the copy says what is wrong.
         let mark = Mark::of(at, home).ok();
-        if let Some(copy) = mark.as_ref().and_then(|m| self.standing(at, home, m)) {
+        if let Some(copy) = mark.as_ref().and_then(|m| self.standing(&file, at, m)) {
             return Ok(Opened {
                 folder: copy.parent().map(Path::to_path_buf),
                 path: copy,
@@ -1214,17 +1214,24 @@ impl Copies {
         })
     }
 
-    /// The copy made of the file at `at`, when the file is still as `mark` says, its backup is
-    /// unlocked, and the copy is there, can be read and holds what was written to it.
-    fn standing(&self, at: &Path, home: &Path, mark: &Mark) -> Option<PathBuf> {
+    /// The copy made of `file`, kept at `at`, when the file is still as `mark` says, the copy is
+    /// there, can be read and holds what was written to it, and the file, read whole again, holds
+    /// the same. So a file damaged since is told as it is when a copy is made, and only the
+    /// writing is spared.
+    fn standing(&self, file: &StoredFile, at: &Path, mark: &Mark) -> Option<PathBuf> {
         let (copy, sum) = {
             let kept = self.kept();
             let k = kept.get(at).filter(|k| k.mark == *mark)?;
             (k.copy.clone(), k.sum.clone())
         };
-        // Not held while the copy is read, which takes a while for a long video.
-        key_and_place(home).ok()?;
-        (hex(&sha256_bytes(&copy).ok()?) == sum).then_some(copy)
+        // Not held while the two are read, which takes a while for a long video.
+        if hex(&sha256_bytes(&copy).ok()?) != sum {
+            return None;
+        }
+        // Err when the backup is locked.
+        let mut own = Tee::new(io::sink(), true);
+        io::copy(&mut file.open().ok()?, &mut own).ok()?;
+        (own.sum()? == sum).then_some(copy)
     }
 
     fn kept(&self) -> std::sync::MutexGuard<'_, BTreeMap<PathBuf, Kept>> {
@@ -2174,6 +2181,21 @@ mod tests {
         let (_root, sealed, first) = opened_once(&copies);
         let whole = fs::read(&sealed).unwrap();
         fs::write(&sealed, &whole[..whole.len() - 1]).unwrap();
+
+        let again = copies.open(&sealed, |_| Ok(()));
+
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        remove(&first);
+    }
+
+    #[test]
+    fn a_file_damaged_since_it_was_opened_is_not_opened_from_its_old_copy() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        // Of the same size and random id: only its own seal tells.
+        let mut bytes = fs::read(&sealed).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        fs::write(&sealed, bytes).unwrap();
 
         let again = copies.open(&sealed, |_| Ok(()));
 
