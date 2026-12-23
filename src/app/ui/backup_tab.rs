@@ -70,6 +70,9 @@ const TWO_PHONES: &str =
 /// Under "Ready to back up" while contacts and messages are picked.
 const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
 
+/// Takes HELPER_NOTE's place while Settings keeps the helper on the phone.
+const HELPER_KEPT_NOTE: &str = "To save personal data, the phone needs a helper app. It stays there between backups, as you chose in Settings. Android may warn about it when it is installed, as it is not from the Play Store.";
+
 /// Above the tiles when the drive the backups go to says it is failing.
 const DRIVE_FAILING: &str = "The drive your backups go to says it may fail soon. Choose a folder on another drive in Settings, and copy your older backups there too.";
 
@@ -1001,7 +1004,14 @@ impl App {
         };
         // The helper is said before the phone shows its install screen, so the user expects it.
         let needs = what_goes(bytes, &kinds).map(|what| match personal_on {
-            true => format!("{what}. {HELPER_NOTE}"),
+            true => format!(
+                "{what}. {}",
+                if self.pick.keep_helper {
+                    HELPER_KEPT_NOTE
+                } else {
+                    HELPER_NOTE
+                }
+            ),
             false => what,
         });
         // A phone that failed has no report: its reason is on screen.
@@ -2334,6 +2344,38 @@ mod tests {
         );
         assert!(during.contains("not from the Play Store"), "{during}");
         assert!(during.contains("Install anyway"), "{during}");
+    }
+
+    #[test]
+    fn the_note_on_the_helper_says_whether_it_stays_on_the_phone() {
+        let (removed, _) = bar(|pick| {
+            pick.files = false;
+            pick.apps = false;
+            pick.keep_helper = false;
+        });
+        let (kept, _) = bar(|pick| {
+            pick.files = false;
+            pick.apps = false;
+            pick.keep_helper = true;
+        });
+
+        assert!(
+            removed.note.contains("is removed after"),
+            "{}",
+            removed.note
+        );
+        assert!(!removed.note.contains("stays there"), "{}", removed.note);
+        assert!(
+            kept.note.contains("stays there between backups"),
+            "{}",
+            kept.note
+        );
+        assert!(
+            kept.note.contains("Android may warn about it"),
+            "{}",
+            kept.note
+        );
+        assert!(!kept.note.contains("is removed after"), "{}", kept.note);
     }
 
     #[test]
