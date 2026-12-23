@@ -10,6 +10,7 @@ use crate::phone::adb::{
 };
 use crate::phone::helper::{self, Helper, Notice, Put};
 use crate::phone::link::{Line, Link};
+use crate::store::ListedSum;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -181,6 +182,15 @@ pub trait Device: Send + Sync {
     /// `helper::refused_why` for it in words for the user).
     fn install(&self, apks: &[PathBuf]) -> Result<(), String>;
 
+    /// [`Device::install`] with each installer read and sent as it goes, so none needs a plain
+    /// copy on this computer. Each is hashed on the way, and the app is committed only once
+    /// every one matched its sum. [`StreamedInstall::Without`] when this phone, or the way to
+    /// it, cannot: then nothing was sent, and the app goes by [`Device::install`].
+    fn install_streamed(&self, pieces: &mut [Piece<'_>]) -> StreamedInstall {
+        let _ = pieces;
+        StreamedInstall::Without
+    }
+
     /// True while the phone is still there.
     fn connected(&self) -> bool;
 
@@ -216,6 +226,36 @@ pub enum Sent {
     Push,
     /// Stop or an unplug ended the copies with this one: what arrived of it, if anything, is
     /// cut short, and the files after it were not sent.
+    Halted,
+}
+
+/// One installer of an app for [`Device::install_streamed`].
+pub struct Piece<'a> {
+    /// The size of its own bytes.
+    pub size: u64,
+    /// What `checksums.sha256` lists for the file.
+    pub sum: &'a str,
+    /// Opens its own bytes from the start, with the sum the file is listed by.
+    pub open: Box<OpenPiece<'a>>,
+}
+
+/// Opens an installer's bytes, with the sum its file is listed by.
+pub type OpenPiece<'a> = dyn FnMut() -> std::io::Result<(Box<dyn Read + Send>, ListedSum)> + 'a;
+
+/// How [`Device::install_streamed`] ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamedInstall {
+    /// Nothing was sent: the app goes by [`Device::install`].
+    Without,
+    /// The phone installed it.
+    Done,
+    /// The phone did not install it, with what it said (nothing when it said nothing).
+    Refused(String),
+    /// An installer did not match its sum; nothing was committed.
+    Damaged,
+    /// The installer with this place could not be read whole; nothing was committed.
+    Unreadable(usize),
+    /// Stop or an unplug ended it.
     Halted,
 }
 
@@ -386,6 +426,10 @@ impl Device for AdbDevice {
 
     fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
         Some(self.link.send(&self.serial, files, dir))
+    }
+
+    fn install_streamed(&self, pieces: &mut [Piece<'_>]) -> StreamedInstall {
+        self.link.install(&self.serial, pieces)
     }
 
     fn install(&self, apks: &[PathBuf]) -> Result<(), String> {

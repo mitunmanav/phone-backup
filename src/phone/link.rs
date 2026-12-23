@@ -14,12 +14,13 @@ use crate::disk::{BackupRel, BackupRoot};
 use crate::job::stopped;
 use crate::phone::adb::{
     COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged_counted,
-    sh_quote, stall,
+    said_success, sh_quote, stall,
 };
 use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
-use crate::phone::{Landed, Listed, Outgoing, Seal, Sent};
+use crate::phone::{Landed, Listed, Outgoing, Piece, Seal, Sent, StreamedInstall};
 use crate::store::Incoming;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
@@ -784,6 +785,133 @@ impl Link {
         done
     }
 
+    /// [`crate::phone::Device::install_streamed`], as `adb install-multiple` does it: one
+    /// session (`install-create`), each installer streamed into it (`install-write`), then
+    /// `install-commit`. Committed only once every installer was sent whole, the phone said it
+    /// took it, and it matched its sum; anything else drops the session (`install-abandon`).
+    /// Only for a phone with `cmd` (Android 7), reached the direct way.
+    pub(crate) fn install(&self, serial: &str, pieces: &mut [Piece<'_>]) -> StreamedInstall {
+        let total = pieces.iter().try_fold(0u64, |total, piece| {
+            (piece.size <= MOST_PIECE).then(|| total.saturating_add(piece.size))
+        });
+        let Some(total) = total.filter(|_| self.takes_streams(serial)) else {
+            return StreamedInstall::Without;
+        };
+        // Stop does not end this wait: a session made and not known of would be left open.
+        let create = format!("install-create -S {total}");
+        let Ok(said) = self.package(serial, &create, &mut || true, Some(AT_ONCE)) else {
+            return StreamedInstall::Without;
+        };
+        let Some(session) = said.as_deref().and_then(session_in) else {
+            return self.not_installed(serial, said.unwrap_or_default());
+        };
+        for (at, piece) in pieces.iter_mut().enumerate() {
+            if let Err(end) = self.write_piece(serial, session, at, piece) {
+                self.abandon(serial, session);
+                return end;
+            }
+        }
+        if stopped() {
+            self.abandon(serial, session);
+            return StreamedInstall::Halted;
+        }
+        // No time limit: the phone may wait for the user, or look the app over first. Once it
+        // has the line, nothing else is sent: the session is the phone's to finish or drop.
+        let commit = format!("install-commit {session}");
+        let mut go_on = self.go_on(serial);
+        match self.package(serial, &commit, &mut go_on, None) {
+            Ok(Some(said)) if said_success(&said) => StreamedInstall::Done,
+            Ok(Some(said)) => self.not_installed(serial, said),
+            Ok(None) => StreamedInstall::Halted,
+            Err(_) => {
+                self.abandon(serial, session);
+                self.not_installed(serial, String::new())
+            }
+        }
+    }
+
+    /// True when the phone `serial` takes an installer as a stream, asked the direct way.
+    fn takes_streams(&self, serial: &str) -> bool {
+        self.server
+            .features(serial)
+            .is_ok_and(|all| all.iter().any(|f| f == "cmd"))
+    }
+
+    /// [`StreamedInstall::Halted`] when Stop or an unplug is why the phone did not install, or
+    /// its refusal in the words it said.
+    fn not_installed(&self, serial: &str, said: String) -> StreamedInstall {
+        match stopped() || !self.connected(serial) {
+            true => StreamedInstall::Halted,
+            false => StreamedInstall::Refused(said),
+        }
+    }
+
+    /// `cmd package <args>` on the phone, and what it printed: None when `go_on` or `limit`
+    /// ended the wait for it. Err when the phone never took it.
+    fn package(
+        &self,
+        serial: &str,
+        args: &str,
+        go_on: &mut dyn FnMut() -> bool,
+        limit: Option<Duration>,
+    ) -> Got<Option<String>> {
+        let started = Instant::now();
+        let line = format!("cmd package {args}");
+        let mut socket = self.server.open(serial, &format!("exec:{line}"))?;
+        let said = answer(&mut socket, go_on, limit);
+        log_install(serial, &line, said.as_deref(), started);
+        Ok(said)
+    }
+
+    /// Writes one installer into the session, and Err with how the install ends when it cannot
+    /// be committed.
+    fn write_piece(
+        &self,
+        serial: &str,
+        session: u32,
+        at: usize,
+        piece: &mut Piece<'_>,
+    ) -> Result<(), StreamedInstall> {
+        let size = piece.size;
+        let (mut from, listed) = (piece.open)().map_err(|_| StreamedInstall::Unreadable(at))?;
+        let started = Instant::now();
+        // A name of our own: the phone renames each piece by what is in it.
+        let line = format!("cmd package install-write -S {size} {session} {at}.apk -");
+        let Ok(mut socket) = self.server.open(serial, &format!("exec:{line}")) else {
+            return Err(self.not_installed(serial, String::new()));
+        };
+        let mut go_on = self.go_on(serial);
+        let fed = feed(&mut socket, &mut from, size, &mut go_on);
+        let said = match fed {
+            Fed::Whole(_) => answer(&mut socket, &mut go_on, None),
+            // A phone that stops taking bytes often says why first.
+            Fed::Broken => answer(&mut socket, &mut go_on, Some(AT_ONCE)),
+            _ => None,
+        };
+        log_install(serial, &line, said.as_deref(), started);
+        match fed {
+            Fed::Halted => Err(StreamedInstall::Halted),
+            Fed::Unreadable => Err(StreamedInstall::Unreadable(at)),
+            Fed::Longer => Err(StreamedInstall::Damaged),
+            Fed::Broken => Err(self.not_installed(serial, said.unwrap_or_default())),
+            Fed::Whole(own) => match said {
+                None => Err(StreamedInstall::Halted),
+                Some(_) if !listed.of(&own).eq_ignore_ascii_case(piece.sum) => {
+                    Err(StreamedInstall::Damaged)
+                }
+                Some(said) if !wrote_whole(&said, size) => Err(self.not_installed(serial, said)),
+                Some(_) => Ok(()),
+            },
+        }
+    }
+
+    /// Drops the session, so nothing of it stays on the phone. Sent after Stop too; on a phone
+    /// that is gone it fails, and the phone drops the session by itself in time.
+    fn abandon(&self, serial: &str, session: u32) {
+        let args = format!("install-abandon {session}");
+        let _ = self.package(serial, &args, &mut || true, Some(AT_ONCE));
+    }
+
     /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
     /// folder `to` (one ending in `/`, or several files) under its own name, with its time
     /// here. Stop or an unplug ends it.
@@ -850,6 +978,128 @@ impl Link {
         self.keep(serial, conn);
         sent
     }
+}
+
+/// The longest the phone may take to answer a step that does not wait for anyone.
+const AT_ONCE: Duration = Duration::from_secs(60);
+
+/// The largest installer streamed: Android 7's count of the bytes it took holds no more.
+const MOST_PIECE: u64 = i32::MAX as u64;
+
+/// The most of an install's answer kept, in bytes: a refusal is a few lines.
+const MOST_SAID: usize = 64 * 1024;
+
+/// How sending an installer's bytes ended.
+enum Fed {
+    /// All of them went, with the SHA-256 of what was sent.
+    Whole(String),
+    /// The file on this computer could not be read to its size.
+    Unreadable,
+    /// The file holds more than its size.
+    Longer,
+    /// The phone stopped taking them.
+    Broken,
+    /// Stop or an unplug.
+    Halted,
+}
+
+/// Sends the `size` bytes of `from` to `to`, hashing them.
+fn feed(
+    to: &mut impl Write,
+    from: &mut impl Read,
+    size: u64,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Fed {
+    let mut sum = Sha256::new();
+    let mut buf = vec![0; DATA_MAX];
+    let mut left = size;
+    loop {
+        if !go_on() {
+            return Fed::Halted;
+        }
+        // Once all went, one byte more is asked for: the file must end here.
+        let most = usize::try_from(left).map_or(DATA_MAX, |left| left.clamp(1, DATA_MAX));
+        let room = buf.get_mut(..most).unwrap_or_default();
+        let read = match from.read(room) {
+            Ok(n) => n,
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return Fed::Unreadable,
+        };
+        match (left, read) {
+            (0, 0) => break,
+            (0, _) => return Fed::Longer,
+            (_, 0) => return Fed::Unreadable,
+            _ => {}
+        }
+        let bytes = buf.get(..read).unwrap_or_default();
+        if to.write_all(bytes).is_err() {
+            return Fed::Broken;
+        }
+        sum.update(bytes);
+        left = left.saturating_sub(read as u64);
+    }
+    Fed::Whole(sum.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// All the phone prints on `socket` until it closes it: None when `go_on` or `limit` ended the
+/// wait first. A connection that broke gives what came before.
+fn answer(
+    socket: &mut TcpStream,
+    go_on: &mut dyn FnMut() -> bool,
+    limit: Option<Duration>,
+) -> Option<String> {
+    let started = Instant::now();
+    let _ = socket.set_read_timeout(Some(LOOK));
+    let mut said = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        if !go_on() || limit.is_some_and(|limit| started.elapsed() > limit) {
+            return None;
+        }
+        match socket.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                let room = MOST_SAID.saturating_sub(said.len());
+                said.extend_from_slice(buf.get(..n.min(room)).unwrap_or_default());
+            }
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(_) => break,
+        }
+    }
+    Some(String::from_utf8_lossy(&said).into_owned())
+}
+
+/// The number of the session `install-create` made: digits only, from its line
+/// `Success: created install session [1234]`.
+fn session_in(said: &str) -> Option<u32> {
+    let line = said.lines().next()?.trim_end();
+    let (_, number) = line
+        .strip_prefix("Success")?
+        .strip_suffix(']')?
+        .rsplit_once('[')?;
+    number
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| number.parse().ok())?
+}
+
+/// True when `install-write` said it took all `size` bytes.
+fn wrote_whole(said: &str, size: u64) -> bool {
+    said.lines()
+        .next()
+        .and_then(|line| line.trim_end().strip_prefix("Success: streamed "))
+        .is_some_and(|rest| rest == format!("{size} bytes"))
+}
+
+/// One step of a streamed install in the debug log.
+fn log_install(serial: &str, line: &str, said: Option<&str>, started: Instant) {
+    let args = words(&["-s", serial, "exec-out", line]);
+    let note = match said {
+        Some(said) => said.trim(),
+        None => "no answer",
+    };
+    log_direct(&args, None, note, started);
 }
 
 /// The files of `files` (all bound for the folder `to`) a stream may carry, by their phone
@@ -1156,7 +1406,8 @@ fn secs(t: std::time::SystemTime) -> u64 {
 pub(crate) mod tests {
     use super::*;
     use crate::phone::adb::{TEXT, adb_started};
-    use crate::phone::wire::fake::{FakeServer, Fault, SERIAL, TIME};
+    use crate::phone::wire::fake::{FakeServer, Fault, Pm, SERIAL, TIME};
+    use crate::store::StoredFile;
 
     /// A stand-in for adb.exe that answers as the fake server's phone would: it copies the
     /// file a pull names from that phone and prints what the phone prints for a shell line.
@@ -1180,6 +1431,233 @@ pub(crate) mod tests {
 
     fn link(fake: &FakeServer) -> Link {
         Link::faked(fake.server(), exe_for(fake))
+    }
+
+    /// Installs `files` the streamed way, each listed by the sum of the bytes it holds, except
+    /// that `listed` stands in for the sum of the file at that place.
+    fn install_of(link: &Link, files: &[&[u8]], listed: Option<usize>) -> StreamedInstall {
+        let dir = tempfile::tempdir().unwrap();
+        let paths: Vec<PathBuf> = (0..files.len())
+            .map(|i| dir.path().join(format!("{i}.apk")))
+            .collect();
+        let sums: Vec<String> = paths
+            .iter()
+            .zip(files)
+            .enumerate()
+            .map(|(i, (path, bytes))| {
+                fs::write(path, bytes).unwrap();
+                match listed == Some(i) {
+                    true => "00".repeat(32),
+                    false => crate::backup::sha256(path).unwrap(),
+                }
+            })
+            .collect();
+        let mut pieces: Vec<Piece> = paths
+            .iter()
+            .zip(files)
+            .zip(&sums)
+            .map(|((path, bytes), sum)| Piece {
+                size: bytes.len() as u64,
+                sum,
+                open: Box::new(move || StoredFile::at(path).open_listed()),
+            })
+            .collect();
+        link.install(SERIAL, &mut pieces)
+    }
+
+    /// A fake server whose package manager does as `pm` says.
+    fn with_pm(pm: Pm) -> FakeServer {
+        let fake = FakeServer::start(&[], true);
+        fake.packages.lock().unwrap().pm = pm;
+        fake
+    }
+
+    fn asked(fake: &FakeServer) -> Vec<String> {
+        fake.packages.lock().unwrap().asked.clone()
+    }
+
+    /// The bytes of two installers, the first longer than one chunk, with every byte value.
+    fn two() -> (Vec<u8>, Vec<u8>) {
+        (
+            (0..=255u8).cycle().take(200_000).collect(),
+            b"split\r\n\0".to_vec(),
+        )
+    }
+
+    #[test]
+    fn a_streamed_install_puts_every_piece_byte_for_byte_in_one_session() {
+        let fake = with_pm(Pm::Good);
+        let (base, split) = two();
+
+        let done = install_of(&link(&fake), &[&base, &split], None);
+
+        assert_eq!(done, StreamedInstall::Done);
+        assert_eq!(
+            asked(&fake),
+            [
+                "install-create -S 200008",
+                "install-write -S 200000 1234 0.apk -",
+                "install-write -S 8 1234 1.apk -",
+                "install-commit 1234",
+            ]
+        );
+        assert_eq!(fake.packages.lock().unwrap().installed, [[base, split]]);
+    }
+
+    #[test]
+    fn a_refusal_at_any_step_reaches_the_caller_and_leaves_no_session() {
+        for (pm, words, abandoned) in [
+            (Pm::RefuseCreate, "USER_RESTRICTED", false),
+            (Pm::NoSession, "created install session []", false),
+            (Pm::RefuseWrite, "INSUFFICIENT_STORAGE", true),
+            (Pm::ShortCount, "streamed 3 bytes", true),
+            (Pm::RefuseCommit, "OLDER_SDK", false),
+            (Pm::AbandonFails, "INSUFFICIENT_STORAGE", true),
+        ] {
+            let fake = with_pm(pm);
+
+            let done = install_of(&link(&fake), &[b"base"], None);
+
+            let StreamedInstall::Refused(said) = done else {
+                panic!("{pm:?}: {done:?}");
+            };
+            assert!(said.contains(words), "{pm:?}: {said}");
+            let asked = asked(&fake);
+            let commits = asked.iter().filter(|l| l.starts_with("install-commit"));
+            let commit = pm == Pm::RefuseCommit;
+            assert_eq!(commits.count(), usize::from(commit), "{pm:?}: {asked:?}");
+            assert_eq!(
+                asked.last().unwrap() == "install-abandon 1234",
+                abandoned,
+                "{pm:?}: {asked:?}"
+            );
+            assert!(fake.packages.lock().unwrap().installed.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_connection_that_breaks_in_the_middle_of_a_piece_abandons_the_session() {
+        let fake = with_pm(Pm::BreakMidFile);
+        let (base, split) = two();
+
+        let done = install_of(&link(&fake), &[&base, &split], None);
+
+        assert!(matches!(done, StreamedInstall::Refused(_)), "{done:?}");
+        assert_eq!(asked(&fake).last().unwrap(), "install-abandon 1234");
+        assert!(!fake.packages.lock().unwrap().open);
+    }
+
+    #[test]
+    fn an_installer_that_does_not_match_its_sum_is_never_committed() {
+        let fake = with_pm(Pm::Good);
+
+        let done = install_of(&link(&fake), &[b"base", b"split"], Some(1));
+
+        assert_eq!(done, StreamedInstall::Damaged);
+        assert_eq!(asked(&fake).last().unwrap(), "install-abandon 1234");
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn a_piece_that_does_not_open_or_is_cut_short_abandons_the_session() {
+        for (size, there) in [(4, false), (9, true), (2, true)] {
+            let fake = with_pm(Pm::Good);
+            let dir = tempfile::tempdir().unwrap();
+            let base = dir.path().join("base.apk");
+            fs::write(&base, "base").unwrap();
+            let sum = crate::backup::sha256(&base).unwrap();
+            let split = match there {
+                true => base.clone(),
+                false => dir.path().join("gone.apk"),
+            };
+            let piece = |path: PathBuf, size| Piece {
+                size,
+                sum: &sum,
+                open: Box::new(move || StoredFile::at(&path).open_listed()),
+            };
+
+            let done = link(&fake).install(SERIAL, &mut [piece(base, 4), piece(split, size)]);
+
+            // A file longer than its size says is damaged; a shorter one cannot be read whole.
+            let expected = match size {
+                2 => StreamedInstall::Damaged,
+                _ => StreamedInstall::Unreadable(1),
+            };
+            assert_eq!(done, expected);
+            assert_eq!(asked(&fake).last().unwrap(), "install-abandon 1234");
+            assert!(fake.packages.lock().unwrap().installed.is_empty());
+        }
+    }
+
+    #[test]
+    fn stop_while_a_piece_is_sent_abandons_the_session() {
+        let fake = with_pm(Pm::Good);
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().join("base.apk");
+        fs::write(&base, two().0).unwrap();
+        let sum = crate::backup::sha256(&base).unwrap();
+        let job = crate::job::Cancel::new();
+        let _entered = job.enter();
+        let mut pieces = [Piece {
+            size: 200_000,
+            sum: &sum,
+            open: Box::new(|| {
+                job.stop();
+                StoredFile::at(&base).open_listed()
+            }),
+        }];
+
+        let done = link(&fake).install(SERIAL, &mut pieces);
+
+        assert_eq!(done, StreamedInstall::Halted);
+        assert_eq!(asked(&fake).last().unwrap(), "install-abandon 1234");
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn an_install_the_phone_says_nothing_about_counts_as_refused_and_is_not_sent_again() {
+        let fake = with_pm(Pm::SilentCommit);
+
+        let done = install_of(&link(&fake), &[b"base"], None);
+
+        assert_eq!(done, StreamedInstall::Refused(String::new()));
+        assert_eq!(asked(&fake).last().unwrap(), "install-commit 1234");
+    }
+
+    #[test]
+    fn stop_while_the_phone_waits_ends_the_install_and_sends_nothing_more() {
+        let fake = with_pm(Pm::CommitWaits);
+        let job = crate::job::Cancel::new();
+        fake.packages.lock().unwrap().job = job.clone();
+        let _entered = job.enter();
+
+        let done = install_of(&link(&fake), &[b"base"], None);
+
+        assert_eq!(done, StreamedInstall::Halted);
+        assert_eq!(asked(&fake).last().unwrap(), "install-commit 1234");
+    }
+
+    #[test]
+    fn an_unplug_in_the_middle_of_a_piece_halts_the_install() {
+        let fake = with_pm(Pm::Unplugged);
+
+        let done = install_of(&link(&fake), &[&two().0], None);
+
+        assert_eq!(done, StreamedInstall::Halted);
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn a_phone_or_a_way_without_streaming_is_sent_nothing() {
+        let old = with_pm(Pm::NoCmd);
+        let gone = FakeServer::start(&[], true);
+        gone.fail_with(Fault::Hangs);
+        for fake in [&old, &gone] {
+            let done = install_of(&link(fake), &[b"base"], None);
+
+            assert_eq!(done, StreamedInstall::Without);
+            assert!(asked(fake).is_empty());
+        }
     }
 
     #[test]

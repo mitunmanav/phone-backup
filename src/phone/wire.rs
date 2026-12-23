@@ -660,6 +660,143 @@ pub(crate) mod fake {
         Link,
     }
 
+    /// What the fake phone's package manager does.
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub(crate) enum Pm {
+        /// Takes and installs what it is sent.
+        #[default]
+        Good,
+        /// An Android too old for `cmd`: it does not offer the feature.
+        NoCmd,
+        /// Says the session was made but gives no number.
+        NoSession,
+        /// Refuses to make a session.
+        RefuseCreate,
+        /// Refuses each installer as it is written.
+        RefuseWrite,
+        /// Says it took fewer bytes than it was sent.
+        ShortCount,
+        /// Reads half of an installer, then closes the connection.
+        BreakMidFile,
+        /// Refuses to install what was written.
+        RefuseCommit,
+        /// Refuses each installer, and cannot drop the session either.
+        AbandonFails,
+        /// Installs, but says nothing about it, as Android 7.0 does.
+        SilentCommit,
+        /// Waits for someone to answer on the phone before it commits, and Stop is pressed.
+        CommitWaits,
+        /// The cable is pulled in the middle of an installer.
+        Unplugged,
+    }
+
+    /// The fake package manager and what it was asked.
+    #[derive(Default)]
+    pub(crate) struct Packages {
+        pub(crate) pm: Pm,
+        /// Each `cmd package` line, without those words.
+        pub(crate) asked: Vec<String>,
+        /// The installers written to the open session: name and bytes.
+        pub(crate) written: Vec<(String, Vec<u8>)>,
+        /// Whether a session is open.
+        pub(crate) open: bool,
+        /// The apps installed, each as its installers.
+        pub(crate) installed: Vec<Vec<Vec<u8>>>,
+        /// The job whose Stop is pressed while a commit waits.
+        pub(crate) job: crate::job::Cancel,
+        /// The phone is gone.
+        pub(crate) gone: bool,
+    }
+
+    /// Answers `cmd package <line>`, reading an installer's bytes from `socket`.
+    fn package(socket: &mut TcpStream, line: &str, packages: &Mutex<Packages>) -> io::Result<()> {
+        let pm = packages.lock().unwrap().pm;
+        packages.lock().unwrap().asked.push(line.to_string());
+        let words: Vec<&str> = line.split(' ').collect();
+        let say =
+            |socket: &mut TcpStream, text: &str| socket.write_all(format!("{text}\n").as_bytes());
+        let size = words
+            .windows(2)
+            .find(|w| w[0] == "-S")
+            .and_then(|w| w[1].parse::<usize>().ok())
+            .unwrap_or(0);
+        let take = |socket: &mut TcpStream| -> io::Result<Vec<u8>> {
+            let mut bytes = vec![0; size];
+            socket.read_exact(&mut bytes)?;
+            Ok(bytes)
+        };
+        match words[0] {
+            "install-create" => match pm {
+                Pm::RefuseCreate => say(socket, "Failure [INSTALL_FAILED_USER_RESTRICTED]"),
+                Pm::NoSession => say(socket, "Success: created install session []"),
+                _ => {
+                    packages.lock().unwrap().open = true;
+                    say(socket, "Success: created install session [1234]")
+                }
+            },
+            "install-write" => {
+                if matches!(pm, Pm::BreakMidFile | Pm::Unplugged) {
+                    let mut half = vec![0; size / 2];
+                    socket.read_exact(&mut half)?;
+                    packages.lock().unwrap().gone = pm == Pm::Unplugged;
+                    return Ok(());
+                }
+                let bytes = take(socket)?;
+                match pm {
+                    Pm::RefuseWrite | Pm::AbandonFails => {
+                        say(socket, "Error: INSTALL_FAILED_INSUFFICIENT_STORAGE")
+                    }
+                    Pm::ShortCount => say(socket, &format!("Success: streamed {} bytes", size - 1)),
+                    _ => {
+                        let name = words[words.len() - 2].to_string();
+                        packages.lock().unwrap().written.push((name, bytes));
+                        say(socket, &format!("Success: streamed {size} bytes"))
+                    }
+                }
+            }
+            "install-commit" => match pm {
+                Pm::RefuseCommit => say(socket, "Failure [INSTALL_FAILED_OLDER_SDK]"),
+                Pm::CommitWaits => {
+                    packages.lock().unwrap().job.stop();
+                    // Nothing to say until someone answers: the app closes the connection.
+                    socket.read(&mut [0]).map(drop)
+                }
+                _ => {
+                    let mut p = packages.lock().unwrap();
+                    let app = std::mem::take(&mut p.written);
+                    p.installed.push(app.into_iter().map(|(_, b)| b).collect());
+                    p.open = false;
+                    drop(p);
+                    match pm {
+                        Pm::SilentCommit => Ok(()),
+                        _ => say(socket, "Success"),
+                    }
+                }
+            },
+            "install-abandon" => match pm {
+                Pm::AbandonFails => say(socket, "Exception occurred while dumping"),
+                _ => {
+                    let mut p = packages.lock().unwrap();
+                    p.written.clear();
+                    p.open = false;
+                    drop(p);
+                    say(socket, "Success")
+                }
+            },
+            "install" => {
+                let bytes = take(socket)?;
+                match pm {
+                    Pm::RefuseCommit => say(socket, "Failure [INSTALL_FAILED_USER_RESTRICTED]"),
+                    _ => {
+                        packages.lock().unwrap().installed.push(vec![bytes]);
+                        say(socket, "Success")
+                    }
+                }
+            }
+            _ => say(socket, "Unknown command"),
+        }
+    }
+
     /// How a fake phone answers a shell line: what it prints.
     pub(crate) type Answer = dyn Fn(&str, &Phone) -> Vec<u8> + Send + Sync;
 
@@ -688,6 +825,8 @@ pub(crate) mod fake {
         followers: Arc<Mutex<Vec<TcpStream>>>,
         fault: Arc<Mutex<Fault>>,
         tar: Arc<Mutex<Tar>>,
+        /// The package manager, for installs sent as streams.
+        pub(crate) packages: Arc<Mutex<Packages>>,
     }
 
     /// The serial the fake phone has.
@@ -725,7 +864,9 @@ pub(crate) mod fake {
                 followers: Arc::default(),
                 fault: Arc::new(Mutex::new(Fault::None)),
                 tar: Arc::new(Mutex::new(Tar::Good)),
+                packages: Arc::default(),
             };
+            let packages = server.packages.clone();
             let (phone, count, lines, recvs, syncs, followers, fault, tar) = (
                 server.phone.clone(),
                 server.connections.clone(),
@@ -749,8 +890,10 @@ pub(crate) mod fake {
                     );
                     let fault = *fault.lock().unwrap();
                     let tar = *tar.lock().unwrap();
+                    let packages = packages.clone();
                     std::thread::spawn(move || {
                         let kept = Kept {
+                            packages: &packages,
                             lines: &lines,
                             recvs: &recvs,
                             syncs: &syncs,
@@ -842,6 +985,7 @@ pub(crate) mod fake {
         recvs: &'a AtomicUsize,
         syncs: &'a AtomicUsize,
         followers: &'a Mutex<Vec<TcpStream>>,
+        packages: &'a Mutex<Packages>,
     }
 
     /// The fake phone's line in `host:devices-l`.
@@ -872,6 +1016,7 @@ pub(crate) mod fake {
             recvs,
             syncs,
             followers,
+            packages,
         } = kept;
         let request = read_request(&mut socket)?;
         match fault {
@@ -897,8 +1042,12 @@ pub(crate) mod fake {
         }
         if let Some(rest) = request.strip_prefix(&format!("host-serial:{SERIAL}:")) {
             return match rest {
+                "get-state" if packages.lock().unwrap().gone => okay_with(&mut socket, "offline"),
                 "get-state" => okay_with(&mut socket, "device"),
                 "features" if fault == Fault::Old => fail_with(&mut socket, "unknown host service"),
+                "features" if packages.lock().unwrap().pm == Pm::NoCmd => {
+                    okay_with(&mut socket, "stat_v2")
+                }
                 "features" => okay_with(
                     &mut socket,
                     if phone.v2 {
@@ -931,6 +1080,9 @@ pub(crate) mod fake {
         };
         lines.lock().unwrap().push(line.to_string());
         socket.write_all(b"OKAY")?;
+        if let Some(rest) = line.strip_prefix("cmd package ") {
+            return package(&mut socket, rest, packages);
+        }
         let mut out = tar_answer(line, phone, tar).unwrap_or_else(|| (phone.shell)(line, phone));
         if fault == Fault::CutShell {
             out.truncate(out.len() / 2);

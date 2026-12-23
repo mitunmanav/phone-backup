@@ -27,7 +27,9 @@ pub use awake::{
     stay_awake,
 };
 pub use changed::{Changed, mark_of};
-pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Seal, Sent};
+pub use device::{
+    AdbDevice, Device, Each, Landed, Listed, Outgoing, Piece, Seal, Sent, StreamedInstall,
+};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use devices::fuzz_devices;
