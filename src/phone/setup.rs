@@ -70,6 +70,40 @@ fn run_tool(c: &mut Command) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
+#[cfg(any(target_os = "linux", test))]
+/// What `c` prints, up to `most` bytes; on failure, or on printing more, why.
+fn printed(c: &mut Command, most: u64) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child = c
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let mut out = Vec::new();
+    // One byte past the limit tells a command that printed more. The pipe closes after it.
+    let read = child
+        .stdout
+        .take()
+        .map(|o| o.take(most.saturating_add(1)).read_to_end(&mut out));
+    let over = out.len() as u64 > most;
+    if over || !matches!(read, Some(Ok(_))) {
+        let _ = child.kill();
+    }
+    let done = child.wait_with_output().map_err(|e| e.to_string())?;
+    if over {
+        return Err("it is far larger than expected".into());
+    }
+    if !done.status.success() {
+        return Err(String::from_utf8_lossy(&done.stderr).trim().to_string());
+    }
+    match read {
+        Some(Err(e)) => Err(e.to_string()),
+        _ => Ok(out),
+    }
+}
+
 /// Downloads Google's Platform Tools into this app's tools folder, where `adb_path` looks. The
 /// caller has the user's agreement to Google's terms.
 pub fn get_adb() -> Result<(), String> {
@@ -268,24 +302,26 @@ fn download_linux_adb(dir: &Path, part: &Path) -> Result<(), String> {
     let no_net = |e: String| {
         format!("Could not download adb ({e}). Check the internet connection, then try again.")
     };
-    let list = part.join("repository.xml");
-    // The list is about half a megabyte.
-    run_tool(&mut fetch(linux::SDK_LIST, &list, 20_000_000)).map_err(no_net)?;
-    let list = fs::read_to_string(&list).map_err(|e| no_net(e.to_string()))?;
+    // The list is about half a megabyte: read from curl, never saved.
+    let most = 20_000_000;
+    let list = printed(&mut fetch(linux::SDK_LIST, most), most)
+        .and_then(|list| String::from_utf8(list).map_err(|e| e.to_string()))
+        .map_err(no_net)?;
     let archive = linux::newest_stable(&list).ok_or(
         "Google's list of downloads does not name a Platform Tools for Linux. Try again later.",
     )?;
     let zip = part.join("platform-tools.zip");
     let address = format!("{}{}", linux::SDK_FILES, archive.file);
-    run_tool(&mut fetch(&address, &zip, 200_000_000)).map_err(no_net)?;
+    run_tool(fetch(&address, 200_000_000).arg("--output").arg(&zip)).map_err(no_net)?;
     linux::install(&zip, part, &archive)?;
     move_into_place(&part.join("platform-tools"), dir)
 }
 
-/// curl, from the system's own folder, saving `address` to `to`: HTTPS only, at most `most`
-/// bytes, giving up on a dead connection but not on a slow one.
+/// curl, from the system's own folder, fetching `address`: HTTPS only, at most `most` bytes,
+/// giving up on a dead connection but not on a slow one. It prints what it fetches, unless it is
+/// told where to save it.
 #[cfg(target_os = "linux")]
-fn fetch(address: &str, to: &Path, most: u64) -> Command {
+fn fetch(address: &str, most: u64) -> Command {
     let mut c = Command::new(linux::CURL);
     c.args(["--fail", "--location", "--silent", "--show-error"])
         .args(["--proto", "=https", "--proto-redir", "=https"])
@@ -299,8 +335,6 @@ fn fetch(address: &str, to: &Path, most: u64) -> Command {
         ])
         .arg("--max-filesize")
         .arg(most.to_string())
-        .arg("--output")
-        .arg(to)
         .arg(address);
     c
 }
@@ -1178,6 +1212,46 @@ mod tests {
         fn github_update_address_answers() {
             assert!(check_update().is_ok());
         }
+    }
+
+    /// A command that prints the file at `path`, and fails when there is none.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn printing(path: &Path) -> Command {
+        #[cfg(windows)]
+        let mut c = windows_tool("cmd.exe");
+        #[cfg(windows)]
+        c.args(["/d", "/c", "type"]);
+        #[cfg(target_os = "linux")]
+        let mut c = Command::new("/bin/cat");
+        c.arg(path);
+        c
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_command_is_read_up_to_its_limit_and_refused_beyond_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let list = tmp.path().join("list.xml");
+        // More than a pipe holds, so a command still printing is ended and not waited for.
+        let text = vec![b'x'; 1 << 20];
+        fs::write(&list, &text).unwrap();
+        let size = text.len() as u64;
+
+        assert_eq!(printed(&mut printing(&list), size), Ok(text));
+
+        let said = printed(&mut printing(&list), size - 1).unwrap_err();
+        assert!(said.contains("far larger"), "{said}");
+        assert!(printed(&mut printing(&list), 10).is_err());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn a_command_that_fails_gives_no_answer() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let said = printed(&mut printing(&tmp.path().join("none")), 100).unwrap_err();
+
+        assert!(!said.is_empty());
     }
 
     #[test]
