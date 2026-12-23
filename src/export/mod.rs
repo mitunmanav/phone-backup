@@ -43,7 +43,7 @@ use format::{
 };
 use read::picture_messages;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read};
 use std::path::Path;
 use text::{calls, messages, names, number_key_sorted};
 
@@ -82,9 +82,10 @@ pub(crate) fn read_data(root: &Path, path: &Path) -> Result<Option<String>, JobE
 }
 
 /// [`export`], ending early when `stop` answers true. Every file is written whole under a
-/// side name first, so a crash never leaves half an export. A file that cannot be written does
-/// not stop the others; the answer names it. An export of a kind the backup no longer has
-/// data for is removed, so the folder never mixes old and new.
+/// side name first, so a crash never leaves half an export; one that already holds the same is
+/// left as it is. A file that cannot be written does not stop the others; the answer names it.
+/// An export of a kind the backup no longer has data for is removed, so the folder never mixes
+/// old and new.
 fn export_until(
     root: &Path,
     report: &dyn Fn(Msg),
@@ -205,13 +206,18 @@ fn export_until(
                 .then(|| -> Vec<Make> { vec![Box::new(|| calendar::ics(&events))] }),
         ),
     ];
+    let inside = disk::Inside::new(root);
     let mut made = Vec::new();
     for ((kind, names), (read, makers)) in KINDS.iter().zip(wanted) {
         match makers {
             Some(makers) => {
                 let mut whole = true;
                 for (name, make) in names.iter().zip(makers) {
-                    if let Err(e) = disk::write_whole(&out.join(name), make().as_bytes()) {
+                    let (path, text) = (out.join(name), make());
+                    if holds(&inside, &path, &text, *kind == "calendar") {
+                        continue;
+                    }
+                    if let Err(e) = disk::write_whole(&path, text.as_bytes()) {
                         whole = false;
                         problems.push(format!(
                             "Cannot write {name}: {e}. Close it in other programs."
@@ -253,6 +259,33 @@ fn export_until(
     problems.extend(photos.problem());
     problems.extend(photos.unread);
     Ok(said(root, &out, &made, &problems)?)
+}
+
+/// True when the export at `path` already holds `text`, so it need not be written again; a
+/// `calendar` also when only the time it was made is older. The file is opened through `inside`,
+/// never through a link. One that cannot be read, or is cut short, does not hold it.
+fn holds(inside: &disk::Inside, path: &Path, text: &str, calendar: bool) -> bool {
+    let Ok(mut file) = inside.open(path) else {
+        return false;
+    };
+    let size = u64::try_from(text.len()).ok();
+    if !file
+        .metadata()
+        .is_ok_and(|m| m.is_file() && Some(m.len()) == size)
+    {
+        return false;
+    }
+    if calendar {
+        let mut old = String::new();
+        return file.read_to_string(&mut old).is_ok()
+            && calendar::same_but_made_earlier(&old, text);
+    }
+    // A part at a time, so the text of a long history is not held twice.
+    let mut old = Vec::new();
+    text.as_bytes().chunks(1 << 16).all(|part| {
+        old.resize(part.len(), 0);
+        file.read_exact(&mut old).is_ok() && old == part
+    })
 }
 
 /// Makes the text of one export file.

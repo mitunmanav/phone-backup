@@ -249,6 +249,20 @@ pub(crate) fn ics(events: &[Event]) -> String {
     out + &body + "END:VCALENDAR\r\n"
 }
 
+/// True when `old`, a calendar file read back, is `new` but for the time it was made: every
+/// event has the same stamp there, a real time that is not later than the one in `new`.
+pub(crate) fn same_but_made_earlier(old: &str, new: &str) -> bool {
+    // Only a stamp starts a line so: a line break in an event's text is written as \n.
+    const STAMP: &str = "\r\nDTSTAMP:";
+    let made = |text: &str| Some(text.split_once(STAMP)?.1.get(..16)?.to_string());
+    let (Some(was), Some(now)) = (made(old), made(new)) else {
+        return old == new;
+    };
+    let real = matches!(left_out(&was), Some(Left::Utc(at))
+        if utc_stamp(at.and_utc().timestamp_millis()).as_ref() == Some(&was));
+    real && was <= now && old == new.replace(&format!("{STAMP}{now}"), &format!("{STAMP}{was}"))
+}
+
 /// The UTC year of a phone time in ms.
 fn start_year(ms: i64) -> i32 {
     chrono::DateTime::from_timestamp_millis(ms).map_or(1970, |t| t.year())

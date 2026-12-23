@@ -6,7 +6,8 @@ use phone_backup::job::JobError;
 use phone_backup::{password, store};
 use std::fs;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 const NASTY: &str = "Hi, \"you\"\nline two 😀 <script>alert(1)</script> & done";
 
@@ -159,6 +160,131 @@ fn an_export_never_leaves_side_files() {
             "photos"
         ]
     );
+}
+
+/// Two events, as rows of calendar.txt.
+const EVENTS: &str = "Row: 0 title=Gym, dtstart=1767225600000, dtend=1767229200000, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\nRow: 1 title=Bank, dtstart=1767312000000, dtend=1767315600000, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n";
+
+#[test]
+fn an_export_with_nothing_new_leaves_its_files_as_they_are() {
+    let root = folder();
+    small_backup(root.path());
+    put(root.path(), &[("data/calendar.txt", EVENTS)]);
+    let first = export(root.path(), &|_| {}).unwrap();
+    let files: Vec<PathBuf> = fs::read_dir(root.path().join(EXPORTS))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 8, "{files:?}");
+    for file in &files {
+        let file = fs::File::options().write(true).open(file).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+    }
+
+    let again = export(root.path(), &|_| {}).unwrap();
+
+    assert_eq!(again, first);
+    for file in &files {
+        let when = fs::metadata(file).unwrap().modified().unwrap();
+        assert_eq!(when, UNIX_EPOCH, "saved again: {}", file.display());
+    }
+}
+
+#[test]
+fn an_export_that_is_not_byte_for_byte_the_same_is_written_again() {
+    let root = folder();
+    small_backup(root.path());
+    export(root.path(), &|_| {}).unwrap();
+    let page = root.path().join(EXPORTS).join("messages.html");
+    let whole = fs::read(&page).unwrap();
+    let mut damaged = whole.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let cut = whole[..whole.len() - 1].to_vec();
+    let longer = [whole.as_slice(), b"\n"].concat();
+
+    for changed in [damaged, cut, longer] {
+        fs::write(&page, changed).unwrap();
+
+        export(root.path(), &|_| {}).unwrap();
+
+        assert_eq!(fs::read(&page).unwrap(), whole);
+    }
+}
+
+/// Exports [`EVENTS`], gives the two events in calendar.ics the stamps `stamps`, and exports
+/// again. Returns the calendar's text before and after the second export.
+fn exported_over_stamps(stamps: [&str; 2]) -> (String, String) {
+    let root = folder();
+    put(root.path(), &[("data/calendar.txt", EVENTS)]);
+    export(root.path(), &|_| {}).unwrap();
+    let ics = root.path().join(EXPORTS).join("calendar.ics");
+    let mut stamps = stamps.into_iter();
+    let before: String = read(&ics)
+        .split_inclusive("\r\n")
+        .map(|line| match line.starts_with("DTSTAMP:") {
+            true => format!("DTSTAMP:{}\r\n", stamps.next().unwrap()),
+            false => line.to_string(),
+        })
+        .collect();
+    assert_eq!(stamps.next(), None);
+    fs::write(&ics, &before).unwrap();
+
+    export(root.path(), &|_| {}).unwrap();
+
+    (before, read(&ics))
+}
+
+#[test]
+fn a_calendar_export_that_differs_only_in_when_it_was_made_is_kept() {
+    let (before, after) = exported_over_stamps(["20260102T030405Z"; 2]);
+
+    assert_eq!(after, before);
+}
+
+#[test]
+fn a_calendar_export_with_a_broken_stamp_is_written_again() {
+    for stamps in [
+        ["20261302T030405Z"; 2],
+        ["20260102T250405Z"; 2],
+        ["20260102 030405Z"; 2],
+        ["20260102T0304050"; 2],
+        ["00000102T030405Z"; 2],
+        // Still to come: the computer's clock was wrong.
+        ["99990102T030405Z"; 2],
+        // All events of one export have the same stamp.
+        ["20260102T030405Z", "20260102T030406Z"],
+        ["20260102T030405Z", "20261302T030405Z"],
+    ] {
+        let (_, after) = exported_over_stamps(stamps);
+
+        for stamp in stamps {
+            assert!(!after.contains(stamp), "{stamps:?}: {after}");
+        }
+    }
+}
+
+/// A link to a file that holds just what the export would write is replaced by a file, as before:
+/// the export would otherwise be gone with a file outside the backup.
+#[test]
+fn an_export_file_that_is_a_link_is_replaced_by_a_file() {
+    let (root, outside) = (folder(), folder());
+    small_backup(root.path());
+    export(root.path(), &|_| {}).unwrap();
+    let csv = root.path().join(EXPORTS).join("contacts.csv");
+    let same = outside.path().join("same.csv");
+    fs::rename(&csv, &same).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&same, &csv).unwrap();
+    // Windows makes such links only in its developer mode or for an administrator.
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&same, &csv).is_err() {
+        return;
+    }
+
+    export(root.path(), &|_| {}).unwrap();
+
+    assert!(fs::symlink_metadata(&csv).unwrap().is_file());
+    assert_eq!(read(&csv), read(&same));
 }
 
 #[test]
