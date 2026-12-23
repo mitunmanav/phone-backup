@@ -1494,7 +1494,7 @@ impl App {
     }
 
     /// Checks a typed password or recovery key off the window's thread (it takes a second on
-    /// purpose) while the dialog waits, then runs the job that asked for it.
+    /// purpose) while the dialog waits, then runs what the question on screen holds to run.
     fn check_password(&mut self, ask: Ask) {
         let Ask::Unlock(path, typed, _, job, recovery, can) = ask else {
             return;
@@ -1514,10 +1514,10 @@ impl App {
                 app.ask_busy = false;
                 match r.and_then(|r| r) {
                     Ok(()) => {
-                        let Some(Ask::Unlock(root, ..)) = app.ask.take() else {
+                        let Some(Ask::Unlock(root, _, _, rerun, ..)) = app.ask.take() else {
                             return;
                         };
-                        app.unlocked(job);
+                        app.unlocked(rerun);
                         // The password was forgotten, so a new one is asked for.
                         if recovery {
                             let step = PwStep::Change {
@@ -1742,16 +1742,35 @@ impl App {
         }
     }
 
-    /// Runs the job that stopped to ask for a password again. A backup still copying another
-    /// phone cannot start a second one, so the new backup waits for it to end.
-    pub(crate) fn unlocked(&mut self, job: Option<Job>) {
-        if job != Some(Job::Backup) {
-            return;
+    /// Runs the job that stopped to ask for a password again, or the backup by itself with the
+    /// folder and choices it started with. While another command-bar job runs it waits in
+    /// `again` for that job to end.
+    pub(crate) fn unlocked(&mut self, job: Option<Rerun>) {
+        let Some(job) = job else { return };
+        match &job {
+            Rerun::Job(Job::Backup) => {}
+            Rerun::ByItself(by) => {
+                // The user is here now: the folder's used-up tries do not hold this backup back.
+                self.auto_tries.remove(&by.look.root);
+            }
+            Rerun::Job(_) => return,
         }
         if self.busy.load(Ordering::Relaxed) {
-            self.again = true;
+            if self.again.is_none() {
+                self.again = Some(job);
+            }
         } else {
-            self.start();
+            self.run_unlocked(job);
+        }
+    }
+
+    /// Runs what an unlocked question asked for: a backup by hand, or a backup by itself with
+    /// the folder and choices its phone started with.
+    fn run_unlocked(&mut self, job: Rerun) {
+        match job {
+            Rerun::Job(Job::Backup) => self.start(),
+            Rerun::ByItself(by) => self.back_up_by_itself(&by.serial, &by.model, None, &by.look),
+            Rerun::Job(_) => {}
         }
     }
 

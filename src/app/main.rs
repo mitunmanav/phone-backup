@@ -303,6 +303,23 @@ const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
     ("From the last year", None, Some(12)),
 ];
 
+/// Runs a job or a backup by itself again once the password it stopped for is typed.
+#[derive(Clone)]
+enum Rerun {
+    /// The job that stopped for the password.
+    Job(Job),
+    /// The backup by itself that stopped for its folder's password.
+    ByItself(Box<ByItself>),
+}
+
+/// A backup that started by itself: the phone, and its folder and choices.
+#[derive(Clone)]
+struct ByItself {
+    serial: String,
+    model: String,
+    look: auto::Look,
+}
+
 enum Ask {
     /// The backup, and how many older versions go with it.
     Delete(PathBuf, usize),
@@ -316,13 +333,13 @@ enum Ask {
     /// The backup to copy from, and the one chosen to copy into.
     Copy(PathBuf, Option<PathBuf>),
     /// A backup's password is needed: the backup, the password (or recovery key) being typed,
-    /// why the last try failed, the job to run again once it is unlocked, whether the
-    /// recovery key is typed instead of the password, and whether the backup has one.
+    /// why the last try failed, what to run again once it is unlocked, whether the recovery key
+    /// is typed instead of the password, and whether the backup has one.
     Unlock(
         PathBuf,
         zeroize::Zeroizing<String>,
         Option<String>,
-        Option<Job>,
+        Option<Rerun>,
         bool,
         bool,
     ),
@@ -354,10 +371,10 @@ enum Ask {
 }
 
 impl Ask {
-    /// Asks for the password of `root`, then runs `job` again when it stopped for it.
-    fn unlock(root: PathBuf, job: Option<Job>) -> Ask {
+    /// Asks for the password of `root`, then runs `rerun` when it stopped for it.
+    fn unlock(root: PathBuf, rerun: Option<Rerun>) -> Ask {
         let recovery = password::has_recovery(&root);
-        Ask::Unlock(root, Default::default(), None, job, false, recovery)
+        Ask::Unlock(root, Default::default(), None, rerun, false, recovery)
     }
 }
 
@@ -446,9 +463,9 @@ struct App {
     mtp_folders: Option<(String, Option<TopFolders>)>,
     /// `backup::mtp_folders` has the phone open: a backup in File transfer mode waits for it.
     mtp_reading: bool,
-    /// A backup was unlocked while another phone's was still copying: a new backup starts when
-    /// the running job ends.
-    again: bool,
+    /// A backup by hand or by itself was unlocked while another job was running: it runs when
+    /// that job ends.
+    again: Option<Rerun>,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -478,9 +495,9 @@ struct App {
     auto: BTreeMap<PathBuf, u64>,
     /// The choices of the last backup made by hand of each folder in `auto`.
     auto_picks: BTreeMap<PathBuf, Pick>,
-    /// The folder of the backup that started by itself and is running, and when it started
-    /// (Unix seconds); None for any other backup.
-    auto_running: Option<(PathBuf, u64)>,
+    /// The backup that started by itself and is running, and when it started (Unix seconds);
+    /// None for any other backup.
+    auto_running: Option<(ByItself, u64)>,
     /// For each folder in `auto`, when its last backup by itself started (Unix seconds) and how
     /// many started that day. Not saved: opening the app again starts the count anew.
     auto_tries: BTreeMap<PathBuf, (u64, u8)>,
@@ -915,7 +932,7 @@ impl App {
             choosing: false,
             mtp_folders: None,
             mtp_reading: false,
-            again: false,
+            again: None,
             status: String::new(),
             now: String::new(),
             fraction: None,

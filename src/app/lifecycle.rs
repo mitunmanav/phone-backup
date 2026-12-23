@@ -352,7 +352,7 @@ impl App {
             if yes {
                 self.cancel.stop();
                 // Stop also drops a backup that was waiting for this one to end.
-                self.again = false;
+                self.again = None;
                 if tool.is_some() {
                     self.tool_cancel.stop();
                 }

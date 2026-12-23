@@ -995,7 +995,7 @@ impl App {
         let report_saved = self.phones_failed.is_empty()
             && matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
-            Phase::Running if self.again => (
+            Phase::Running if self.again.is_some() => (
                 running_words(&self.status, &self.now).0,
                 "The unlocked backup runs when this one ends.".into(),
             ),

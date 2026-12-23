@@ -31,6 +31,12 @@ fn adb_serials(phones: &[Phone]) -> Vec<String> {
         .collect()
 }
 
+/// Whether a password question runs a backup once unlocked: a backup by hand or by itself does;
+/// questions that only unlock a backup for something else do not.
+fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
+    matches!(rerun, Some(Rerun::Job(Job::Backup) | Rerun::ByItself(_)))
+}
+
 impl App {
     /// Takes in one piece of news from a worker. Messages of a job other than the one running
     /// (or last run) are dropped: they would land on the wrong job's page.
@@ -50,8 +56,8 @@ impl App {
                     End::Backup(done, failed) => self.backup_ended(done, failed),
                 }
                 // A phone that already finished only copies what changed, so this is quick.
-                if std::mem::take(&mut self.again) {
-                    self.start();
+                if let Some(rerun) = self.again.take() {
+                    self.unlocked(Some(rerun));
                 }
             }
         }
@@ -74,9 +80,11 @@ impl App {
         // and a drive pulled out part way can end with a Summary but no saved report. A Summary
         // with files it could not read (`errors` or `problems`) still counts, or one unreadable
         // file would start a backup at every plug-in. The time kept is when it started.
-        if let Some((folder, started)) = self.auto_running.take()
-            && done.iter().any(|s| s.root == folder && s.report_saved)
-            && let Some(last) = self.auto.get_mut(&folder)
+        if let Some((by_itself, started)) = self.auto_running.take()
+            && done
+                .iter()
+                .any(|s| s.root == by_itself.look.root && s.report_saved)
+            && let Some(last) = self.auto.get_mut(&by_itself.look.root)
         {
             *last = started;
         }
@@ -217,8 +225,43 @@ impl App {
                 self.scan(&dir);
             }
             Msg::Locked(root) => {
-                let ask = Ask::unlock(root, Some(self.job));
-                self.offer_ask(ask);
+                let by_itself = match &self.auto_running {
+                    Some((by, _)) if by.look.root == root => Some(by.clone()),
+                    _ => None,
+                };
+                if let Some(by) = by_itself {
+                    // A backup by itself asks once while its question is open or waiting. A
+                    // question that already runs a backup stays; otherwise only the first one
+                    // takes the backup by itself over.
+                    let (mut asked, mut runs_backup) = (false, false);
+                    for ask in self.ask.iter().chain(&self.asks_waiting) {
+                        if let Ask::Unlock(path, _, _, rerun, ..) = ask
+                            && *path == root
+                        {
+                            asked = true;
+                            if runs_a_backup(rerun) {
+                                runs_backup = true;
+                            }
+                        }
+                    }
+                    if !asked {
+                        self.offer_ask(Ask::unlock(root, Some(Rerun::ByItself(Box::new(by)))));
+                    } else if !runs_backup {
+                        let first = self
+                            .ask
+                            .iter_mut()
+                            .chain(self.asks_waiting.iter_mut())
+                            .find_map(|ask| match ask {
+                                Ask::Unlock(path, _, _, rerun, ..) if *path == root => Some(rerun),
+                                _ => None,
+                            });
+                        if let Some(rerun) = first {
+                            *rerun = Some(Rerun::ByItself(Box::new(by)));
+                        }
+                    }
+                } else {
+                    self.offer_ask(Ask::unlock(root, Some(Rerun::Job(self.job))));
+                }
             }
             Msg::FolderSizes(sizes) => self.got_sizes(sizes),
             Msg::Restored(r) => match self.checking.take() {
@@ -552,15 +595,15 @@ mod tests {
         app.dest = file.path().join("backups");
         running(&mut app, Job::Backup, 1);
 
-        app.unlocked(Some(Job::Backup));
+        app.unlocked(Some(Rerun::Job(Job::Backup)));
 
-        assert!(app.again);
+        assert!(app.again.is_some());
         assert_eq!(app.job_id, 1, "nothing starts while the job runs");
         app.on_event(Event::End(
             1,
             End::Backup(Vec::new(), vec!["One: locked".into()]),
         ));
-        assert!(!app.again);
+        assert!(app.again.is_none());
         assert!(app.running() && app.job == Job::Backup);
         assert_eq!(app.job_id, 2);
 

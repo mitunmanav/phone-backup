@@ -216,7 +216,7 @@ impl App {
 
     /// Backs up the phone `serial` of `model` into `look.root`, as Back up now would, when that
     /// folder backs itself up and the rules allow it now; otherwise says why it did not.
-    fn back_up_by_itself(
+    pub(crate) fn back_up_by_itself(
         &mut self,
         serial: &str,
         model: &str,
@@ -245,7 +245,14 @@ impl App {
                 self.go(Tab::Backup);
                 self.start_with(look.dest().to_path_buf(), look.pick.clone());
                 if self.running() {
-                    self.auto_running = Some((look.root.clone(), now));
+                    self.auto_running = Some((
+                        ByItself {
+                            serial: serial.to_string(),
+                            model: model.to_string(),
+                            look: look.clone(),
+                        },
+                        now,
+                    ));
                     self.auto_tries
                         .insert(look.root.clone(), (now, tries.saturating_add(1)));
                     self.auto_said = Some(format!(
@@ -1060,6 +1067,14 @@ mod tests {
         }
     }
 
+    fn by_itself(root: &Path) -> ByItself {
+        ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: look(root),
+        }
+    }
+
     fn now() -> u64 {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1182,7 +1197,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         let started = now() - 10;
         assert!(app.begin(Job::Backup));
-        app.auto_running = Some((root.clone(), started));
+        app.auto_running = Some((by_itself(&root), started));
         let mut done = summary("Galaxy A14");
         done.root = root.clone();
         done.errors
@@ -1203,7 +1218,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         let started = now() - 10;
         assert!(app.begin(Job::Backup));
-        app.auto_running = Some((root.clone(), started));
+        app.auto_running = Some((by_itself(&root), started));
         let mut done = summary("Pixel 8");
         done.root = other;
 
@@ -1220,7 +1235,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         let started = now() - 10;
         assert!(app.begin(Job::Backup));
-        app.auto_running = Some((root.clone(), started));
+        app.auto_running = Some((by_itself(&root), started));
         let mut done = summary("Galaxy A14");
         done.root = root.clone();
         done.report_saved = false;
@@ -1236,7 +1251,7 @@ mod tests {
         let file = tempfile::NamedTempFile::new().unwrap();
         let root = file.path().join("backups").join("Galaxy A14_R58M");
         let mut app = plugged(None, &root, 0);
-        app.auto_running = Some((root.clone(), now() - 10));
+        app.auto_running = Some((by_itself(&root), now() - 10));
 
         app.start_with(file.path().join("backups"), Pick::default());
 
@@ -1256,7 +1271,7 @@ mod tests {
         let root = dir.path().join("Galaxy A14_R58M");
         let mut app = app();
         assert!(app.begin(Job::Backup));
-        app.auto_running = Some((root.clone(), now() - 10));
+        app.auto_running = Some((by_itself(&root), now() - 10));
         let mut done = summary("Galaxy A14");
         done.root = root.clone();
 
@@ -1289,6 +1304,431 @@ mod tests {
 
         assert!(!app.running());
         assert_eq!(app.auto_said, None);
+    }
+
+    #[test]
+    fn a_backup_by_itself_unlocked_runs_with_its_own_folder_and_choices() {
+        // A folder that cannot be made: each backup fails at once, with no phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let backups = file.path().join("backups");
+        let root = backups.join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let mut own = look(&root);
+        own.pick.apps = false;
+        own.pick.data = false;
+        app.dest = backups;
+        app.pick.apps = true;
+        app.pick.data = true;
+        app.auto_picks.insert(root.clone(), own.pick.clone());
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &own);
+        let id = app.job_id;
+        assert!(app.running(), "the backup by itself starts");
+        let picks_before = app.auto_picks.clone();
+
+        app.on_msg(Msg::Locked(root.clone()));
+        wait_for_end(&mut app, id);
+        let Some(Ask::Unlock(path, _, _, rerun, ..)) = app.ask.take() else {
+            panic!("the locked backup asks for its password");
+        };
+        assert_eq!(path, root);
+        assert!(
+            matches!(
+                &rerun,
+                Some(Rerun::ByItself(by))
+                    if by.serial == "R58M" && by.model == "Galaxy A14" && by.look == own
+            ),
+            "the question carries the backup by itself"
+        );
+        // The page's own Start would use this folder and choices if it ran instead.
+        app.held = Some((
+            "R58M".into(),
+            app.dest.clone(),
+            Some(Ok(Some((root.clone(), estimate::Held::new())))),
+        ));
+        assert_eq!(app.auto_folder(), Some(root.clone()));
+
+        app.unlocked(rerun);
+        assert!(app.running(), "the backup by itself starts again");
+        assert_eq!(
+            app.auto_picks, picks_before,
+            "the phone keeps its own choices"
+        );
+        assert_eq!(app.auto_picks[&root], own.pick);
+        let Some((by, _)) = &app.auto_running else {
+            panic!("the backup by itself is marked running");
+        };
+        assert_eq!(by.serial, "R58M");
+        assert_eq!(by.model, "Galaxy A14");
+        assert_eq!(by.look, own, "it backs up into its own folder");
+
+        let id = app.job_id;
+        let mut done = summary("Galaxy A14");
+        done.root = root.clone();
+        app.on_event(Event::End(id, End::Backup(vec![done], Vec::new())));
+        assert_ne!(app.auto[&root], 0, "the backup day is written");
+        wait_for_end(&mut app, id);
+
+        // A different folder chosen on the page is not where it backs up.
+        let mut app = plugged(None, &root, 0);
+        app.dest = file.path().join("elsewhere");
+        app.pick.apps = true;
+        app.pick.data = true;
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &own);
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        wait_for_end(&mut app, id);
+        let Some(Ask::Unlock(_, _, _, rerun, ..)) = app.ask.take() else {
+            panic!("the locked backup asks for its password");
+        };
+        app.unlocked(rerun);
+        let Some((by, _)) = &app.auto_running else {
+            panic!("the backup by itself is marked running");
+        };
+        assert_eq!(
+            by.look.root, root,
+            "it does not back up into the page's folder"
+        );
+        assert_eq!(by.look.pick, own.pick, "nor with the page's choices");
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+    }
+
+    #[test]
+    fn an_unlocked_backup_by_itself_waits_for_another_job_to_end() {
+        // A folder that cannot be made: the backup fails at once, with no phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let own = look(&root);
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: own.clone(),
+        };
+        app.auto_tries.insert(root.clone(), (now(), 3));
+        app.job_id = 1;
+        app.job = Job::Restore;
+        app.busy.store(true, Ordering::Relaxed);
+
+        app.unlocked(Some(Rerun::ByItself(Box::new(by))));
+        // One that already waits is not replaced.
+        app.unlocked(Some(Rerun::Job(Job::Backup)));
+
+        assert_eq!(app.job_id, 1, "nothing starts while another job runs");
+        assert!(
+            app.auto_running.is_none(),
+            "the backup by itself is not marked running yet"
+        );
+        assert_eq!(
+            app.auto_said, None,
+            "the backup by itself waits without a word"
+        );
+        assert_eq!(
+            app.auto_tries.get(&root),
+            None,
+            "the used-up tries are forgotten when the password is typed"
+        );
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Restored(Ok(("R58M".into(), 0)))),
+        ));
+        assert!(
+            app.running(),
+            "the backup by itself starts when the job ends"
+        );
+        let Some((by, _)) = &app.auto_running else {
+            panic!("the backup by itself is marked running");
+        };
+        assert_eq!(by.serial, "R58M");
+        assert_eq!(by.model, "Galaxy A14");
+        assert_eq!(by.look, own, "it backs up with its own folder and choices");
+        assert_eq!(app.auto_tries[&root].1, 1, "a fresh try is counted");
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+
+        // A waiting backup by hand is not replaced by a backup by itself.
+        let mut app = plugged(None, &root, 0);
+        app.dest = file.path().join("backups");
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: own.clone(),
+        };
+        app.job_id = 1;
+        app.job = Job::Restore;
+        app.busy.store(true, Ordering::Relaxed);
+        app.unlocked(Some(Rerun::Job(Job::Backup)));
+        app.unlocked(Some(Rerun::ByItself(Box::new(by))));
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Restored(Ok(("R58M".into(), 0)))),
+        ));
+        assert!(app.running(), "the waiting backup by hand starts");
+        assert!(
+            app.auto_running.is_none(),
+            "the waiting backup by hand was not replaced by a backup by itself"
+        );
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+
+        // Stop drops a waiting backup: the job's end starts nothing, and the tries stay gone.
+        let mut app = plugged(None, &root, 0);
+        app.auto_tries.insert(root.clone(), (now(), 3));
+        app.job_id = 1;
+        app.job = Job::Restore;
+        app.busy.store(true, Ordering::Relaxed);
+        app.unlocked(Some(Rerun::ByItself(Box::new(ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: own.clone(),
+        }))));
+        app.again = None;
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Restored(Ok(("R58M".into(), 0)))),
+        ));
+        assert!(!app.running(), "Stop drops the waiting backup");
+        assert!(app.auto_running.is_none());
+        assert_eq!(
+            app.auto_tries.get(&root),
+            None,
+            "the tries stay forgotten after Stop"
+        );
+    }
+
+    #[test]
+    fn a_backup_by_itself_takes_over_a_question_that_runs_no_backup() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let own = look(&root);
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            look: own.clone(),
+        };
+
+        // An open question that runs nothing takes over the backup by itself.
+        for rerun in [None, Some(Rerun::Job(Job::Restore))] {
+            let mut app = plugged(None, &root, 0);
+            app.auto_running = Some((by.clone(), now()));
+            app.ask = Some(Ask::unlock(root.clone(), rerun));
+            app.on_msg(Msg::Locked(root.clone()));
+            assert!(app.asks_waiting.is_empty(), "no second question is added");
+            assert!(matches!(
+                &app.ask,
+                Some(Ask::Unlock(path, _, _, Some(Rerun::ByItself(by)), ..))
+                    if *path == root && by.look == own
+            ));
+        }
+
+        // A question waiting behind another dialog takes over the backup by itself too.
+        let mut app = plugged(None, &root, 0);
+        app.auto_running = Some((by.clone(), now()));
+        app.ask = Some(Ask::Note("A title".into(), "A note".into()));
+        app.asks_waiting.push(Ask::unlock(root.clone(), None));
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::ByItself(by)), ..)]
+                if *path == root && by.look == own
+        ));
+
+        // If any question for the folder runs a backup, none of them changes.
+        let mut app = plugged(None, &root, 0);
+        app.auto_running = Some((by.clone(), now()));
+        app.ask = Some(Ask::unlock(root.clone(), None));
+        app.asks_waiting
+            .push(Ask::unlock(root.clone(), Some(Rerun::Job(Job::Backup))));
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Unlock(path, _, _, None, ..)) if *path == root
+        ));
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::Job(Job::Backup)), ..)] if *path == root
+        ));
+
+        // With two questions that run nothing, only the first takes the backup over.
+        let mut app = plugged(None, &root, 0);
+        app.auto_running = Some((by.clone(), now()));
+        app.ask = Some(Ask::unlock(root.clone(), None));
+        app.asks_waiting.push(Ask::unlock(root.clone(), None));
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Unlock(path, _, _, Some(Rerun::ByItself(by)), ..))
+                if *path == root && by.look == own
+        ));
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, None, ..)] if *path == root
+        ));
+
+        // A question that already runs a backup stays as it is.
+        let old = look(&root.join("old"));
+        for (rerun, expect_by_itself) in [
+            (Rerun::Job(Job::Backup), false),
+            (
+                Rerun::ByItself(Box::new(ByItself {
+                    serial: "OLD".into(),
+                    model: "Old phone".into(),
+                    look: old.clone(),
+                })),
+                true,
+            ),
+        ] {
+            let mut app = plugged(None, &root, 0);
+            app.auto_running = Some((by.clone(), now()));
+            app.ask = Some(Ask::unlock(root.clone(), Some(rerun)));
+            app.on_msg(Msg::Locked(root.clone()));
+            assert!(app.asks_waiting.is_empty(), "no second question is added");
+            let Some(Ask::Unlock(_, _, _, Some(rerun), ..)) = &app.ask else {
+                panic!("the question stays open");
+            };
+            match rerun {
+                Rerun::Job(Job::Backup) => assert!(
+                    !expect_by_itself,
+                    "the question keeps exactly the variant it started with"
+                ),
+                Rerun::ByItself(by) => assert!(
+                    expect_by_itself && by.serial == "OLD" && by.look == old,
+                    "the question keeps exactly the variant it started with"
+                ),
+                Rerun::Job(_) => panic!("the question keeps exactly the variant it started with"),
+            }
+        }
+    }
+
+    #[test]
+    fn an_unlocked_backup_by_itself_does_not_start_without_that_one_phone() {
+        // A folder that cannot be made: the backup fails at once, with no phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let own = look(&root);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &own);
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        wait_for_end(&mut app, id);
+        let Some(Ask::Unlock(_, _, _, rerun, ..)) = app.ask.take() else {
+            panic!("the locked backup asks for its password");
+        };
+        assert!(
+            matches!(&rerun, Some(Rerun::ByItself(by)) if by.serial == "R58M"),
+            "the question carries the backup by itself"
+        );
+        let first = app.phones.as_ref().unwrap()[0].clone();
+        let other = Phone::Adb {
+            serial: "X1".into(),
+            model: "Pixel 8".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        };
+
+        for (why, phones) in [
+            ("the phone is gone", Vec::new()),
+            ("another phone is the only one", vec![other.clone()]),
+            ("a second phone is connected", vec![first, other]),
+        ] {
+            app.phones = Some(phones);
+            app.unlocked(rerun.clone());
+            assert!(!app.running(), "{why}: nothing starts");
+            assert!(
+                app.auto_running.is_none(),
+                "{why}: no backup by itself is marked running"
+            );
+            assert_eq!(app.auto[&root], 0, "{why}: no backup is counted as done");
+        }
+    }
+
+    #[test]
+    fn a_backup_by_itself_asks_once_for_a_locked_folder() {
+        // A folder that cannot be made: each backup fails at once, with no phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+
+        // A second plug-in while the question is open adds no second question.
+        let mut app = plugged(None, &root, 0);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Unlock(path, _, _, Some(Rerun::ByItself(_)), ..)) if *path == root
+        ));
+        wait_for_end(&mut app, id);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(
+            app.asks_waiting.is_empty(),
+            "a second plug-in while the question is open adds no second question"
+        );
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Unlock(path, _, _, Some(Rerun::ByItself(_)), ..)) if *path == root
+        ));
+        wait_for_end(&mut app, id);
+
+        // A second plug-in while the question waits behind another dialog adds none either.
+        let mut app = plugged(None, &root, 0);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let id = app.job_id;
+        app.ask = Some(Ask::Note("A title".into(), "A note".into()));
+        app.on_msg(Msg::Locked(root.clone()));
+        wait_for_end(&mut app, id);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::ByItself(_)), ..)] if *path == root
+        ));
+        wait_for_end(&mut app, id);
+
+        // A backup by hand that finds the folder locked still asks as today.
+        let mut app = plugged(None, &root, 0);
+        app.job = Job::Backup;
+        app.ask = Some(Ask::unlock(root.clone(), None));
+        app.on_msg(Msg::Locked(root.clone()));
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::Job(Job::Backup)), ..)] if *path == root
+        ));
+    }
+
+    #[test]
+    fn three_used_up_tries_do_not_hold_back_an_unlocked_backup_by_itself() {
+        // A folder that cannot be made: each backup fails at once, with no phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let own = look(&root);
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &own);
+        let id = app.job_id;
+        app.on_msg(Msg::Locked(root.clone()));
+        wait_for_end(&mut app, id);
+        let Some(Ask::Unlock(_, _, _, rerun, ..)) = app.ask.take() else {
+            panic!("the locked backup asks for its password");
+        };
+        app.auto_tries.insert(root.clone(), (now(), 3));
+
+        app.unlocked(rerun);
+
+        assert!(
+            app.running(),
+            "the typed password starts the backup despite the used-up tries"
+        );
+        let Some((by, _)) = &app.auto_running else {
+            panic!("the backup by itself is marked running");
+        };
+        assert_eq!(by.look, own);
+        assert_eq!(app.auto_tries[&root].1, 1, "a fresh try is counted");
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
     }
 
     #[test]
