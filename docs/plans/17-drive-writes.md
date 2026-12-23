@@ -129,7 +129,7 @@ Tiny files of 8,000 bytes: 40 MB on the SSD, 8 MB on the stick. Every file was r
 
 The write budget test comes with group 2. The little check at every backup is a change of its own, after group 2.
 
-Before any code: a build plan, one review of it by a second reader, then the owner's go.
+How each is built, tested and undone, in 16 groups: [17-drive-writes-build.md](17-drive-writes-build.md).
 
 ## Agreed fixes and their conditions
 

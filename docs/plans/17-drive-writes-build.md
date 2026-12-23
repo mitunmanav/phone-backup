@@ -1,0 +1,217 @@
+# 17 Speed: the build plan for writing less to every drive
+
+How the 62 fixes of [17-drive-writes.md](17-drive-writes.md) are built. That page says why each is worth it and what was measured; this one says what changes, what protects the user's files afterwards,
+which test shows it, and how to undo it. **Nothing below is built yet.** Two of the 64 findings are not here: F12 (a photo window in the app, a feature of its own) and F44 (the restore report, which stays).
+
+## Rules
+
+1. One fix, one commit, on `claude/storage-check`. A large fix has several commits, each of which works alone.
+2. The test comes first and must fail for the right reason. Where files are saved, it cuts the job off at every step.
+3. No check, second read, flush or saved record is removed or weakened. **A fix that turns out to need that is left out and reported**, not built in a weaker form.
+4. Backups stay byte for byte. Backups, settings and locks of older versions keep working, and an older version of the app can still read a backup made by this one.
+5. Before each commit: `cargo fmt --all -- --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo medium`. On the build computer the clipboard test
+   `a_recovery_key_goes_on_the_clipboard_with_every_mark` failed before this work began and stops the groups after it, so `cargo test --no-fail-fast --bins --tests` runs too.
+6. Groups are built one after another, never two at once: many touch the same files. Each group is reviewed before the next starts.
+7. A fix marked **phone** or **Linux** is finished only after it passed there. Until then its line here says so.
+
+## Undoing
+
+- The tag `storage-fixes-start-2026-12-23` is the commit before the first fix. Each group starts with a tag `storage-fixes-group-<number>`.
+- One fix is undone with `git revert <commit>`: it adds a commit and loses nothing. When a later fix stands on it, the later one is reverted first; "Needs" below names them.
+- No fix changes how a backup is stored, except two that only add to it: F34 (one more field in a run's record) and the little check (where it got to). Both are ignored by older versions, so undoing never strands a backup.
+
+## The groups
+
+| Group | About | Fixes | Commits | Needs |
+|---|---|---|---|---|
+| 1 | Protect first | N5, F57, F58, N3, N2, N1, F13, F54 | 6 | - |
+| 2 | Locked files written once | F1, F21 | 5 | 1 (F13) |
+| 3 | Nothing changed, nothing written | F4, F6, write budget test | 3 | 2 |
+| 4 | Many files, one save | F2, F3, F36, F31 | 4 | 2, 3 |
+| 5 | Lists and renames | F18, F19, F8, F5, F24 | 5 | 2, 4 |
+| 6 | Not saved again when equal | F22, F23, F40, F47 | 4 | - |
+| 7 | Photos and odd files | F37, F38, F30 | 3 | 2 (F30) |
+| 8 | Copies opened in other programs | F55, F51, F52, F53 | 4 | 1 (F54) |
+| 9 | adb on the computer | F25, F27, F28, F29, F32 | 5 | - |
+| 10 | Helper and apps, phone | F43, F26, F14, F59, F20 | 5 | 2 |
+| 11 | Restore | F16, F46, F45, F42 | 3 | 10 (F43) |
+| 12 | Asking the phone less, phone | F15, N6, F49, F35 | 4 | 11 |
+| 13 | Reading less | F39, F33, F50, F56, F34, F48 | 6 | 3, 4 |
+| 14 | Password | F9, F11, F41, F10 | 4 | 5 |
+| 15 | Linux | F7, N4, N8 | 2 | 4 |
+| 16 | The little check | the check, F17 | 2 | 13 |
+
+## After every group, before the next one starts
+
+1. **Review:** every commit is read again against its line here, with the question which protection its old lines gave and where that is now.
+2. **Test:** all tests run again, not only those of the group.
+3. **Measure:** the `writes` timing runs are done again on an SSD and a USB stick, two rounds, and compared with the numbers from before the group. A group that saves time or reading is measured for that instead. The result
+   goes in the table below. A fix that does not gain what it promised is reported, and the owner decides whether it stays.
+4. **Look for more:** what still writes or reads more than it needs, now that this group is in? Each idea goes in the list below with its reason and its risk. It is not built inside the group; the owner decides.
+
+| Group | State | Measured after it |
+|---|---|---|
+| 1 | next | |
+
+**Ideas found on the way:** none yet.
+
+## Group 1: protect first
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| N5, F57 | `src/app/main.rs`, `prefs.rs`: settings in a file of the app's own, saved with `write_whole` only when they changed. The theme moves into `Prefs`; `persist_egui_memory` off; the old eframe file is read once and its `egui` key removed | An unreadable file is told apart from a missing one: the app says so and never picks another backup folder by itself | A cut at each step leaves the old or the new settings; old file carried over; unreadable file |
+| F58 | Settings no code reads are no longer saved | An old file that has them still loads | Load an old file, save, look at the keys |
+| N3, N2 | `src/disk/lock.rs`: under `HELD`, read the lock first; when it is this run's, add to the count and write nothing. Lock file gone while the count is above zero: make it again and add to the count | The lock goes only with the last job | Delete the lock with two jobs, end one, lock still there; a second job makes no flush |
+| N1 | `src/library/history.rs`, `prune.rs`: a run that changed nothing saves no record; prune counts real versions only. Such runs of older versions are not counted either | The newest real version is always kept; a run's folder goes only when truly empty | Ten empty backups push nothing out |
+| F13 | `src/backup/adb.rs` `room_needed`: add the size of the largest protected file and what locking adds | The check gets stricter, never looser | Free room between one and two copies: refused before anything is copied |
+| F54 | `read_page.rs` uses the picker's `no_room` | A check is added | Too little room: a clear message, no file |
+
+After F1 a file is no longer there twice, except when adb.exe copies it. F13 is then looked at again in group 2, and stays for that case.
+
+## Group 2: locked files written once (F1, F21)
+
+1. **A sealing writer in `src/store.rs`.** Bytes go in, locked bytes come out. It holds one chunk back, because the last chunk is marked in the file, and ends only on an explicit "finished". It gives both sums, of the plain
+   and of the locked bytes. Dropped without that call, it leaves a file that does not open. Tests: same result as today's sealing for sizes 0, 1, one chunk less one, one chunk, one chunk more one, many; cut at every step.
+2. **File transfer** (`src/backup/mtp.rs` `download`): writes through it. Size and second look at the phone come before "finished".
+3. **USB debugging, one file at a time** (`src/phone/link.rs` `fetch_on`, `src/backup/pull.rs`): the final place, and so the key's place, is passed down. adb.exe's own copies: as today.
+4. **USB debugging, the stream of small files** (`src/phone/tar.rs` `land`): the same.
+5. **Importing a protected archive** (`src/library/archive.rs`, F21 with it): read the mark first, lock each file as it is unpacked with the scope the mark claims, and hash the plain bytes on the way for the archive's own
+   checks. The mark is proven at the end as today; when it is false, everything is locked before the folder takes its name. Run records are then saved once, with every file's old, short and final name known.
+
+What still protects: every locked file has a staging name until it is whole and flushed; size, time and sums are checked as today; damage found in an archive is still named. New: no plain copy on the drive at all, shown by a test that looks for one
+during a protected backup. F13's extra room is then needed only for adb.exe's copies.
+
+## Group 3: nothing changed, nothing written
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F4 | `src/backup/data.rs`, `adb.rs`: a file's sum is dropped just before its first real change, not at the start. `keep_data` says whether it wrote | The drop still comes before the change and a failed drop stops it. Both names of a file are dropped. A file with no sum still gets one. Attachments and removals are covered too | Second backup with messages and apps: no list write; cut between drop and change |
+| F6 | `src/backup/mtp.rs` `download`: with "Check file contents", hash without a file; when it differs, download again as a normal copy | Stop, length and the look at the phone afterwards stay in both passes; the kept copy is still staged and flushed | Unchanged: no file made; changed: replaced, old one in history |
+| Budget | A normal test in `tests/it/disk.rs` holds each job to the bytes it may ask Windows to write (table in 17-drive-writes.md) | It fails when a later change writes more | Itself |
+
+## Group 4: many files, one save
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F2, F3 | `src/backup/mtp.rs`: the files of **one folder** go in batches of at most 200 files and 64 MB: downloaded and staged, flushed, their sums dropped in one save, announced in one log write, then renamed one by one. Two commits: replaced files, then new files | The order download, flush, drop, log, rename is today's. No batch goes over a folder's edge. New files are announced only when they lie flushed in staging, as USB debugging has always done | Cut after every step and every rename: `sha256sum -c` passes, each version of the history shows what it showed before; count the saves |
+| F36 | `src/backup/pull.rs` `group`: renamed files of one folder go together, up to 200, each under its own number in staging | Same flush, second look and log order. Two names that clash never meet, as the number is the name | Clash in capitals only, a `:` in a name, a file that fails among 200 |
+| F31 | A 1 MB buffer before the file in `link.rs` and `mtp.rs`, emptied before the flush. Its error is the copy's error. Stop still works between pieces | Sums are made of the bytes as they come; size check and flush unchanged | A write that fails only when the buffer empties is reported; cut at each step |
+
+A first backup of many tiny files in File transfer mode gains from the second commit of F3. The second reader did not agree to it; the reason (a line "added" for a file that never came) was
+checked in `as_of_in` and changes no version. The commit is separate so that it can go alone. **If its test shows any version changing, it is left out.**
+
+## Group 5: lists and renames
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F18 | `src/password/lists.rs`: a list's old signature goes in the save that adds the next list's new one; the last goes when the job ends, on an error too | Until then both are there, as between today's two saves. After a crash the next job tidies up before it saves | Cut at each step: no list of the app counts as changed; at the end one signature each |
+| F19 | `prune.rs`, `protect.rs`: signatures saved once after the loop, on an error too | Leftover lines are tidied before a name is used again; a signing that was cut off is finished next time | Cut in the loop, then prune again |
+| F8 | `archive.rs`: unpacked files are flushed in batches (200 files or 64 MB) with `flush_all_open` and the drive's own number of threads | The folder takes its name only after every flush went well | `an_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one`, with a flush that fails in the middle |
+| F5 | `pull.rs`: a folder the backup does not have is renamed once. Windows only. Announced first; link checks stay; any refusal goes back to file by file | The rename never replaces. Leftover staging folders of dead runs only are cleaned | Folder appears meanwhile, link in the way, cut before and after the rename; NTFS, FAT32 and exFAT |
+| F24 | `src/export/photos.rs`: plain renames that still refuse a taken name, then one flush of each target folder before "Done" | Each photo is flushed before its rename. **Only if a folder flush is shown to cover the renames; else it is left out** | Taken name refused; a failed folder flush is told to the user |
+
+## Group 6: not saved again when equal
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F22 | `src/export/mod.rs`: skip a text export whose file holds the same bytes. Calendar: only valid `DTSTAMP` values may differ | A link is never read as the file | Export twice, time unchanged; a broken stamp is written again |
+| F23 | `src/tools/contacts.rs`: skip only when the form the password asks for is there with the same text and the other form is not | One form only | `a_plain_copy_left_in_a_protected_backup_is_removed` |
+| F40 | `src/library/manage.rs`: `save_names` in place of `write_whole` | Same text, still saved whole | Merge without renamed files writes no list |
+| F47 | `src/restore/publish.rs`: compare the pending list before saving | A changed list is saved as today | Nothing sent: no save |
+
+## Group 7: photos and odd files
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F37 | `src/tools/heic.rs`: set the time only when it differs | The time is still looked at | `a_plain_jpg_left_in_a_protected_backup_is_sealed` |
+| F38 | `heic.rs`: after one photo cannot be saved, the others still are; Stop is asked between saves; any other kind of error ends it | The failed one is named | One failure in the middle of a batch |
+| F30 | `src/phone/tar.rs`: look at the first block before the file is made | An odd file is never kept; it is copied alone as today | No file is made for a file of zeros |
+
+## Group 8: copies opened in other programs
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F55 | `src/store.rs` `open_copy`: remove the empty folder after a failure | Only an empty folder goes | A failed copy leaves nothing |
+| F51 | `picker.rs`: a second click while the first copy is made does nothing | - | Two clicks, one copy |
+| F52 | `store.rs`: remember each copy with its sum and the locked file's random ID and size. Used again only when all three still fit and the backup is unlocked; else a new copy | A copy another program changed has another sum | Changed copy, changed backup file, locked again: each gives a new copy |
+| F53 | `picker.rs` `fetch`: the running copy goes on when phone and file are the same | Another phone or file ends it as today | Same file twice, another file, another phone |
+
+## Group 9: adb on the computer
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F25 | `src/disk/package.rs`: remember that the tools folder can be written; ask again after a failed write | Same question when it matters | Folder made read-only later |
+| F27 | `src/phone/setup.rs`: look at the target folder before the download too | The later look stays | Folder there: refused, nothing downloaded |
+| F28 | Unpack only the three needed files | The signature check is unchanged | A zip without one of them is refused |
+| F29 | Linux: read the list from curl's output, up to a size limit | Size and SHA-1 check of the zip unchanged | Existing list test |
+| F32 | `src/phone/adb.rs`: the app's own adb and its DLLs are opened with `disk::hold`, **then** their signature is checked, and they stay held. Any other adb: as today | Nothing can swap them while held. If they cannot be held: as today | Held: a change is refused, adb starts; let go: it can be replaced |
+
+## Group 10: helper and apps (phone)
+
+1. **F43.** `src/phone/link.rs`: an install that sends each file as a stream (`install-create`, `install-write -S <size> <session> <name> -`, `install-commit`), as adb does. `src/restore/apps.rs` uses it for locked installers. The sum is compared
+   before the commit; wrong sum, Stop, or an error sends `install-abandon`. A phone without this: today's way, with its flushed copy. The time of a file is set once.
+2. **F26.** `src/phone/helper.rs`: the helper is sent the same way from the app's memory. Fallback: today's file with a name of its own.
+3. **F14.** Only for users who keep the helper: use the one on the phone when its SHA-256 equals the carried one and it has every permission the job needs; else as today. The notice is closed whether or not the helper stays.
+4. **F59.** One line on the phone asks for the messages app and, only after a whole answer that does not name the helper, removes it; else it closes the notice. A cut-off or empty answer keeps the helper.
+5. **F20.** `src/phone/tar.rs`: remember a finished test for this connection, forget it at every disconnect; the test folder has a name of its own. A stopped test is never remembered.
+
+Tests: the fake phone for every answer and every error, then the phone tests on Android 6 and 14, with a damaged installer that must not be installed.
+
+## Group 11: restore
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F16, F46 | `src/restore/personal.rs`: attachments go as a stream with `Device::send`; the inbox is made once, and again after a failed batch. **Phone** | What did not end well is removed from the phone and its message left out. The size check on the phone stays | A send that breaks in the middle |
+| F45 | `src/restore/scratch.rs`: sweep at the start as today, make folders at the first copy | The sweep stays at every restore | No copy needed: no folder |
+| F42 | `src/restore/files.rs`: the one walk also cleans; then the places it skips are cleaned (top level, `history`, `apps`, `data`, missing cards) | Every place is still cleaned once | A leftover in each place is gone |
+
+## Group 12: asking the phone less (phone)
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F15 | `src/restore/files.rs`: the same `find`, only of the folders the restore touches, after asking whether the storage answers at all | No answer or an error stops the restore as today. A folder that is not there counts as empty only when the phone says so. Names compared without capitals. Each batch still asks again | Broken storage, missing folder, unreadable folder, capitals |
+| N6 | `src/tools/free.rs`: put a changed file back with `mv -n`, then look | A new file is never written over | A file that appears in between |
+| F49 | `free.rs` `match_on_phone`: the first look uses size and time from the phone; the hash right before each delete stays. The number shown before is then "up to" | Nothing is deleted without today's full proof. Needs N6 | Same size and time, other contents: stays on the phone |
+| F35 | `link.rs`: a failed direct copy is tried once more on a new connection before adb.exe; not when the phone answered with an error | adb.exe's copies are still read for their sum | One failure: direct; two: adb.exe |
+
+## Group 13: reading less
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F39 | `prune.rs`, `history.rs`: read the records, not every file | Same error for a history that cannot be read | Count the walks |
+| F33 | Lists already read are passed on. Right before a save the list's size and time are looked at, and it is read again when they changed | Damage made in between is still kept aside | List changed between read and save |
+| F50 | `src/tools/dupes.rs`: only the deleted and set-aside files are asked about, old names included, by the drive's rule for capitals | A file missing for another reason keeps its line, so Verify names it | Set aside, capitals, another missing file |
+| F56 | `picker.rs` `scan`: use a list less than ten seconds old when the folder is the same and no job ended since | Every change by the app reads again | Job in between, other folder |
+| F34 | `src/backup/local.rs`: a run that ended well and left nothing notes that in its record, which is saved anyway. Later backups skip those folders. All are searched when a lock was taken over, a password change is unfinished, or a folder could not be read. Measured first; under a second on a stick, it is left out | A leftover of a run without the note is still found | Leftover in each kind of run |
+| F48 | `src/export/photos.rs`: after a full compare, remember both files' ID, size, time and change time in the app's own folder, without names. Skip only when all are equal. Not on FAT or exFAT | Any change to a file changes its change time; no note, or a damaged one, means a full compare | Same size and time, other contents: compared and exported |
+
+## Group 14: password, last on purpose
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F9 | `src/password/lock.rs` `save_with`: write only the copy that differs; after a failure put back only what this save changed | A damaged second copy is still repaired | Each copy damaged in turn; cut at each step |
+| F11 | `src/password/protect.rs` `sum_to_list`: when the listed file is the kept one, its listed sum is used | It was just compared | `a_copy_left_by_a_crash_before_the_delete_is_tidied` |
+| F41 | `history.rs`: a damaged record is linked under a staging name and renamed over the old aside; else copied | The original stays until then | An older aside there; a drive without links |
+| F10 | `protect.rs`: no marker when a look first finds no file to change, no leftover, no list to correct and no old password file. Setting and removing a password keep their own kinds | The marker is there before the first change and until the last | Each of the four reasons alone sets it |
+
+## Group 15: Linux
+
+| Fix | Change | What still protects | Test |
+|---|---|---|---|
+| F7 | One `syncfs` for a batch, on a folder opened before the first write, then one `fsync` of a file, as `syncfs` does not empty a FAT drive's own memory. Kernels before 5.8: as today | An earlier write error counts, and the folder opened is the drive written to | A failed write before the `syncfs`; drive pulled |
+| N4, N8 | A job that only read flushes the lock's folder. "Free up space" flushes the way of F7 | The lock's removal is on the drive; the backup is before a phone file goes | Count the flushes |
+
+This group can be tested only on Linux: by the checks on GitHub after a push, which the owner starts, and with a real FAT stick.
+
+## Group 16: the little check at every backup
+
+1. **The check.** After a backup its new copies are read back from the drive, and then a part of the older ones, for about a minute in all; it goes on next time where it ended. It only reads. It must read past the computer's memory
+   (Windows: `FILE_FLAG_NO_BUFFERING`), and Stop ends it. A bad file is named and nothing is changed by itself. Where it got to is kept in the run's record, or, when nothing changed, in the app's own folder.
+2. **F17.** Then a plain photo's preview is read alone, without the rest of the photo. Locked photos: read to the end as today. Without the check, F17 is not built.
+
+## What the user will notice
+
+- Backups that changed nothing are no longer in the list of versions (N1).
+- Scroll places and open sections start fresh at each start (F57).
+- A backup takes up to about a minute longer (group 16).
+- "Free up space" says "up to" before it checks each file (F49).
