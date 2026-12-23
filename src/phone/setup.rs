@@ -73,12 +73,17 @@ fn run_tool(c: &mut Command) -> Result<(), String> {
 /// Downloads Google's Platform Tools into this app's tools folder, where `adb_path` looks. The
 /// caller has the user's agreement to Google's terms.
 pub fn get_adb() -> Result<(), String> {
+    // This writes there, so it goes by what the folder allows now, not by a remembered answer.
+    crate::disk::check_tools_dir_again();
     let dir = crate::disk::tools_dir().ok_or(crate::by_system!(
         "This app's folder cannot be found.",
         "Your home folder cannot be found."
     ))?;
-    make_tools_dir(&dir)?;
-    get_adb_into(&dir)
+    let got = make_tools_dir(&dir).and_then(|()| get_adb_into(&dir));
+    if got.is_err() {
+        crate::disk::check_tools_dir_again();
+    }
+    got
 }
 
 fn make_tools_dir(dir: &Path) -> Result<(), String> {

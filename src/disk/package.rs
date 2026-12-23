@@ -2,6 +2,8 @@
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+#[cfg(any(not(target_os = "linux"), test))]
+use std::sync::Mutex;
 
 /// True when Windows runs this app from a Microsoft Store package.
 #[cfg(windows)]
@@ -55,7 +57,10 @@ pub fn tools_dir() -> Option<PathBuf> {
     let exe_dir = exe_dir();
     let packaged = is_packaged();
     // The Store version's own folder is never used, so there is no need to try writing there.
-    let writable = !packaged && exe_dir.as_deref().is_some_and(can_write_in);
+    let writable = !packaged
+        && exe_dir
+            .as_deref()
+            .is_some_and(|d| writable(&WRITABLE, d, can_write_in));
     let local = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
     pick_tools_dir(packaged, exe_dir.as_deref(), writable, local.as_deref())
 }
@@ -122,6 +127,34 @@ fn exe_dir() -> Option<PathBuf> {
     std::env::current_exe()
         .ok()
         .and_then(|e| e.parent().map(Path::to_path_buf))
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+/// Whether `dir` can be written: `ask` once, then the answer is remembered. Only a good answer
+/// is, and only for the folder it was asked for.
+fn writable(known: &Mutex<Option<PathBuf>>, dir: &Path, ask: impl FnOnce(&Path) -> bool) -> bool {
+    let mut known = known.lock().unwrap_or_else(|e| e.into_inner());
+    if known.as_deref() == Some(dir) {
+        return true;
+    }
+    let can = ask(dir);
+    *known = can.then(|| dir.to_path_buf());
+    can
+}
+
+#[cfg(any(not(target_os = "linux"), test))]
+fn forget(known: &Mutex<Option<PathBuf>>) {
+    *known.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
+
+/// The folder last found writable, for [`tools_dir`], which many screens ask on every look.
+#[cfg(not(target_os = "linux"))]
+static WRITABLE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Makes the next [`tools_dir`] try writing again: for before and after a write there failed.
+pub fn check_tools_dir_again() {
+    #[cfg(not(target_os = "linux"))]
+    forget(&WRITABLE);
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -199,6 +232,44 @@ mod tests {
     fn two_write_checks_never_share_a_file_name() {
         // Two threads checking the same folder at once must not trip over each other's file.
         assert_ne!(probe_name(), probe_name());
+    }
+
+    #[test]
+    fn a_folder_found_writable_is_not_asked_again_until_a_write_there_fails() {
+        let known = Mutex::new(None);
+        let asked = std::cell::Cell::new(0);
+        let can = std::cell::Cell::new(true);
+        let ask = |_: &Path| {
+            asked.set(asked.get() + 1);
+            can.get()
+        };
+        assert!(writable(&known, Path::new(EXE), ask));
+        assert!(writable(&known, Path::new(EXE), ask));
+        assert_eq!(asked.get(), 1);
+
+        // Made read-only later: noticed once a write there failed.
+        can.set(false);
+        forget(&known);
+        assert!(!writable(&known, Path::new(EXE), ask));
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn only_a_good_answer_is_remembered_and_only_for_its_own_folder() {
+        let known = Mutex::new(None);
+        let asked = std::cell::Cell::new(0);
+        let ask = |dir: &Path| {
+            asked.set(asked.get() + 1);
+            dir == Path::new(EXE)
+        };
+        assert!(!writable(&known, Path::new(LOCAL), ask));
+        assert!(!writable(&known, Path::new(LOCAL), ask));
+        assert_eq!(asked.get(), 2);
+
+        assert!(writable(&known, Path::new(EXE), ask));
+        assert!(writable(&known, Path::new(EXE), ask));
+        assert!(!writable(&known, Path::new(LOCAL), ask));
+        assert_eq!(asked.get(), 4);
     }
 
     #[test]
