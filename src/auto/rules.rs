@@ -7,6 +7,11 @@ use crate::export::time::local;
 /// empty it.
 pub const BATTERY_LEAST: u8 = 15;
 
+/// The most backups by itself one folder may start in a day. A phone that keeps dropping off
+/// and coming back must not start a backup at every plug-in all day, nor queue a password
+/// dialog each time.
+pub const TRIES_A_DAY: u8 = 3;
+
 /// Why a backup on plug-in did not start.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Wait {
@@ -14,6 +19,8 @@ pub enum Wait {
     Busy,
     /// The phone already backed itself up today.
     DoneToday,
+    /// The phone already tried to back itself up the most times today.
+    TriedToday,
     /// The battery is this low and the phone is not charging.
     LowBattery(u8),
     /// The backup drive has no room for what is new.
@@ -32,6 +39,9 @@ impl Wait {
                     "{model} already backed up by itself today. Press Back up now for another backup."
                 )
             }
+            Wait::TriedToday => format!(
+                "{model} did not back up by itself: it tried {TRIES_A_DAY} times today and none finished. Press Back up now to try again."
+            ),
             Wait::LowBattery(level) => format!(
                 "{model} did not back up by itself: its battery is at {level}%. Charge it, or press Back up now."
             ),
@@ -64,6 +74,15 @@ pub fn check(
     room: &Room,
 ) -> Result<(), Wait> {
     check_with(busy, last, now, battery, room, &local_day)
+}
+
+/// Whether a backup by itself may start again today, once `tried` started for one folder.
+pub fn tries_left(tried: u8) -> Result<(), Wait> {
+    if tried >= TRIES_A_DAY {
+        Err(Wait::TriedToday)
+    } else {
+        Ok(())
+    }
 }
 
 fn check_with(
@@ -177,6 +196,17 @@ mod tests {
         };
         assert_eq!(ready(false, None, None, tight), Ok(()));
         assert_eq!(ready(false, None, None, Room::Unknown), Ok(()));
+    }
+
+    #[test]
+    fn tries_by_itself_are_limited_to_three_a_day() {
+        assert_eq!(tries_left(0), Ok(()));
+        assert_eq!(tries_left(2), Ok(()));
+        assert_eq!(tries_left(3), Err(Wait::TriedToday));
+        assert_eq!(
+            Wait::TriedToday.words("Galaxy A14"),
+            "Galaxy A14 did not back up by itself: it tried 3 times today and none finished. Press Back up now to try again."
+        );
     }
 
     #[test]

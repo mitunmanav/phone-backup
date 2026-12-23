@@ -69,6 +69,17 @@ impl App {
         self.learn_speed(&done);
         // The backup added to the phone's folder: what it holds is read again.
         self.held = None;
+        // A backup by itself counts as done only when it gained a Summary of its folder whose
+        // report was saved: Stop, an unplugged phone or a missing password ends with no Summary,
+        // and a drive pulled out part way can end with a Summary but no saved report. A Summary
+        // with files it could not read (`errors` or `problems`) still counts, or one unreadable
+        // file would start a backup at every plug-in. The time kept is when it started.
+        if let Some((folder, started)) = self.auto_running.take()
+            && done.iter().any(|s| s.root == folder && s.report_saved)
+            && let Some(last) = self.auto.get_mut(&folder)
+        {
+            *last = started;
+        }
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
         self.finished(clean);
@@ -296,6 +307,7 @@ impl App {
         self.drills.remove(path);
         self.auto.remove(path);
         self.auto_picks.remove(path);
+        self.auto_tries.remove(path);
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);

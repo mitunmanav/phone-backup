@@ -857,6 +857,7 @@ impl App {
                         self.auto.insert(folder, 0);
                     } else {
                         self.auto_picks.remove(&folder);
+                        self.auto_tries.remove(&folder);
                         self.auto.remove(&folder);
                     }
                 }

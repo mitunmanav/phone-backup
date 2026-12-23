@@ -6,4 +6,4 @@ mod look;
 mod rules;
 
 pub use look::{Look, look};
-pub use rules::{BATTERY_LEAST, Wait, arrived, check, same_day};
+pub use rules::{BATTERY_LEAST, TRIES_A_DAY, Wait, arrived, check, same_day, tries_left};

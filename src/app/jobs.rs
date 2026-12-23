@@ -81,6 +81,7 @@ impl App {
         self.result = None;
         self.phones_failed.clear();
         self.auto_said = None;
+        self.auto_running = None;
         let fail = |e| End::Backup(Vec::new(), vec![e]);
         self.spawn_job(fail, move |report| {
             let adb: Vec<_> = phones
@@ -233,12 +234,19 @@ impl App {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs());
         let last = (last > 0).then_some(last);
-        match auto::check(self.running(), last, now, battery, &look.room) {
+        let tries = self.auto_tries.get(&look.root).map_or(0, |&(when, count)| {
+            if auto::same_day(when, now) { count } else { 0 }
+        });
+        match auto::check(self.running(), last, now, battery, &look.room)
+            .and_then(|()| auto::tries_left(tries))
+        {
             Ok(()) => {
                 self.go(Tab::Backup);
                 self.start_with(look.dest().to_path_buf(), look.pick.clone());
                 if self.running() {
-                    self.auto.insert(look.root.clone(), now);
+                    self.auto_running = Some((look.root.clone(), now));
+                    self.auto_tries
+                        .insert(look.root.clone(), (now, tries.saturating_add(1)));
                     self.auto_said = Some(format!(
                         "{model} started a backup by itself when it was plugged in."
                     ));
@@ -1057,6 +1065,58 @@ mod tests {
             .map_or(0, |d| d.as_secs())
     }
 
+    /// Lets the job `id` finish on its worker and hands its end to `app`.
+    fn wait_for_end(app: &mut App, id: u64) {
+        let ended = loop {
+            let ev = app
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the job ends");
+            if matches!(&ev, Event::End(job, _) if *job == id) {
+                break ev;
+            }
+        };
+        app.on_event(ended);
+    }
+
+    #[test]
+    fn a_folder_tries_at_most_three_backups_by_itself_a_day() {
+        // A folder that cannot be made: each backup by itself fails at once, with no phone
+        // touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+
+        for _ in 0..3 {
+            app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+            assert!(
+                app.running(),
+                "each of the first three plug-ins starts a backup"
+            );
+            let id = app.job_id;
+            wait_for_end(&mut app, id);
+        }
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let started = app.running();
+        if started {
+            let id = app.job_id;
+            wait_for_end(&mut app, id);
+        }
+        assert!(!started, "the fourth plug-in starts nothing");
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(
+            said.contains("tried 3 times today and none finished"),
+            "{said}"
+        );
+
+        // Tries of an earlier day do not hold a backup back.
+        app.auto_tries.insert(root.clone(), (now() - 2 * 86_400, 3));
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        assert!(app.running(), "a new day starts a backup again");
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+    }
+
     #[test]
     fn a_phone_plugged_in_during_another_job_says_it_waited() {
         let root = env::temp_dir().join("Galaxy A14_R58M");
@@ -1086,6 +1146,123 @@ mod tests {
         assert!(!app.running());
         let said = app.auto_said.clone().unwrap_or_default();
         assert!(said.contains("already backed up by itself today"), "{said}");
+    }
+
+    #[test]
+    fn a_backup_by_itself_that_ends_with_an_error_is_not_counted() {
+        // A folder that cannot be made: the backup started by itself fails at once, with no
+        // phone touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+
+        assert!(!app.running());
+        assert!(app.auto_running.is_none());
+        assert_eq!(
+            app.auto[&root], 0,
+            "a backup by itself that failed is not counted as done"
+        );
+        app.back_up_by_itself("R58M", "Galaxy A14", Some(8), &look(&root));
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(
+            !said.contains("already backed up by itself today"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn a_backup_by_itself_that_saved_a_summary_is_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let started = now() - 10;
+        assert!(app.begin(Job::Backup));
+        app.auto_running = Some((root.clone(), started));
+        let mut done = summary("Galaxy A14");
+        done.root = root.clone();
+        done.errors
+            .push("files/DCIM/a.jpg could not be read.".into());
+        done.problems.push("A list could not be saved.".into());
+
+        app.on_event(Event::End(app.job_id, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.auto[&root], started);
+        assert!(app.auto_running.is_none());
+    }
+
+    #[test]
+    fn a_backup_by_itself_counts_no_summary_of_another_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups").join("Galaxy A14_R58M");
+        let other = dir.path().join("backups").join("Pixel 8_X1");
+        let mut app = plugged(None, &root, 0);
+        let started = now() - 10;
+        assert!(app.begin(Job::Backup));
+        app.auto_running = Some((root.clone(), started));
+        let mut done = summary("Pixel 8");
+        done.root = other;
+
+        app.on_event(Event::End(app.job_id, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_running.is_none());
+    }
+
+    #[test]
+    fn a_backup_by_itself_with_an_unsaved_report_is_not_counted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let started = now() - 10;
+        assert!(app.begin(Job::Backup));
+        app.auto_running = Some((root.clone(), started));
+        let mut done = summary("Galaxy A14");
+        done.root = root.clone();
+        done.report_saved = false;
+
+        app.on_event(Event::End(app.job_id, End::Backup(vec![done], Vec::new())));
+
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_running.is_none());
+    }
+
+    #[test]
+    fn a_backup_started_by_hand_after_one_by_itself_writes_nothing() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.auto_running = Some((root.clone(), now() - 10));
+
+        app.start_with(file.path().join("backups"), Pick::default());
+
+        assert!(app.auto_running.is_none());
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
+        assert_eq!(app.auto[&root], 0);
+        let mut done = summary("Galaxy A14");
+        done.root = root.clone();
+        app.on_event(Event::End(id, End::Backup(vec![done], Vec::new())));
+        assert_eq!(app.auto[&root], 0);
+    }
+
+    #[test]
+    fn a_folder_no_longer_chosen_is_not_counted_by_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Galaxy A14_R58M");
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        app.auto_running = Some((root.clone(), now() - 10));
+        let mut done = summary("Galaxy A14");
+        done.root = root.clone();
+
+        app.on_event(Event::End(app.job_id, End::Backup(vec![done], Vec::new())));
+
+        assert!(!app.auto.contains_key(&root));
+        assert!(app.auto_running.is_none());
     }
 
     #[test]
