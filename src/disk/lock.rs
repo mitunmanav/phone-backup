@@ -4,7 +4,7 @@
 //! that names the process and computer holding it. Its staging name keeps it out of every walk,
 //! list and archive of the backup.
 
-use super::staging::{patiently, reserve, reserve_beside, staging_path};
+use super::staging::{count_open, patiently, reserve, reserve_beside, staging_path};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -201,25 +201,19 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
     let mut held_here = HELD.lock().unwrap_or_else(|e| e.into_inner());
     // A few tries: another run may take or remove the lock between two steps.
     for _ in 0..5 {
-        match make_whole(&path, &me.text()) {
-            Ok(()) => {
-                held_here.insert(key.clone(), 1);
-                return Ok(BackupLock { path, key });
-            }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(e) => return Err(cannot(e)),
-        }
+        // Read before anything is written: a folder this run holds already only counts one more.
         let held = match fs::read_to_string(&path) {
             // Being written by a run on a drive that cannot link files (see `make_whole`).
             Ok(text) if text.is_empty() && just_made(&path) => {
                 return Err(in_use(root, &path, &Holder::unknown()));
             }
-            Ok(text) => Holder::read(&text),
-            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Ok(text) => Some(Holder::read(&text)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
             Err(e) => return Err(cannot(e)),
         };
         match held {
-            Some(h) if h.pid == me.pid && h.here() => match held_here.get_mut(&key) {
+            None => {}
+            Some(Some(h)) if h.pid == me.pid && h.here() => match held_here.get_mut(&key) {
                 Some(holds) => {
                     *holds = holds.saturating_add(1);
                     return Ok(BackupLock { path, key });
@@ -227,9 +221,20 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
                 // Left by an earlier process that had this number: no job here holds it.
                 None => take_over(&path).map_err(cannot)?,
             },
-            Some(h) if !h.ended(me.since) => return Err(in_use(root, &path, &h)),
+            Some(Some(h)) if !h.ended(me.since) => return Err(in_use(root, &path, &h)),
             // Ended, or not a lock this app wrote whole: a crash cut it short.
             _ => take_over(&path).map_err(cannot)?,
+        }
+        match make_whole(&path, &me.text()) {
+            Ok(()) => {
+                // Counted with the jobs that held it before its file was deleted from outside:
+                // the lock stays until the last of them is done.
+                let holds = held_here.entry(key.clone()).or_insert(0);
+                *holds = holds.saturating_add(1);
+                return Ok(BackupLock { path, key });
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(cannot(e)),
         }
     }
     Err(cannot(io::Error::other("its lock kept changing")))
@@ -241,6 +246,7 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
 /// written: for that moment it is empty, which [`just_made`] tells apart from a lock left
 /// empty by a crash.
 fn make_whole(path: &Path, text: &str) -> io::Result<()> {
+    count_open(path);
     let (aside, mut file) = reserve_beside(path)?;
     let written = file
         .write_all(text.as_bytes())
@@ -354,6 +360,7 @@ impl Drop for BackupLock {
 
 #[cfg(test)]
 mod tests {
+    use super::super::staging::opened_under;
     use super::*;
 
     fn now() -> u64 {
@@ -536,6 +543,65 @@ mod tests {
         assert!(lock_path(dir.path()).exists());
         drop(second);
         assert!(!lock_path(dir.path()).exists());
+    }
+
+    /// Another program deletes the lock file while a job works, and a second job starts: the
+    /// file is there again, and stays until both are done.
+    #[test]
+    fn a_lock_deleted_from_outside_is_made_again_and_still_counts_every_job() {
+        for first_ends_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = lock_path(dir.path());
+            let first = lock_backup(dir.path()).unwrap();
+            fs::remove_file(&path).unwrap();
+
+            let second = lock_backup(dir.path()).unwrap();
+
+            assert!(path.exists());
+            let (ends, stays) = match first_ends_first {
+                true => (first, second),
+                false => (second, first),
+            };
+            drop(ends);
+            assert!(path.exists(), "a job still works in the folder");
+            drop(stays);
+            assert!(!path.exists());
+        }
+    }
+
+    /// The lock was deleted from outside and another computer took the folder: a second job here
+    /// is refused, and the first job's end leaves the other computer's lock.
+    #[test]
+    fn a_lock_another_run_took_after_ours_was_deleted_is_never_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_path(dir.path());
+        let first = lock_backup(dir.path()).unwrap();
+        let other = Holder {
+            computer: "OTHER-PC-0".into(),
+            machine: "0123456789abcdef0123456789abcdef".into(),
+            ..Holder::me()
+        };
+        // Told apart by name here, and by machine ID where there is one.
+        fs::write(&path, other.text()).unwrap();
+
+        let refused = lock_backup(dir.path()).unwrap_err();
+
+        assert!(refused.contains("OTHER-PC-0"), "{refused}");
+        drop(first);
+        assert_eq!(fs::read_to_string(&path).unwrap(), other.text());
+    }
+
+    /// A second job of this run reads the lock, and writes nothing.
+    #[test]
+    fn a_second_job_of_this_run_writes_no_lock_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_backup(dir.path()).unwrap();
+        assert_eq!(opened_under(dir.path()), 1);
+
+        let second = lock_backup(dir.path()).unwrap();
+
+        assert_eq!(opened_under(dir.path()), 1);
+        drop((first, second));
     }
 
     /// A lock naming this process that no job of this run holds was left by an earlier process
