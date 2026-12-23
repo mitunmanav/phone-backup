@@ -1351,7 +1351,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{keep_data, update_sums};
+    use crate::backup::update_sums;
     use crate::disk::{After, cut_off, opened_under};
     use crate::library::prune::{prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
@@ -1562,6 +1562,10 @@ mod tests {
         };
 
         let rec = Recorder::named(root, "r1", 1);
+        let keep_data = |rec: &Recorder, path: &Path, text: &str| {
+            let saved = crate::backup::keep_data(rec, path, text, &mut |_| Ok(()));
+            saved.map(|file| file.at)
+        };
         let at = keep_data(&rec, &sms, "one").unwrap();
         assert_eq!(at, crypt::sealed_path(&sms));
         assert!(!sms.exists());

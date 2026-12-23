@@ -1,11 +1,11 @@
 //! Backing up a phone over adb: listing, measuring and pulling its files and apps.
 
 use crate::backup::checksums::{
-    Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
-    load_sum_file, read_sums, renamed_damage_note, save_renamed, unhashed, update_sums_before,
-    update_sums_with,
+    Before, CHECKSUMS, Changing, Hasher, Held, RENAMED, drop_sums, give_back_sums,
+    load_renamed_counted, load_sum_file, read_sums, renamed_damage_note, save_renamed, unhashed,
+    update_sums_before, update_sums_with,
 };
-use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
+use crate::backup::data::{BeforeChange, DataFile, keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
 use crate::backup::local::{
     CHECKING_HERE, COUNT_EVERY, DATA, Disk, Stamp, app_too_big_for_fat32, backup_sum, checked_here,
@@ -767,17 +767,17 @@ pub fn adb_backup_run(
     // its older set whole instead.
     let stale = stale_apks(disk.files.keys(), &apps, &failed);
     let lists_to_save = piece_lists(&pieces, &failed);
-    // What changes below loses its sum first, as the copies did, so a crash before the sums
-    // are saved leaves no old sum beside a changed file; what is left as it was gets it back.
+    // Before the first of these changes, all lose their sums, as the copies did, so a crash before
+    // the sums are saved leaves no old sum beside a changed file; what is left as it was gets it
+    // back. When none changes, the checksum file is not written.
     let mut changing = stale.clone();
     for (path, _) in &lists_to_save {
         changing.push(path.clone());
         changing.push(crypt::sealed_path(path));
     }
-    let mut held = Held::default();
-    copy.drop_sums(&root, &changing, &mut held)
-        .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
-    problems.extend(move_stale(&rec, &stale));
+    let mut changing = Changing::new(&root, &mut copy.sums.0, changing);
+    let mut before = |path: &Path| changing.before(path);
+    problems.extend(move_stale(&rec, &stale, &mut before));
     // An app whose new pieces did not all arrive keeps its older list too, sealed or not: still
     // there, not gone.
     let kept_lists: Vec<PathBuf> = pieces
@@ -788,14 +788,21 @@ pub fn adb_backup_run(
         .collect();
     let mut lists = Vec::new();
     for (path, text) in lists_to_save {
-        match keep_data(&rec, &path, &text) {
-            Ok(saved) => lists.push(saved),
+        match keep_data(&rec, &path, &text, &mut before) {
+            Ok(saved) => {
+                copy.ready
+                    .extend(saved.unchanged.map(|sum| (saved.at.clone(), sum)));
+                lists.push(saved.at);
+            }
             Err(e) => problems.push(format!(
                 "The list of pieces in {} could not be saved ({e}), so a restore cannot check that app is whole.",
                 path.parent().unwrap_or(&root).display()
             )),
         }
     }
+    let (held, wrote) = changing.done();
+    // Written again, the file has no damaged lines left.
+    copy.sums.1 &= !wrote;
     let mut ran: HashSet<PathBuf> = listed
         .iter()
         .filter(|p| !failed.contains(p))
@@ -1087,12 +1094,14 @@ fn stale_apks<'a>(
         .collect()
 }
 
-/// Moves the `stale` installers into history; a problem line for each one that could not be.
-fn move_stale(rec: &Recorder, stale: &[PathBuf]) -> Vec<String> {
+/// Moves the `stale` installers into history, each after `before`; a problem line for each one
+/// that could not be.
+fn move_stale(rec: &Recorder, stale: &[PathBuf], before: &mut BeforeChange) -> Vec<String> {
     stale
         .iter()
         .filter_map(|old| {
-            rec.move_old(old).err().map(|e| {
+            let moved = before(old).and_then(|()| rec.move_old(old));
+            moved.err().map(|e| {
                 format!(
                     "An old piece of an app, {}, could not be moved into history ({e}), so a restore may install it with the newer pieces.",
                     old.display()
@@ -1176,22 +1185,6 @@ struct Copied {
 }
 
 impl Copied {
-    /// Takes the sums of the `changing` files out of the checksum file before they change, into
-    /// `held` (see `checksums::drop_sums`).
-    fn drop_sums(
-        &mut self,
-        root: &Path,
-        changing: &[PathBuf],
-        held: &mut Held,
-    ) -> std::io::Result<()> {
-        let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
-        if drop_sums(root, &mut self.sums.0, &refs, held)? {
-            // Written again, the file has no damaged lines left.
-            self.sums.1 = false;
-        }
-        Ok(())
-    }
-
     /// Gives back the sums `held` for every file but those `written` (see
     /// `checksums::give_back_sums`).
     fn give_back_sums(&mut self, held: Held, written: &[PathBuf]) {
@@ -1376,8 +1369,10 @@ struct Personal {
     /// What became of each kind of data.
     saved: Vec<(&'static str, Kept)>,
     notes: Vec<String>,
-    /// Files written this time.
+    /// Files saved this time, those that already held the same among them.
     written: Vec<PathBuf>,
+    /// The sums of those left as they were, made as they were compared.
+    same: HashMap<PathBuf, String>,
     /// Picture message attachments the backup holds, new or old.
     held: Vec<PathBuf>,
     /// Set when Stop or an unplug ended the step.
@@ -1385,6 +1380,15 @@ struct Personal {
     /// The helper, kept on the phone with its backup notice open until the whole backup ends:
     /// dropping it closes the notice and removes the helper on every way out.
     helper: Option<Helper>,
+}
+
+impl Personal {
+    /// Notes a file just saved.
+    fn saved(&mut self, file: DataFile) {
+        self.same
+            .extend(file.unchanged.map(|sum| (file.at.clone(), sum)));
+        self.written.push(file.at);
+    }
 }
 
 /// Each kind of personal data: its name, its file in `data`, and how `content query` lists it.
@@ -1527,11 +1531,11 @@ pub(crate) fn listed(text: &str) -> bool {
 }
 
 /// Saves the personal data before anything else of the backup, with its checksums: the sums of
-/// `data/` leave the checksum file (`sums`, with whether it has damaged lines) before anything
-/// there changes; then each file written gets its new sum and each one left as it was its old
-/// one back, all saved before the file part starts. Returns what the step did, the sums as
-/// saved and how many files could not be read for theirs. Err when Stop or an unplug ended the
-/// step, or the checksum file could not be written.
+/// `data/` leave the checksum file (`sums`, with whether it has damaged lines) just before the
+/// first change there, if anything changed; then each file written gets its new sum and each one
+/// left as it was keeps its own, all saved before the file part starts. Returns what the step did,
+/// the sums as saved and how many files could not be read for theirs. Err when Stop or an unplug
+/// ended the step, or the checksum file could not be written.
 fn personal_first(
     phone: &dyn Device,
     root: &Path,
@@ -1542,22 +1546,22 @@ fn personal_first(
     report: &dyn Fn(Msg),
 ) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
-    let changing: Vec<PathBuf> = sums
+    let changing = sums
         .keys()
         .filter(|k| k.as_str().starts_with("data/"))
         .map(|k| root.at(k))
         .collect();
-    let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
-    let mut held = Held::default();
-    let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
-    let data = save_personal(phone, root, rec, picked, report);
+    let mut changing = Changing::new(root, &mut sums, changing);
+    let mut before = |path: &Path| changing.before(path);
+    let mut data = save_personal(phone, root, rec, picked, &mut before, report);
+    let (held, wrote) = changing.done();
     // Nothing was copied: only the personal data's sums change.
     let mut step = Copied {
         arrived: Vec::new(),
         tried: Vec::new(),
         given_back: Vec::new(),
         errors: Vec::new(),
-        ready: HashMap::new(),
+        ready: std::mem::take(&mut data.same),
         // Written again, the file has no damaged lines left.
         sums: (sums, damaged && !wrote),
     };
@@ -1573,12 +1577,14 @@ fn personal_first(
 }
 
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
-/// helper app where it starts. Many phones refuse these to ADB; the summary says so.
+/// helper app where it starts. Many phones refuse these to ADB; the summary says so. `before` is
+/// called just before each file there changes (see `data::keep_data`).
 fn save_personal(
     phone: &dyn Device,
     root: &Path,
     rec: &Recorder,
     (kinds, keep_helper): ([bool; 4], bool),
+    before: &mut BeforeChange,
     report: &dyn Fn(Msg),
 ) -> Personal {
     let status = |s: &str| report(Msg::Status(s.into()));
@@ -1668,7 +1674,7 @@ fn save_personal(
                     })
                 };
                 let mms = dir.at(&BackupRel::fixed("mms"));
-                let att = mms_attachments(phone, &mms, rec, &text, &saving);
+                let att = mms_attachments(phone, &mms, rec, &text, before, &saving);
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }
@@ -1679,7 +1685,7 @@ fn save_personal(
                     break;
                 }
             }
-            if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), &mut out.written) {
+            if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), before, &mut out) {
                 kept = Kept::NotSaved;
                 out.notes.push(format!(
                     "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
@@ -1706,14 +1712,15 @@ fn kind_of(label: &str) -> usize {
 /// Saves one kind of personal data in `dir`: the helper's JSON, then the text a restore reads,
 /// then for contacts the vCard people open or import. Stops at the first file that fails, so the
 /// vCard is never from a later backup than the text (a JSON that is, restore sees and leaves).
-/// Each file saved goes into `written`.
+/// Each file saved is noted in `out`; `before` is as for [`keep_data`].
 fn write_kind(
     rec: &Recorder,
     dir: &Path,
     file: &str,
     text: &str,
     json: Option<&str>,
-    written: &mut Vec<PathBuf>,
+    before: &mut BeforeChange,
+    out: &mut Personal,
 ) -> std::io::Result<()> {
     let path = dir.at(&BackupRel::new(file).ok_or_else(|| {
         std::io::Error::new(
@@ -1722,14 +1729,15 @@ fn write_kind(
         )
     })?);
     if let Some(json) = json {
-        written.push(keep_data(rec, &path.with_extension("json"), json)?);
+        out.saved(keep_data(rec, &path.with_extension("json"), json, before)?);
     }
-    written.push(keep_data(rec, &path, text)?);
+    out.saved(keep_data(rec, &path, text, before)?);
     if file == "contacts.txt" {
-        written.push(keep_data(
+        out.saved(keep_data(
             rec,
             &dir.at(&BackupRel::fixed("contacts.vcf")),
             &vcard(json, text),
+            before,
         )?);
     }
     Ok(())
@@ -1751,7 +1759,7 @@ mod tests {
     fn at(root: &Path, path: &str) -> PathBuf {
         root.at(&BackupRel::new(path).unwrap())
     }
-    use crate::backup::checksums::{sha256, write_sums};
+    use crate::backup::checksums::{load_sums, sha256, write_sums};
     use crate::backup::pull::tests::{FakePhone, job};
 
     /// A [`FakePhone`] that holds no ID file and keeps the one it is given.
@@ -2033,7 +2041,14 @@ mod tests {
         phone.pulls_before_stop = 0;
         phone.pulls.store(1, std::sync::atomic::Ordering::Relaxed);
 
-        let out = save_personal(&phone, dir.path(), &rec, ([true; 4], false), &|_| {});
+        let out = save_personal(
+            &phone,
+            dir.path(),
+            &rec,
+            ([true; 4], false),
+            &mut |_| Ok(()),
+            &|_| {},
+        );
 
         assert_eq!(out.stop, Some(JobError::Stopped));
         assert_eq!(phone.shells.load(std::sync::atomic::Ordering::Relaxed), 0);
@@ -2431,13 +2446,30 @@ mod tests {
             .unwrap();
         let rec = Recorder::start(root, "test").unwrap();
 
-        let problems = move_stale(&rec, &[held.clone(), free.clone()]);
+        let problems = move_stale(&rec, &[held.clone(), free.clone()], &mut |_| Ok(()));
         rec.finish();
         drop(open);
 
         assert_eq!(problems.len(), 1, "{problems:?}");
         assert!(problems[0].contains("split_a.apk"), "{problems:?}");
         assert!(!free.exists());
+    }
+
+    #[test]
+    fn an_old_piece_whose_sum_cannot_be_taken_out_stays_and_is_reported() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let old = root.join("apps/com.x/split.apk");
+        fs::create_dir_all(old.parent().unwrap()).unwrap();
+        fs::write(&old, "a").unwrap();
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let full = &mut |_: &Path| Err(std::io::Error::other("the drive is full"));
+        let problems = move_stale(&rec, std::slice::from_ref(&old), full);
+
+        assert_eq!(problems.len(), 1, "{problems:?}");
+        assert!(problems[0].contains("the drive is full"), "{problems:?}");
+        assert!(old.exists());
     }
 
     #[test]
@@ -2653,6 +2685,240 @@ mod tests {
         assert!(not_put_back > 0, "no step left a piece not put back");
     }
 
+    /// A phone that answers what a backup of personal data and apps asks, with no helper.
+    struct Talker {
+        files: FakePhone,
+        /// What each list of [`QUERIES`] holds, by its file.
+        lists: HashMap<&'static str, String>,
+        /// The rows of the parts of its picture messages, and each part's bytes.
+        parts: (String, HashMap<u64, &'static str>),
+        apps: String,
+    }
+
+    impl Device for Talker {
+        fn serial(&self) -> &str {
+            self.files.serial()
+        }
+        fn id(&self) -> String {
+            self.files.id()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(Some("0123456789abcdef0123456789abcdef".into()))
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            let parts = "content query --uri content://mms/part --projection _id:mid:ct:cl";
+            let whole = |rows: &str| Ok(format!("{rows}\n__pb_end=0\n"));
+            if line == APPS {
+                return whole(&self.apps);
+            }
+            if line == ended(parts) {
+                return whole(&self.parts.0);
+            }
+            if line.contains("/addr") {
+                return whole("No result found.\n");
+            }
+            match QUERIES.iter().find(|(.., query)| line == ended(query)) {
+                Some((_, file, _)) => whole(&self.lists[file]),
+                None => self.files.shell(line),
+            }
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.files.shell_to_end(line)
+        }
+        fn exec_out(&self, line: &str) -> Vec<u8> {
+            let id = line.split_once("mms/part/").unwrap().1;
+            let id = id.split_once(' ').unwrap().0.parse().unwrap();
+            format!("{}\n__pb_read=0\n", self.parts.1[&id]).into_bytes()
+        }
+        fn helper(&self, _: helper::Put, _: &dyn Fn(&str)) -> Result<Helper, String> {
+            Err("no helper here".into())
+        }
+        /// As `adb pull -a`: each copy keeps the phone's time.
+        fn pull(&self, remotes: &[&str], to: &Path) {
+            self.files.pull(remotes, to);
+            for copy in crate::disk::every_file(to.parent().unwrap()) {
+                let copy = fs::File::options().write(true).open(copy).unwrap();
+                let time = crate::backup::local::system_time(crate::backup::pull::tests::TIME);
+                copy.set_modified(time.unwrap()).unwrap();
+            }
+        }
+        fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+            self.files.push(locals, to)
+        }
+        fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+            self.files.install(apks)
+        }
+        fn connected(&self) -> bool {
+            self.files.connected()
+        }
+    }
+
+    /// The phone before (`later` false) and after a text came, a contact went, a new picture
+    /// message took the part id of a deleted one, and an app lost one of its pieces. Its calls,
+    /// its calendar, one picture and one app stay as they were.
+    fn talker(later: bool) -> Talker {
+        let pick = |before: &str, after: &str| if later { after } else { before }.to_string();
+        let row = "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name";
+        let mms = |id: &str, date: &str| {
+            format!(
+                "Row: 0 _id={id}, date={date}, msg_box=1, sub=NULL\nRow: 1 _id=5, date=100, msg_box=1, sub=NULL\n\nParts:\n\nAddresses:\n"
+            )
+        };
+        let parts = |id: &str, name: &str| {
+            format!(
+                "Row: 0 _id=1, mid={id}, ct=image/jpeg, cl={name}\nRow: 1 _id=2, mid=5, ct=image/jpeg, cl=same.jpg\n"
+            )
+        };
+        let apk = |of: &str, size| {
+            let (app, _) = of.split_once('/').unwrap();
+            format!("{size} 1700000000 {app} /data/app/{of}\n")
+        };
+        let (base, split) = (apk("com.x/base.apk", 4), apk("com.x/split.apk", 5));
+        let other = apk("com.y/base.apk", 5);
+        Talker {
+            files: FakePhone::new(&[
+                ("/data/app/com.x/base.apk", "base"),
+                ("/data/app/com.x/split.apk", "split"),
+                ("/data/app/com.y/base.apk", "other"),
+            ]),
+            lists: HashMap::from([
+                (
+                    "contacts.txt",
+                    format!("{row}={}, data1=5\n", pick("Ann", "Bo")),
+                ),
+                (
+                    "call_log.txt",
+                    "Row: 0 number=5, name=NULL, date=1\n".into(),
+                ),
+                ("calendar.txt", "Row: 0 title=Tea, dtstart=1\n".into()),
+                ("sms.txt", format!("Row: 0 body={}\n", pick("one", "two"))),
+                (
+                    "mms.txt",
+                    if later {
+                        mms("9", "200")
+                    } else {
+                        mms("4", "100")
+                    },
+                ),
+            ]),
+            parts: (
+                if later {
+                    parts("9", "b.jpg")
+                } else {
+                    parts("4", "a.jpg")
+                },
+                HashMap::from([(1, if later { "new" } else { "old" }), (2, "same")]),
+            ),
+            apps: if later {
+                base + &other
+            } else {
+                base + &split + &other
+            },
+        }
+    }
+
+    /// Every line of the checksum file at `root` whose file is not there, or holds something else.
+    fn wrong_sums(root: &Path) -> Vec<String> {
+        load_sums(root)
+            .unwrap()
+            .into_iter()
+            .filter(|(key, sum)| sha256(&root.at(key)).ok().as_ref() != Some(sum))
+            .map(|(key, _)| key.to_string())
+            .collect()
+    }
+
+    /// Every file of personal data and apps in the backup at `root` with no sum.
+    fn without_a_sum(root: &Path) -> Vec<String> {
+        let sums = load_sums(root).unwrap();
+        crate::disk::walk(root, |rel| rel == "history")
+            .files
+            .into_iter()
+            .map(|f| f.rel)
+            .filter(|rel| rel.starts_with("data/") || rel.starts_with("apps/"))
+            .filter(|rel| !sums.contains_key(rel.as_str()))
+            .collect()
+    }
+
+    /// Copies the folder `from` to `to`, in place of what is there.
+    fn put_folder(from: &Path, to: &Path) {
+        let _ = fs::remove_dir_all(to);
+        for file in crate::disk::every_file(from) {
+            let at = to.join(file.strip_prefix(from).unwrap());
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            fs::copy(&file, &at).unwrap();
+            let time = fs::metadata(&file).unwrap().modified().unwrap();
+            let copy = fs::File::options().write(true).open(&at).unwrap();
+            copy.set_modified(time).unwrap();
+        }
+    }
+
+    /// A backup in which messages, contacts, attachments and the pieces of an app changed, looked
+    /// at just before each of its steps, as a power cut there would leave it, and cut off at each
+    /// one, alone or with nothing working after: no line of the checksum file is ever wrong for
+    /// the file it names, and the next backup gives every file its sum.
+    #[test]
+    fn changed_messages_and_apps_cut_off_at_any_step_leave_no_wrong_sum() {
+        use crate::disk::{After, at_each_step, cut_off};
+        use crate::password::{Scope, forget, protect, set_password};
+        const NONE: Vec<String> = Vec::new();
+        for password in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let run = |phone: &Talker| {
+                let pick = Pick {
+                    files: false,
+                    ..Pick::default()
+                };
+                adb_backup(phone, "Pixel", dir.path(), pick, &|_| {})
+            };
+            let first = run(&talker(false)).unwrap();
+            assert!(first.problems.is_empty(), "{:?}", first.problems);
+            let root = first.root;
+            if password {
+                set_password(&root, "pw", Scope::All).unwrap();
+                protect(&root, &|_| {}).unwrap();
+            }
+            let kept = tempfile::tempdir().unwrap();
+            put_folder(&root, kept.path());
+
+            let look = {
+                let root = root.clone();
+                move || assert_eq!(wrong_sums(&root), NONE, "password: {password}")
+            };
+            at_each_step(look, || run(&talker(true))).unwrap();
+            let sealed = if password { ".pbenc" } else { "" };
+            let sums = read_sums(&root);
+            for (file, there) in [
+                ("data/mms/1_a.jpg", false),
+                ("data/mms/1_b.jpg", true),
+                ("data/mms/2_same.jpg", true),
+                ("apps/com.x/split.apk", false),
+                ("apps/com.y/pieces.txt", true),
+            ] {
+                let listed = sums.contains_key(format!("{file}{sealed}").as_str());
+                assert_eq!(listed, there, "{file}, password: {password}");
+            }
+
+            // Each way of going on is tried once, as every run saves a whole backup.
+            let after = if password { After::Fails } else { After::Works };
+            for n in 0.. {
+                put_folder(kept.path(), &root);
+                let at = format!("step {n}, {after:?}, password: {password}");
+
+                let (_, cut) = cut_off(n, after, || run(&talker(true)));
+
+                assert_eq!(wrong_sums(&root), NONE, "{at}");
+                if !cut {
+                    break;
+                }
+                let again = run(&talker(true)).unwrap();
+                assert!(again.errors.is_empty(), "{at}: {:?}", again.errors);
+                assert_eq!(wrong_sums(&root), NONE, "{at}, then again");
+                assert_eq!(without_a_sum(&root), NONE, "{at}");
+            }
+            forget(&root);
+        }
+    }
+
     #[test]
     fn a_copied_file_moves_its_old_copy_into_history() {
         let dir = summed(&[("files/A/a.txt", "old")]);
@@ -2808,13 +3074,21 @@ mod tests {
         fs::create_dir_all(data.join("contacts.txt")).unwrap();
         let rec = Recorder::start(dir.path(), "test").unwrap();
         let rows = "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann, data1=555\n";
-        let mut written = Vec::new();
+        let mut out = Personal::default();
 
-        let saved = write_kind(&rec, &data, "contacts.txt", rows, Some("[]"), &mut written);
+        let saved = write_kind(
+            &rec,
+            &data,
+            "contacts.txt",
+            rows,
+            Some("[]"),
+            &mut |_| Ok(()),
+            &mut out,
+        );
         rec.finish();
 
         assert!(saved.is_err());
-        assert_eq!(written, [data.join("contacts.json")]);
+        assert_eq!(out.written, [data.join("contacts.json")]);
         assert!(!data.join("contacts.vcf").exists());
     }
 

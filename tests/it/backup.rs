@@ -10,7 +10,7 @@ use phone_backup::backup::{
     adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_sizes, sha256,
     update_sums, verify, write_sums,
 };
-use phone_backup::disk::{FAT32_MOST, is_staging, walk};
+use phone_backup::disk::{FAT32_MOST, file_id, is_staging, walk};
 use phone_backup::job::{Cancel, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
@@ -2007,6 +2007,52 @@ fn a_backup_of_an_unchanged_phone_adds_no_version() {
     assert_eq!(runs(&root).len(), 3);
     assert_eq!(at(&before[0].name), "first");
     assert_eq!(at(&before[1].name), "edited");
+}
+
+/// The checksum file is saved as a new file each time, so one that is still the same file was not
+/// written. With a sum missing, as a crash leaves it, that file alone gets one.
+#[test]
+fn a_backup_whose_messages_and_apps_did_not_change_leaves_the_checksum_file_alone() {
+    for password in [false, true] {
+        let phone = with_picture_messages(FakePhone::with_helper(), 3);
+        phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+        phone.add_picture_message("+919845012345", 1_700_000_100, "", "a.jpg", b"a picture");
+        phone.add_text("+919845012345", 1_700_000_000, 1, "See you soon");
+        phone.put("/sdcard/DCIM/a.jpg", "photo");
+        phone.add_app("com.example", &[("base.apk", "installer")]);
+        phone.add_app("com.other", &[("base.apk", "another")]);
+        let dest = folder();
+        let run = || {
+            let s = adb_backup(&phone, "Pixel", dest.path(), Pick::default(), &quiet).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            s.root
+        };
+        let root = run();
+        if password {
+            set_password(&root, "pw", Scope::All).unwrap();
+            protect(&root, &quiet).unwrap();
+        }
+        let list = root.join(CHECKSUMS);
+        let (id, text) = (file_id(&list).unwrap(), fs::read_to_string(&list).unwrap());
+        assert!(text.contains("data/sms.txt") && text.contains("com.example/pieces.txt"));
+
+        run();
+
+        assert_eq!(file_id(&list).unwrap(), id, "password: {password}");
+        assert_eq!(fs::read_to_string(&list).unwrap(), text);
+
+        for gone in ["data/sms.txt", "data/mms/", "com.other/pieces.txt"] {
+            let less: String = text
+                .split_inclusive('\n')
+                .filter(|l| !l.contains(gone))
+                .collect();
+            assert_ne!(less, text, "{gone}");
+            fs::write(&list, less).unwrap();
+            run();
+            assert_eq!(fs::read_to_string(&list).unwrap(), text, "{gone}");
+        }
+        forget(&root);
+    }
 }
 
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).

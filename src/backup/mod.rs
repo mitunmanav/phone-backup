@@ -35,8 +35,10 @@ pub use checksums::{
 };
 pub(crate) use checksums::{load_names_counted, save_names, update_sums_with};
 pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
+#[cfg(test)]
+pub(crate) use data::keep_data;
+pub use data::sums_lost;
 pub(crate) use data::{SavedFile, saved_attachments};
-pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
 pub use mtp::{mtp_backup, mtp_folders};
 #[doc(hidden)]

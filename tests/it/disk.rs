@@ -479,8 +479,8 @@ mod speed {
     }
 
     /// A repeat backup of a phone with files, contacts, messages and an app, when nothing changed
-    /// on it: what the checksum list costs when the sums of the personal data and of the app's
-    /// list of pieces are taken out and put back.
+    /// on it: the sums of the personal data and of the app's list of pieces stay in the checksum
+    /// list, so it is not saved.
     #[test]
     #[ignore = "timing run"]
     fn bytes_written_when_messages_and_apps_did_not_change() {

@@ -6,10 +6,11 @@ use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
-use crate::password::crypt;
+use crate::password::{crypt, hex};
 use crate::phone::Device;
 use crate::store::{self, plain_size, read_text};
 use crate::tools::folded;
+use sha2::Digest;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::Write;
@@ -18,14 +19,37 @@ use std::path::{Path, PathBuf};
 /// Saves one of the personal data files, sealed when the backup's password protects it.
 /// Unchanged text is left as it is; changed text first moves the older copy into the run's
 /// history. Written whole to a staging file first, so a full disk never leaves half a file in
-/// its place. Returns where the file is.
-pub fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<PathBuf> {
-    keep_bytes(rec, path, text.as_bytes()).map(|(at, _)| at)
+/// its place. `before` is called with the file's place just before it changes, and not when it
+/// stays as it is; an error from it leaves the older copy in place.
+pub(crate) fn keep_data(
+    rec: &Recorder,
+    path: &Path,
+    text: &str,
+    before: &mut BeforeChange,
+) -> std::io::Result<DataFile> {
+    keep_bytes(rec, path, text.as_bytes(), before)
 }
 
-/// [`keep_data`] for any bytes. Also says whether the file was written: false when the copy
-/// there already held these bytes.
-fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(PathBuf, bool)> {
+/// What is done just before a file of the backup changes: its sum leaves the checksum file (see
+/// `checksums::Changing::before`).
+pub(crate) type BeforeChange<'a> = dyn FnMut(&Path) -> std::io::Result<()> + 'a;
+
+/// A file saved by [`keep_data`].
+pub(crate) struct DataFile {
+    /// Where it is, sealed or not.
+    pub(crate) at: PathBuf,
+    /// The SHA-256 of the copy that was there, when it already held what was to be saved, so
+    /// nothing was written; None when the file was written.
+    pub(crate) unchanged: Option<String>,
+}
+
+/// [`keep_data`] for any bytes.
+fn keep_bytes(
+    rec: &Recorder,
+    path: &Path,
+    plain: &[u8],
+    before: &mut BeforeChange,
+) -> std::io::Result<DataFile> {
     let key = rec.seal_for(path);
     let target = match key {
         Some(_) => crypt::sealed_path(path),
@@ -34,8 +58,11 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // A copy there that cannot be read is still replaced, not added.
     let existed = target.exists();
     let old = fs::read(&target).ok();
-    if old.is_some_and(|old| store::holds(key, &target, &old, plain)) {
-        return Ok((target, false));
+    if let Some(old) = old.filter(|old| store::holds(key, &target, old, plain)) {
+        return Ok(DataFile {
+            at: target,
+            unchanged: Some(hex(&sha2::Sha256::digest(&old))),
+        });
     }
     let bytes = store::stored_bytes(key, &target, plain)?;
     if let Some(dir) = target.parent() {
@@ -44,13 +71,17 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     // Dropped on any error below, which removes it and leaves the older copy in place.
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
+    before(&target)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
     let aside = key.is_some().then_some(path);
     rec.replace(&target, aside, || staged.commit())?;
     if !existed {
         rec.added(&target, bytes.len() as u64);
     }
-    Ok((target, true))
+    Ok(DataFile {
+        at: target,
+        unchanged: None,
+    })
 }
 
 /// What saving the picture message attachments did.
@@ -68,12 +99,13 @@ pub(crate) struct Attachments {
 
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
 /// in `dir`, with [`PARTS`] saying which message each belongs to. `mms` is the mms.txt just
-/// read, which gives each message's date.
+/// read, which gives each message's date, and `before` is as for [`keep_data`].
 pub(crate) fn mms_attachments(
     phone: &dyn Device,
     dir: &Path,
     rec: &Recorder,
     mms: &str,
+    before: &mut BeforeChange,
     saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let parts = phone
@@ -89,7 +121,7 @@ pub(crate) fn mms_attachments(
             None => Ok(bytes),
         }
     };
-    save_attachments(&parts, mms, dir, rec, &read, saving)
+    save_attachments(&parts, mms, dir, rec, &read, before, saving)
 }
 
 /// The list in `data/mms` of the attachments saved there: one line per part, `<part id>`,
@@ -237,6 +269,7 @@ fn save_attachments(
     dir: &Path,
     rec: &Recorder,
     read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
+    before: &mut BeforeChange,
     saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let mut out = Attachments {
@@ -269,7 +302,7 @@ fn save_attachments(
             return out;
         }
     };
-    let before = list.clone();
+    let list_before = list.clone();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -333,17 +366,17 @@ fn save_attachments(
         };
         // An empty part is saved too: picture messages can hold an empty file. An older copy
         // goes into the run's history first.
-        let Ok((at, written)) = keep_bytes(rec, &plain, bytes) else {
+        let Ok(DataFile { at, unchanged }) = keep_bytes(rec, &plain, bytes, before) else {
             out.all_saved = false;
             continue;
         };
         // Files of an earlier message that had this part id leave the latest folder.
         for other in by_id.get(&id).into_iter().flatten() {
-            if *other != plain && *other != sealed {
+            if *other != plain && *other != sealed && before(other).is_ok() {
                 let _ = rec.move_old(other);
             }
         }
-        if written {
+        if unchanged.is_none() {
             out.written.push(at.clone());
         }
         out.held.push(at);
@@ -361,9 +394,9 @@ fn save_attachments(
         saving(total, total);
     }
     // Also after a Stop: the list must name the files saved so far.
-    if list != before {
-        match keep_data(rec, &list_path, &parts_text(&list)) {
-            Ok(at) => out.written.push(at),
+    if list != list_before {
+        match keep_data(rec, &list_path, &parts_text(&list), before) {
+            Ok(saved) => out.written.push(saved.at),
             Err(_) => out.all_saved = false,
         }
     }
@@ -632,6 +665,23 @@ mod tests {
     use super::*;
     use crate::disk::{After, cut_off};
     use crate::job::JobError;
+
+    /// [`super::keep_data`] in a backup with no sums to take out first.
+    fn keep_data(rec: &Recorder, path: &Path, text: &str) -> std::io::Result<DataFile> {
+        super::keep_data(rec, path, text, &mut |_| Ok(()))
+    }
+
+    /// [`super::save_attachments`] in a backup with no sums to take out first.
+    fn save_attachments(
+        parts: &str,
+        mms: &str,
+        dir: &Path,
+        rec: &Recorder,
+        read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
+        saving: &dyn Fn(usize, usize),
+    ) -> Attachments {
+        super::save_attachments(parts, mms, dir, rec, read, &mut |_| Ok(()), saving)
+    }
 
     /// Runs the read line on this computer's shell, with `content` printing half a file and
     /// then ending with `code` and no error text, as when the phone kills it.
@@ -1109,6 +1159,44 @@ mod tests {
         assert_eq!(fs::read_dir(root.join("data")).unwrap().count(), 1);
     }
 
+    /// The sum of a file leaves the checksum file just before the file changes. When it cannot,
+    /// the file stays as it was: text, an attachment and one an earlier message left.
+    #[test]
+    fn a_file_whose_sum_cannot_be_taken_out_is_neither_replaced_nor_moved() {
+        let (root, dir, rec) = backup();
+        let sms = root.path().join("data/sms.txt");
+        fs::write(&sms, "old").unwrap();
+        saved_before(&dir, "old photo", "4", "100");
+        let full = |_: &Path| Err(std::io::Error::other("the drive is full"));
+        let same_name = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        let new_name = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=b.jpg\n\n__pb_end=0\n";
+        let save = |parts: &str, before: &mut BeforeChange| {
+            let read = |_| Ok(whole(b"new photo"));
+            super::save_attachments(parts, MMS, &dir, &rec, &read, before, &|_, _| {})
+        };
+        let old_photo = || fs::read_to_string(dir.join("1_a.jpg")).unwrap();
+
+        assert!(super::keep_data(&rec, &sms, "new", &mut { full }).is_err());
+        assert_eq!(fs::read_to_string(&sms).unwrap(), "old");
+        // Nothing changes, so nothing is asked.
+        let same = super::keep_data(&rec, &sms, "old", &mut { full }).unwrap();
+        assert_eq!(same.unchanged, crate::backup::sha256(&sms).ok());
+
+        let got = save(same_name, &mut { full });
+        assert!(!got.all_saved && got.written.is_empty(), "{got:?}");
+        assert_eq!(old_photo(), "old photo");
+
+        // The new file has no sum yet, but the one it leaves behind does.
+        let got = save(new_name, &mut |path| match path.ends_with("1_a.jpg") {
+            true => full(path),
+            false => Ok(()),
+        });
+        assert!(got.all_saved, "{got:?}");
+        assert_eq!(old_photo(), "old photo");
+        assert!(dir.join("1_b.jpg").exists());
+        rec.finish();
+    }
+
     #[test]
     fn saving_cut_off_at_any_step_leaves_one_whole_copy_and_its_history_agrees() {
         for n in 0.. {
@@ -1220,7 +1308,14 @@ mod tests {
             let rec = Recorder::start(root.path(), "test").unwrap();
 
             let phone = AdbDevice::new(serial.as_str());
-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
+            let got = mms_attachments(
+                &phone,
+                &root.path().join("data/mms"),
+                &rec,
+                "",
+                &mut |_| Ok(()),
+                &|_, _| {},
+            );
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             // Android 6 does not let the shell add messages, so the seed may have none.

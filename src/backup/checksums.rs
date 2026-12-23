@@ -701,6 +701,65 @@ pub(crate) fn drop_sums(
     Ok(true)
 }
 
+/// Files that one part of a run may change, found out one at a time. Their sums leave the checksum
+/// file together, in one write ([`drop_sums`]), just before the first change to a file that has
+/// one; when nothing changes, nothing is written.
+pub(crate) struct Changing<'a> {
+    root: &'a Path,
+    sums: &'a mut BTreeMap<BackupRel, String>,
+    files: Vec<PathBuf>,
+    /// The files still in `sums`, by [`Changing::name`].
+    listed: HashSet<String>,
+    held: Held,
+    wrote: bool,
+}
+
+impl<'a> Changing<'a> {
+    /// `files` are all those whose sums go before the first change, sealed ones and plain ones.
+    pub(crate) fn new(
+        root: &'a Path,
+        sums: &'a mut BTreeMap<BackupRel, String>,
+        files: Vec<PathBuf>,
+    ) -> Changing<'a> {
+        let listed = files
+            .iter()
+            .filter(|p| backup_rel(root, p).is_some_and(|key| sums.contains_key(&key)))
+            .map(|p| Self::name(root, p))
+            .collect();
+        Changing {
+            root,
+            sums,
+            files,
+            listed,
+            held: Held::default(),
+            wrote: false,
+        }
+    }
+
+    /// The name of a file whether it is sealed or not, and in any letter case: on most drives a
+    /// file takes the place of one whose name differs only in case.
+    fn name(root: &Path, path: &Path) -> String {
+        disk::fold_case(&rel(root, &crate::store::plain_path(path)))
+    }
+
+    /// To call just before the file at `path` is replaced, moved or removed. When this fails, the
+    /// checksum file still holds its sum, so the file must stay as it is.
+    pub(crate) fn before(&mut self, path: &Path) -> io::Result<()> {
+        if !self.listed.contains(&Self::name(self.root, path)) {
+            return Ok(());
+        }
+        let files: Vec<&Path> = self.files.iter().map(PathBuf::as_path).collect();
+        self.wrote |= drop_sums(self.root, self.sums, &files, &mut self.held)?;
+        self.listed.clear();
+        Ok(())
+    }
+
+    /// The sums taken out, for [`give_back_sums`], and whether the checksum file was written.
+    pub(crate) fn done(self) -> (Held, bool) {
+        (self.held, self.wrote)
+    }
+}
+
 /// Gives back the sums [`drop_sums`] held for files the run did not replace, however the run
 /// ended: each goes in `ready`, unless that has a newer one, and its file in `known`, so saving
 /// the sums puts it back for each file still there. Without this, a file the run never reached
@@ -1781,6 +1840,56 @@ mod tests {
             fs::read_to_string(root.join(CHECKSUMS)).unwrap()
         };
         (save(true), save(false))
+    }
+
+    /// A step of a run that may change three files.
+    #[test]
+    fn sums_leave_the_checksum_file_once_and_only_before_a_listed_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rels = [
+            "data/A.txt",
+            "data/b.txt.pbenc",
+            "data/c.txt",
+            "files/d.txt",
+        ];
+        let mut sums: BTreeMap<BackupRel, String> = rels
+            .iter()
+            .map(|rel| (BackupRel::new(rel).unwrap(), "a".repeat(64)))
+            .collect();
+        write_sums(root, &sums).unwrap();
+        let list = root.join(CHECKSUMS);
+        let whole = fs::read(&list).unwrap();
+        let files = || rels[..3].iter().map(|rel| root.join(rel)).collect();
+
+        // A file with no sum, or one that is not of this step, takes nothing out.
+        let mut step = Changing::new(root, &mut sums, files());
+        step.before(&root.join("data/new.txt")).unwrap();
+        step.before(&root.join("files/d.txt")).unwrap();
+        assert_eq!(fs::read(&list).unwrap(), whole);
+
+        // A save that fails keeps every sum, and the next change tries again.
+        let c = root.join("data/c.txt");
+        let (failed, cut) = disk::cut_off(1, disk::After::Works, || step.before(&c));
+        assert!(cut && failed.is_err());
+        assert_eq!(fs::read(&list).unwrap(), whole);
+        step.before(&c).unwrap();
+        assert_eq!(load_sums(root).unwrap().len(), 1);
+
+        // They are out: later changes write nothing.
+        let once = disk::file_id(&list).unwrap();
+        step.before(&root.join("data/A.txt")).unwrap();
+        assert_eq!(disk::file_id(&list).unwrap(), once);
+        let (held, wrote) = step.done();
+        assert_eq!((held.len(), wrote), (3, true));
+
+        // A file is known by its other form, and in other letters, as the drive may see it.
+        for path in ["data/a.txt", "data/b.txt"] {
+            let mut sums = parse_sums(&String::from_utf8_lossy(&whole)).sums;
+            let mut step = Changing::new(root, &mut sums, files());
+            step.before(&root.join(path)).unwrap();
+            assert!(step.done().1, "{path}");
+        }
     }
 
     #[test]
