@@ -20,6 +20,14 @@ pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Op
     }
 }
 
+/// True when a test restore looked at the backup: every pass, and every failure whose words
+/// start "Test restore failed.". A test that was stopped, had no room or could not start says
+/// nothing about the backup.
+pub(crate) fn test_ran(r: &Result<String, String>) -> bool {
+    r.as_ref()
+        .map_or_else(|e| e.starts_with("Test restore failed"), |_| true)
+}
+
 /// The serials of the USB-debugging phones in `phones`.
 fn adb_serials(phones: &[Phone]) -> Vec<String> {
     phones
@@ -315,11 +323,7 @@ impl App {
             }
             Msg::Drilled(folder, r) => {
                 self.finished(r.is_ok());
-                // A test that was stopped or could not start says nothing about the backup.
-                let tested = r
-                    .as_ref()
-                    .map_or_else(|e| e.starts_with("Test restore failed"), |_| true);
-                if tested {
+                if test_ran(&r) {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs());
@@ -610,6 +614,44 @@ mod tests {
         assert_eq!(app.drills.get(&bad).map(|d| d.1), Some(false));
         assert!(!app.drills.contains_key(&stopped));
         assert_eq!(app.drilled.as_ref().map(|d| &d.0), Some(&stopped));
+
+        // A test that had no room on this computer says nothing about the backup and is not
+        // remembered; an earlier pass or failure of the same backup stays.
+        let no_room = || {
+            Err::<String, String>(
+                "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4."
+                    .to_string(),
+            )
+        };
+        let fresh = PathBuf::from("no-room");
+        for (id, folder) in [(4, fresh.clone()), (5, good.clone()), (6, bad.clone())] {
+            running(&mut app, Job::Drill, id);
+            app.on_event(Event::End(id, End::Msg(Msg::Drilled(folder, no_room()))));
+        }
+        assert!(!app.drills.contains_key(&fresh));
+        assert_eq!(app.drills.get(&good).map(|d| d.1), Some(true));
+        assert_eq!(app.drills.get(&bad).map(|d| d.1), Some(false));
+        assert_eq!(app.drilled.as_ref().map(|d| &d.0), Some(&bad));
+    }
+
+    #[test]
+    fn only_a_test_restore_that_looked_at_the_backup_counts() {
+        let ran = |r: Result<String, String>| test_ran(&r);
+        assert!(ran(Ok(
+            "Test restore passed. 50 files and 2 apps came back exactly as they were backed up. The test copies were deleted.".into()
+        )));
+        assert!(ran(Err(
+            "Test restore failed. 1 of the 50 read back could not be read, for example files/a.jpg. Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them.".into()
+        )));
+        assert!(!ran(Err(
+            "You stopped the test restore. The backup was not changed.".into()
+        )));
+        assert!(!ran(Err(
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4.".into()
+        )));
+        assert!(!ran(Err(
+            "This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".into()
+        )));
     }
 
     #[test]

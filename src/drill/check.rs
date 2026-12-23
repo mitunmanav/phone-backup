@@ -21,6 +21,8 @@ enum Problem {
     Changed,
     /// There, but it could not be read: open in another program, or a failing drive.
     Unread,
+    /// This computer had no room for the test copy; nothing about the backup.
+    NoRoom,
 }
 
 /// What a test restore found.
@@ -34,6 +36,9 @@ struct Found {
     unread_kinds: Vec<&'static str>,
     /// Files that did not come back whole, each with what went wrong.
     bad: Vec<(String, Problem)>,
+    /// Files with no room for a test copy on this computer, each with true for an app
+    /// installer.
+    no_room: Vec<(String, bool)>,
 }
 
 /// Restores a sample of the backup at `root` to a temporary folder on this computer, never to
@@ -89,7 +94,10 @@ pub fn drill(root: &Path, seed: u64, report: &dyn Fn(Msg)) -> Result<String, Str
             None => Err(Problem::Unread),
         };
         if let Err(problem) = checked {
-            found.bad.push((rel.to_string(), problem));
+            match problem {
+                Problem::NoRoom => found.no_room.push((rel.to_string(), *app)),
+                problem => found.bad.push((rel.to_string(), problem)),
+            }
         }
     }
     found.files = files.len() + data.len();
@@ -146,10 +154,13 @@ fn read_back(
     }
 }
 
+/// What a failed read back says about the backup. A drive with no room on this computer says
+/// nothing about the backup: a test restore writes only the copy there.
 fn problem(e: &io::Error) -> Problem {
     match e.kind() {
         io::ErrorKind::NotFound => Problem::Missing,
         io::ErrorKind::InvalidData => Problem::Changed,
+        io::ErrorKind::StorageFull | io::ErrorKind::QuotaExceeded => Problem::NoRoom,
         _ => Problem::Unread,
     }
 }
@@ -176,20 +187,23 @@ fn items(kind: &str, n: usize) -> String {
 
 /// The result in words: Ok when everything came back whole, Err with what did not.
 fn words(found: &Found) -> Result<String, String> {
-    let apps = match found.apps {
-        0 => String::new(),
-        1 => " and 1 app".into(),
-        n => format!(" and {} apps", count(n)),
-    };
-    let read: Vec<String> = found.kinds.iter().map(|(k, n)| items(k, *n)).collect();
+    let (no_room_files, no_room_apps) = no_room_counts(found);
+    let tested_files = found.files.saturating_sub(no_room_files);
+    let tested_apps = found.apps.saturating_sub(no_room_apps);
     if found.bad.is_empty() && found.unread_kinds.is_empty() {
+        if !found.no_room.is_empty() {
+            return Err(no_room_words(found, no_room_files, no_room_apps));
+        }
+        let apps = match found.apps {
+            0 => String::new(),
+            1 => " and 1 app".into(),
+            n => format!(" and {} apps", count(n)),
+        };
         let mut said = format!(
             "Test restore passed. {}{apps} came back exactly as they were backed up.",
             files(found.files)
         );
-        if !read.is_empty() {
-            said += &format!(" Personal data read back fine: {}.", read.join(", "));
-        }
+        said += &read_fine(found);
         return Ok(said + " The test copies were deleted.");
     }
     let mut said = String::from("Test restore failed.");
@@ -212,7 +226,7 @@ fn words(found: &Found) -> Result<String, String> {
             said += &format!(
                 " {} of the {} read back {words}, for example {}.",
                 count(paths.len()),
-                count(found.files + found.apps),
+                count(tested_files + tested_apps),
                 shown.join(", ")
             );
         }
@@ -221,8 +235,85 @@ fn words(found: &Found) -> Result<String, String> {
         let kinds: Vec<String> = found.unread_kinds.iter().map(|k| k.to_string()).collect();
         said += &format!(" {} could not be read back.", or_list(&kinds));
     }
+    if !found.no_room.is_empty() {
+        let shown: Vec<&str> = found
+            .no_room
+            .iter()
+            .take(3)
+            .map(|(path, _)| path.as_str())
+            .collect();
+        said += &format!(
+            " {} could not be tested because this computer has no room, for example {}.",
+            copies(no_room_files, no_room_apps),
+            shown.join(", ")
+        );
+    }
     said += " Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them.";
     Err(said)
+}
+
+/// " Personal data read back fine: 812 contacts, 1 call.", or nothing when none was read.
+fn read_fine(found: &Found) -> String {
+    let read: Vec<String> = found.kinds.iter().map(|(k, n)| items(k, *n)).collect();
+    if read.is_empty() {
+        String::new()
+    } else {
+        format!(" Personal data read back fine: {}.", read.join(", "))
+    }
+}
+
+/// How many of the files with no room for a test copy are files and app installers.
+fn no_room_counts(found: &Found) -> (usize, usize) {
+    let (mut files, mut apps) = (0, 0);
+    for (_, app) in &found.no_room {
+        if *app {
+            apps += 1;
+        } else {
+            files += 1;
+        }
+    }
+    (files, apps)
+}
+
+/// "3 files", "2 apps" or "3 files and 2 apps": how many files and app installers.
+fn copies(file_count: usize, app_count: usize) -> String {
+    let apps = match app_count {
+        0 => String::new(),
+        1 => "1 app".into(),
+        n => format!("{} apps", count(n)),
+    };
+    match file_count {
+        0 => apps,
+        n if app_count == 0 => files(n),
+        n => format!("{} and {apps}", files(n)),
+    }
+}
+
+/// The words for a test restore that found nothing wrong with the backup but had no room on
+/// this computer for some copies.
+fn no_room_words(found: &Found, no_room_files: usize, no_room_apps: usize) -> String {
+    let mut said = match found.no_room.as_slice() {
+        [(path, _)] => format!(
+            "The test restore could not finish: this computer has no room for a test copy of {path}."
+        ),
+        many => {
+            let shown: Vec<&str> = many.iter().take(3).map(|(path, _)| path.as_str()).collect();
+            format!(
+                "The test restore could not finish: this computer has no room for test copies of {}, for example {}.",
+                copies(no_room_files, no_room_apps),
+                shown.join(", ")
+            )
+        }
+    };
+    let other = copies(
+        found.files.saturating_sub(no_room_files),
+        found.apps.saturating_sub(no_room_apps),
+    );
+    if !other.is_empty() {
+        said += &format!(" The other {other} came back exactly as they were backed up.");
+    }
+    said += &read_fine(found);
+    said + " Free some space on the system drive, then try again. The backup was not changed."
 }
 
 #[cfg(test)]
@@ -285,5 +376,128 @@ mod tests {
 
         assert!(opens_as_installer(&apk));
         assert!(!opens_as_installer(&text));
+    }
+
+    #[test]
+    fn a_full_drive_is_no_problem_of_the_backup() {
+        let kind = |kind| problem(&io::Error::from(kind));
+        assert_eq!(kind(io::ErrorKind::StorageFull), Problem::NoRoom);
+        assert_eq!(kind(io::ErrorKind::QuotaExceeded), Problem::NoRoom);
+    }
+
+    #[test]
+    fn one_file_with_no_room_names_it_and_says_the_others_came_back() {
+        let found = Found {
+            files: 52,
+            apps: 2,
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. The other 51 files and 2 apps came back exactly as they were backed up. Free some space on the system drive, then try again. The backup was not changed."
+        );
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+        assert!(
+            !said.contains("passed") && !said.contains("failed"),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn several_files_with_no_room_are_counted_and_named() {
+        let found = Found {
+            files: 52,
+            apps: 2,
+            no_room: vec![
+                ("files/DCIM/a.mp4".into(), false),
+                ("files/DCIM/b.mp4".into(), false),
+            ],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for test copies of 2 files, for example files/DCIM/a.mp4, files/DCIM/b.mp4. The other 50 files and 2 apps came back exactly as they were backed up. Free some space on the system drive, then try again. The backup was not changed."
+        );
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn no_room_when_nothing_was_tested_says_nothing_about_others() {
+        let found = Found {
+            files: 1,
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. Free some space on the system drive, then try again. The backup was not changed."
+        );
+        assert!(!said.contains("came back"), "{said}");
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn no_room_with_a_damaged_file_still_fails_and_leaves_it_out_of_the_count() {
+        let found = Found {
+            files: 10,
+            bad: vec![("files/DCIM/a.jpg".into(), Problem::Changed)],
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert!(said.starts_with("Test restore failed."), "{said}");
+        assert!(said.contains("files/DCIM/a.jpg"), "{said}");
+        assert!(
+            said.contains(
+                "1 of the 9 read back came back different from what was backed up, for example files/DCIM/a.jpg."
+            ),
+            "{said}"
+        );
+        assert!(
+            said.contains(
+                "1 file could not be tested because this computer has no room, for example files/DCIM/film.mp4."
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn no_room_words_say_personal_data_read_back_fine() {
+        let with_others = Found {
+            files: 52,
+            apps: 2,
+            kinds: vec![("Contacts", 812), ("Call history", 1)],
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        assert_eq!(
+            words(&with_others).unwrap_err(),
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. The other 51 files and 2 apps came back exactly as they were backed up. Personal data read back fine: 812 contacts, 1 call. Free some space on the system drive, then try again. The backup was not changed."
+        );
+
+        let alone = Found {
+            files: 1,
+            kinds: vec![("Contacts", 812), ("Call history", 1)],
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        assert_eq!(
+            words(&alone).unwrap_err(),
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. Personal data read back fine: 812 contacts, 1 call. Free some space on the system drive, then try again. The backup was not changed."
+        );
     }
 }

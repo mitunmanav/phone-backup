@@ -1,6 +1,7 @@
 use super::backup_tab::{Cord, Phase};
 use super::progress::{finished_with, running_words};
 use super::recovery_key::recovery_dialog;
+use crate::events::test_ran;
 
 /// The line under a finished restore's or transfer's title: where its `problems` are said. A
 /// report that could not be saved is never pointed to: the one there is an earlier one.
@@ -13,6 +14,16 @@ pub(crate) fn restore_done_note(problems: usize, report_saved: bool) -> &'static
     }
 }
 use crate::*;
+
+/// The title and color above a test restore's result. A test that had no room, was stopped or
+/// could not start found nothing out about the backup.
+fn test_title(r: &Result<String, String>, t: &Tokens) -> (&'static str, egui::Color32) {
+    match (test_ran(r), r.is_ok()) {
+        (true, true) => ("Test restore passed", t.ink),
+        (true, false) => ("Test restore did not pass", t.error),
+        (false, _) => ("Test restore not finished", t.ink),
+    }
+}
 
 /// "Today", "3 days ago": when a backup was made, to start a line.
 fn saved_when(days: Option<u64>) -> String {
@@ -1014,9 +1025,9 @@ impl App {
             ui.add_space(16.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let (title, color, text) = match r {
-                    Ok(m) => ("Test restore passed", t.ink, m),
-                    Err(e) => ("Test restore did not pass", t.error, e),
+                let (title, color) = test_title(r, t);
+                let text = match r {
+                    Ok(m) | Err(m) => m,
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
                 ui.label(text.as_str());
@@ -2220,6 +2231,27 @@ mod tests {
         assert!(test_due(Some((days(TEST_EVERY_DAYS), true))));
         assert!(!test_due(Some((days(TEST_EVERY_DAYS - 1), true))));
         assert!(!test_due(Some((now, true))));
+    }
+
+    #[test]
+    fn a_test_restore_title_says_when_it_did_not_check_the_backup() {
+        let t = tokens(false);
+        let title = |r: &Result<String, String>| test_title(r, &t);
+        assert_eq!(
+            title(&Ok("Test restore passed.".into())),
+            ("Test restore passed", t.ink)
+        );
+        assert_eq!(
+            title(&Err("Test restore failed. 1 of the 50...".into())),
+            ("Test restore did not pass", t.error)
+        );
+        for r in [
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4.".to_string(),
+            "You stopped the test restore. The backup was not changed.".to_string(),
+            "This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".to_string(),
+        ] {
+            assert_eq!(title(&Err(r)), ("Test restore not finished", t.ink));
+        }
     }
 
     #[test]
