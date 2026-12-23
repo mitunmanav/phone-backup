@@ -9,7 +9,9 @@ use crate::disk::{
     BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
     no_link_below, rename_patiently, walk, write_whole,
 };
-use crate::password::{ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed};
+use crate::password::{
+    ListCheck, Scope, check_list, crypt, key_of, lock_of, save_all_signed, save_signed,
+};
 use crate::store::{plain_path, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
@@ -26,6 +28,12 @@ pub(super) const RUN: &str = "run.json";
 /// The place in a backup of the record of the run `name`, as its signature names it.
 pub(crate) fn record_name(name: &str) -> String {
     format!("{HISTORY}/{name}/{RUN}")
+}
+
+/// The run whose record is at `list`, as [`record_name`] gives it.
+pub(super) fn recorded_run(list: &str) -> Option<&str> {
+    let run = list.strip_prefix(HISTORY)?.strip_prefix('/')?;
+    run.strip_suffix(RUN)?.strip_suffix('/')
 }
 
 /// The run's journal while it goes on: its place and start, then one line per copy kept and per
@@ -626,6 +634,7 @@ pub fn rename_in_runs(
     fresh: &HashMap<PathBuf, String>,
 ) -> Result<(), String> {
     // A history that cannot be read would keep its old names unseen, and lose its copies.
+    let mut changed: Vec<(PathBuf, Run)> = Vec::new();
     for mut run in try_runs(root)? {
         let Some(dir) = run_dir(root, &run.name) else {
             continue;
@@ -663,16 +672,31 @@ pub fn rename_in_runs(
                     )
                 })?;
             }
-            let json = run.to_json();
-            save_signed(root, &record_name(&run.name), json.as_bytes(), || {
-                write_whole(&dir.at(&BackupRel::fixed(RUN)), json.as_bytes())
-            })
-            .map_err(|e| format!("Cannot save {HISTORY}/{}/{RUN}: {e}", run.name))?;
-            // Its lines are in run.json now, under the new names.
-            let _ = delete(&dir.at(&BackupRel::fixed(LOG)));
+            changed.push((dir, run));
         }
     }
-    Ok(())
+    // The signatures of all the new records are saved once, before the first record is.
+    let names: Vec<String> = changed.iter().map(|(_, r)| record_name(&r.name)).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let json = |i: usize| {
+        changed
+            .get(i)
+            .map(|(_, run)| run.to_json())
+            .unwrap_or_default()
+    };
+    save_all_signed(root, &names, json, |i| {
+        let Some((dir, _)) = changed.get(i) else {
+            return Ok(());
+        };
+        write_whole(&dir.at(&BackupRel::fixed(RUN)), json(i).as_bytes())?;
+        // Its lines are in run.json now, under the new names.
+        let _ = delete(&dir.at(&BackupRel::fixed(LOG)));
+        Ok(())
+    })
+    .map_err(|(i, e)| {
+        let name = names.get(i).copied().unwrap_or(HISTORY);
+        format!("Cannot save {name}: {e}")
+    })
 }
 
 /// How often a run's whole record is saved while it goes on, once its log could not be written.
@@ -1370,7 +1394,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::backup::update_sums;
-    use crate::disk::{After, cut_off, opened_under};
+    use crate::disk::{After, Killable, cut_off, opened_under};
     use crate::library::prune::{prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
     use crate::password::{forget, key, set_password};
@@ -2648,6 +2672,178 @@ mod tests {
         assert!(sigs.contains("history/r1/run.json"), "{sigs}");
         assert!(sigs.contains("history/r2/run.json"), "{sigs}");
         assert!(sigs.contains("history/r3/run.json"), "{sigs}");
+    }
+
+    /// Each different state of the signature file of `root` that a step of `job` finds, and what
+    /// it is at the end: one more than the times it was saved.
+    fn sig_states(root: &Path, job: impl FnOnce()) -> usize {
+        let states = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (seen, at) = (states.clone(), root.join(crate::password::SIGNED_LISTS));
+        let look = move || {
+            let now = fs::read(&at).unwrap();
+            if seen.borrow().last() != Some(&now) {
+                seen.borrow_mut().push(now);
+            }
+        };
+        crate::disk::at_each_step(look.clone(), job);
+        look();
+        states.borrow().len()
+    }
+
+    #[test]
+    fn a_prune_of_several_runs_saves_the_signatures_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+
+        let states = sig_states(root, || assert_eq!(prune(root, Some(1), None), Ok(2)));
+
+        assert_eq!(states, 2);
+        assert_eq!(names(root), ["r3"]);
+        forget(root);
+    }
+
+    /// What a prune cut off anywhere must leave, and the next prune after it.
+    fn pruned_then_pruned_again(root: &Path, at: &str) {
+        let sigs = || fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        for name in names(root) {
+            assert!(!record_changed(root, &name), "{at}: {name}");
+        }
+        assert_eq!(names(root).last().map(String::as_str), Some("r3"), "{at}");
+
+        let again = prune(root, Some(1), None);
+
+        assert!(again.is_ok(), "{at}: {again:?}");
+        assert_eq!(names(root), ["r3"], "{at}");
+        assert!(!record_changed(root, "r3"), "{at}");
+        let left: Vec<_> = fs::read_dir(root.join(HISTORY)).unwrap().collect();
+        assert_eq!(left.len(), 1, "{at}: {left:?}");
+        for gone in ["history/r1/", "history/r2/"] {
+            assert!(!sigs().contains(gone), "{at}: {}", sigs());
+        }
+        forget(root);
+    }
+
+    #[test]
+    fn a_prune_cut_off_at_any_step_leaves_no_signature_after_the_next() {
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            set_password(root, "pw", Scope::Data).unwrap();
+            three_runs(root);
+
+            let (said, cut) = cut_off(n, After::Works, || prune(root, Some(1), None));
+
+            assert_eq!(said.is_err(), cut, "{n}: {said:?}");
+            // When only the signatures could not be saved, the runs are gone: only their lines
+            // stay, which match no list, and the prune says so.
+            if names(root) != ["r3"] || !cut {
+                pruned_then_pruned_again(root, &format!("step {n}"));
+            }
+            if !cut {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn a_prune_killed_at_any_step_leaves_no_signature_after_the_next() {
+        let killable = Killable::new(
+            "library::history::tests::a_prune_killed_at_any_step_leaves_no_signature_after_the_next",
+            |root| {
+                crate::password::unlock(root, "pw").unwrap();
+                prune(root, Some(1), None).unwrap();
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            set_password(root, "pw", Scope::Data).unwrap();
+            three_runs(root);
+
+            let killed = killable.run(n, root);
+
+            pruned_then_pruned_again(root, &format!("step {n}"));
+            if !killed {
+                break;
+            }
+        }
+    }
+
+    /// A run that took the name of one whose prune was cut off keeps its own signature.
+    #[test]
+    fn the_rest_of_an_older_prune_takes_no_signature_of_a_run_with_its_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+        let left = crate::disk::staging_path(&root.join(HISTORY), "pruning-r3");
+        fs::create_dir(&left).unwrap();
+
+        assert_eq!(prune(root, Some(3), None), Ok(0));
+
+        assert!(!left.exists());
+        assert!(!record_changed(root, "r3"));
+        forget(root);
+    }
+
+    #[test]
+    fn new_names_in_every_run_save_the_signatures_twice_not_once_for_each_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        three_runs(root);
+        let renamed = |_: &Path, p: &str| format!("{p}.new");
+
+        let states = sig_states(root, || {
+            rename_in_runs(root, &renamed, &HashMap::new()).unwrap();
+        });
+
+        assert_eq!(states, 3);
+        for name in ["r1", "r2", "r3"] {
+            assert!(!record_changed(root, name), "{name}");
+        }
+        let sigs = fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        assert_eq!(sigs.matches("history/").count(), 3, "{sigs}");
+        forget(root);
+    }
+
+    #[test]
+    fn new_names_cut_off_at_any_step_leave_no_run_changed() {
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                set_password(root, "pw", Scope::Data).unwrap();
+                three_runs(root);
+                let rename = |new: &'static str| {
+                    let named = move |_: &Path, p: &str| match p.ends_with(new) {
+                        true => p.to_string(),
+                        false => format!("{p}{new}"),
+                    };
+                    rename_in_runs(root, &named, &HashMap::new())
+                };
+
+                let (said, cut) = cut_off(n, after, || rename(".new"));
+
+                for name in ["r1", "r2", "r3"] {
+                    assert!(
+                        !record_changed(root, name),
+                        "{after:?} {n} {name}: {said:?}"
+                    );
+                }
+                rename(".new").unwrap();
+                for run in runs(root) {
+                    assert!(!record_changed(root, &run.name), "{after:?} {n}");
+                    assert!(run.added.iter().all(|(p, _)| p.ends_with(".new")));
+                }
+                forget(root);
+                if !cut {
+                    break;
+                }
+            }
+        }
     }
 
     #[test]

@@ -69,16 +69,37 @@ pub(crate) fn save_signed(
     bytes: &[u8],
     write: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
+    let mut write = Some(write);
+    let write = |_| write.take().map_or(Ok(()), |write| write());
+    save_all_signed(root, &[name], |_| bytes, write).map_err(|(_, e)| e)
+}
+
+/// [`save_signed`] for several lists, each saved with `write` holding what `bytes` gives for it,
+/// both by its place in `names`. The new signatures of all of them are added in one save before
+/// the first list is written, so a crash part way leaves each list, saved or not yet, with a
+/// signature it matches. The old ones go together after the last. On an error, the place of the
+/// list it came at; the lists after it are not written, and the old signatures of those that were
+/// go all the same.
+pub(crate) fn save_all_signed<B: AsRef<[u8]>>(
+    root: &Path,
+    names: &[&str],
+    bytes: impl Fn(usize) -> B,
+    mut write: impl FnMut(usize) -> io::Result<()>,
+) -> Result<(), (usize, io::Error)> {
     // Asked before OUTDATED is taken: the end of a job takes them in this order too.
     let job = at_unlock(root, end_job);
     let mut outdated = OUTDATED.lock().unwrap_or_else(PoisonError::into_inner);
     let outdated = outdated.entry(folder(root)).or_default();
     let mut sigs = read_sigs(root);
     let Some(key) = has_password(root).then(|| key(root)).flatten() else {
-        if sigs.remove(name).is_some() {
-            save_sigs(root, &sigs)?;
+        for (i, name) in names.iter().enumerate() {
+            let unsigned = match sigs.remove(*name) {
+                Some(_) => save_sigs(root, &sigs),
+                None => Ok(()),
+            };
+            unsigned.and_then(|()| write(i)).map_err(|e| (i, e))?;
         }
-        return write();
+        return Ok(());
     };
     if job == AtUnlock::First {
         for (name, held) in sigs.iter().filter(|(_, held)| held.len() > 1) {
@@ -86,32 +107,48 @@ pub(crate) fn save_signed(
             outdated.entry(name.clone()).or_default().extend(old);
         }
     }
-    let new = hex(&crypt::sign_list(&key, name, bytes));
-    let held = sigs.entry(name.to_string()).or_default();
-    if is_gone(root, name) {
-        // What is signed is a list that is gone, as when a run was deleted: its name is free.
-        let old = no_longer_signed(root, name, held, &key);
-        held.retain(|sig| !old.contains(sig));
+    let mut added = false;
+    let mut signed = Vec::with_capacity(names.len());
+    for (i, name) in names.iter().enumerate() {
+        let new = hex(&crypt::sign_list(&key, name, bytes(i).as_ref()));
+        let held = sigs.entry((*name).to_string()).or_default();
+        if is_gone(root, name) {
+            // What is signed is a list that is gone, as when a run was deleted: its name is free.
+            let old = no_longer_signed(root, name, held, &key);
+            held.retain(|sig| !old.contains(sig));
+        }
+        if let Some(old) = outdated.get_mut(*name) {
+            old.retain(|sig| *sig != new);
+        }
+        if !held.contains(&new) {
+            held.push(new.clone());
+            added = true;
+        }
+        signed.push(new);
     }
-    if let Some(old) = outdated.get_mut(name) {
-        old.retain(|sig| *sig != new);
-    }
-    if !held.contains(&new) {
-        held.push(new.clone());
+    if added {
         drop_sigs(&mut sigs, outdated);
-        save_sigs(root, &sigs)?;
+        save_sigs(root, &sigs).map_err(|e| (0, e))?;
         outdated.clear();
     }
-    write()?;
-    let old = sigs.remove(name).unwrap_or_default().into_iter();
-    outdated
-        .entry(name.to_string())
-        .or_default()
-        .extend(old.filter(|sig| *sig != new));
-    match job {
+    let mut done = Ok(());
+    for (i, (name, new)) in names.iter().zip(&signed).enumerate() {
+        if let Err(e) = write(i) {
+            done = Err((i, e));
+            break;
+        }
+        let old = sigs.remove(*name).unwrap_or_default().into_iter();
+        outdated
+            .entry((*name).to_string())
+            .or_default()
+            .extend(old.filter(|sig| sig != new));
+    }
+    let dropped = match job {
         AtUnlock::NotHeld => drop_outdated(root, outdated),
         AtUnlock::First | AtUnlock::Again => Ok(()),
-    }
+    };
+    let last = names.len().saturating_sub(1);
+    done.and(dropped.map_err(|e| (last, e)))
 }
 
 /// Drops what the job that ends now left to drop, just before the lock of `root` goes. When it
@@ -200,11 +237,14 @@ pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
     }
 }
 
-/// Removes the signature of the list `name`, as when the run whose record it is was deleted.
-pub(crate) fn forget_signature(root: &Path, name: &str) -> io::Result<()> {
+/// Removes the signatures of the lists `gone` names, in one save, as when the runs whose records
+/// they are were deleted.
+pub(crate) fn forget_signatures_of(root: &Path, gone: impl Fn(&str) -> bool) -> io::Result<()> {
     let _saving = OUTDATED.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sigs = read_sigs(root);
-    if sigs.remove(name).is_some() {
+    let before = sigs.len();
+    sigs.retain(|name, _| !gone(name));
+    if sigs.len() != before {
         save_sigs(root, &sigs)?;
     }
     Ok(())

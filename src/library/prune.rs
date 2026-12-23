@@ -3,10 +3,10 @@
 use crate::disk::{
     BackupRel, BackupRoot, STAGING_PREFIX, is_staging, rename_patiently, staging_path, walk,
 };
-use crate::library::history::{HISTORY, Run, in_order, record_name, run_dir, try_runs};
-use crate::password::{SIGNED_LISTS, forget_signature};
+use crate::library::history::{HISTORY, Run, in_order, recorded_run, run_dir, try_runs};
+use crate::password::{SIGNED_LISTS, forget_signatures_of};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Deletes a run's folder. Windows refuses to delete read-only files, so on failure their
@@ -50,13 +50,17 @@ pub(super) fn prune_at(
 ) -> Result<usize, String> {
     let runs = try_runs(root)?;
     let history = root.at(&BackupRel::fixed(HISTORY));
-    // Folders an earlier prune renamed but could not finish deleting: no run lists them.
+    let staged_as = |run: &str| staging_path(&history, &format!("{PRUNING}{run}"));
+    // The runs' folders renamed out of the list, not deleted yet: each with its run's name, or
+    // None for one an earlier prune renamed but could not finish deleting. No run lists those.
+    let mut staged: Vec<(PathBuf, Option<&str>)> = Vec::new();
     for left in fs::read_dir(&history).into_iter().flatten().flatten() {
         let name = left.file_name().to_string_lossy().into_owned();
         if name.starts_with(&format!("{STAGING_PREFIX}{PRUNING}")) && is_staging(&name) {
-            let _ = remove_run_folder(&left.path());
+            staged.push((left.path(), None));
         }
     }
+    let mut failed = None;
     let mut gone = 0;
     for run in &runs[..to_prune(&runs, keep, months, now)] {
         let Some(dir) = run_dir(root, &run.name) else {
@@ -64,33 +68,59 @@ pub(super) fn prune_at(
         };
         // Renamed out of the list first, all or nothing, so a delete that fails part way never
         // leaves a run listed with some of its copies gone.
-        let staged = staging_path(&history, &format!("{PRUNING}{}", run.name));
-        if staged.exists() {
-            remove_run_folder(&staged)
-                .map_err(|e| format!("Could not delete {}: {e}", staged.display()))?;
+        let to = staged_as(&run.name);
+        if to.exists()
+            && let Err(e) = remove_run_folder(&to)
+        {
+            failed = Some(format!("Could not delete {}: {e}", to.display()));
+            break;
         }
-        rename_patiently(&dir, &staged)
-            .map_err(|e| format!("Could not delete {}: {e}", dir.display()))?;
+        staged.retain(|(at, _)| *at != to);
+        if let Err(e) = rename_patiently(&dir, &to) {
+            failed = Some(format!("Could not delete {}: {e}", dir.display()));
+            break;
+        }
+        staged.push((to, Some(&run.name)));
         gone += 1;
-        let updated = forget_signature(root, &record_name(&run.name));
-        let removed = remove_run_folder(&staged).err().map(|e| {
-            format!(
-                "Could not finish deleting the older version {}: {e}. It is no longer listed; the next tidy-up tries again.",
-                run.name
-            )
-        });
-        match (updated, removed) {
-            (Ok(()), None) => {}
-            (Err(e), None) => {
-                return Err(format!(
-                    "The older version {} was removed, but {SIGNED_LISTS} could not be updated: {e}. The extra signature line does no harm.",
-                    run.name
-                ));
-            }
-            (Ok(()), Some(e)) => return Err(e),
-            (Err(sig), Some(e)) => {
-                return Err(format!("{e} {SIGNED_LISTS} could not be updated: {sig}."));
-            }
+    }
+    // The signatures of all of them go in one save, while their folders still say which they are:
+    // a prune cut off before it is done again by the next. Never that of a run which is there.
+    let updated = match staged.is_empty() {
+        true => Ok(()),
+        false => forget_signatures_of(root, |list| {
+            recorded_run(list).is_some_and(|run| {
+                staged.iter().any(|(at, _)| *at == staged_as(run))
+                    && run_dir(root, run)
+                        .is_some_and(|dir| dir.try_exists().is_ok_and(|there| !there))
+            })
+        }),
+    };
+    for (at, run) in &staged {
+        let removed = remove_run_folder(at);
+        if let (Err(e), Some(run)) = (removed, run) {
+            failed.get_or_insert(format!(
+                "Could not finish deleting the older version {run}: {e}. It is no longer listed; the next tidy-up tries again."
+            ));
+        }
+    }
+    match (updated, failed) {
+        (Ok(()), None) => {}
+        (Ok(()), Some(e)) => return Err(e),
+        (Err(sig), Some(e)) => {
+            return Err(format!("{e} {SIGNED_LISTS} could not be updated: {sig}."));
+        }
+        (Err(e), None) => {
+            let names: Vec<&str> = staged.iter().filter_map(|(_, run)| *run).collect();
+            return Err(match names.as_slice() {
+                [] => format!("{SIGNED_LISTS} could not be updated: {e}."),
+                [one] => format!(
+                    "The older version {one} was removed, but {SIGNED_LISTS} could not be updated: {e}. The extra signature line does no harm."
+                ),
+                all => format!(
+                    "The older versions {} were removed, but {SIGNED_LISTS} could not be updated: {e}. The extra signature lines do no harm.",
+                    all.join(", ")
+                ),
+            });
         }
     }
     if fs::read_dir(&history).is_ok_and(|mut d| d.next().is_none()) {
