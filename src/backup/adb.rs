@@ -1323,10 +1323,17 @@ fn copy_files(
         .is_ok()
     };
     // Each batch's record goes to the drive in one sync before any of its files takes its place.
+    // A file the backup has under its other name (open, where the new copy is locked) is not
+    // announced as new: a run cut off before it came would take it out of the older versions
+    // that have it. It is noted as new below, once it is there and the other copy is in history.
+    let either_name = |local: &Path| {
+        let plain = plain_path(local);
+        existed(&crypt::sealed_path(&plain)) || existed(&plain)
+    };
     let ahead = |batch: &[&Job]| {
         let files: Vec<(&Path, u64, bool)> = batch
             .iter()
-            .map(|j| (j.local.as_path(), j.size, new.contains(&j.local)))
+            .map(|j| (j.local.as_path(), j.size, !either_name(&j.local)))
             .collect();
         rec.expect(&files);
     };
@@ -3046,6 +3053,238 @@ mod tests {
     #[test]
     fn a_picture_named_as_an_older_open_one_stays_when_the_drive_goes_too() {
         a_picture_named_as_an_older_one_in_other_capitals(true, false, crate::disk::After::Fails);
+    }
+
+    /// The ways the files of a folder come from the phone.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        /// Each asked for alone, through the adb server.
+        Alone,
+        /// All in one `tar` stream through the adb server.
+        Streamed,
+        /// Under names this computer cannot hold, so each has another name in the backup.
+        Renamed,
+        /// Copied by adb.exe.
+        AdbExe,
+        /// As the pieces of one app, which take their place together.
+        App,
+    }
+
+    impl Way {
+        /// The four files: their paths on the phone and in the backup.
+        fn files(self) -> [(String, String); 4] {
+            ["a", "b", "c", "d"].map(|n| match self {
+                Way::App => (
+                    format!("/data/app/com.x/{n}.apk"),
+                    format!("apps/com.x/{n}.apk"),
+                ),
+                Way::Renamed => (format!("/sdcard/D/{n}:.jpg"), format!("files/D/{n}_.jpg")),
+                _ => (format!("/sdcard/D/{n}.jpg"), format!("files/D/{n}.jpg")),
+            })
+        }
+    }
+
+    /// The backup `root` from the run `r1`, which copied the first two files of `way`, holding
+    /// "1st". The backup has a password since, and its older copies are the other way round than
+    /// new ones will be, as when the change was cut short: open where new ones are `sealed`.
+    fn made_before(root: &Path, way: Way, sealed: bool) {
+        use crate::password::{Scope, protect, set_password, set_scope};
+        let rec = Recorder::named(root, "r1", 1);
+        let mut sums = BTreeMap::new();
+        for (_, local) in &way.files()[..2] {
+            let path = at(root, local);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, "1st").unwrap();
+            rec.added(&path, 3);
+            sums.insert(BackupRel::new(local).unwrap(), sha256(&path).unwrap());
+        }
+        write_sums(root, &sums).unwrap();
+        rec.finish();
+        set_password(root, "pw", Scope::All).unwrap();
+        if !sealed {
+            protect(root, &|_| {}).unwrap();
+            set_scope(root, Scope::Data).unwrap();
+        }
+    }
+
+    /// The copy step of a run that finds all four files changed on the phone, holding "2nd one".
+    fn copy_again(root: &Path, way: Way) -> Result<(), String> {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL, Tar};
+        let files = way.files();
+        let rec = Recorder::start(root, "test").unwrap();
+        let disk = Disk::read(root);
+        let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
+        let jobs: Vec<Job> = files
+            .iter()
+            .map(|(remote, local)| {
+                let mut job = job(root, remote, local, 7);
+                if rec.seal_for(&job.local).is_some() {
+                    job.local = crypt::sealed_path(&job.local);
+                }
+                job
+            })
+            .collect();
+        let seal = jobs.first().and_then(|j| rec.seal_for(&j.local)).cloned();
+        let sums = (read_sums(root), false);
+        let copy = |phone: &dyn Device| {
+            let report = |_| {};
+            copy_files(
+                phone,
+                root,
+                jobs,
+                sums,
+                &existed,
+                &rec,
+                seal.as_ref(),
+                &report,
+            )
+        };
+        let copied = if way == Way::AdbExe {
+            let files: Vec<(&str, &str)> = files.iter().map(|(r, _)| (&r[..], "2nd one")).collect();
+            copy(&FakePhone::new(&files))
+        } else {
+            let files: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(r, _)| (&r[..], &b"2nd one"[..]))
+                .collect();
+            let fake = FakeServer::start(&files, true);
+            if way != Way::Streamed {
+                fake.tar_is(Tar::Missing);
+            }
+            let link = Link::faked(fake.server(), exe_for(&fake));
+            let copied = copy(&AdbDevice::through(SERIAL, link));
+            let lines = fake.lines.lock().unwrap();
+            let streamed = lines.iter().any(|l| l.starts_with("tar -cf -"));
+            // A run cut off before its copies asks for no stream.
+            assert!(streamed == (way == Way::Streamed) || copied.is_err());
+            copied
+        }?;
+        copied.save_sums(root, &[], &|_| {});
+        rec.finish();
+        match copied.errors.is_empty() {
+            true => Ok(()),
+            false => Err(copied.errors.join("\n")),
+        }
+    }
+
+    /// The backup `root` after [`copy_again`] was cut off `at` a moment: every line of its
+    /// checksum file is right, and the version `r1` shows its two files as they were and neither
+    /// of the others. With `came`, only the files whose new copy has not come are looked at.
+    fn r1_is_whole(root: &Path, way: Way, came: bool, step: &str) {
+        assert_eq!(wrong_sums(root), Vec::<String>::new(), "{step}");
+        let version = crate::library::as_of(root, "r1").unwrap();
+        for (i, (_, local)) in way.files().iter().enumerate() {
+            if came && at(root, local).exists() {
+                continue;
+            }
+            let copy = crate::library::file_in(root, Some(&version), local);
+            let held = copy.map(|copy| crate::store::read_file(&copy).unwrap().to_vec());
+            let had = (i < 2).then(|| b"1st".to_vec());
+            assert_eq!(held, had, "{step}: {local} in the older version");
+        }
+    }
+
+    /// Older copies still open in a backup with a password: each new one is locked, and counts as
+    /// new under its locked name. One announced that never came must not take the older copy out
+    /// of the version that had it, whichever way the files come.
+    fn copies_cut_off_beside_open_ones_stay_in_the_older_version(way: Way) {
+        use crate::disk::{After, cut_off};
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            made_before(root, way, true);
+            let step = format!("{way:?}, step {n}");
+
+            let (done, cut) = cut_off(n, After::Fails, || copy_again(root, way));
+
+            r1_is_whole(root, way, false, &step);
+            if !cut {
+                assert_eq!(done, Ok(()), "{step}");
+                let run = crate::library::runs(root).pop().unwrap();
+                assert_eq!((run.added.len(), run.replaced.len()), (4, 2), "{step}");
+                for (_, local) in way.files() {
+                    let now = crypt::sealed_path(&at(root, &local));
+                    assert_eq!(*crate::store::read_file(&now).unwrap(), *b"2nd one");
+                    assert!(!at(root, &local).exists(), "{step}: {local} is open");
+                }
+            }
+            crate::password::forget(root);
+            if !cut {
+                break;
+            }
+        }
+    }
+
+    #[test]
+    fn files_copied_alone_and_cut_off_beside_open_ones_stay_in_the_older_version() {
+        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Alone);
+    }
+
+    #[test]
+    fn files_copied_in_a_stream_and_cut_off_beside_open_ones_stay_in_the_older_version() {
+        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Streamed);
+    }
+
+    #[test]
+    fn renamed_files_cut_off_beside_open_ones_stay_in_the_older_version() {
+        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::Renamed);
+    }
+
+    #[test]
+    fn files_copied_by_adb_exe_and_cut_off_beside_open_ones_stay_in_the_older_version() {
+        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::AdbExe);
+    }
+
+    #[test]
+    fn pieces_of_an_app_cut_off_beside_open_ones_stay_in_the_older_version() {
+        copies_cut_off_beside_open_ones_stay_in_the_older_version(Way::App);
+    }
+
+    /// The same, killed at any step as a crash would end it.
+    #[test]
+    fn copies_killed_beside_open_ones_stay_in_the_older_version() {
+        let app = crate::disk::Killable::new(
+            "backup::adb::tests::copies_killed_beside_open_ones_stay_in_the_older_version",
+            |root| {
+                crate::password::unlock(root, "pw").unwrap();
+                copy_again(root, Way::Streamed).unwrap();
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            made_before(root, Way::Streamed, true);
+
+            let killed = app.run(n, root);
+
+            r1_is_whole(root, Way::Streamed, false, &format!("killed at step {n}"));
+            crate::password::forget(root);
+            if !killed {
+                break;
+            }
+        }
+    }
+
+    /// The other way round: the older copies are locked still, and each new one is open. One that
+    /// never came must not take the older copy out of the version that had it.
+    #[test]
+    fn open_copies_cut_off_beside_locked_ones_keep_them_in_the_older_version() {
+        use crate::disk::{After, cut_off};
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            made_before(root, Way::Streamed, false);
+
+            let (_, cut) = cut_off(n, After::Fails, || copy_again(root, Way::Streamed));
+
+            r1_is_whole(root, Way::Streamed, true, &format!("step {n}"));
+            crate::password::forget(root);
+            if !cut {
+                break;
+            }
+        }
     }
 
     #[test]
