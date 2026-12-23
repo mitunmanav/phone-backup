@@ -780,6 +780,23 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
+/// Renames the folder `from` to `to` only when nothing is at `to`, not even an empty folder. A
+/// program that has a file in it open for a moment, as antivirus does, is waited for a short
+/// while only: the caller can move the files one by one instead.
+pub(crate) fn rename_new_folder(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    #[cfg(windows)]
+    return patiently(std::time::Duration::from_millis(20), || {
+        rename_new(from, to)
+    });
+    // A rename there takes the place of an empty folder, and there is no second name for one.
+    #[cfg(not(windows))]
+    {
+        let _ = (from, to);
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
 /// Runs `step` again, `wait` apart and up to ten more times, while another program holds a
 /// file it needs.
 pub(super) fn patiently<T>(
@@ -1358,6 +1375,48 @@ mod tests {
         }
         files.flush().unwrap();
         assert!(files.waiting.is_empty());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_never_takes_the_name_of_another_even_an_empty_one() {
+        let dir = tempfile::tempdir().unwrap();
+        never_over_another(dir.path());
+    }
+
+    /// A folder renamed in `dir` to a name that is taken is refused, in any capitals, and both
+    /// stay as they were; to a free name it goes with what it holds.
+    #[cfg(windows)]
+    fn never_over_another(dir: &Path) {
+        let (from, there) = (dir.join("from"), dir.join("there"));
+        fs::create_dir(&from).unwrap();
+        fs::write(from.join("a.jpg"), "photo").unwrap();
+        fs::create_dir(&there).unwrap();
+
+        for taken in ["there", "THERE"] {
+            let refused = rename_new_folder(&from, &dir.join(taken)).unwrap_err();
+            assert_eq!(refused.kind(), io::ErrorKind::AlreadyExists, "{taken}");
+        }
+        assert_eq!(fs::read_dir(&there).unwrap().count(), 0);
+        rename_new_folder(&from, &dir.join("free")).unwrap();
+
+        assert!(!from.exists());
+        assert_eq!(fs::read(dir.join("free/a.jpg")).unwrap(), b"photo");
+    }
+
+    /// Set `PB_EXFAT_DIR` to a folder on a FAT32 or exFAT drive; without it the test checks
+    /// nothing.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "needs a FAT32 or exFAT drive: set PB_EXFAT_DIR"]
+    fn a_folder_on_a_drive_never_takes_the_name_of_another() {
+        let Some(drive) = std::env::var_os("PB_EXFAT_DIR") else {
+            eprintln!("PB_EXFAT_DIR is not set: nothing checked");
+            return;
+        };
+        let dir = tempfile::tempdir_in(drive).unwrap();
+        never_over_another(dir.path());
+        println!("a taken name was refused, a free one was given");
     }
 
     #[test]

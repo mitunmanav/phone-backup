@@ -147,9 +147,16 @@ pub(crate) fn pull(
             ahead(&ready.iter().map(|(job, ..)| *job).collect::<Vec<_>>());
         }
         let mut arrived = Vec::new();
+        // A folder new in the backup takes its place whole, with one rename.
+        let whole = place_folder(root, &ready);
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
         for (job, at, sealed, pulled_sum) in ready {
+            if whole {
+                arrived.push((job.clone(), pulled_sum));
+                placed.push((job, false));
+                continue;
+            }
             let there = fs::symlink_metadata(&job.local);
             let existed = there.is_ok();
             let linked = there.is_ok_and(|m| m.file_type().is_symlink());
@@ -391,6 +398,10 @@ type Brought = io::Result<(Vec<(PathBuf, Option<Landed>)>, SecondLook)>;
 /// the open copy with its sum when this app wrote it itself.
 type Ready<'a> = (&'a Job, PathBuf, Option<Landed>);
 
+/// A [`Ready`] file once it is flushed: its job, where it landed, whether it was sealed as it
+/// came, and its sum when it was made then.
+type Flushed<'a> = (&'a Job, PathBuf, bool, Option<String>);
+
 /// Brings `jobs` from the phone into the staging folder `stage`, made new and empty first, and
 /// asks the phone again for each file's size and time.
 fn bring(phone: &dyn Device, jobs: &[Job], seal: Option<&crypt::Key>, stage: &Path) -> Brought {
@@ -533,6 +544,70 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
     // A sealed piece may have moved a plain copy aside too.
     let plain = crate::store::plain_path(&job.local);
     local && (plain == job.local || keep(&plain, Keep::PutBack))
+}
+
+/// Puts all of `ready` in their places with one rename, when they are a folder the backup `root`
+/// does not have yet: the staging folder they came in then takes its name, whole. True when it
+/// did; else nothing changed, and the files go one by one. Only when that folder holds exactly
+/// these files under the names they have in the backup, so none that is to be sealed first and
+/// nothing left half copied comes along, and when no link is on the way. The rename itself
+/// refuses a folder that appeared meanwhile. No older copy can be there to keep, as the folder
+/// is not. Windows only: elsewhere a rename may take the place of an empty folder.
+fn place_folder(root: &Path, ready: &[Flushed<'_>]) -> bool {
+    if !cfg!(windows) || ready.len() < 2 {
+        return false;
+    }
+    let folders = |(job, at, sealed, _): &Flushed<'_>| {
+        // A copy whose place is sealed has a name that ends in .pbenc there, not where it landed.
+        let same = !sealed && job.local.file_name()? == at.file_name()?;
+        same.then(|| {
+            Some((
+                at.parent()?.to_path_buf(),
+                job.local.parent()?.to_path_buf(),
+            ))
+        })?
+    };
+    let Some((from, to)) = ready.first().and_then(folders) else {
+        return false;
+    };
+    let one_folder = ready
+        .iter()
+        .all(|r| folders(r).is_some_and(|(f, t)| f == from && t == to));
+    let new = || {
+        fs::symlink_metadata(&to).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+            && crate::disk::plainly_below(root, &to)
+            && crate::disk::no_link_below(root, &to)
+    };
+    one_folder
+        && to != root
+        && new()
+        && holds_only(&from, ready)
+        && to.parent().is_some_and(|up| fs::create_dir_all(up).is_ok())
+        // Looked at once more, as making the folders above it went by their names.
+        && new()
+        && crate::disk::rename_new_folder(&from, &to).is_ok()
+}
+
+/// True when the staging folder `dir` holds the files of `ready` and nothing else.
+fn holds_only(dir: &Path, ready: &[Flushed<'_>]) -> bool {
+    let names: HashSet<&std::ffi::OsStr> = ready
+        .iter()
+        .filter_map(|(_, at, ..)| at.file_name())
+        .collect();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    let mut found = 0;
+    for entry in entries {
+        let ours = entry.is_ok_and(|e| {
+            names.contains(e.file_name().as_os_str()) && e.file_type().is_ok_and(|t| t.is_file())
+        });
+        if !ours {
+            return false;
+        }
+        found = usize::saturating_add(found, 1);
+    }
+    found == ready.len() && found == names.len()
 }
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
@@ -1675,6 +1750,243 @@ pub(crate) mod tests {
             got.errors
         );
         assert!(!root.join("files/D/b.jpg").exists());
+    }
+
+    /// A new folder of three photos in the backup `root`: the jobs, and the phone that has them.
+    const NEW_FOLDER: [(&str, &str, &str); 3] = [
+        ("/sdcard/N/a.jpg", "files/N/a.jpg", "one"),
+        ("/sdcard/N/b.jpg", "files/N/b.jpg", "two"),
+        ("/sdcard/N/c.jpg", "files/N/c.jpg", "three"),
+    ];
+
+    /// Pulls [`NEW_FOLDER`] into `root`, calling `ahead` when its files are announced.
+    fn pull_new_folder(root: &Path, ahead: &dyn Fn(&[&Job])) -> Pulled {
+        let phone = FakePhone::new(&NEW_FOLDER.map(|(remote, _, text)| (remote, text)));
+        let jobs = NEW_FOLDER
+            .iter()
+            .map(|(remote, local, text)| job(root, remote, local, text.len()))
+            .collect();
+        let keep = |_: &Path, _: Keep| true;
+        pull(&phone, jobs, root, None, ahead, &keep, &quiet, &|_| {})
+    }
+
+    /// How many files of [`NEW_FOLDER`] are in `root`, each whole.
+    fn whole_in_new_folder(root: &Path) -> usize {
+        let there = NEW_FOLDER.iter().filter(|(_, local, text)| {
+            let now = fs::read_to_string(root.join(local)).ok();
+            assert!(
+                now.is_none() || now.as_deref() == Some(*text),
+                "{local}: {now:?}"
+            );
+            now.is_some()
+        });
+        there.count()
+    }
+
+    /// The names of the files and folders at the top of `root` other than `files`.
+    fn beside_files(root: &Path) -> Vec<std::ffi::OsString> {
+        let names = fs::read_dir(root).unwrap().map(|e| e.unwrap().file_name());
+        names.filter(|n| n != "files").collect()
+    }
+
+    /// The whole folder takes its place in one step: at no step is part of it there.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_new_in_the_backup_takes_its_place_in_one_rename() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let steps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (seen, at) = (std::rc::Rc::clone(&steps), root.clone());
+        let look = move || seen.borrow_mut().push(whole_in_new_folder(&at));
+
+        let got = crate::disk::at_each_step(look, || pull_new_folder(&root, &|_| {}));
+
+        assert!(got.errors.is_empty(), "{:?}", got.errors);
+        assert_eq!(got.arrived.len(), 3);
+        assert_eq!(whole_in_new_folder(&root), 3);
+        // A flush for each file and one rename.
+        assert_eq!(*steps.borrow(), [0; 4]);
+        assert_eq!(beside_files(&root), Vec::<std::ffi::OsString>::new());
+    }
+
+    #[test]
+    fn a_new_folder_is_announced_before_it_takes_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let announced = RefCell::new(Vec::new());
+
+        pull_new_folder(root, &|batch| {
+            assert_eq!(whole_in_new_folder(root), 0);
+            announced.borrow_mut().push(batch.len());
+        });
+
+        assert_eq!(*announced.borrow(), [3]);
+        assert_eq!(whole_in_new_folder(root), 3);
+    }
+
+    /// The folder appears just before it would be renamed, empty or with a file of someone else:
+    /// it stays, with what it holds, and the files go into it one by one.
+    #[test]
+    fn a_folder_that_appears_meanwhile_is_kept_and_filled() {
+        for held in [None, Some("theirs.txt")] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let folder = root.join("files/N");
+
+            let got = pull_new_folder(root, &|_| {
+                fs::create_dir_all(&folder).unwrap();
+                if let Some(name) = held {
+                    fs::write(folder.join(name), "theirs").unwrap();
+                }
+            });
+
+            assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+            assert_eq!(whole_in_new_folder(root), 3);
+            let files = fs::read_dir(&folder).unwrap().count();
+            assert_eq!(files, 3 + usize::from(held.is_some()));
+            if let Some(name) = held {
+                assert_eq!(fs::read_to_string(folder.join(name)).unwrap(), "theirs");
+            }
+        }
+    }
+
+    /// A link in the place of the folder, or of one above it: nothing is written through it.
+    #[test]
+    fn a_link_in_the_way_of_a_new_folder_is_not_followed() {
+        for link in ["files", "files/N"] {
+            let (dir, outside) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+            let root = dir.path();
+            let at = link
+                .split('/')
+                .fold(root.to_path_buf(), |at, name| at.join(name));
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            crate::disk::link_folder(outside.path(), &at);
+
+            let got = pull_new_folder(root, &|_| {});
+
+            assert!(got.arrived.is_empty(), "{link}");
+            assert_eq!(got.errors.len(), 3, "{link}");
+            assert_eq!(fs::read_dir(outside.path()).unwrap().count(), 0, "{link}");
+        }
+    }
+
+    /// A file in the staging folder that is not one of the batch never comes along.
+    #[test]
+    fn a_new_folder_takes_nothing_along_that_is_not_of_the_batch() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+
+        let got = pull_new_folder(root, &|_| {
+            let batch = pulling(root).join("batch");
+            fs::write(batch.join("half of another.jpg"), "ha").unwrap();
+        });
+
+        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        assert_eq!(whole_in_new_folder(root), 3);
+        assert_eq!(fs::read_dir(root.join("files/N")).unwrap().count(), 3);
+        assert_eq!(beside_files(root), Vec::<std::ffi::OsString>::new());
+    }
+
+    /// Each step fails in turn. When the rename of the folder does, its files take their places
+    /// one by one; when a flush does, only that file is left out.
+    #[test]
+    fn a_new_folder_cut_off_at_any_step_has_only_whole_files_that_arrived() {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+
+                let (got, cut) = cut_off(n, after, || pull_new_folder(root, &|_| {}));
+
+                let at = format!("step {n}, {after:?}");
+                assert_eq!(whole_in_new_folder(root), got.arrived.len(), "{at}");
+                assert_eq!(got.arrived.len() + got.errors.len(), 3, "{at}");
+                assert!(!pulling(root).exists(), "{at}");
+                if !cut {
+                    assert_eq!(got.arrived.len(), 3);
+                    break;
+                }
+                if after == After::Works && cfg!(windows) {
+                    let want = if n < 3 { 2 } else { 3 };
+                    assert_eq!(got.arrived.len(), want, "{at}");
+                }
+            }
+        }
+    }
+
+    /// Killed before the rename: none of the folder is there. After it: all of it is. The next
+    /// backup removes what is left of the staging folders.
+    #[test]
+    fn a_new_folder_killed_at_any_step_is_not_there_or_whole() {
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_new_folder_killed_at_any_step_is_not_there_or_whole",
+            |root| {
+                pull_new_folder(root, &|_| {});
+                // One more step, so the last kill comes after the rename.
+                let _ = crate::disk::delete(&root.join("none"));
+            },
+        );
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+
+            let killed = app.run(n, root);
+
+            let there = whole_in_new_folder(root);
+            if cfg!(windows) {
+                assert_eq!(there, if n < 4 { 0 } else { 3 }, "step {n}");
+            }
+            crate::backup::local::remove_stale_pulling(root);
+            assert_eq!(beside_files(root), Vec::<std::ffi::OsString>::new(), "{n}");
+            if !killed {
+                break;
+            }
+        }
+    }
+
+    /// The same on a drive of another kind: a folder there that is new, one that appears
+    /// meanwhile, and one that is there in other capitals, which a rename must refuse.
+    #[cfg(windows)]
+    mod on_a_drive {
+        use super::*;
+
+        /// Set `PB_EXFAT_DIR` to a folder on a FAT32 or exFAT drive; without it the test checks
+        /// nothing.
+        #[test]
+        #[ignore = "needs a FAT32 or exFAT drive: set PB_EXFAT_DIR"]
+        fn a_new_folder_takes_its_place_and_never_that_of_another() {
+            let Some(drive) = std::env::var_os("PB_EXFAT_DIR") else {
+                eprintln!("PB_EXFAT_DIR is not set: nothing checked");
+                return;
+            };
+            for there in [None, Some("files/N"), Some("files/n")] {
+                let dir = tempfile::tempdir_in(&drive).unwrap();
+                let root = dir.path();
+                let steps = std::rc::Rc::new(std::cell::Cell::new(0));
+                let seen = std::rc::Rc::clone(&steps);
+
+                let got = crate::disk::at_each_step(
+                    move || seen.set(seen.get() + 1),
+                    || {
+                        pull_new_folder(root, &|_| {
+                            if let Some(there) = there {
+                                fs::create_dir_all(root.join(there)).unwrap();
+                                fs::write(root.join(there).join("theirs.txt"), "theirs").unwrap();
+                            }
+                        })
+                    },
+                );
+
+                assert_eq!(got.arrived.len(), 3, "{there:?}: {:?}", got.errors);
+                assert_eq!(whole_in_new_folder(root), 3, "{there:?}");
+                let files = fs::read_dir(root.join("files/N")).unwrap().count();
+                assert_eq!(files, 3 + usize::from(there.is_some()), "{there:?}");
+                let renames = if there.is_some() { 3 } else { 1 };
+                assert_eq!(steps.get(), 3 + renames, "{there:?}");
+                println!("{there:?}: {} steps, as it must be", steps.get());
+            }
+        }
     }
 
     #[test]
