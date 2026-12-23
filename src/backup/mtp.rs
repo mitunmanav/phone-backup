@@ -1091,7 +1091,6 @@ async fn receive(
         got = counted(got, chunk.len(), size)?;
         out.write_all(&chunk)?;
     }
-    out.flush()?;
     if got != size {
         return Err(Fail::Other(format!("arrived with {got} of {size} bytes")));
     }

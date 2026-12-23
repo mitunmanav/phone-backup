@@ -570,7 +570,7 @@ pub(crate) fn seal_staged_hashed(
 /// drive. Nothing in it says when the file is whole: only [`SealingWriter::finish`] does, called
 /// once every check of the transfer passed. Dropped without it, what was written does not open,
 /// and whoever made the staging file removes it.
-pub(crate) struct SealingWriter<W: Write>(Tee<crypt::Sealer<Tee<BufWriter<W>>>>);
+pub(crate) struct SealingWriter<W: Write>(Tee<crypt::Sealer<Tee<Gather<W>>>>);
 
 /// The SHA-256 of a file written by a [`SealingWriter`] or an [`Incoming`].
 pub(crate) struct Sums {
@@ -589,7 +589,7 @@ impl<W: Write> SealingWriter<W> {
         sealed: &Path,
         hash_own: bool,
     ) -> io::Result<SealingWriter<W>> {
-        let out = Tee::new(BufWriter::new(w), true);
+        let out = Tee::new(Gather::new(w), true);
         let sealer = crypt::sealer(&LEAVE, key, &place_of(sealed)?, out)?;
         Ok(SealingWriter(Tee::new(sealer, hash_own)))
     }
@@ -599,7 +599,7 @@ impl<W: Write> SealingWriter<W> {
     pub(crate) fn finish(self) -> io::Result<(W, Sums)> {
         let (sealer, own) = self.0.finish();
         let (out, sum) = sealer.finish()?.finish();
-        let w = out.into_inner().map_err(|e| e.into_error())?;
+        let w = out.finish()?;
         let sum = sum.ok_or_else(no_sum)?;
         Ok((w, Sums { own, sum }))
     }
@@ -609,10 +609,83 @@ fn no_sum() -> io::Error {
     io::Error::other("no sum was made")
 }
 
+/// How much [`Gather`] hands on at once. Far more than the 64 KB a phone sends at a time, and as
+/// much as one sealed chunk, which this app holds in memory anyway.
+const GATHERED: usize = 1 << 20;
+
+/// Gathers small pieces before they are written, so a drive gets few long writes and not many
+/// short ones. The memory grows with what comes, so a small file never takes a whole [`GATHERED`].
+/// What could not be written is said by the write that tried, or by [`Gather::finish`], and by
+/// every one after it: a file with a gap never looks written. Dropped without `finish`, it
+/// writes nothing more, as the copy is given up then.
+pub(crate) struct Gather<W: Write> {
+    w: W,
+    held: Vec<u8>,
+    /// Something could not be written whole: nothing after it may be.
+    broken: bool,
+}
+
+impl<W: Write> Gather<W> {
+    fn new(w: W) -> Gather<W> {
+        Gather {
+            w,
+            held: Vec::new(),
+            broken: false,
+        }
+    }
+
+    /// Writes `more`, or with None what is held.
+    fn put(&mut self, more: Option<&[u8]>) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("an earlier part could not be written"));
+        }
+        self.broken = true;
+        self.w.write_all(more.unwrap_or(&self.held))?;
+        self.broken = false;
+        if more.is_none() {
+            self.held.clear();
+        }
+        Ok(())
+    }
+
+    /// Writes what is still held, and gives back what was written to.
+    fn finish(mut self) -> io::Result<W> {
+        self.put(None)?;
+        Ok(self.w)
+    }
+}
+
+impl<W: Write> Write for Gather<W> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        if self.held.len() == GATHERED {
+            self.put(None)?;
+        }
+        // Enough for a write of its own: not copied first.
+        if self.held.is_empty()
+            && let Some((whole, _)) = b.split_at_checked(GATHERED)
+        {
+            self.put(Some(whole))?;
+            return Ok(GATHERED);
+        }
+        let n = b.len().min(GATHERED - self.held.len());
+        let need = self.held.len() + n;
+        if need > self.held.capacity() {
+            let room = need.max(self.held.capacity() * 2).min(GATHERED);
+            self.held.reserve_exact(room - self.held.len());
+        }
+        self.held.extend_from_slice(&b[..n]);
+        Ok(n)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.put(None)?;
+        self.w.flush()
+    }
+}
+
 /// Where a file's own bytes go as they arrive, a piece at a time: into its copy as they are, or
 /// sealed on the way. Hashed as they pass, so the copy is not read again for its checksum.
 pub(crate) enum Incoming<W: Write> {
-    Plain(Tee<BufWriter<W>>),
+    Plain(Tee<Gather<W>>),
     Sealed(Box<SealingWriter<W>>),
 }
 
@@ -624,7 +697,7 @@ impl<W: Write> Incoming<W> {
             Some((key, sealed)) => {
                 Incoming::Sealed(Box::new(SealingWriter::new(w, key, sealed, hash_own)?))
             }
-            None => Incoming::Plain(Tee::new(BufWriter::new(w), true)),
+            None => Incoming::Plain(Tee::new(Gather::new(w), true)),
         })
     }
 
@@ -635,7 +708,7 @@ impl<W: Write> Incoming<W> {
         match self {
             Incoming::Plain(tee) => {
                 let (out, sum) = tee.finish();
-                let w = out.into_inner().map_err(|e| e.into_error())?;
+                let w = out.finish()?;
                 let sum = sum.ok_or_else(no_sum)?;
                 let own = Some(sum.clone());
                 Ok((w, Sums { own, sum }))
@@ -1190,6 +1263,46 @@ mod tests {
         }
     }
 
+    /// Counts the writes a file gets, and the bytes of each.
+    #[derive(Default)]
+    struct Counted(Vec<usize>);
+
+    impl Write for Counted {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.push(b.len());
+            Ok(b.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn bytes_that_arrive_in_small_pieces_reach_the_file_a_mebibyte_at_a_time() {
+        let root = Protected::new(Scope::All);
+        let at = root.path().join("files/a.jpg.pbenc");
+        let key = key(root.path()).unwrap();
+        let mib = 1 << 20;
+        for (len, whole) in [(5 * mib + 7, 5), (20_000, 0)] {
+            let plain = vec![7; len];
+            for seal in [None, Some((&key, &*at))] {
+                let mut w = Incoming::new(Counted::default(), seal, false).unwrap();
+                for piece in plain.chunks(60_000) {
+                    w.write_all(piece).unwrap();
+                }
+                let (writes, _) = w.finish().unwrap();
+
+                let stored = match seal {
+                    Some(_) => crypt::sealed_len(len as u64) as usize,
+                    None => len,
+                };
+                let mut wanted = vec![mib; whole];
+                wanted.push(stored - whole * mib);
+                assert_eq!(writes.0, wanted, "sealed: {}", seal.is_some());
+            }
+        }
+    }
+
     /// Takes `room` bytes, then says once that the drive is full; after that it takes all.
     struct FullOnce {
         room: usize,
@@ -1216,6 +1329,53 @@ mod tests {
         }
     }
 
+    /// A small file takes little memory, and a big one no more than what is written at once.
+    #[test]
+    fn what_is_gathered_takes_no_more_memory_than_the_file_needs() {
+        for (len, most) in [(100, 100), (20_000, 20_000), (3_000_000, GATHERED)] {
+            let mut w = Gather::new(io::sink());
+            for piece in vec![7; len].chunks(60_000) {
+                w.write_all(piece).unwrap();
+                assert!(w.held.capacity() <= most, "{len}: {}", w.held.capacity());
+            }
+        }
+    }
+
+    /// As the test below, for a plain copy, and for small files, whose bytes are first written
+    /// when the end is said. A write that failed counts for the whole copy, even when the drive
+    /// takes everything after it.
+    #[test]
+    fn a_copy_whose_gathered_bytes_could_not_be_written_never_ends_well() {
+        let root = Protected::new(Scope::All);
+        let at = root.path().join("files/a.jpg.pbenc");
+        let key = key(root.path()).unwrap();
+        for len in [100, 20_000, 1 << 20, (2 << 20) + 100] {
+            let plain = vec![7; len];
+            for seal in [None, Some((&key, &*at))] {
+                for room in [0, 10, 99, len - 1] {
+                    let got = Arc::new(Mutex::new(Vec::new()));
+                    let out = FullOnce {
+                        room,
+                        got: Shared(Arc::clone(&got)),
+                        said: false,
+                    };
+                    let mut w = Incoming::new(out, seal, false).unwrap();
+                    let failed = plain
+                        .chunks(60_000)
+                        .filter(|part| w.write_all(part).is_err())
+                        .count();
+                    let what = format!("{len} bytes, {room} of room, sealed: {}", seal.is_some());
+                    assert_eq!(failed > 0, len > 1 << 20 && room < 1 << 20, "{what}");
+                    let flushed = w.flush();
+                    assert!(seal.is_some() || flushed.is_err(), "{what}");
+                    assert!(w.finish().is_err(), "{what}");
+                    // Nothing is written after the failure, so what is there shows it is short.
+                    assert!(got.lock().unwrap().len() <= room, "{what}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn a_failed_write_is_said_and_never_gives_a_file_with_other_bytes() {
         let root = Protected::new(Scope::All);
@@ -1239,13 +1399,9 @@ mod tests {
             let ended = w.finish();
             assert!(failed > 0 || ended.is_err(), "{room} bytes of room");
             assert!(ended.is_err(), "{room} bytes of room");
-            // Only when nothing but the end was held up can the file be whole after all.
+            // Nothing is written after a failure, so no such file opens.
             let got = got.lock().unwrap();
-            let opened = open_bytes(&key, &at, &got);
-            assert!(
-                opened.is_ok_and(|o| *o == plain) == (room == whole - 1),
-                "{room}"
-            );
+            assert!(open_bytes(&key, &at, &got).is_err(), "{room}");
         }
     }
 
