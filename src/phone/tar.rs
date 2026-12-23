@@ -503,6 +503,7 @@ fn land<R: Read>(reader: &mut Reader<R>, want: &Want) -> io::Result<Option<Lande
             Some(Landed {
                 file,
                 sum: sum.unwrap_or_default(),
+                sealed: false,
             })
         }),
         Ok(true) => {

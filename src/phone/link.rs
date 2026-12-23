@@ -18,11 +18,11 @@ use crate::phone::adb::{
 };
 use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
-use crate::phone::{Landed, Listed, Outgoing, Sent};
-use crate::store::Tee;
+use crate::phone::{Landed, Listed, Outgoing, Seal, Sent};
+use crate::store::Incoming;
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{self, ErrorKind, Read};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -528,10 +528,25 @@ impl Link {
     /// Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`), the files are
     /// shared out over that many sync connections, each on a thread of its own.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        let all: Vec<(usize, &str)> = remotes.iter().copied().enumerate().collect();
-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
-        landed.resize_with(remotes.len(), || None);
-        for (i, copy) in self.pull_some(serial, &all, remotes.len(), to) {
+        let all = remotes.iter().enumerate();
+        self.pull_all(serial, all.map(|(i, r)| (i, *r, None)).collect(), to)
+    }
+
+    /// [`Link::pull`] for `files`, each sealed as it arrives when its [`Listed::seal`] says how.
+    /// adb.exe's own copies are plain all the same.
+    pub(crate) fn pull_landed(
+        &self,
+        serial: &str,
+        files: &[Listed<'_>],
+        to: &Path,
+    ) -> Vec<Option<Landed>> {
+        self.pull_all(serial, files.iter().enumerate().map(asked).collect(), to)
+    }
+
+    fn pull_all(&self, serial: &str, all: Vec<Asked<'_>>, to: &Path) -> Vec<Option<Landed>> {
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(all.len());
+        landed.resize_with(all.len(), || None);
+        for (i, copy) in self.pull_some(serial, &all, all.len(), to) {
             if let Some(slot) = landed.get_mut(i) {
                 *slot = copy;
             }
@@ -539,13 +554,13 @@ impl Link {
         landed
     }
 
-    /// Pulls `all` (each with its place in a pull of `count` files) as [`Link::pull`] says, and
+    /// Pulls `all`, some of a pull of `count` files, as [`Link::pull_landed`] says, and
     /// gives each one's copy with its place, in any order. One Stop or an unplug ended leaves
     /// out.
     fn pull_some(
         &self,
         serial: &str,
-        all: &[(usize, &str)],
+        all: &[Asked<'_>],
         count: usize,
         to: &Path,
     ) -> Vec<(usize, Option<Landed>)> {
@@ -558,7 +573,7 @@ impl Link {
             std::thread::scope(|s| {
                 let lanes: Vec<_> = (0..lanes)
                     .map(|lane| {
-                        let mine: Vec<(usize, &str)> =
+                        let mine: Vec<Asked<'_>> =
                             all.iter().skip(lane).step_by(lanes).copied().collect();
                         let cancel = cancel.clone();
                         s.spawn(move || {
@@ -608,11 +623,11 @@ impl Link {
                 }
             }
         }
-        let rest: Vec<(usize, &str)> = files
+        let rest: Vec<Asked<'_>> = files
             .iter()
             .enumerate()
             .filter(|(i, _)| landed.get(*i).is_some_and(Option::is_none))
-            .map(|(i, f)| (i, f.remote))
+            .map(asked)
             .collect();
         for (i, copy) in self.pull_some(serial, &rest, count, to) {
             if let Some(slot) = landed.get_mut(i) {
@@ -678,25 +693,27 @@ impl Link {
         }
     }
 
-    /// Pulls `remotes` (each with its place in the whole pull of `count` files) one after
-    /// another on one sync connection, as [`Link::pull`] says.
+    /// Pulls `files`, some of a pull of `count` files, one after another on one sync
+    /// connection, as [`Link::pull_landed`] says.
     fn pull_lane(
         &self,
         serial: &str,
-        remotes: &[(usize, &str)],
+        files: &[Asked<'_>],
         count: usize,
         to: &Path,
     ) -> Vec<(usize, Option<Landed>)> {
         let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
-        let mut landed = Vec::with_capacity(remotes.len());
-        for &(i, remote) in remotes {
+        let mut landed = Vec::with_capacity(files.len());
+        for &(i, remote, seal) in files {
             let started = Instant::now();
             let dest = destination(count, remote, to);
             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
             let got = match &dest {
-                Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
+                Some(dest) => self.on_sync(&mut conn, serial, |sync| {
+                    fetch_on(sync, remote, dest, seal, &mut go_on)
+                }),
                 None => Err(Miss::Failed(
                     "its name is not one a file here can have".into(),
                 )),
@@ -765,20 +782,6 @@ impl Link {
             *conn = None;
         }
         done
-    }
-
-    /// Copies the phone file `remote` to `dest` on the sync connection `conn` (see
-    /// [`Link::on_sync`]), hashing its bytes as they are written. On any error nothing is left
-    /// at `dest`.
-    fn fetch(
-        &self,
-        conn: &mut Option<SyncConn>,
-        serial: &str,
-        remote: &str,
-        dest: &Path,
-        go_on: &mut dyn FnMut() -> bool,
-    ) -> Got<Landed> {
-        self.on_sync(conn, serial, |sync| fetch_on(sync, remote, dest, go_on))
     }
 
     /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
@@ -1017,29 +1020,63 @@ impl Read for Patient<'_> {
     }
 }
 
-/// Copies the phone file `remote` to `dest` on `sync`, hashing its bytes as they are written.
-/// On any error nothing is left at `dest`.
+/// A file of a pull: its place in the whole pull, its path on the phone, and how it is sealed as
+/// it arrives, if it is.
+type Asked<'a> = (usize, &'a str, Option<Seal<'a>>);
+
+fn asked<'a>((i, file): (usize, &Listed<'a>)) -> Asked<'a> {
+    (i, file.remote, file.seal)
+}
+
+/// Copies the phone file `remote` to `dest` on `sync`, sealed on the way when `seal` says how,
+/// hashing its bytes as they are written. On any error nothing is left at `dest`.
 fn fetch_on(
     sync: &mut SyncConn,
     remote: &str,
     dest: &Path,
+    seal: Option<Seal<'_>>,
     go_on: &mut dyn FnMut() -> bool,
 ) -> Got<Landed> {
-    let mut copy = Tee::new(crate::disk::create_copy(dest)?, true);
-    let got = sync.recv(remote, &mut copy, go_on);
-    let (file, sum) = copy.finish();
-    let got = got.and_then(|stat| {
-        let time = UNIX_EPOCH + Duration::from_secs(stat.mtime.into());
-        file.set_modified(time)?;
+    land(dest, seal, |copy| {
+        sync.recv(remote, copy, go_on).map(|stat| stat.mtime)
+    })
+}
+
+/// Lands one file at `dest`: `receive` writes its bytes and gives its time on the phone once
+/// the phone said it sent all of them. Only then does a sealed copy get its end.
+fn land(
+    dest: &Path,
+    seal: Option<Seal<'_>>,
+    receive: impl FnOnce(&mut dyn Write) -> Got<u32>,
+) -> Got<Landed> {
+    let file = crate::disk::create_copy(dest)?;
+    let write = || {
+        let mut copy = Incoming::new(file, seal, false)?;
+        let mtime = receive(&mut copy)?;
+        let (file, sums) = copy.finish()?;
+        file.set_modified(UNIX_EPOCH + Duration::from_secs(mtime.into()))?;
         Ok(Landed {
             file,
-            sum: sum.unwrap_or_default(),
+            sum: sums.sum,
+            sealed: seal.is_some(),
         })
-    });
+    };
+    let got = write();
     if got.is_err() {
         let _ = fs::remove_file(dest);
     }
     got
+}
+
+/// For made-up phones in tests: a file of `bytes` changed at `mtime`, copied alone to `dest` and
+/// landed by the same code as one the adb server sends. None when it could not be written.
+#[doc(hidden)]
+pub fn pull_alone(bytes: &[u8], mtime: u32, dest: &Path, seal: Option<Seal<'_>>) -> Option<Landed> {
+    land(dest, seal, |copy| {
+        copy.write_all(bytes)?;
+        Ok(mtime)
+    })
+    .ok()
 }
 
 /// Copies `local`, one of `count`, to `to` on the phone on `sync`, as [`Link::push`] says.
@@ -1608,6 +1645,7 @@ pub(crate) mod tests {
                 remote: p,
                 size: b.len() as u64,
                 mtime: TIME.into(),
+                seal: None,
             })
             .collect()
     }
@@ -1803,6 +1841,7 @@ pub(crate) mod tests {
                 remote: n,
                 size: 1,
                 mtime: 0,
+                seal: None,
             })
             .collect();
         let all: Vec<usize> = (0..300).collect();
@@ -1973,6 +2012,7 @@ pub(crate) mod tests {
                         size: it.next()?.parse().ok()?,
                         mtime: it.next()?.parse().ok()?,
                         remote: it.next()?,
+                        seal: None,
                     })
                 })
                 .collect();

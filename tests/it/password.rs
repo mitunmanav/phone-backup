@@ -1,16 +1,17 @@
 //! A password on a backup made from a phone: sealing every file and opening them again.
 
-use crate::common::{FakePhone, back_up, files_only, folder};
-use phone_backup::backup::Pick;
-use phone_backup::backup::verify;
-use phone_backup::disk::walk;
+use crate::common::{FakePhone, TIME, back_up, files_only, folder};
+use phone_backup::backup::{Pick, adb_backup, verify};
+use phone_backup::disk::{is_staging, walk};
 use phone_backup::library::runs;
 use phone_backup::password::{
     SIGNED_LISTS, Scope, forget, protect, set_password, unlock, unprotect,
 };
 use phone_backup::restore::restore_version;
 use phone_backup::store::{is_sealed, plain_path, read_file};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 fn quiet(_: phone_backup::job::Msg) {}
 
@@ -350,6 +351,120 @@ fn a_backup_with_a_password_checks_clean_after_another_backup() {
 
     assert!(verify(&root, &quiet).unwrap().starts_with("All "));
     forget(&root);
+}
+
+/// In every file of [`secrets`], so an open copy of one is known wherever it is.
+const OPEN_BYTES: &str = "the file's own bytes, open to anyone";
+
+/// Phone files of each kind that reaches a backup its own way, each holding [`OPEN_BYTES`]:
+/// photos of one folder, a big video, one whose name Windows cannot keep, and an app.
+fn secrets(phone: &FakePhone) -> Vec<String> {
+    let bytes = |many: usize| format!("{OPEN_BYTES}\n").repeat(many);
+    let files = [
+        ("/sdcard/DCIM/a.jpg", 100),
+        ("/sdcard/DCIM/b.jpg", 300),
+        ("/sdcard/DCIM/long video.mp4", 40_000),
+        ("/sdcard/Notes/to: me.txt", 1),
+    ];
+    for (path, many) in files {
+        phone.put(path, bytes(many));
+    }
+    let app = "/data/app/com.x/base.apk";
+    phone.add_app("com.x", &[("base.apk", &bytes(50))]);
+    files
+        .iter()
+        .map(|(path, _)| path.to_string())
+        .chain([app.to_string()])
+        .collect()
+}
+
+/// The files under `dir`, unfinished ones and staging folders too, that hold [`OPEN_BYTES`].
+fn open_to_anyone(dir: &Path) -> Vec<PathBuf> {
+    let (mut found, mut todo) = (Vec::new(), vec![dir.to_path_buf()]);
+    while let Some(dir) = todo.pop() {
+        for entry in fs::read_dir(&dir).into_iter().flatten().flatten() {
+            let at = entry.path();
+            if at.is_dir() {
+                todo.push(at);
+            } else if let Ok(bytes) = fs::read(&at)
+                && String::from_utf8_lossy(&bytes).contains(OPEN_BYTES)
+            {
+                found.push(at);
+            }
+        }
+    }
+    found
+}
+
+/// Backs [`secrets`] up into a backup with a password, twice, the phone's files changed in
+/// between, looking at the drive before each line the phone is sent: right after every pull too.
+/// Returns the backup's folder and the open copies seen in it.
+fn open_copies_during_a_backup(phone: &FakePhone, dest: &Path) -> (PathBuf, Vec<PathBuf>) {
+    let root = back_up(phone, dest);
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let all = secrets(phone);
+    let seen = Arc::new(Mutex::new((0, Vec::new())));
+    let (looked, at) = (Arc::clone(&seen), root.clone());
+    phone.look_at_each_line(move || {
+        let mut looked = looked.lock().unwrap();
+        looked.0 += 1;
+        looked.1.extend(open_to_anyone(&at));
+    });
+    let pick = || Pick {
+        data: false,
+        ..Pick::default()
+    };
+    for (nth, time) in [("first", TIME), ("second", TIME + 600)] {
+        for path in &all {
+            let bytes = phone.file(path).unwrap();
+            phone.put_at(path, [&bytes[..], nth.as_bytes()].concat(), time);
+        }
+        let s = adb_backup(phone, "Pixel", dest, pick(), &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert_eq!(s.copied, all.len(), "{nth}");
+    }
+    let (looks, open) = std::mem::take(&mut *seen.lock().unwrap());
+    assert!(looks > 8, "looked only {looks} times");
+    assert!(open_to_anyone(&root).is_empty(), "left behind");
+    // What the backup holds is what the phone has, and its list agrees.
+    let kept = contents(&root);
+    assert_eq!(kept.len(), 5);
+    for name in ["a.jpg", "b.jpg", "long video.mp4"] {
+        let on_phone = phone.file(&format!("/sdcard/DCIM/{name}")).unwrap();
+        let copy = kept.iter().find(|(at, _)| at.ends_with(name)).unwrap();
+        assert!(copy.1 == on_phone, "{name}");
+    }
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    forget(&root);
+    (root, open)
+}
+
+#[test]
+fn a_backup_with_a_password_never_has_an_open_copy_of_a_file_on_the_drive() {
+    let (phone, dest) = (FakePhone::new(), folder());
+    phone.put("/sdcard/before.txt", "saved before the password");
+
+    let (_, open) = open_copies_during_a_backup(&phone, dest.path());
+
+    assert!(open.is_empty(), "open on the drive: {open:?}");
+}
+
+/// adb.exe writes the files it copies itself, so those are open until they are locked: in the
+/// staging folder, never in a file's place.
+#[test]
+fn only_a_copy_adb_exe_makes_is_open_and_only_while_it_waits() {
+    let (phone, dest) = (FakePhone::new(), folder());
+    phone.put("/sdcard/before.txt", "saved before the password");
+    phone.adb_exe_only();
+
+    let (root, open) = open_copies_during_a_backup(&phone, dest.path());
+
+    assert!(!open.is_empty(), "adb.exe's copies were not seen");
+    for at in open {
+        let top = at.strip_prefix(&root).unwrap().iter().next().unwrap();
+        assert!(is_staging(&top.to_string_lossy()), "{}", at.display());
+    }
 }
 
 #[test]

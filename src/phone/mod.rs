@@ -27,7 +27,7 @@ pub use awake::{
     stay_awake,
 };
 pub use changed::{Changed, mark_of};
-pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
+pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Seal, Sent};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use devices::fuzz_devices;
@@ -42,7 +42,7 @@ pub use helper::{
     Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
 };
 #[doc(hidden)]
-pub use link::pull_listed_by_streams;
+pub use link::{pull_alone, pull_listed_by_streams};
 pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

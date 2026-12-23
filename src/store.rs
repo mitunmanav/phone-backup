@@ -7,6 +7,7 @@ use crate::library::HISTORY;
 use crate::password::{
     CHANGED, LOCK, LOCK_COPY, Scope, changed_since_unlock, crypt, hex, key, key_of, lock_of, locked,
 };
+use crate::phone::Seal;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -494,29 +495,51 @@ pub(crate) fn open_bytes(
     crypt::open_bytes(&LEAVE, key, &place_of(at)?, sealed)
 }
 
-/// Flushes to the drive, up to `threads` at once, each pulled copy that takes its place as it is,
-/// given as (pulled copy, its place, the copy if it is still open), and says for each, in order, whether that worked. A copy
-/// whose place is sealed is not flushed, and is Ok: it is sealed into a new copy, which is
-/// flushed as it is committed ([`seal_staged_hashed`]).
-pub(crate) fn flush_unsealed(
-    copies: Vec<(&Path, &Path, Option<fs::File>)>,
-    threads: usize,
-) -> Vec<io::Result<()>> {
-    let sealed: Vec<bool> = copies
-        .iter()
-        .map(|(_, place, _)| is_sealed(place))
-        .collect();
+/// How a file kept at `at` is sealed as it arrives: with `key`, for that place. None for one
+/// kept plain, and with no key.
+pub(crate) fn seal_for<'a>(key: Option<&'a crypt::Key>, at: &'a Path) -> Option<Seal<'a>> {
+    key.filter(|_| is_sealed(at)).map(|key| (key, at))
+}
+
+/// The size of the own bytes in a copy of `stored` bytes that came sealed, or plain. None for a
+/// size no sealed copy has.
+pub(crate) fn own_len(sealed: bool, stored: u64) -> Option<u64> {
+    match sealed {
+        true => crypt::plain_len(stored),
+        false => Some(stored),
+    }
+}
+
+/// A copy pulled from the phone, waiting in a staging folder.
+pub(crate) struct Waiting<'a> {
+    /// Where it is.
+    pub at: &'a Path,
+    /// Its place in the backup.
+    pub place: &'a Path,
+    /// It was sealed for its place as it came.
+    pub sealed: bool,
+    /// The copy, when it is still open from being written here.
+    pub open: Option<fs::File>,
+}
+
+/// Flushes to the drive, up to `threads` at once, each of `copies` that takes its place as it is,
+/// and says for each, in order, whether that worked. A plain copy whose place is sealed is not
+/// flushed, and is Ok: it is sealed into a new copy, which is flushed as it is committed
+/// ([`seal_staged_hashed`]).
+pub(crate) fn flush_as_they_are(copies: Vec<Waiting<'_>>, threads: usize) -> Vec<io::Result<()>> {
+    let to_seal = |c: &Waiting<'_>| is_sealed(c.place) && !c.sealed;
+    let sealed_next: Vec<bool> = copies.iter().map(to_seal).collect();
     // A copy still open from being written here is flushed through that handle; one to be
     // sealed is closed, as the seal reads it by its path.
-    let plain: Vec<(&Path, Option<fs::File>)> = copies
+    let as_they_are: Vec<(&Path, Option<fs::File>)> = copies
         .into_iter()
-        .filter(|(_, place, _)| !is_sealed(place))
-        .map(|(pulled, _, open)| (pulled, open))
+        .filter(|c| !to_seal(c))
+        .map(|c| (c.at, c.open))
         .collect();
-    let mut flushed = disk::flush_all_open(plain, threads).into_iter();
-    sealed
+    let mut flushed = disk::flush_all_open(as_they_are, threads).into_iter();
+    sealed_next
         .into_iter()
-        .map(|sealed| match sealed {
+        .map(|sealed_next| match sealed_next {
             true => Ok(()),
             false => flushed
                 .next()
@@ -596,11 +619,7 @@ pub(crate) enum Incoming<W: Write> {
 impl<W: Write> Incoming<W> {
     /// Writes into `w`, a staging file, sealed when `seal` gives the key and the sealed copy's
     /// place. `hash_own` as in [`SealingWriter::new`]; a plain copy's own bytes always are.
-    pub(crate) fn new(
-        w: W,
-        seal: Option<(&crypt::Key, &Path)>,
-        hash_own: bool,
-    ) -> io::Result<Incoming<W>> {
+    pub(crate) fn new(w: W, seal: Option<Seal<'_>>, hash_own: bool) -> io::Result<Incoming<W>> {
         Ok(match seal {
             Some((key, sealed)) => {
                 Incoming::Sealed(Box::new(SealingWriter::new(w, key, sealed, hash_own)?))
@@ -1234,19 +1253,32 @@ mod tests {
     /// to be sealed is left to its seal, so a missing one is not even looked at.
     #[test]
     fn only_copies_that_take_their_place_as_they_are_are_flushed() {
+        let waiting = |at, place, sealed| Waiting {
+            at,
+            place,
+            sealed,
+            open: None,
+        };
         let dir = tempfile::tempdir().unwrap();
         let (here, gone) = (dir.path().join("here"), dir.path().join("gone"));
         fs::write(&here, "x").unwrap();
         let place = |name: &str| dir.path().join(name);
         let (a, b, c) = (place("a.jpg"), place("b.jpg.pbenc"), place("c.jpg"));
 
-        let done = flush_unsealed(
-            vec![(&here, &a, None), (&gone, &b, None), (&gone, &c, None)],
+        let done = flush_as_they_are(
+            vec![
+                waiting(&here, &a, false),
+                waiting(&gone, &b, false),
+                waiting(&gone, &c, false),
+                // Sealed as it came: it takes its place as it is, so it must be flushed.
+                waiting(&here, &b, true),
+                waiting(&gone, &b, true),
+            ],
             4,
         );
 
         let ok: Vec<bool> = done.iter().map(Result::is_ok).collect();
-        assert_eq!(ok, [true, true, false]);
+        assert_eq!(ok, [true, true, false, true, false]);
     }
 
     #[cfg(unix)]

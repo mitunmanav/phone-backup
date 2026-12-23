@@ -9,6 +9,7 @@ use crate::disk::{BackupRel, BackupRoot, Staged};
 use crate::job::{JobError, Msg, hold};
 use crate::password::crypt;
 use crate::phone::{Device, Landed, Listed};
+use crate::store::{Waiting, flush_as_they_are};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
@@ -71,7 +72,8 @@ pub(crate) enum Keep {
 /// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
 /// the new copy is dropped. `each` hears of the jobs that arrived after every pull, each with the
 /// SHA-256 of its copy when that was made as the copy was written. A job with a `.pbenc` path
-/// is sealed with `seal` as it takes its place, and hashed as it is sealed.
+/// is sealed with `seal` as it comes from the phone, and hashed as it is sealed. A copy adb.exe
+/// brings is plain, and sealed as it takes its place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn pull(
     phone: &dyn Device,
@@ -105,22 +107,28 @@ pub(crate) fn pull(
     let place = |unit: &Unit, ready: Vec<Ready<'_>>, out: &mut Pulled| -> bool {
         // Every copy that takes its place as it is is flushed to the drive before any does, as
         // many at once as the drive gains from. One that could not be flushed never takes its
-        // place. A sealed copy is flushed as it is sealed, beside its place. A copy this app
-        // wrote itself is flushed through the handle it was written with, not opened again.
+        // place. A plain copy to be sealed is flushed as it is sealed, beside its place. A copy
+        // this app wrote itself is flushed through the handle it was written with, not opened
+        // again.
         let (mut ready, open): (Vec<_>, Vec<_>) = ready
             .into_iter()
             .map(|(job, at, landed)| match landed {
-                Some(Landed { file, sum }) => ((job, at, Some(sum)), Some(file)),
-                None => ((job, at, None), None),
+                Some(Landed { file, sum, sealed }) => ((job, at, sealed, Some(sum)), Some(file)),
+                None => ((job, at, false, None), None),
             })
             .unzip();
         let copies = ready
             .iter()
             .zip(open)
-            .map(|((job, at, _), open)| (at.as_path(), job.local.as_path(), open))
+            .map(|((job, at, sealed, _), open)| Waiting {
+                at,
+                place: &job.local,
+                sealed: *sealed,
+                open,
+            })
             .collect();
-        let mut flushed = crate::store::flush_unsealed(copies, threads).into_iter();
-        ready.retain(|(job, at, _)| {
+        let mut flushed = flush_as_they_are(copies, threads).into_iter();
+        ready.retain(|(job, at, ..)| {
             let why = match flushed.next() {
                 Some(Ok(())) => return true,
                 Some(Err(e)) => e.to_string(),
@@ -140,7 +148,7 @@ pub(crate) fn pull(
         let mut arrived = Vec::new();
         // Each piece placed, and whether the backup had an older copy of it.
         let mut placed = Vec::new();
-        for (job, at, pulled_sum) in ready {
+        for (job, at, sealed, pulled_sum) in ready {
             let there = fs::symlink_metadata(&job.local);
             let existed = there.is_ok();
             let linked = there.is_ok_and(|m| m.file_type().is_symlink());
@@ -151,15 +159,15 @@ pub(crate) fn pull(
                 && !linked
                 && crate::disk::no_link_below(root, dir);
             let placed_now = match free {
-                true => take_place(&at, job, seal, keep),
+                true => take_place(&at, sealed, job, seal, keep),
                 false => Err(crate::disk::LINK_IN_THE_WAY.to_string()),
             };
             if placed_now.is_err() {
                 let _ = fs::remove_file(&at);
             }
             match placed_now {
-                // A sealed copy gives the sum of its sealed bytes; a plain one keeps the sum
-                // its bytes were given as they came from the phone, if they came that way.
+                // A copy sealed just now gives the sum of its sealed bytes; one that took its
+                // place as it came keeps the sum made as it was written, if it was here.
                 Ok(sum) => {
                     arrived.push((job.clone(), sum.or(pulled_sum)));
                     placed.push((job, existed));
@@ -211,18 +219,22 @@ pub(crate) fn pull(
                 announce(unit);
             }
             let brought = came.flatten();
-            let (pulled, now) = match brought.unwrap_or_else(|| bring(phone, &unit.jobs, stage)) {
-                Ok(brought) => brought,
-                Err(e) => {
-                    let why = format!("the folder for new copies could not be used ({e})");
-                    out.errors
-                        .extend(unit.jobs.iter().map(|j| failure(j, &why)));
-                    continue;
-                }
-            };
+            let (pulled, now) =
+                match brought.unwrap_or_else(|| bring(phone, &unit.jobs, seal, stage)) {
+                    Ok(brought) => brought,
+                    Err(e) => {
+                        let why = format!("the folder for new copies could not be used ({e})");
+                        out.errors
+                            .extend(unit.jobs.iter().map(|j| failure(j, &why)));
+                        continue;
+                    }
+                };
             let mut ready = Vec::new();
             for (job, (at, landed)) in unit.jobs.iter().zip(pulled) {
-                match arrived_whole(&at, job).and_then(|()| now.unchanged(job)) {
+                match arrived_whole(&at, landed.as_ref(), job)
+                    .and_then(|()| now.unchanged(job))
+                    .and_then(|()| date_sealed(landed.as_ref(), job))
+                {
                     Ok(()) => ready.push((job, at, landed)),
                     Err(e) => {
                         drop(landed);
@@ -244,7 +256,7 @@ pub(crate) fn pull(
                 let cancel = crate::job::Cancel::current();
                 coming = Some(s.spawn(move || {
                     let _job = cancel.enter();
-                    (!hold()).then(|| bring(phone, &next.jobs, next_stage))
+                    (!hold()).then(|| bring(phone, &next.jobs, seal, next_stage))
                 }));
             }
             if !place(unit, ready, &mut out) {
@@ -383,18 +395,31 @@ type Ready<'a> = (&'a Job, PathBuf, Option<Landed>);
 
 /// Brings `jobs` from the phone into the staging folder `stage`, made new and empty first, and
 /// asks the phone again for each file's size and time.
-fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
+fn bring(phone: &dyn Device, jobs: &[Job], seal: Option<&crypt::Key>, stage: &Path) -> Brought {
     fresh_stage(stage)?;
-    let pulled = fetch(phone, jobs, stage)?;
+    let pulled = fetch(phone, jobs, seal, stage)?;
     Ok((pulled, second_look(phone, jobs)))
+}
+
+/// What the phone is asked for `job`: its file, with the size and time the listing gave, sealed
+/// with `seal` as it comes when the backup keeps it sealed.
+fn listed<'a>(job: &'a Job, seal: Option<&'a crypt::Key>) -> Listed<'a> {
+    Listed {
+        remote: &job.remote,
+        size: job.size,
+        mtime: job.mtime,
+        seal: crate::store::seal_for(seal, &job.local),
+    }
 }
 
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
 /// came), with its open copy and sum when this app wrote it itself: files adb names right in
-/// one pull, each other file alone.
+/// one pull, each other file alone. A file the backup keeps sealed is asked for sealed with
+/// `seal`; its [`Landed`] says whether it came so.
 fn fetch(
     phone: &dyn Device,
     jobs: &[Job],
+    seal: Option<&crypt::Key>,
     tmp: &Path,
 ) -> io::Result<Vec<(PathBuf, Option<Landed>)>> {
     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
@@ -408,14 +433,7 @@ fn fetch(
         for part in split(&together) {
             // With the size and time the listing gave, so a phone that sends small files in
             // one stream can check each against them.
-            let listed: Vec<Listed> = part
-                .iter()
-                .map(|j| Listed {
-                    remote: j.remote.as_str(),
-                    size: j.size,
-                    mtime: j.mtime,
-                })
-                .collect();
+            let listed: Vec<Listed> = part.iter().map(|j| listed(j, seal)).collect();
             let came = phone.pull_listed(&listed, &batch);
             landed.extend(
                 listed
@@ -436,7 +454,7 @@ fn fetch(
             at.push((batch.at(&name), landed.remove(job.remote.as_str())));
         } else {
             let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
-            let came = phone.pull_landed(&[job.remote.as_str()], &one);
+            let came = phone.pull_landed(&[listed(job, seal)], &one);
             at.push((one, came.into_iter().next().flatten()));
         }
     }
@@ -478,15 +496,27 @@ impl SecondLook {
     }
 }
 
-/// Ok when the pulled file at `pulled` is whole: it has the size the phone listed.
-fn arrived_whole(pulled: &Path, job: &Job) -> Result<(), String> {
-    let len = fs::metadata(pulled)
+/// Ok when the pulled file at `pulled` is whole: it has the size the phone listed, and one that
+/// was sealed as it came (`landed` says so) the size sealing makes of that.
+fn arrived_whole(pulled: &Path, landed: Option<&Landed>, job: &Job) -> Result<(), String> {
+    let stored = fs::metadata(pulled)
         .map_err(|_| "did not arrive".to_string())?
         .len();
-    if len != job.size {
+    let own = crate::store::own_len(landed.is_some_and(|l| l.sealed), stored);
+    if own != Some(job.size) {
+        let len = own.unwrap_or(stored);
         return Err(format!("arrived with {len} of {} bytes", job.size));
     }
     Ok(())
+}
+
+/// Dates a copy that was sealed as it came with the time the phone listed, as [`seal_into`] dates
+/// one sealed here: before it is flushed. A plain copy keeps the time it was given as it came.
+fn date_sealed(landed: Option<&Landed>, job: &Job) -> Result<(), String> {
+    match (landed.filter(|l| l.sealed), system_time(job.mtime)) {
+        (Some(l), Some(t)) => l.file.set_modified(t).map_err(|e| e.to_string()),
+        _ => Ok(()),
+    }
 }
 
 /// Takes back a file [`take_place`] put in its job's place: its older copy comes back from
@@ -503,10 +533,13 @@ fn undo_place(job: &Job, existed: bool, keep: &dyn Fn(&Path, Keep) -> bool) -> b
 }
 
 /// Puts a whole pulled file in its job's place. The older copy moves into history first; when
-/// that fails the new copy is dropped. A sealed copy gives its SHA-256, made as it was written.
-/// A plain `pulled` file must be flushed to the drive first ([`crate::disk::flush_all`]).
+/// that fails the new copy is dropped. `sealed` says that `pulled` was sealed for its place as it
+/// came. A plain copy whose place is sealed is sealed here, and gives its new SHA-256, made as it
+/// was written; any other `pulled` file must be flushed to the drive first
+/// ([`crate::store::flush_as_they_are`]).
 fn take_place(
     pulled: &Path,
+    sealed: bool,
     job: &Job,
     seal: Option<&crypt::Key>,
     keep: &dyn Fn(&Path, Keep) -> bool,
@@ -517,10 +550,15 @@ fn take_place(
     // Sealed or not, asked here and not in store: the job's name says whether the backup seals
     // this file, as `store::seal_in` decided when the job was made.
     if crate::store::is_sealed(&job.local) {
-        let key = seal.ok_or("the backup's password is not entered")?;
-        let staged = seal_into(pulled, &job.local, key, job.mtime).map_err(|e| e.to_string());
-        let _ = fs::remove_file(pulled);
-        let (staged, sum) = staged?;
+        // adb.exe's copies are plain; what this app wrote itself came sealed and is flushed.
+        let new = if sealed {
+            None
+        } else {
+            let key = seal.ok_or("the backup's password is not entered")?;
+            let staged = seal_into(pulled, &job.local, key, job.mtime).map_err(|e| e.to_string());
+            let _ = fs::remove_file(pulled);
+            Some(staged?)
+        };
         // A plain copy left from before the password moves aside too, so the backup never
         // holds the file both plain and sealed.
         let plain = crate::store::plain_path(&job.local);
@@ -534,7 +572,11 @@ fn take_place(
             });
         }
         // With no sealed copy in its place, both older copies come back from history.
-        return staged.commit().map(|()| Some(sum)).map_err(|e| {
+        let placed = match new {
+            Some((staged, sum)) => staged.commit().map(|()| Some(sum)),
+            None => crate::disk::rename_patiently(pulled, &job.local).map(|()| None),
+        };
+        return placed.map_err(|e| {
             let sealed = keep(&job.local, Keep::PutBack);
             match keep(&plain, Keep::PutBack) && sealed {
                 true => e.to_string(),
@@ -834,10 +876,27 @@ pub(crate) mod tests {
 
     /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
     fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
+        pull_four_as(phone, root, None)
+    }
+
+    /// [`pull_four_from`], sealed with `seal` when given: then beside each copy a `.sum` file
+    /// holds the sum the pull gave for it.
+    fn pull_four_as(phone: &dyn Device, root: &Path, seal: Option<&crypt::Key>) -> Pulled {
         let jobs = FOUR
             .iter()
-            .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
+            .map(|(remote, local, _, new)| {
+                let mut job = job(root, remote, local, new.len());
+                if seal.is_some() {
+                    job.local = crypt::sealed_path(&job.local);
+                }
+                job
+            })
             .collect();
+        let each = |arrived: &[Arrived]| {
+            for (job, sum) in arrived.iter().filter(|_| seal.is_some()) {
+                fs::write(job.local.with_extension("sum"), sum.as_ref().unwrap()).unwrap();
+            }
+        };
         let kept = root.join("kept");
         let keep = |p: &Path, how: Keep| {
             let at = kept.join(p.file_name().unwrap());
@@ -850,7 +909,7 @@ pub(crate) mod tests {
                 Keep::PutBack => !at.exists() || fs::rename(&at, p).is_ok(),
             }
         };
-        pull(phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
+        pull(phone, jobs, root, seal, &|_| {}, &keep, &quiet, &each)
     }
 
     /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
@@ -988,6 +1047,206 @@ pub(crate) mod tests {
                 assert_eq!(new, FOUR.len());
                 assert_eq!(n, 3 * FOUR.len());
                 break;
+            }
+        }
+    }
+
+    /// How the files of [`FOUR`] come to a backup with a password.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Way {
+        /// Each asked for alone, through the adb server: sealed as it comes.
+        Alone,
+        /// Copied by adb.exe: plain, then sealed.
+        AdbExe,
+    }
+
+    impl Way {
+        /// The steps one file takes in a pull: a new file, a flush and a rename, each way.
+        const STEPS: usize = 3;
+    }
+
+    /// The key of the backups below, the same in a process of its own.
+    fn four_key() -> crypt::Key {
+        crypt::Key::from_bytes([7; 32])
+    }
+
+    /// The backup `root`, one with a password, with the older copies of [`FOUR`] sealed.
+    fn four_old_sealed(root: &Path) {
+        in_a_backup_with_a_password(root);
+        fs::create_dir_all(root.join("files/D")).unwrap();
+        for (_, local, old, _) in FOUR {
+            if let Some(old) = old {
+                let at = crypt::sealed_path(&root.join(local));
+                let key = four_key();
+                let sealed = crate::store::stored_bytes(Some(&key), &at, old.as_bytes());
+                fs::write(&at, sealed.unwrap()).unwrap();
+            }
+        }
+    }
+
+    /// Pulls [`FOUR`] into the backup with a password at `root`, the way `way` says.
+    fn pull_four_sealed(root: &Path, way: Way) -> Pulled {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL, Tar};
+        let key = four_key();
+        if way == Way::AdbExe {
+            let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
+            return pull_four_as(&phone, root, Some(&key));
+        }
+        let files = FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes()));
+        let fake = FakeServer::start(&files, true);
+        fake.tar_is(Tar::Missing);
+        let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+        pull_four_as(&phone, root, Some(&key))
+    }
+
+    /// Each file of [`FOUR`] in `root` is its older copy sealed (or not there), or the whole new
+    /// one sealed, and nowhere is there a plain one. Returns how many are new.
+    fn each_sealed_old_or_whole_and_new(root: &Path, at: &str) -> usize {
+        let mut new = 0;
+        for (_, local, old, whole) in FOUR {
+            let plain = root.join(local);
+            assert!(!plain.exists(), "{local} is there plain, {at}");
+            let sealed = crypt::sealed_path(&plain);
+            let now = fs::read(&sealed)
+                .ok()
+                .map(|bytes| crate::store::open_bytes(&four_key(), &sealed, &bytes).unwrap());
+            match now.as_ref().map(|now| now.as_slice()) {
+                Some(now) if now == whole.as_bytes() => new += 1,
+                now => assert_eq!(now, old.map(str::as_bytes), "{local}, {at}"),
+            }
+        }
+        new
+    }
+
+    /// The new files of [`FOUR`] that are open to anyone somewhere under `root`.
+    fn four_in_the_open(root: &Path) -> Vec<PathBuf> {
+        FOUR.iter()
+            .flat_map(|(_, _, _, new)| crate::disk::files_holding(root, new))
+            .collect()
+    }
+
+    /// As [`a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new`], for a backup with
+    /// a password, whichever way the files come.
+    #[test]
+    fn a_sealed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        use crate::disk::{After, cut_off};
+        for way in [Way::Alone, Way::AdbExe] {
+            for after in [After::Works, After::Fails] {
+                for n in 0.. {
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = dir.path();
+                    four_old_sealed(root);
+                    let at = format!("{way:?}, step {n}, {after:?}");
+
+                    let (got, cut) = cut_off(n, after, || pull_four_sealed(root, way));
+
+                    let new = each_sealed_old_or_whole_and_new(root, &at);
+                    assert_eq!(new, got.arrived.len(), "{at}");
+                    assert!(!pulling(root).exists(), "{at}");
+                    assert!(four_in_the_open(root).is_empty(), "{at}");
+                    if !cut {
+                        assert_eq!(new, FOUR.len(), "{at}: {:?}", got.errors);
+                        assert_eq!(n, Way::STEPS * FOUR.len(), "{at}");
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same, killed at any step as a crash would end it.
+    #[test]
+    fn a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        let ways = [Way::Alone, Way::AdbExe];
+        let app = crate::disk::Killable::new(
+            "backup::pull::tests::a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+            |root| {
+                let way = ways
+                    .into_iter()
+                    .find(|w| root.join(format!("{w:?}")).exists());
+                pull_four_sealed(root, way.unwrap());
+            },
+        );
+        for way in ways {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                four_old_sealed(root);
+                let says_which = root.join(format!("{way:?}"));
+                fs::write(&says_which, "").unwrap();
+
+                let killed = app.run(n, root);
+
+                let at = format!("{way:?}, step {n}");
+                let new = each_sealed_old_or_whole_and_new(root, &at);
+                let open = four_in_the_open(root);
+                assert!(way == Way::AdbExe || open.is_empty(), "{at}: {open:?}");
+                crate::backup::local::remove_stale_pulling(root);
+                crate::disk::remove_stale_staging(root);
+                assert!(four_in_the_open(root).is_empty(), "{at}");
+                let staged = crate::disk::every_file(root)
+                    .into_iter()
+                    .filter(|f| crate::disk::is_staging(&f.file_name().unwrap().to_string_lossy()))
+                    .count();
+                assert_eq!(staged, 0, "{at}");
+                if !killed {
+                    assert_eq!(new, FOUR.len(), "{at}");
+                    assert_eq!(n, Way::STEPS * FOUR.len(), "{at}");
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Only a copy adb.exe makes is ever on the drive plain, and only in the staging folder.
+    #[test]
+    fn a_sealed_pull_has_no_plain_copy_on_the_drive_unless_adb_exe_made_it() {
+        use std::rc::Rc;
+        for way in [Way::Alone, Way::AdbExe] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old_sealed(root);
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let (at, looked) = (root.to_path_buf(), Rc::clone(&seen));
+
+            let got = crate::disk::at_each_step(
+                move || looked.borrow_mut().extend(four_in_the_open(&at)),
+                || pull_four_sealed(root, way),
+            );
+
+            assert_eq!(got.arrived.len(), FOUR.len(), "{:?}", got.errors);
+            let seen = seen.borrow();
+            assert_eq!(seen.is_empty(), way == Way::Alone, "{way:?}: {seen:?}");
+            for open in seen.iter() {
+                assert!(open.starts_with(pulling(root)), "{}", open.display());
+            }
+            assert!(four_in_the_open(root).is_empty(), "{way:?}");
+        }
+    }
+
+    /// A file that came sealed is dated, listed by its own sum, and its sum given on, as one
+    /// sealed afterwards is.
+    #[test]
+    fn a_file_sealed_as_it_comes_has_the_phones_time_and_its_sum() {
+        for way in [Way::Alone, Way::AdbExe] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            four_old_sealed(root);
+
+            pull_four_sealed(root, way);
+
+            for (_, local, _, _) in FOUR {
+                let at = crypt::sealed_path(&root.join(local));
+                let time = fs::metadata(&at).unwrap().modified().unwrap();
+                assert_eq!(Some(time), system_time(TIME), "{way:?}, {local}");
+                let given = fs::read_to_string(at.with_extension("sum")).unwrap();
+                assert_eq!(
+                    given,
+                    crate::backup::sha256(&at).unwrap(),
+                    "{way:?}, {local}"
+                );
             }
         }
     }
@@ -1464,7 +1723,7 @@ pub(crate) mod tests {
             true
         };
 
-        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+        assert!(take_place(&pulled, false, &job, Some(&key), &keep).is_err());
 
         let asked = asked.borrow();
         assert_eq!(
@@ -1496,7 +1755,7 @@ pub(crate) mod tests {
             how != Keep::Removed
         };
 
-        assert!(take_place(&pulled, &job, Some(&key), &keep).is_err());
+        assert!(take_place(&pulled, false, &job, Some(&key), &keep).is_err());
 
         assert!(
             asked.borrow().contains(&(job.local.clone(), Keep::PutBack)),
@@ -1659,7 +1918,7 @@ pub(crate) mod tests {
             true
         };
 
-        assert!(take_place(&pulled, &job, None, &keep).is_err());
+        assert!(take_place(&pulled, false, &job, None, &keep).is_err());
         assert_eq!(*asked.borrow(), [Keep::Replaced, Keep::PutBack]);
         assert!(!pulled.exists());
     }
@@ -1885,17 +2144,25 @@ pub(crate) mod tests {
         use crate::phone::link::Link;
         use crate::phone::wire::fake::{FakeServer, Fault, SERIAL};
         let data: Vec<u8> = (0..150_000u32).map(|i| (i % 249) as u8).collect();
-        for fault in [
+        let faults = [
             Fault::CutMidFile,
             Fault::LongChunk,
             Fault::SyncFail,
             Fault::Short,
             Fault::Nonsense,
-        ] {
+        ];
+        let key = crypt::Key::random();
+        for (fault, seal) in faults
+            .into_iter()
+            .flat_map(|f| [(f, None), (f, Some(&key))])
+        {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
+            in_a_backup_with_a_password(root);
+            let ext = if seal.is_some() { ".pbenc" } else { "" };
+            let (a, b) = (format!("D/a.bin{ext}"), format!("D/b.bin{ext}"));
             fs::create_dir_all(root.join("D")).unwrap();
-            fs::write(root.join("D/a.bin"), "old").unwrap();
+            fs::write(root.join(&a), "old").unwrap();
             let fake = FakeServer::start(
                 &[("/sdcard/D/a.bin", &data), ("/sdcard/D/b.bin", &data)],
                 true,
@@ -1904,15 +2171,15 @@ pub(crate) mod tests {
             let no_adb_exe = std::sync::Arc::new(|_: &[String]| Vec::new());
             let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), no_adb_exe));
             let jobs = vec![
-                job(root, "/sdcard/D/a.bin", "D/a.bin", data.len()),
-                job(root, "/sdcard/D/b.bin", "D/b.bin", data.len()),
+                job(root, "/sdcard/D/a.bin", &a, data.len()),
+                job(root, "/sdcard/D/b.bin", &b, data.len()),
             ];
 
             let got = pull(
                 &phone,
                 jobs,
                 root,
-                None,
+                seal,
                 &|_| {},
                 &|_, _| true,
                 &quiet,
@@ -1921,8 +2188,8 @@ pub(crate) mod tests {
 
             assert!(got.arrived.is_empty(), "{fault:?}");
             assert_eq!(got.errors.len(), 2, "{fault:?}: {:?}", got.errors);
-            assert_eq!(fs::read(root.join("D/a.bin")).unwrap(), b"old", "{fault:?}");
-            assert!(!root.join("D/b.bin").exists(), "{fault:?}");
+            assert_eq!(fs::read(root.join(&a)).unwrap(), b"old", "{fault:?}");
+            assert!(!root.join(&b).exists(), "{fault:?}");
         }
     }
     /// However a phone's `tar` stream goes wrong, with no adb.exe to take over and each file's

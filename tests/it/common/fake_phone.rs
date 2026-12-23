@@ -5,11 +5,11 @@
 //! helper app, for contacts, calls, calendar and messages (see `fake_helper.rs`).
 
 use super::fake_helper::{Asked, Mms, Part, Personal, serve};
-use phone_backup::backup::sha256;
+
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
-    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
-    helper_version, pull_listed_by_streams,
+    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Seal,
+    Sent, helper_version, pull_alone, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -144,6 +144,10 @@ struct State {
     streams: usize,
     /// Files another app changes on the phone as the next stream starts: (contents, time).
     before_stream: BTreeMap<String, (Vec<u8>, i64)>,
+    /// Every file comes by adb.exe: there is no direct way and no stream.
+    adb_exe_only: bool,
+    /// Runs before each shell line.
+    look: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct FakePhone {
@@ -734,6 +738,17 @@ impl FakePhone {
         self.state().mms_programs
     }
 
+    /// Every file comes from the phone by adb.exe, as when the adb server refuses the direct way.
+    pub fn adb_exe_only(&self) {
+        self.state().adb_exe_only = true;
+    }
+
+    /// `look` runs before each shell line from now on, so also right after every pull, when the
+    /// phone is asked again for the files that came: to look at the backup's folder meanwhile.
+    pub fn look_at_each_line(&self, look: impl Fn() + Send + Sync + 'static) {
+        self.state().look = Some(Arc::new(look));
+    }
+
     /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
     pub fn push_only(&self) {
         self.state().push_only = true;
@@ -923,6 +938,10 @@ impl FakePhone {
     }
 
     fn run(&self, line: &str) -> Result<String, String> {
+        let look = self.state().look.clone();
+        if let Some(look) = look {
+            look();
+        }
         let mut s = self.state();
         if s.line_cut.is_some_and(|n| s.lines.len() >= n) {
             s.gone = true;
@@ -1123,24 +1142,17 @@ impl Device for FakePhone {
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        self.copy_out(remotes, to);
+        let files: Vec<_> = remotes.iter().map(|r| (*r, None)).collect();
+        self.copy_out(&files, to, false);
     }
 
     /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
-    /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
-    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        self.copy_out(remotes, to)
-            .into_iter()
-            .map(|whole| {
-                let at = whole?;
-                let sum = sha256(&at).expect("hash a pulled file");
-                let file = fs::File::options()
-                    .write(true)
-                    .open(&at)
-                    .expect("open a pulled file");
-                Some(Landed { file, sum })
-            })
-            .collect()
+    /// its bytes, sealed when it was asked for so. A copy cut short, and every copy of a phone
+    /// with [`FakePhone::adb_exe_only`], comes as adb.exe leaves it: plain, and with no sum.
+    fn pull_landed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let files: Vec<_> = files.iter().map(|f| (f.remote, f.seal)).collect();
+        let direct = !self.state().adb_exe_only;
+        self.copy_out(&files, to, direct)
     }
 
     /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
@@ -1152,13 +1164,14 @@ impl Device for FakePhone {
             let s = self.state();
             !s.gone
                 && !s.stopped
+                && !s.adb_exe_only
                 && s.cut.is_none()
                 && remotes
                     .iter()
                     .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
         };
         if !streams {
-            return self.pull_landed(&remotes, to);
+            return self.pull_landed(files, to);
         }
         let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
             let mut s = self.state();
@@ -1169,7 +1182,7 @@ impl Device for FakePhone {
         });
         let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
         if !rest.is_empty() {
-            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+            let alone: Vec<Listed> = rest.iter().map(|&i| files[i]).collect();
             for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
                 landed[i] = copy;
             }
@@ -1281,20 +1294,26 @@ fn lines(items: &[Value], keys: &[&str]) -> Vec<String> {
 }
 
 impl FakePhone {
-    /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
-    /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
-    /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
-    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
+    /// Copies the phone files `files` with their times: one file to the path `to`, unless `to`
+    /// is a folder, or several into the folder `to`, as a phone's pull does. With `direct` each
+    /// whole copy is landed, sealed or not, by the app's own code; None for one missing, or cut
+    /// short by a set-up cut or broken pull.
+    fn copy_out(
+        &self,
+        files: &[(&str, Option<Seal<'_>>)],
+        to: &Path,
+        direct: bool,
+    ) -> Vec<Option<Landed>> {
         let mut s = self.state();
         if s.gone || s.stopped {
-            return remotes.iter().map(|_| None).collect();
+            return files.iter().map(|_| None).collect();
         }
         s.pulls += 1;
         let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
-        let mut whole = Vec::with_capacity(remotes.len());
-        for remote in remotes {
+        let mut landed = Vec::with_capacity(files.len());
+        for (remote, seal) in files {
             let Some((bytes, mtime)) = s.files.get(*remote) else {
-                whole.push(None);
+                landed.push(None);
                 continue;
             };
             let half = cut.is_some() || s.half_pulls.contains(*remote);
@@ -1302,15 +1321,22 @@ impl FakePhone {
                 true => &bytes[..bytes.len() / 2],
                 false => &bytes[..],
             };
-            let at = match remotes {
+            let at = match files {
                 [_] if !to.is_dir() => to.to_path_buf(),
                 _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
             };
+            // Asked for a second time, as after a stream that broke: the new copy replaces it.
+            let _ = fs::remove_file(&at);
+            if direct && !half {
+                let mtime = u32::try_from(*mtime).expect("a time adb can send");
+                landed.push(pull_alone(bytes, mtime, &at, *seal));
+                continue;
+            }
             fs::write(&at, bytes).expect("write a pulled file");
             set_time(&at, *mtime);
-            whole.push((!half).then_some(at));
+            landed.push(None);
         }
-        for remote in remotes {
+        for (remote, _) in files {
             if let Some(file) = s.during_pull.remove(*remote) {
                 s.files.insert(remote.to_string(), file);
             }
@@ -1320,7 +1346,7 @@ impl FakePhone {
             Some(Cut::Stop) => s.stopped = true,
             None => {}
         }
-        whole
+        landed
     }
 }
 

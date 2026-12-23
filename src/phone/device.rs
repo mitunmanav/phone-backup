@@ -3,6 +3,7 @@
 
 use crate::backup::tag;
 use crate::job::{JobError, stopped};
+use crate::password::crypt;
 use crate::phone::adb::{
     COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
     run_said, said_success, sh_quote, stalled,
@@ -143,21 +144,22 @@ pub trait Device: Send + Sync {
     /// into the folder `to` under their own names. A file that fails is simply not there.
     fn pull(&self, remotes: &[&str], to: &Path);
 
-    /// [`Device::pull`], with what this app wrote itself of each of `remotes`, in order: the new
+    /// [`Device::pull`], with what this app wrote itself of each of `files`, in order: the new
     /// copy, still open and not yet flushed, with the SHA-256 of its bytes made as they were
-    /// written, so it is never opened again to be hashed. None for a file that came another way
-    /// (adb.exe wrote it) or not at all.
-    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        self.pull(remotes, to);
-        remotes.iter().map(|_| None).collect()
+    /// written, so it is never opened again to be hashed. A file to be sealed may come sealed
+    /// already: [`Landed::sealed`] says so. None for a file that came another way (adb.exe wrote
+    /// it, always plain) or not at all.
+    fn pull_landed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        self.pull(&remotes, to);
+        files.iter().map(|_| None).collect()
     }
 
-    /// [`Device::pull_landed`] for files whose size and time the phone's listing gave, into the
-    /// folder `to`. A phone that can sends its small files in one stream; each is still checked
-    /// against the listing, and any that did not come as listed is copied alone.
+    /// [`Device::pull_landed`] into the folder `to`. A phone that can sends its small files in
+    /// one stream; each is still checked against the listing, and any that did not come as
+    /// listed is copied alone.
     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
-        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
-        self.pull_landed(&remotes, to)
+        self.pull_landed(files, to)
     }
 
     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
@@ -218,11 +220,14 @@ pub enum Sent {
 }
 
 /// A file this app wrote itself as it came from the phone: still open and not yet flushed, with
-/// the SHA-256 of its bytes, made as they were written.
+/// the SHA-256 of its bytes as written.
 #[derive(Debug)]
 pub struct Landed {
     pub file: std::fs::File,
     pub sum: String,
+    /// It was sealed as it came, for the place [`Listed::seal`] gave. False: it is the phone's
+    /// own bytes, whatever its place in the backup is.
+    pub sealed: bool,
 }
 
 /// A phone file as the phone's listing gave it: its path, size and time (seconds since 1970).
@@ -231,7 +236,13 @@ pub struct Listed<'a> {
     pub remote: &'a str,
     pub size: u64,
     pub mtime: i64,
+    /// For a file the backup keeps sealed: how to seal it as it arrives.
+    pub seal: Option<Seal<'a>>,
 }
+
+/// The key a file is sealed with, and the path its sealed copy will have in the backup, which
+/// it is bound to.
+pub type Seal<'a> = (&'a crypt::Key, &'a Path);
 
 /// What `Device::shell_each` got back.
 #[derive(Debug, Default, PartialEq)]
@@ -360,8 +371,8 @@ impl Device for AdbDevice {
         self.link.pull(&self.serial, remotes, to);
     }
 
-    fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        self.link.pull(&self.serial, remotes, to)
+    fn pull_landed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+        self.link.pull_landed(&self.serial, files, to)
     }
 
     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
