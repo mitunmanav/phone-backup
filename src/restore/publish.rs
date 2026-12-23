@@ -193,11 +193,15 @@ fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
 /// The lines of the pending list in `root`, as (phone id, phone folder); none when there is no
 /// list. Err when the list is there but cannot be read.
 fn pending_lines(root: &Path) -> std::io::Result<Vec<(String, String)>> {
-    let text = match fs::read_to_string(pending_list(root)) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
-        read => read?,
-    };
-    Ok(pending_in(&text))
+    Ok(pending_in(&pending_saved(root)?))
+}
+
+/// The text of the pending list in `root`, empty when there is none.
+fn pending_saved(root: &Path) -> std::io::Result<String> {
+    match fs::read_to_string(pending_list(root)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    }
 }
 
 /// Reads the text of a pending list, as [`pending_lines`] gives it.
@@ -233,15 +237,20 @@ fn pending_text(had: Vec<(String, String)>, id: &str, folders: &[String]) -> Str
     text
 }
 
-/// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines.
+/// Saves the pending list in `root` with `folders` for phone `id`, keeping other phones' lines,
+/// when that changes it.
 /// A list that cannot be read is left as it is, so no other phone's line is lost.
 fn save_pending(root: &Path, id: &str, folders: &[String]) -> std::io::Result<()> {
-    let text = pending_text(pending_lines(root)?, id, folders);
+    let saved = pending_saved(root)?;
+    let text = pending_text(pending_in(&saved), id, folders);
     if text.is_empty() {
         return match disk::delete(&pending_list(root)) {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
             _ => Ok(()),
         };
+    }
+    if text == saved {
+        return Ok(());
     }
     write_whole(&pending_list(root), text.as_bytes())
 }
@@ -1097,6 +1106,52 @@ mod tests {
             pending_lines(dir.path()).unwrap(),
             [("OTHER".to_string(), theirs[0].clone())]
         );
+    }
+
+    #[test]
+    fn a_restore_that_sends_nothing_leaves_the_list_of_other_phones_as_it_is() {
+        let dir = phones_and_backup(true);
+        restore_to("MINE", dir.path()).unwrap();
+        let list = pending_list(&dir.path().join("backup"));
+        let held = fs::read(&list).unwrap();
+        let file = fs::File::options().write(true).open(&list).unwrap();
+        file.set_modified(UNIX_EPOCH).unwrap();
+        drop(file);
+
+        // Every file is on the phone by now.
+        restore_to("MINE", dir.path()).unwrap();
+
+        assert_eq!(fs::read(&list).unwrap(), held);
+        let when = fs::metadata(&list).unwrap().modified().unwrap();
+        assert_eq!(when, UNIX_EPOCH, "saved again");
+    }
+
+    #[test]
+    fn a_pending_list_with_a_line_that_is_cut_short_or_not_a_restores_is_saved_again() {
+        let theirs = temp_folders(&["/sdcard/Music"]);
+        let right = pending_text(Vec::new(), "OTHER", &theirs);
+        for damaged in [
+            right.trim_end().to_string(),
+            format!("{right}OTHER\t/sdcard/DC"),
+            right.replace('\n', "\r\n"),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            fs::write(dir.path().join(PENDING), damaged).unwrap();
+
+            save_pending(dir.path(), "MINE", &[]).unwrap();
+
+            assert_eq!(fs::read_to_string(dir.path().join(PENDING)).unwrap(), right);
+        }
+    }
+
+    #[test]
+    fn an_empty_pending_list_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(PENDING), "").unwrap();
+
+        save_pending(dir.path(), "MINE", &[]).unwrap();
+
+        assert!(!dir.path().join(PENDING).exists());
     }
 
     #[test]
