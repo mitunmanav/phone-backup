@@ -82,6 +82,8 @@ pub(crate) struct Picker {
     pub(crate) fetched: HashMap<PathBuf, PathBuf>,
     /// Files being opened now: a second click on one of them does nothing.
     pub(crate) opening: HashSet<PathBuf>,
+    /// The plain copies this picker made, each handed out again while it still fits its file.
+    pub(crate) kept: Arc<store::Copies>,
     /// Folders of copies made for opening, deleted when the picker closes.
     pub(crate) copies: Vec<PathBuf>,
     /// The place in `rows` of the file last ticked or unticked by a click: Shift+click ticks from
@@ -740,14 +742,16 @@ pub(crate) fn room_to_open(need: u64) -> std::io::Result<()> {
 /// Opens a photo, video or music file in the program Windows has for it; never any other file.
 /// A protected file is opened from a plain copy, when its drive has room for one: the folder of
 /// that copy is returned, to be deleted later. Err in words for the user.
-fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
+fn open_plain(path: &Path, copies: &store::Copies) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }
-    let opened = store::open_copy(path, room_to_open).map_err(|e| match e.kind() {
-        std::io::ErrorKind::StorageFull => e.to_string(),
-        _ => format!("It could not be opened: {e}"),
-    })?;
+    let opened = copies
+        .open(path, room_to_open)
+        .map_err(|e| match e.kind() {
+            std::io::ErrorKind::StorageFull => e.to_string(),
+            _ => format!("It could not be opened: {e}"),
+        })?;
     start_viewer(&opened.path).map_err(|e| format!("It could not be opened: {e}"))?;
     Ok(opened.folder)
 }
@@ -1029,6 +1033,7 @@ impl App {
             fetch: None,
             fetched: HashMap::new(),
             opening: HashSet::new(),
+            kept: Arc::default(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1085,6 +1090,7 @@ impl App {
             fetch: None,
             fetched: HashMap::new(),
             opening: HashSet::new(),
+            kept: Arc::default(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1371,15 +1377,17 @@ impl App {
 
     /// Opens `file` in the program Windows has for it, off the window's thread.
     fn play(&mut self, file: PathBuf) {
+        let mut kept = Arc::default();
         if let Some(p) = &mut self.picker {
             if !p.opening.insert(file.clone()) {
                 return;
             }
             p.said = None;
+            kept = p.kept.clone();
         }
         let asked = file.clone();
         self.later(
-            move || open_plain(&file),
+            move || open_plain(&file, &kept),
             move |app, r| {
                 // However it ended, the file may be clicked again.
                 if let Some(p) = &mut app.picker {
@@ -1394,7 +1402,10 @@ impl App {
     /// the picker's others; if the picker closed meanwhile, it goes now.
     fn played(&mut self, r: Result<Option<PathBuf>, String>) {
         match (&mut self.picker, r) {
-            (Some(p), Ok(copy)) => p.copies.extend(copy),
+            (Some(p), Ok(copy)) => {
+                // A copy handed out again is in the list already.
+                p.copies.extend(copy.filter(|dir| !p.copies.contains(dir)));
+            }
             (Some(p), Err(why)) => p.said = Some(why),
             (None, Ok(copy)) => self.remove_copies(copy.into_iter().collect()),
             (None, Err(_)) => {}
@@ -1660,6 +1671,7 @@ mod tests {
             fetch: None,
             fetched: HashMap::new(),
             opening: HashSet::new(),
+            kept: Arc::default(),
             copies: Vec::new(),
             anchor: None,
             paint: None,
@@ -1827,6 +1839,21 @@ mod tests {
         assert!(app.picker.as_ref().unwrap().said.is_some());
 
         fs::write(&sealed[0], whole).unwrap();
+        app.play(sealed[0].clone());
+        finish_jobs(&mut app);
+
+        let p = app.picker.as_ref().unwrap();
+        assert!(p.said.is_none(), "{:?}", p.said);
+        assert_eq!(p.copies.len(), 1);
+        close(app, root);
+    }
+
+    #[test]
+    fn a_file_opened_again_in_the_picker_is_not_copied_again() {
+        let (mut app, root, sealed) = picker_on_locked(&["a.mp4"]);
+
+        app.play(sealed[0].clone());
+        finish_jobs(&mut app);
         app.play(sealed[0].clone());
         finish_jobs(&mut app);
 
@@ -2031,7 +2058,7 @@ mod tests {
         let program = dir.path().join("photo.bat");
         fs::write(&program, "echo hi").unwrap();
 
-        let refused = open_plain(&program).unwrap_err();
+        let refused = open_plain(&program, &store::Copies::new()).unwrap_err();
 
         assert!(
             refused.contains("Only photos, videos and music"),

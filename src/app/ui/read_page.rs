@@ -587,7 +587,10 @@ static NOT_SHOWN: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex
 /// Shows the file at `path` in its folder: a plain copy of it when it is sealed, made only when
 /// its drive has room for one, as in the picker.
 fn show_copy(path: &Path) -> Result<(), String> {
-    let copy = store::open_copy(path, room_to_open).map_err(|e| not_shown(&e))?;
+    // The page's own: the picker removes its copies when it closes, these stay until the app
+    // does.
+    static COPIES: store::Copies = store::Copies::new();
+    let copy = COPIES.open(path, room_to_open).map_err(|e| not_shown(&e))?;
     show_in_folder(&copy.path).map_err(|e| not_shown(&e))
 }
 

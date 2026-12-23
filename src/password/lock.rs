@@ -763,8 +763,25 @@ pub fn locked(root: &Path) -> bool {
 pub fn forget(root: &Path) {
     if let Ok(Some(lock)) = lock_of(root) {
         keys().remove(&lock.id);
+        *locks().entry(lock.id).or_default() += 1;
     }
     forget_read(root);
+}
+
+/// How often each backup, by id, was locked again in this session.
+static LOCKS: Mutex<BTreeMap<String, u64>> = Mutex::new(BTreeMap::new());
+
+fn locks() -> std::sync::MutexGuard<'static, BTreeMap<String, u64>> {
+    LOCKS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// How often the backup at `root` was locked again in this session, so that what was made while
+/// it was open before is not handed out after.
+pub(crate) fn times_locked(root: &Path) -> u64 {
+    match lock_of(root) {
+        Ok(Some(lock)) => locks().get(&lock.id).copied().unwrap_or_default(),
+        _ => 0,
+    }
 }
 
 /// Forgets every unlocked key; they are wiped from memory.

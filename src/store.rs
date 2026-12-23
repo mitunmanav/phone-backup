@@ -5,9 +5,11 @@ use crate::disk::{self, Staged, fold_case, same_file, write_whole};
 use crate::job::JobError;
 use crate::library::HISTORY;
 use crate::password::{
-    CHANGED, LOCK, LOCK_COPY, Scope, changed_since_unlock, crypt, hex, key, key_of, lock_of, locked,
+    CHANGED, LOCK, LOCK_COPY, Scope, changed_since_unlock, crypt, hex, key, key_of, lock_of,
+    locked, times_locked,
 };
 use crate::phone::Seal;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
@@ -1114,27 +1116,120 @@ fn open_copy_in(
     path: &Path,
     room: impl FnOnce(u64) -> io::Result<()>,
 ) -> io::Result<Opened> {
-    let file = locate(path).ok_or(io::ErrorKind::NotFound)?;
-    let Some((at, _)) = file.sealed_home() else {
-        return Ok(Opened {
-            path: file.path().to_path_buf(),
-            folder: None,
-        });
-    };
-    room(fs::metadata(at)?.len())?;
-    let dir = open_slot_in(base)?;
-    let name = plain_path(at);
-    let path = file
-        .copy_to(&dir.join(name.file_name().unwrap_or_default()), None)
-        // Only while empty: the copy's own drop has removed what came of it. The copy's
-        // error is the one told.
-        .inspect_err(|_| {
-            let _ = fs::remove_dir(&dir);
-        })?;
-    Ok(Opened {
-        path,
-        folder: Some(dir),
-    })
+    Copies::new().open_in(base, path, room)
+}
+
+/// What a locked file was when a copy was made of it.
+#[derive(Debug, PartialEq)]
+struct Mark {
+    /// Its first bytes: the magic and its random id, new each time a file is sealed.
+    head: [u8; crypt::HEAD as usize],
+    len: u64,
+    /// How often its backup had been locked again.
+    locked: u64,
+}
+
+impl Mark {
+    /// Of the file at `at`, sealed for `home`.
+    fn of(at: &Path, home: &Path) -> io::Result<Mark> {
+        let locked = times_locked(&root_of(home).ok_or_else(locked_error)?);
+        let mut file = fs::File::open(at)?;
+        let len = file.metadata()?.len();
+        let mut head = [0; crypt::HEAD as usize];
+        file.read_exact(&mut head)?;
+        Ok(Mark { head, len, locked })
+    }
+}
+
+/// A finished plain copy: of what, where, and the SHA-256 of its own bytes.
+struct Kept {
+    mark: Mark,
+    copy: PathBuf,
+    sum: String,
+}
+
+/// The plain copies one part of the app made of locked files, so that opening a file again does
+/// not write it again. By where the locked file is; in memory only. Each part of the app has its
+/// own, as it removes its copies when it is done with them.
+#[derive(Default)]
+pub struct Copies(Mutex<BTreeMap<PathBuf, Kept>>);
+
+impl Copies {
+    pub const fn new() -> Copies {
+        Copies(Mutex::new(BTreeMap::new()))
+    }
+
+    /// [`open_copy`], handing out the copy made before while it still stands for the file. Reads
+    /// that copy whole to know, so not on the window's thread.
+    pub fn open(
+        &self,
+        path: &Path,
+        room: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<Opened> {
+        self.open_in(&open_dir(), path, room)
+    }
+
+    fn open_in(
+        &self,
+        base: &Path,
+        path: &Path,
+        room: impl FnOnce(u64) -> io::Result<()>,
+    ) -> io::Result<Opened> {
+        let file = locate(path).ok_or(io::ErrorKind::NotFound)?;
+        let Some((at, home)) = file.sealed_home() else {
+            return Ok(Opened {
+                path: file.path().to_path_buf(),
+                folder: None,
+            });
+        };
+        // None for a file too damaged to have a head: making the copy says what is wrong.
+        let mark = Mark::of(at, home).ok();
+        if let Some(copy) = mark.as_ref().and_then(|m| self.standing(at, home, m)) {
+            return Ok(Opened {
+                folder: copy.parent().map(Path::to_path_buf),
+                path: copy,
+            });
+        }
+        room(fs::metadata(at)?.len())?;
+        let dir = open_slot_in(base)?;
+        let name = plain_path(at);
+        let to = dir.join(name.file_name().unwrap_or_default());
+        let copy = copy_with(&file, &to, None, false, true)
+            // Only while empty: the copy's own drop has removed what came of it. The copy's
+            // error is the one told.
+            .inspect_err(|_| {
+                let _ = fs::remove_dir(&dir);
+            })?;
+        if let Some(mark) = mark {
+            let kept = Kept {
+                mark,
+                copy: copy.at.clone(),
+                sum: copy.sum,
+            };
+            self.kept().insert(at.to_path_buf(), kept);
+        }
+        Ok(Opened {
+            path: copy.at,
+            folder: Some(dir),
+        })
+    }
+
+    /// The copy made of the file at `at`, when the file is still as `mark` says, its backup is
+    /// unlocked, and the copy is there, can be read and holds what was written to it.
+    fn standing(&self, at: &Path, home: &Path, mark: &Mark) -> Option<PathBuf> {
+        let (copy, sum) = {
+            let kept = self.kept();
+            let k = kept.get(at).filter(|k| k.mark == *mark)?;
+            (k.copy.clone(), k.sum.clone())
+        };
+        // Not held while the copy is read, which takes a while for a long video.
+        key_and_place(home).ok()?;
+        (hex(&sha256_bytes(&copy).ok()?) == sum).then_some(copy)
+    }
+
+    fn kept(&self) -> std::sync::MutexGuard<'_, BTreeMap<PathBuf, Kept>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A new empty folder for one file copied out to be opened in another program, emptied when the
@@ -1224,7 +1319,7 @@ fn remove_retrying(
 mod tests {
     use super::*;
     use crate::password::crypt::Key;
-    use crate::password::{forget, set_password};
+    use crate::password::{forget, set_password, unlock};
     use std::time::UNIX_EPOCH;
 
     /// `plain` written to a sealing writer for `at` in pieces of `piece` bytes, not finished.
@@ -1998,6 +2093,148 @@ mod tests {
 
         assert_eq!(failed.unwrap_err().kind(), io::ErrorKind::InvalidData);
         assert_eq!(fs::read_dir(base.path()).unwrap().count(), 0);
+    }
+
+    /// A locked `files/a.mp4` holding `first`, opened once through `copies`.
+    fn opened_once(copies: &Copies) -> (Protected, PathBuf, Opened) {
+        let root = Protected::new(Scope::All);
+        let (sealed, _out) = sealed_and_plain(&root, "files/a.mp4", b"first");
+        let opened = copies.open(&sealed, |_| Ok(())).unwrap();
+        (root, sealed, opened)
+    }
+
+    /// Opens `sealed` again, expects a new copy that holds `bytes`, and removes both copies.
+    fn gives_a_new_copy(copies: &Copies, sealed: &Path, before: &Opened, bytes: &[u8]) {
+        let again = copies.open(sealed, |_| Ok(())).unwrap();
+        assert_ne!(again.path, before.path);
+        assert_eq!(fs::read(&again.path).unwrap(), bytes);
+        remove(before);
+        remove(&again);
+    }
+
+    fn remove(opened: &Opened) {
+        let _ = fs::remove_dir_all(opened.folder.as_ref().unwrap());
+    }
+
+    #[test]
+    fn a_file_opened_again_is_handed_the_copy_made_before() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+
+        let again = copies.open(&sealed, |_| panic!("no copy, no room needed"));
+
+        let again = again.unwrap();
+        assert_eq!((&again.path, &again.folder), (&first.path, &first.folder));
+        remove(&first);
+    }
+
+    #[test]
+    fn a_copy_is_not_handed_to_another_keeper_of_copies() {
+        let (_root, sealed, first) = opened_once(&Copies::new());
+
+        gives_a_new_copy(&Copies::new(), &sealed, &first, b"first");
+    }
+
+    #[test]
+    fn a_copy_another_program_changed_is_left_and_a_new_one_made() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        fs::write(&first.path, b"edits").unwrap();
+
+        let again = copies.open(&sealed, |_| Ok(())).unwrap();
+
+        assert_eq!(fs::read(&again.path).unwrap(), b"first");
+        assert_eq!(fs::read(&first.path).unwrap(), b"edits");
+        remove(&first);
+        remove(&again);
+    }
+
+    #[test]
+    fn a_copy_that_is_gone_is_made_again() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        remove(&first);
+
+        gives_a_new_copy(&copies, &sealed, &first, b"first");
+    }
+
+    #[test]
+    fn a_file_replaced_in_the_backup_is_copied_again() {
+        let copies = Copies::new();
+        let (root, sealed, first) = opened_once(&copies);
+        // The same size, so only its new random id tells them apart.
+        write_file(root.path(), &root.path().join("files/a.mp4"), b"other").unwrap();
+
+        gives_a_new_copy(&copies, &sealed, &first, b"other");
+    }
+
+    #[test]
+    fn a_file_cut_short_in_the_backup_is_not_opened_from_its_old_copy() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        let whole = fs::read(&sealed).unwrap();
+        fs::write(&sealed, &whole[..whole.len() - 1]).unwrap();
+
+        let again = copies.open(&sealed, |_| Ok(()));
+
+        assert_eq!(again.unwrap_err().kind(), io::ErrorKind::InvalidData);
+        remove(&first);
+    }
+
+    #[test]
+    fn a_backup_locked_again_hands_out_no_copy_made_before() {
+        let copies = Copies::new();
+        let (root, sealed, first) = opened_once(&copies);
+        forget(root.path());
+        let locked = copies.open(&sealed, |_| Ok(()));
+        assert_eq!(locked.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        unlock(root.path(), "pw").unwrap();
+
+        gives_a_new_copy(&copies, &sealed, &first, b"first");
+    }
+
+    #[test]
+    fn a_backup_locked_and_unlocked_between_two_opens_gives_a_new_copy() {
+        let copies = Copies::new();
+        let (root, sealed, first) = opened_once(&copies);
+        forget(root.path());
+        unlock(root.path(), "pw").unwrap();
+
+        gives_a_new_copy(&copies, &sealed, &first, b"first");
+    }
+
+    #[test]
+    fn a_new_copy_still_asks_for_room() {
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        fs::write(&first.path, b"edits").unwrap();
+
+        let full = copies.open(&sealed, |_| Err(io::ErrorKind::StorageFull.into()));
+
+        assert_eq!(full.unwrap_err().kind(), io::ErrorKind::StorageFull);
+        remove(&first);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_that_cannot_be_read_is_made_again() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let copies = Copies::new();
+        let (_root, sealed, first) = opened_once(&copies);
+        // Held as a program might hold it: no one else may read it.
+        let held = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&first.path)
+            .unwrap();
+
+        let again = copies.open(&sealed, |_| Ok(())).unwrap();
+
+        assert_ne!(again.path, first.path);
+        drop(held);
+        remove(&first);
+        remove(&again);
     }
 
     #[test]

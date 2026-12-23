@@ -16,6 +16,8 @@ pub use lock::{
     changed_since_unlock, finished_lock_of, forget, forget_keys, forget_keys_now, has_password,
     hex, key, key_of, lock_of, locked, set_password, set_scope, to_finish_signing, unlock,
 };
-pub(crate) use lock::{sealed_without_lock, settings as key_settings, sign_lists, unhex};
+pub(crate) use lock::{
+    sealed_without_lock, settings as key_settings, sign_lists, times_locked, unhex,
+};
 pub use protect::{protect, protect_until, relist, unprotect};
 pub use recovery::{has_recovery, make_recovery, unlock_with_recovery};
