@@ -407,6 +407,8 @@ struct App {
     ask_busy: bool,
     /// A backup is being renamed on a worker: the Rename dialog waits for the answer.
     renaming: bool,
+    /// A backup folder was renamed while a plugged-in phone was looked at.
+    look_again: bool,
     /// When Stop and close was chosen, while the job is still stopping.
     closing_since: Option<Instant>,
     /// The user chose Close anyway: the window closes without waiting for the job.
@@ -490,6 +492,9 @@ struct App {
     /// while it is read, then the backup folder and its files (None before the phone's first
     /// backup there) or why they could not be read.
     held: Option<(String, PathBuf, Option<HeldReading>)>,
+    /// The number of the newest reading of what a phone's backup folder holds; only its
+    /// answer is taken.
+    held_asked: u64,
     /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
     speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
@@ -906,6 +911,7 @@ impl App {
             awake_tried: HashSet::new(),
             ask_busy: false,
             renaming: false,
+            look_again: false,
             closing_since: None,
             force_close: false,
             scan_id: 0,
@@ -948,6 +954,7 @@ impl App {
             free_asked: 0,
             drive_size: None,
             held: None,
+            held_asked: 0,
             speeds: prefs.speeds,
             drills: prefs.drills,
             auto: prefs.auto,

@@ -1301,6 +1301,8 @@ impl App {
             return;
         }
         let dest = self.dest.clone();
+        self.held_asked += 1;
+        let n = self.held_asked;
         self.held = Some((serial.clone(), dest.clone(), None));
         let (asked, at) = (serial.clone(), dest.clone());
         self.later(
@@ -1312,14 +1314,23 @@ impl App {
                 }
             },
             move |app, r| {
-                if let Some((s, d, state)) = &mut app.held
-                    && *s == serial
-                    && *d == dest
-                {
-                    *state = Some(r.and_then(|r| r));
-                }
+                app.take_held_answer(n, &serial, &dest, r.and_then(|r| r));
             },
         );
+    }
+
+    /// Takes the answer of held-files reading number `n` for `serial` in `dest`; an answer from
+    /// before a rename or delete is dropped.
+    pub(crate) fn take_held_answer(&mut self, n: u64, serial: &str, dest: &Path, r: HeldReading) {
+        if n != self.held_asked {
+            return;
+        }
+        if let Some((s, d, state)) = &mut self.held
+            && s == serial
+            && d == dest
+        {
+            *state = Some(r);
+        }
     }
 
     /// The estimate before a backup of the one USB-debugging phone: its line, and a warning when

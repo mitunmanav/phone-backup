@@ -182,7 +182,7 @@ impl App {
             .collect();
         if adb.len() > 1 {
             if let Some((_, model, _)) = adb.iter().find(|(serial, ..)| plugged.contains(serial)) {
-                let wait = if self.running() {
+                let wait = if self.running() || self.renaming {
                     auto::Wait::Busy
                 } else {
                     auto::Wait::MorePhones
@@ -218,6 +218,7 @@ impl App {
             })
             .collect();
         let plugged_at = self.job_id;
+        self.look_again = false;
         let (reading, cancel) = self.begin_sizes_reading(&serial);
         let (asked, named) = (serial.clone(), model.clone());
         self.later(
@@ -280,13 +281,23 @@ impl App {
         if self.backup_id > plugged_at || reading != self.sizes_asked {
             return;
         }
+        if self.look_again {
+            self.look_again = false;
+            self.plugged_in(&[serial.to_string()]);
+            return;
+        }
         // A phone unplugged while it was looked at is gone: nothing is said to it. With a second
         // phone connected meanwhile, what was said about more than one phone stays.
         let only_phone = self.connected().0.len() == 1 && self.has_adb_phone(serial);
         match answer.look {
             Ok(Some(look)) => self.back_up_by_itself(serial, model, battery, &look),
             Ok(None) if !answer.missing.is_empty() && only_phone => {
-                self.auto_said = Some(auto::Wait::NotThere(answer.missing).words(model));
+                let wait = if self.renaming {
+                    auto::Wait::Busy
+                } else {
+                    auto::Wait::NotThere(answer.missing)
+                };
+                self.auto_said = Some(wait.words(model));
             }
             Ok(None) => {}
             Err(why) if only_phone => {
@@ -309,7 +320,7 @@ impl App {
             return;
         };
         if self.connected().0.len() > 1 {
-            let wait = if self.running() {
+            let wait = if self.running() || self.renaming {
                 auto::Wait::Busy
             } else {
                 auto::Wait::MorePhones
@@ -328,8 +339,14 @@ impl App {
         let tries = self.auto_tries.get(&look.root).map_or(0, |&(when, count)| {
             if auto::same_day(when, now) { count } else { 0 }
         });
-        match auto::check(self.running(), last, now, battery, &look.room)
-            .and_then(|()| auto::tries_left(tries))
+        match auto::check(
+            self.running() || self.renaming,
+            last,
+            now,
+            battery,
+            &look.room,
+        )
+        .and_then(|()| auto::tries_left(tries))
         {
             Ok(()) => {
                 self.go(Tab::Backup);
@@ -2369,6 +2386,142 @@ mod tests {
         app.auto_said = None;
         app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
         assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.running());
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+    }
+
+    #[test]
+    fn a_backup_by_itself_waits_while_a_rename_runs() {
+        // A folder whose parent cannot be made: would the backup start, it would fail at once
+        // without touching a phone.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let job = app.job_id;
+        app.renaming = true;
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        assert!(!app.running(), "no backup starts while a rename runs");
+        assert_eq!(app.job_id, job);
+        assert_eq!(app.auto_said, Some(auto::Wait::Busy.words("Galaxy A14")));
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+
+        let mut two = plugged(None, &root, 0);
+        two.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        two.renaming = true;
+
+        two.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        assert_eq!(two.auto_said, Some(auto::Wait::Busy.words("Galaxy A14")));
+        assert!(!two.running());
+        assert_eq!(two.auto[&root], 0);
+        assert!(two.auto_tries.is_empty());
+    }
+
+    #[test]
+    fn two_phones_plugged_in_while_renaming_say_busy() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        app.renaming = true;
+
+        app.plugged_in(&["X1".into()]);
+
+        assert_eq!(app.auto_said, Some(auto::Wait::Busy.words("Pixel 8")));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn a_look_overtaken_by_a_rename_is_made_again() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.phones
+            .as_mut()
+            .unwrap()
+            .push(adb_phone("X1", "Pixel 8"));
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        app.look_again = true;
+        let tab = app.tab;
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: vec![root.clone()],
+                sizes: None,
+            }),
+        );
+
+        assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
+        assert!(!app.look_again);
+        assert!(!app.running());
+        assert_eq!(app.job_id, plugged_at);
+        assert_eq!(app.auto[&root], 0);
+        assert!(app.auto_tries.is_empty());
+        assert!(app.tab == tab);
+
+        // With the phone gone, the new look says nothing and starts nothing.
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        app.phones = None;
+        app.look_again = true;
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: vec![root.clone()],
+                sizes: None,
+            }),
+        );
+
+        assert_eq!(app.auto_said, None);
+        assert!(!app.look_again);
+        assert!(!app.running());
+        assert_eq!(app.job_id, plugged_at);
+    }
+
+    #[test]
+    fn a_looked_missing_folder_while_renaming_says_busy() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.renaming = true;
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok(LookAnswer {
+                look: Ok(None),
+                missing: vec![root.clone()],
+                sizes: None,
+            }),
+        );
+
+        assert_eq!(app.auto_said, Some(auto::Wait::Busy.words("Galaxy A14")));
         assert!(!app.running());
         assert_eq!(app.auto[&root], 0);
         assert!(app.auto_tries.is_empty());

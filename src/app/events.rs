@@ -348,8 +348,8 @@ impl App {
         }
     }
 
-    /// Forgets everything chosen for or found about the backup at `path`, deleted or renamed:
-    /// folder names repeat, and a new backup there must start clean.
+    /// Forgets everything chosen for or found about the deleted backup at `path`: folder names
+    /// repeat, and a new backup there must start clean.
     pub(crate) fn forget_backup(&mut self, path: &Path) {
         self.only.take_if(|(f, ..)| f == path);
         self.version.take_if(|(f, _)| f == path);
@@ -359,11 +359,44 @@ impl App {
         self.auto.remove(path);
         self.auto_picks.remove(path);
         self.auto_tries.remove(path);
+        self.held = None;
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);
         self.export_msg.take_if(|(f, _)| f.starts_with(path));
         self.size_cache.remove(path);
+    }
+
+    /// The backup at `from` is now at `to`: it still backs itself up as before, and its last
+    /// test restore still counts. What the page shows about the old name is forgotten, and so is
+    /// what an earlier backup left under the new one. A password question that waits behind
+    /// another dialog asks about the new folder.
+    pub(crate) fn renamed_backup(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        self.look_again = true;
+        fn moved<T>(map: &mut BTreeMap<PathBuf, T>, from: &Path, to: &Path) {
+            map.remove(to);
+            if let Some(kept) = map.remove(from) {
+                map.insert(to.to_path_buf(), kept);
+            }
+        }
+        moved(&mut self.auto, from, to);
+        moved(&mut self.auto_picks, from, to);
+        moved(&mut self.auto_tries, from, to);
+        moved(&mut self.drills, from, to);
+        self.forget_backup(from);
+        for ask in &mut self.asks_waiting {
+            if let Ask::Unlock(path, _, _, rerun, ..) = ask
+                && path == from
+            {
+                *path = to.to_path_buf();
+                if let Some(Rerun::ByItself(by)) = rerun {
+                    by.look.root = to.to_path_buf();
+                }
+            }
+        }
     }
 
     /// A backup or a password change is starting: it may add to or seal the backup a transfer
@@ -783,6 +816,306 @@ mod tests {
         app.on_event(answer);
         assert!(!app.renaming);
         assert!(matches!(&app.ask, Some(Ask::Rename(_, _, Some(_)))));
+    }
+
+    #[test]
+    fn a_rename_waits_for_a_running_job_and_changes_nothing() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+        running(&mut app, Job::Backup, 1);
+
+        app.rename(old.clone(), "Trip".into());
+
+        assert!(old.exists() && !new.exists());
+        assert!(!app.renaming);
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Rename(path, name, Some(why)))
+                if *path == old
+                    && name == "Trip"
+                    && why == "A job is running. Press Rename again when it ends."
+        ));
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&new));
+        assert!(!app.auto_picks.contains_key(&new));
+        assert!(!app.auto_tries.contains_key(&new));
+        assert!(!app.drills.contains_key(&new));
+
+        app.busy.store(false, Ordering::Relaxed);
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(!old.exists() && new.exists());
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+    }
+
+    #[test]
+    fn a_rename_clears_held_and_drops_its_old_answer() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let dest = app.dest.clone();
+        // A held-files reading was begun before the rename.
+        app.held = Some(("R58M".into(), dest.clone(), None));
+        app.held_asked += 1;
+        let before = app.held_asked;
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(app.held.is_none());
+        // A reading begun after the rename is not filled by the old reading's answer.
+        app.held = Some(("R58M".into(), dest.clone(), None));
+        app.held_asked += 1;
+        let after = app.held_asked;
+        app.take_held_answer(
+            before,
+            "R58M",
+            &dest,
+            Ok(Some((dir.path().join("Trip"), estimate::Held::new()))),
+        );
+        assert!(matches!(
+            &app.held,
+            Some((s, d, None)) if s == "R58M" && *d == dest
+        ));
+        app.take_held_answer(after, "R58M", &dest, Ok(None));
+        assert!(matches!(&app.held, Some((_, _, Some(Ok(None))))));
+    }
+
+    #[test]
+    fn a_finished_delete_clears_held() {
+        let mut app = app();
+        let gone = PathBuf::from("Pixel_1");
+        app.held = Some(("R58M".into(), app.dest.clone(), None));
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((gone, None));
+
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
+
+        assert!(app.held.is_none());
+    }
+
+    /// A real backup folder in `root` named `name`, with a report and an empty files folder.
+    fn real_backup(root: &Path, name: &str) -> PathBuf {
+        let folder = root.join(name);
+        fs::create_dir_all(folder.join("files")).unwrap();
+        fs::write(folder.join(backup::REPORT), "").unwrap();
+        folder
+    }
+
+    /// Puts all four of a backup folder's own settings under `path`.
+    fn choose_settings(app: &mut App, path: &Path, pick: &Pick, when: u64) {
+        app.auto.insert(path.to_path_buf(), when);
+        app.auto_picks.insert(path.to_path_buf(), pick.clone());
+        app.auto_tries.insert(path.to_path_buf(), (when, 2));
+        app.drills.insert(path.to_path_buf(), (when, true));
+    }
+
+    /// Renames `from` to `name` through the window, waiting for the worker's answer.
+    fn rename_through_window(app: &mut App, from: &Path, name: &str) {
+        app.rename(from.to_path_buf(), name.into());
+        while app.renaming {
+            let ev = app
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the rename ends");
+            app.on_event(ev);
+        }
+    }
+
+    #[test]
+    fn a_rename_keeps_all_four_settings_under_the_new_path() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+        app.only = Some((old.clone(), Arc::new(HashSet::new()), 3));
+        app.size_cache.insert(old.clone(), 42);
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&old));
+        assert!(!app.auto_picks.contains_key(&old));
+        assert!(!app.auto_tries.contains_key(&old));
+        assert!(!app.drills.contains_key(&old));
+        assert!(app.only.is_none());
+        assert!(!app.size_cache.contains_key(&old));
+    }
+
+    #[test]
+    fn a_rename_does_not_take_over_settings_left_under_the_new_path() {
+        // Nothing was kept under the old path: nothing may be there under the new one either.
+        let mut first = app();
+        let dir = tempfile::tempdir().unwrap();
+        first.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "One");
+        let new = dir.path().join("Two");
+        let stale = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut first, &new, &stale, 1_600_000_000);
+
+        rename_through_window(&mut first, &old, "Two");
+
+        assert!(!first.auto.contains_key(&new));
+        assert!(!first.auto_picks.contains_key(&new));
+        assert!(!first.auto_tries.contains_key(&new));
+        assert!(!first.drills.contains_key(&new));
+
+        // The renamed backup's own settings win over an earlier folder's under the new name.
+        let mut second = app();
+        second.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Three");
+        let new = dir.path().join("Four");
+        let own = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut second, &old, &own, 1_700_000_000);
+        choose_settings(&mut second, &new, &stale, 1_600_000_000);
+
+        rename_through_window(&mut second, &old, "Four");
+
+        assert_eq!(second.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(second.auto_picks.get(&new), Some(&own));
+        assert_eq!(second.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(second.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!second.auto.contains_key(&old));
+        assert!(!second.auto_picks.contains_key(&old));
+        assert!(!second.auto_tries.contains_key(&old));
+        assert!(!second.drills.contains_key(&old));
+    }
+
+    #[test]
+    fn a_rename_to_the_same_name_or_other_capitals_loses_nothing() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "pixel 8");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+
+        rename_through_window(&mut app, &old, "pixel 8");
+
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+
+        rename_through_window(&mut app, &old, "Pixel 8");
+        let new = dir.path().join("Pixel 8");
+
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&old));
+        assert!(!app.auto_picks.contains_key(&old));
+        assert!(!app.auto_tries.contains_key(&old));
+        assert!(!app.drills.contains_key(&old));
+    }
+
+    #[test]
+    fn a_failed_rename_changes_no_settings() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let taken = real_backup(dir.path(), "Taken");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+
+        rename_through_window(&mut app, &old, "Taken");
+
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&taken));
+        assert!(!app.auto_picks.contains_key(&taken));
+        assert!(!app.auto_tries.contains_key(&taken));
+        assert!(!app.drills.contains_key(&taken));
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn a_waiting_password_question_follows_a_renamed_backup() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Pixel 8".into(),
+            look: auto::Look {
+                root: old.clone(),
+                pick: Pick::default(),
+                room: estimate::Room::Unknown,
+            },
+        };
+        app.asks_waiting.push(Ask::unlock(
+            old.clone(),
+            Some(Rerun::ByItself(Box::new(by))),
+        ));
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::ByItself(by)), ..)]
+                if *path == new && by.look.root == new
+        ));
+    }
+
+    #[test]
+    fn deleting_a_backup_still_forgets_all_four_settings() {
+        let mut app = app();
+        let gone = PathBuf::from("Pixel_1");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &gone, &pick, 1_700_000_000);
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((gone.clone(), None));
+
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
+
+        assert!(!app.auto.contains_key(&gone));
+        assert!(!app.auto_picks.contains_key(&gone));
+        assert!(!app.auto_tries.contains_key(&gone));
+        assert!(!app.drills.contains_key(&gone));
     }
 
     #[test]

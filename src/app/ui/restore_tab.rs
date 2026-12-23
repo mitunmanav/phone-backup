@@ -1160,6 +1160,14 @@ impl App {
     /// Renames the backup `path` to `name` on a worker, as a slow or sleeping drive may take a
     /// while. The Rename dialog stays, waiting, until the answer: then it closes, or says why not.
     pub(crate) fn rename(&mut self, path: PathBuf, name: String) {
+        if self.running() {
+            self.show_ask(Ask::Rename(
+                path,
+                name,
+                Some("A job is running. Press Rename again when it ends.".into()),
+            ));
+            return;
+        }
         self.show_ask(Ask::Rename(path.clone(), name.clone(), None));
         self.renaming = true;
         let (from, to) = (path.clone(), name.clone());
@@ -1170,7 +1178,7 @@ impl App {
                 app.ask.take_if(|a| matches!(a, Ask::Rename(..)));
                 match r.and_then(|r| r) {
                     Ok(new) => {
-                        app.forget_backup(&path);
+                        app.renamed_backup(&path, &new);
                         app.choose(Some(new.clone()));
                         // A backup folder chosen on its own is listed under its new name.
                         let dir = if app.scanned == path {
@@ -1258,7 +1266,7 @@ impl App {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
                     ui.label(muted(
-                        "The next backup of this phone starts a new folder with its usual name.",
+                        "The next backup of this phone usually goes on in the renamed folder. If the phone cannot be matched to it, the backup goes to a folder with the usual name.",
                     ));
                 })
                 .or(entered.then_some(true))
