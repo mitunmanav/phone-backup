@@ -2919,6 +2919,135 @@ mod tests {
         }
     }
 
+    /// A backup in which a new picture message took the part id of a deleted one, and its picture
+    /// has the older one's name in other capitals: one file on Windows, two on most Linux drives.
+    /// The new picture stays, alone, and the version from before still has the older one, however
+    /// the run is cut off, `after` which the rest works or not. The backup has a `password` or none;
+    /// without `locked` its older copies are open still.
+    fn a_picture_named_as_an_older_one_in_other_capitals(
+        password: bool,
+        locked: bool,
+        after: crate::disk::After,
+    ) {
+        use crate::backup::data::{PARTS, parts_list, saved_attachments};
+        use crate::disk::cut_off;
+        use crate::password::{Scope, forget, protect, set_password};
+        const NONE: Vec<String> = Vec::new();
+        let phone = |later: bool| {
+            let mut phone = talker(later);
+            let (mid, name) = if later {
+                (9, "img.jpg")
+            } else {
+                (4, "IMG.JPG")
+            };
+            phone.parts.0 = format!("Row: 0 _id=1, mid={mid}, ct=image/jpeg, cl={name}\n");
+            phone
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let run = |phone: &Talker| {
+            let pick = Pick {
+                files: false,
+                apps: false,
+                personal: PERSONAL.map(|kind| kind == "Messages"),
+                ..Pick::default()
+            };
+            adb_backup(phone, "Pixel", dir.path(), pick, &|_| {})
+        };
+        let root = run(&phone(false)).unwrap().root;
+        if password {
+            set_password(&root, "pw", Scope::All).unwrap();
+        }
+        if locked {
+            protect(&root, &|_| {}).unwrap();
+        }
+        let kept = tempfile::tempdir().unwrap();
+        put_folder(&root, kept.path());
+        let first = crate::library::runs(&root).remove(0).name;
+        let pictures = || -> Vec<String> {
+            fs::read_dir(at(&root, "data/mms"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with("1_"))
+                .collect()
+        };
+        let read = |path: &Path| crate::store::read_file(path).unwrap().to_vec();
+        let older = |step: &str| {
+            let version = crate::library::as_of(&root, &first).unwrap();
+            let (mut files, _) = saved_attachments(&root, Some(&version));
+            let file = files.remove("1").unwrap_or_else(|| panic!("{step}: gone"));
+            assert!(file.fits("1", "4", "100", "IMG.JPG"), "{step}");
+            assert_eq!(read(&file.at), b"old", "{step}: the older picture");
+            version.sum_of(&file.at).map(str::to_string)
+        };
+        let finished = |step: &str| {
+            let ext = if password { ".pbenc" } else { "" };
+            assert_eq!(pictures(), [format!("1_img.jpg{ext}")], "{step}");
+            let now = at(&root, &format!("data/mms/1_img.jpg{ext}"));
+            assert_eq!(read(&now), b"new", "{step}");
+            let list = at(&root, &format!("data/mms/{PARTS}{ext}"));
+            let list = String::from_utf8(read(&list)).unwrap();
+            assert_eq!(parts_list(&list)[&1].file, "1_img.jpg", "{step}");
+            assert!(older(step).is_some(), "{step}: kept without its sum");
+            assert_eq!(wrong_sums(&root), NONE, "{step}");
+            assert_eq!(without_a_sum(&root), NONE, "{step}");
+            let mut listed: Vec<String> = read_sums(&root)
+                .into_keys()
+                .map(|k| k.to_string())
+                .collect();
+            listed.retain(|k| k.starts_with("data/mms/1_"));
+            assert_eq!(listed, [format!("data/mms/1_img.jpg{ext}")], "{step}");
+        };
+        run(&phone(true)).unwrap();
+        finished(&format!(
+            "not cut off, password: {password}, locked before: {locked}"
+        ));
+        // An open copy moves into history just before its locked one takes its place.
+        let between = usize::from(password && !locked);
+        for n in 0.. {
+            put_folder(kept.path(), &root);
+            let step =
+                format!("step {n}, {after:?}, password: {password}, locked before: {locked}");
+
+            let (done, cut) = cut_off(n, after, || run(&phone(true)));
+
+            if !cut {
+                let said = done.unwrap();
+                assert!(said.problems.is_empty(), "{step}: {:?}", said.problems);
+                assert!(said.data.iter().all(|(_, k)| *k == Kept::Saved), "{step}");
+                finished(&step);
+                break;
+            }
+            older(&step);
+            assert_eq!(wrong_sums(&root), NONE, "{step}");
+            assert!(pictures().len() + between >= 1, "{step}: no picture");
+            run(&phone(true)).unwrap();
+            assert_eq!(pictures().len(), 1, "{step}, then again");
+            older(&format!("{step}, then again"));
+            assert_eq!(wrong_sums(&root), NONE, "{step}, then again");
+        }
+        forget(&root);
+    }
+
+    #[test]
+    fn a_picture_named_as_an_older_one_in_other_capitals_stays_in_an_open_backup() {
+        a_picture_named_as_an_older_one_in_other_capitals(false, false, crate::disk::After::Works);
+    }
+
+    #[test]
+    fn a_picture_named_as_an_older_one_in_other_capitals_stays_in_a_locked_backup() {
+        a_picture_named_as_an_older_one_in_other_capitals(true, true, crate::disk::After::Fails);
+    }
+
+    #[test]
+    fn a_picture_named_as_an_older_one_in_other_capitals_stays_when_locking_was_cut_short() {
+        a_picture_named_as_an_older_one_in_other_capitals(true, false, crate::disk::After::Works);
+    }
+
+    #[test]
+    fn a_picture_named_as_an_older_open_one_stays_when_the_drive_goes_too() {
+        a_picture_named_as_an_older_one_in_other_capitals(true, false, crate::disk::After::Fails);
+    }
+
     #[test]
     fn a_copied_file_moves_its_old_copy_into_history() {
         let dir = summed(&[("files/A/a.txt", "old")]);

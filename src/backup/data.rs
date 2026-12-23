@@ -2,7 +2,7 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Staged, file_id, fold_case, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
@@ -27,7 +27,7 @@ pub(crate) fn keep_data(
     text: &str,
     before: &mut BeforeChange,
 ) -> std::io::Result<DataFile> {
-    keep_bytes(rec, path, text.as_bytes(), before)
+    keep_bytes(rec, path, text.as_bytes(), &[], before)
 }
 
 /// What is done just before a file of the backup changes: its sum leaves the checksum file (see
@@ -43,11 +43,14 @@ pub(crate) struct DataFile {
     pub(crate) unchanged: Option<String>,
 }
 
-/// [`keep_data`] for any bytes.
+/// [`keep_data`] for any bytes. `others` are files the folder lists that `path` may be another
+/// name of, in other capitals (see [`one_file`]). The older copy of such a file is kept under the
+/// name it has, and the new one is saved under `path`, also when it holds the same.
 fn keep_bytes(
     rec: &Recorder,
     path: &Path,
     plain: &[u8],
+    others: &[PathBuf],
     before: &mut BeforeChange,
 ) -> std::io::Result<DataFile> {
     let key = rec.seal_for(path);
@@ -55,9 +58,19 @@ fn keep_bytes(
         Some(_) => crypt::sealed_path(path),
         None => path.to_path_buf(),
     };
-    // A copy there that cannot be read is still replaced, not added.
-    let existed = target.exists();
-    let old = fs::read(&target).ok();
+    // A plain copy left from before the password moves aside too, so only one copy is latest.
+    let aside = key.is_some().then_some(path);
+    let named = |at: &Path| others.iter().any(|other| other == at);
+    let other_name = |other: &Path, at: &Path| !named(at) && one_file(other, at);
+    let older: Vec<&Path> = others
+        .iter()
+        .map(PathBuf::as_path)
+        .filter(|o| other_name(o, &target) || aside.is_some_and(|aside| other_name(o, aside)))
+        .collect();
+    // A copy there that cannot be read is still replaced, not added. One there under another
+    // name is replaced under that name, and this name is new.
+    let existed = target.exists() && !older.iter().any(|o| other_name(o, &target));
+    let old = existed.then(|| fs::read(&target).ok()).flatten();
     if let Some(old) = old.filter(|old| store::holds(key, &target, old, plain)) {
         return Ok(DataFile {
             at: target,
@@ -72,9 +85,7 @@ fn keep_bytes(
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
     before(&target)?;
-    // A plain copy left from before the password moves aside too, so only one copy is latest.
-    let aside = key.is_some().then_some(path);
-    rec.replace(&target, aside, || staged.commit())?;
+    rec.replace_named(&target, aside, &older, || staged.commit())?;
     if !existed {
         rec.added(&target, bytes.len() as u64);
     }
@@ -82,6 +93,17 @@ fn keep_bytes(
         at: target,
         unchanged: None,
     })
+}
+
+/// True when `other` and `path` name one file, as two names that differ only in capitals do on
+/// Windows, and on FAT and exFAT drives elsewhere. The drive says so itself; when it cannot tell,
+/// two such names count as one file, so a new file is never taken for the older one.
+fn one_file(other: &Path, path: &Path) -> bool {
+    let name = |p: &Path| p.file_name().map(|n| fold_case(&n.to_string_lossy()));
+    match (file_id(other), file_id(path)) {
+        (Ok(other), Ok(path)) => other == path,
+        _ => path.exists() && name(other) == name(path),
+    }
 }
 
 /// What saving the picture message attachments did.
@@ -366,13 +388,16 @@ fn save_attachments(
         };
         // An empty part is saved too: picture messages can hold an empty file. An older copy
         // goes into the run's history first.
-        let Ok(DataFile { at, unchanged }) = keep_bytes(rec, &plain, bytes, before) else {
+        let others = by_id.get(&id).map_or(&[][..], Vec::as_slice);
+        let Ok(DataFile { at, unchanged }) = keep_bytes(rec, &plain, bytes, others, before) else {
             out.all_saved = false;
             continue;
         };
-        // Files of an earlier message that had this part id leave the latest folder.
-        for other in by_id.get(&id).into_iter().flatten() {
-            if *other != plain && *other != sealed && before(other).is_ok() {
+        // Files of an earlier message that had this part id leave the latest folder, but never
+        // the new one, which can have an older one's name in other capitals.
+        for other in others {
+            if *other != plain && *other != sealed && !one_file(other, &at) && before(other).is_ok()
+            {
                 let _ = rec.move_old(other);
             }
         }
@@ -1024,6 +1049,34 @@ mod tests {
         assert!(got.all_saved);
         assert!(!dir.join("1_old.jpg").exists());
         assert!(dir.join("1_a.jpg").exists());
+    }
+
+    /// Also when the two pictures hold the same: the list names the new one as it is in the folder.
+    #[test]
+    fn the_same_picture_named_in_other_capitals_is_saved_under_its_new_name() {
+        let (root, dir, rec) = backup();
+        fs::write(dir.join("1_A.JPG"), "photo").unwrap();
+
+        let got = save_attachments(
+            LISTING,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"photo")),
+            &|_, _| {},
+        );
+        rec.finish();
+
+        assert!(got.all_saved);
+        let mut names: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["1_a.jpg", "2_b.png", PARTS]);
+        let run = crate::library::runs(root.path()).remove(0);
+        let kept: Vec<&str> = run.replaced.iter().map(|r| r.path.as_str()).collect();
+        assert_eq!(kept, ["data/mms/1_A.JPG"]);
     }
 
     #[test]

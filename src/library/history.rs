@@ -895,10 +895,25 @@ impl Recorder {
         aside: Option<&Path>,
         commit: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
+        self.replace_named(path, aside, &[], commit)
+    }
+
+    /// [`Recorder::replace`], when the drive finds the copy at `path` or `aside` under a name in
+    /// other capitals: `named` are those names, as the folder lists them. The copies are kept in
+    /// history under these, the names the older versions and the checksums know them by.
+    pub(crate) fn replace_named(
+        &self,
+        path: &Path,
+        aside: Option<&Path>,
+        named: &[&Path],
+        commit: impl FnOnce() -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
         let mut moved = Vec::new();
         let done = (|| {
-            for (old, stays) in [(Some(path), true), (aside, false)] {
-                let Some(old) = old else { continue };
+            // First, so history has these copies already when `path` and `aside` are looked at.
+            let named = named.iter().map(|old| (*old, true));
+            let aside = aside.map(|old| (old, false));
+            for (old, stays) in named.chain([(path, true)]).chain(aside) {
                 // A copy this run kept earlier stays in history whatever happens now.
                 let earlier = self.keeps(old);
                 if stays {
@@ -913,6 +928,9 @@ impl Recorder {
             commit()
         })();
         let Err(e) = done else {
+            for old in named {
+                self.note_removed(old);
+            }
             return Ok(());
         };
         for old in moved {
