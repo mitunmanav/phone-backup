@@ -390,6 +390,8 @@ struct App {
     lookout: phone::Lookout,
     /// The number of the running or last job; messages of other jobs are dropped.
     job_id: u64,
+    /// The number of the last backup started; a look that returns after one stays silent.
+    backup_id: u64,
     /// What the running copy or delete works on: the backup, and the one copied into.
     tidying: Option<(PathBuf, Option<PathBuf>)>,
     /// Phones that failed in a backup that saved another phone: one line each.
@@ -427,6 +429,8 @@ struct App {
     sizes_cancel: job::Cancel,
     /// Why the phone with this serial could not tell its sizes, until a reading works.
     sizes_err: Option<(String, String)>,
+    /// The number of the newest reading of the phone's sizes; only its answer is taken.
+    sizes_asked: u64,
     /// What the running job said the user should know, such as a phone that may lock: shown
     /// until the next job starts.
     job_warning: Option<String>,
@@ -894,6 +898,7 @@ impl App {
             busy: Arc::new(AtomicBool::new(false)),
             lookout: phone::Lookout::default(),
             job_id: 0,
+            backup_id: 0,
             tidying: None,
             phones_failed: Vec::new(),
             asks_waiting: Vec::new(),
@@ -912,6 +917,7 @@ impl App {
             measure_after: None,
             sizes_cancel: job::Cancel::new(),
             sizes_err: None,
+            sizes_asked: 0,
             job_warning: None,
             wifi_req: 0,
             diag_working: false,

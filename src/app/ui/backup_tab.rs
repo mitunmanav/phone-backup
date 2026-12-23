@@ -1183,37 +1183,88 @@ impl App {
         {
             return;
         }
-        self.sizes = Some((serial.clone(), None));
-        self.sizes_cancel = job::Cancel::new();
-        let (started, asked, cancel) = (self.job_id, serial.clone(), self.sizes_cancel.clone());
+        let started = self.job_id;
+        let (reading, cancel) = self.begin_sizes_reading(&serial);
+        let asked = serial.clone();
         self.later(
             move || {
                 let _reading = cancel.enter();
                 backup::read_sizes(&phone::AdbDevice::new(asked))
             },
             move |app, r| {
-                let undisturbed = started == app.job_id && !app.running();
-                match sizes_reading(undisturbed, r.and_then(|r| r)) {
-                    // Sizes for a phone that was swapped for another while they were read are
-                    // dropped.
-                    Ok(sizes) if app.sizes.as_ref().is_some_and(|(s, _)| *s == serial) => {
-                        app.sizes = Some((serial, Some(sizes)));
-                        app.tally = None;
-                        app.measure_after = None;
-                        app.sizes_err = None;
-                    }
-                    Ok(_) => {}
-                    Err(why) => {
-                        if let Some(why) = why {
-                            app.sizes_err = Some((serial.clone(), why));
-                        }
-                        app.sizes.take_if(|(s, m)| *s == serial && m.is_none());
-                        app.measure_after = Some(Instant::now() + MEASURE_AGAIN);
-                        app.ctx.request_repaint_after(MEASURE_AGAIN);
-                    }
-                }
+                app.take_sizes_answer(reading, &serial, started, Some(r.and_then(|r| r)));
             },
         );
+    }
+
+    /// Begins a reading of `serial`'s sizes: ends the one under way, and gives back the
+    /// reading's number and its Stop. Sizes already known for the phone stay shown until the new
+    /// ones come.
+    pub(crate) fn begin_sizes_reading(&mut self, serial: &str) -> (u64, job::Cancel) {
+        self.end_sizes_reading();
+        self.sizes_cancel = job::Cancel::new();
+        self.sizes_asked += 1;
+        if !self
+            .sizes
+            .as_ref()
+            .is_some_and(|(s, m)| s.as_str() == serial && m.is_some())
+        {
+            self.sizes = Some((serial.to_string(), None));
+        }
+        // Never beside a running job: such a reading ends before it asks the phone anything.
+        if self.running() {
+            self.sizes_cancel.stop();
+        }
+        (self.sizes_asked, self.sizes_cancel.clone())
+    }
+
+    /// Takes the answer of reading number `n` for `serial`, started as job `started`; an older
+    /// reading's answer is ignored. None when the look never read the sizes: its mark is taken
+    /// away without a word so the page reads them at once, and known sizes stay.
+    pub(crate) fn take_sizes_answer(
+        &mut self,
+        n: u64,
+        serial: &str,
+        started: u64,
+        answer: Option<Result<Measured, String>>,
+    ) {
+        if n != self.sizes_asked {
+            return;
+        }
+        // A reading the app itself stopped, for a job, says nothing about the phone either.
+        let Some(r) = answer.filter(|_| !self.sizes_cancel.stopped()) else {
+            self.sizes
+                .take_if(|(s, m)| s.as_str() == serial && m.is_none());
+            return;
+        };
+        let undisturbed = started == self.job_id && !self.running();
+        match sizes_reading(undisturbed, r) {
+            // Sizes for a phone that was swapped for another while they were read are
+            // dropped.
+            Ok(sizes)
+                if self
+                    .sizes
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.as_str() == serial) =>
+            {
+                self.sizes = Some((serial.to_string(), Some(sizes)));
+                self.tally = None;
+                self.measure_after = None;
+                self.sizes_err = None;
+            }
+            Ok(_) => {}
+            Err(why) => {
+                // Sizes already known stay shown, so there is nothing to explain.
+                let unknown = self
+                    .sizes
+                    .take_if(|(s, m)| s.as_str() == serial && m.is_none());
+                if let (Some(why), Some(_)) = (why, unknown) {
+                    self.sizes_err = Some((serial.to_string(), why));
+                }
+                self.measure_after = Some(Instant::now() + MEASURE_AGAIN);
+                self.ctx.request_repaint_after(MEASURE_AGAIN);
+            }
+        }
     }
 
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;

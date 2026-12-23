@@ -32,6 +32,12 @@ pub(crate) fn backup_outcome(
     }
 }
 
+/// What `plugged_in`'s look found: the look itself, and the sizes it read when it got that far.
+type LookAnswer = (
+    Result<Option<auto::Look>, String>,
+    Option<Result<Measured, String>>,
+);
+
 /// Jobs that read or write a phone; phone detection waits while one runs.
 fn uses_phone(job: Job) -> bool {
     matches!(job, Job::Backup | Job::Restore)
@@ -77,6 +83,7 @@ impl App {
         if !self.begin(Job::Backup) {
             return;
         }
+        self.backup_id = self.job_id;
         self.forget_transfer_check();
         self.result = None;
         self.phones_failed.clear();
@@ -197,21 +204,57 @@ impl App {
                 (folder.clone(), pick.clone())
             })
             .collect();
+        let plugged_at = self.job_id;
+        let (reading, cancel) = self.begin_sizes_reading(&serial);
         let (asked, named) = (serial.clone(), model.clone());
         self.later(
             move || {
                 let phone = phone::AdbDevice::new(asked.as_str());
                 let pick_for = |root: &Path| picks.get(root).cloned();
-                auto::look(&phone, &named, &dests, pick_for, || {
-                    backup::read_sizes(&phone).map(|(list, _)| list)
-                })
+                let mut sizes = None;
+                let looked = auto::look(&phone, &named, &dests, pick_for, || {
+                    let answer = {
+                        let _reading = cancel.enter();
+                        backup::read_sizes(&phone)
+                    };
+                    let list = answer
+                        .as_ref()
+                        .map(|(list, _)| list.clone())
+                        .map_err(Clone::clone);
+                    sizes = Some(answer);
+                    list
+                });
+                (looked, sizes)
             },
             move |app, r| {
-                if let Ok(Ok(Some(look))) = r {
-                    app.back_up_by_itself(&serial, &model, battery, &look);
-                }
+                app.looked(&serial, &model, battery, plugged_at, reading, r);
             },
         );
+    }
+
+    /// Takes what the look at a plugged-in phone found: keeps the sizes it read, and starts the
+    /// backup by itself if it still may. When a backup was started since the plug-in, nothing
+    /// starts and nothing is said: it backed up this phone too, or the user stopped it.
+    pub(crate) fn looked(
+        &mut self,
+        serial: &str,
+        model: &str,
+        battery: Option<u8>,
+        plugged_at: u64,
+        reading: u64,
+        r: Result<LookAnswer, String>,
+    ) {
+        let (looked, sizes) = match r {
+            Ok((look, sizes)) => (look.ok().flatten(), sizes),
+            Err(_) => (None, None),
+        };
+        self.take_sizes_answer(reading, serial, plugged_at, sizes);
+        if self.backup_id > plugged_at {
+            return;
+        }
+        if let Some(look) = looked {
+            self.back_up_by_itself(serial, model, battery, &look);
+        }
     }
 
     /// Backs up the phone `serial` of `model` into `look.root`, as Back up now would, when that
@@ -1153,6 +1196,135 @@ mod tests {
     }
 
     #[test]
+    fn a_backup_by_hand_started_after_the_plug_in_is_not_started_again_by_the_look() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let folder = file.path().join("backups");
+        for state in ["running", "ended", "stopped"] {
+            let mut app = plugged(None, &root, 0);
+            let plugged_at = app.job_id;
+            let (reading, _) = app.begin_sizes_reading("R58M");
+            app.start_with(folder.clone(), Pick::default());
+            let backup = app.job_id;
+            assert!(backup > plugged_at, "{state}: the backup by hand starts");
+            match state {
+                "running" => {}
+                "ended" => wait_for_end(&mut app, backup),
+                "stopped" => {
+                    app.cancel.stop();
+                    wait_for_end(&mut app, backup);
+                }
+                _ => unreachable!(),
+            }
+
+            app.looked(
+                "R58M",
+                "Galaxy A14",
+                None,
+                plugged_at,
+                reading,
+                Ok((Ok(Some(look(&root))), None)),
+            );
+
+            assert_eq!(app.auto_said, None, "{state}: nothing is said");
+            assert_eq!(app.job_id, backup, "{state}: no second backup starts");
+            assert!(app.auto_tries.is_empty(), "{state}: no try is counted");
+            assert_eq!(
+                app.running(),
+                state == "running",
+                "{state}: only the backup by hand"
+            );
+            if app.running() {
+                wait_for_end(&mut app, backup);
+            }
+        }
+    }
+
+    #[test]
+    fn another_job_running_when_the_look_returns_still_says_it_waited() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        assert!(app.begin(Job::Verify));
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok((Ok(Some(look(&root))), None)),
+        );
+
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(
+            said.starts_with("Galaxy A14 was plugged in during another job"),
+            "{said}"
+        );
+        assert_eq!(
+            app.auto[&root], 0,
+            "a skipped backup is not counted as done"
+        );
+        assert!(
+            app.auto_tries.is_empty(),
+            "no try is counted while another job runs"
+        );
+        app.busy.store(false, Ordering::Relaxed);
+
+        // Another job that started and ended meanwhile changes nothing.
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        assert!(app.begin(Job::Verify));
+        app.busy.store(false, Ordering::Relaxed);
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok((Ok(Some(look(&root))), None)),
+        );
+
+        assert!(
+            app.running(),
+            "a job that came and went does not stop the backup"
+        );
+        let backup = app.job_id;
+        assert!(backup > plugged_at);
+        wait_for_end(&mut app, backup);
+    }
+
+    #[test]
+    fn a_look_with_no_job_meanwhile_starts_the_backup_by_itself() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let plugged_at = app.job_id;
+        let (reading, _) = app.begin_sizes_reading("R58M");
+        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+
+        app.looked(
+            "R58M",
+            "Galaxy A14",
+            None,
+            plugged_at,
+            reading,
+            Ok((Ok(Some(look(&root))), Some(Ok(sizes.clone())))),
+        );
+
+        assert!(app.running(), "the look starts the backup");
+        assert_eq!(app.backup_id, app.job_id);
+        assert_eq!(app.sizes, Some(("R58M".into(), Some(sizes))));
+        assert!(app.job_id > plugged_at);
+        let backup = app.job_id;
+        wait_for_end(&mut app, backup);
+    }
+
+    #[test]
     fn a_phone_that_backed_itself_up_today_waits_for_tomorrow() {
         let root = env::temp_dir().join("Galaxy A14_R58M");
         let mut app = plugged(None, &root, now());
@@ -2050,6 +2222,142 @@ mod tests {
         app.measure();
 
         assert!(app.sizes.is_none());
+    }
+
+    #[test]
+    fn a_reading_for_the_look_is_the_one_the_page_uses_and_a_job_stops_it() {
+        let mut app = app();
+        app.phones = Some(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: Default::default(),
+        }]);
+        let (reading, _) = app.begin_sizes_reading("R58M");
+
+        assert_eq!(app.sizes, Some(("R58M".into(), None)));
+        app.measure();
+        assert_eq!(
+            app.sizes_asked, reading,
+            "measure does not start a second reading"
+        );
+
+        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        app.take_sizes_answer(reading, "R58M", app.job_id, Some(Ok(sizes.clone())));
+        assert_eq!(app.sizes, Some(("R58M".into(), Some(sizes))));
+
+        let (_, cancel) = app.begin_sizes_reading("R58M");
+        assert!(!cancel.stopped());
+        assert!(app.begin(Job::Backup));
+        assert!(cancel.stopped());
+        let (_, cancel) = app.begin_sizes_reading("R58M");
+        assert!(cancel.stopped(), "no reading starts beside a job");
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn an_older_reading_answer_is_ignored_and_leaves_the_newer_mark() {
+        let mut app = app();
+        let (old, _) = app.begin_sizes_reading("R58M");
+        let (new, _) = app.begin_sizes_reading("R58M");
+        assert!(new > old);
+
+        app.take_sizes_answer(
+            old,
+            "R58M",
+            app.job_id,
+            Some(Ok((vec![("DCIM/old.jpg".to_string(), 1)], 2))),
+        );
+        assert_eq!(app.sizes, Some(("R58M".into(), None)));
+
+        app.take_sizes_answer(old, "R58M", app.job_id, Some(Err("old error".into())));
+        assert_eq!(app.sizes, Some(("R58M".into(), None)));
+        assert!(app.sizes_err.is_none());
+        assert!(app.measure_after.is_none());
+
+        app.take_sizes_answer(old, "R58M", app.job_id, None);
+        assert_eq!(app.sizes, Some(("R58M".into(), None)));
+
+        let sizes = (vec![("DCIM/new.jpg".to_string(), 3)], 4);
+        app.take_sizes_answer(new, "R58M", app.job_id, Some(Ok(sizes.clone())));
+        assert_eq!(app.sizes, Some(("R58M".into(), Some(sizes))));
+    }
+
+    #[test]
+    fn known_sizes_stay_while_a_reading_runs_and_a_look_that_read_none_leaves_no_mark() {
+        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        let mut known = app();
+        known.sizes = Some(("R58M".into(), Some(sizes.clone())));
+        let (n, _) = known.begin_sizes_reading("R58M");
+        assert_eq!(
+            known.sizes,
+            Some(("R58M".into(), Some(sizes.clone()))),
+            "known sizes stay while a new reading runs"
+        );
+
+        known.take_sizes_answer(n, "R58M", known.job_id, Some(Err("locked".into())));
+        assert_eq!(
+            known.sizes,
+            Some(("R58M".into(), Some(sizes.clone()))),
+            "known sizes stay after a reading that failed"
+        );
+        assert!(
+            known.sizes_err.is_none(),
+            "no error is left to show once those sizes are dropped"
+        );
+
+        let (n, _) = known.begin_sizes_reading("R58M");
+        known.take_sizes_answer(n, "R58M", known.job_id, None);
+        assert_eq!(
+            known.sizes,
+            Some(("R58M".into(), Some(sizes))),
+            "a look that read nothing does not take known sizes away"
+        );
+
+        let mut fresh = app();
+        let (n, _) = fresh.begin_sizes_reading("R58M");
+        assert_eq!(fresh.sizes, Some(("R58M".into(), None)));
+        fresh.take_sizes_answer(n, "R58M", fresh.job_id, None);
+        assert_eq!(
+            fresh.sizes, None,
+            "a look that never read leaves no mark behind"
+        );
+        assert!(fresh.sizes_err.is_none());
+        assert!(fresh.measure_after.is_none());
+
+        let (n, _) = fresh.begin_sizes_reading("R58M");
+        fresh.take_sizes_answer(n, "R58M", fresh.job_id, Some(Err("locked".into())));
+        assert_eq!(fresh.sizes, None);
+        assert!(fresh.sizes_err.is_some(), "a phone that failed says why");
+        assert!(fresh.measure_after.is_some());
+    }
+
+    #[test]
+    fn a_reading_the_app_stopped_leaves_no_error_and_no_wait() {
+        let stopped = || Some(Err(job::JobError::Stopped.into()));
+
+        // Begun beside a job that ended before the answer came.
+        let mut app = app();
+        app.busy.store(true, Ordering::Relaxed);
+        let (n, _) = app.begin_sizes_reading("R58M");
+        app.busy.store(false, Ordering::Relaxed);
+        app.take_sizes_answer(n, "R58M", app.job_id, stopped());
+        assert_eq!(app.sizes, None);
+        assert!(app.sizes_err.is_none());
+        assert!(app.measure_after.is_none());
+
+        // Under way when a job started, which also ended before the answer came.
+        let (n, _) = app.begin_sizes_reading("R58M");
+        let plugged_at = app.job_id;
+        assert!(app.begin(Job::Backup));
+        app.busy.store(false, Ordering::Relaxed);
+        app.take_sizes_answer(n, "R58M", plugged_at, stopped());
+        assert_eq!(app.sizes, None);
+        assert!(app.sizes_err.is_none());
+        assert!(app.measure_after.is_none());
     }
 
     #[test]
