@@ -55,10 +55,14 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 2 | built and reviewed on 23 December 2026 | 60 MB of locked photos: the app asks for 60.01 MB in place of 120.01; the stick receives 61.65 MB in place of 122.07; the SSD 60.67 in place of about 60.95. Without a password as before. One thread locks big files at about 1,350 MB/s, 3 MB photos at 950 and files of 20 KB at 285, on a computer with AES and SHA instructions |
 | 3 | built and reviewed on 23 December 2026 | SSD, 20,000 files with nothing changed: with messages 0.09 MB (4.0 before), with messages and apps 0.08 MB (7.9 before). "Check file contents" with nothing changed, stick: a 300 MB video 0.07 MB (319.2 before), 60 MB of photos 0.07 MB (64.3 before), 1,000 small files 0.08 MB (26.7 before); SSD: small files 0.5 to 0.7 MB (3.8 before), the rest 0.1 to 0.2 MB (0.4 before) |
 | 4 | built and reviewed on 23 December 2026 | SSD, File transfer mode, groups 2 to 4 together: 5,000 files of 8 KB 91 MB (170 before), locked 92 MB (202 before); 100 photos of 3 MB 301.6 MB (303.7 before). Stick, 20 photos over USB debugging, in pieces of 64 KB as a phone sends them, with F31 at 4 MB: locked 61.03 MB (61.65 before group 4), open 60.88 MB (61.00 before group 4), see below |
-| 5 | being built since 23 December 2026 | |
+| 5 | F18, F19, F8 and F5 built and reviewed on 23 December 2026; F24 left out, see below | Before and after, two rounds that agree. 1,000 files of 8 KB in 40 new folders over USB debugging: stick 28.8 MB (41.8 before), SSD 18.5 MB (20.8 before). The same unpacked from an archive: SSD 15.7 MB (20.5 before), stick as before (26.8), where files are flushed one at a time. Ten older versions removed, password: stick 0.27 MB (0.51 before), SSD 0.21 MB (0.46 before), 2 writes by the app in place of 22. One tiny new file, password: stick 0.289 MB (0.301 before) |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
+
+**F24 is left out:** its condition was not met. Microsoft's FAT driver does nothing when a folder other than the top one is flushed, and nothing was found that settles it for NTFS or exFAT. Photo export stays as it was.
+
+**Limits of group 5:** F5 is for files that are not kept locked, and for the first 200 files of a folder. F18: the old signature of the last list saved counts until the job ends, not only until the list is flushed. A first signing cut off while a password is set is not finished by the next job, so that loop still saves once for each version.
 
 **Ideas found on the way** (not approved, not built):
 
@@ -74,9 +78,11 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 - Older than this work, **fixed on 23 December 2026** with the owner's yes, before group 5: a new picture of a picture message was deleted when its name differed from an older one's only in capitals (commit f19fcc5), and a
   USB debugging backup that broke off could take a photo out of the older versions when it was still open in a backup with a password (commit e4477aa).
 - Older than this work, seen on the way: in `save_attachments` in `src/backup/data.rs`, an older picture that cannot be moved away is left there without a word.
-- Older than this work, waiting for the owner's answer: the other way round, with older copies still locked and new ones open, even a backup that ends well hides those photos from the older versions. The locked copy stays on the
+- Older than this work, to be fixed before group 6, with the owner's yes of 23 December 2026: the other way round, with older copies still locked and new ones open, even a backup that ends well hides those photos from the older versions. The locked copy stays on the
   drive beside the new one, but the run notes the photo as added, so `as_of_in` in `src/library/history.rs` takes it for one the older versions never had. It can come about when changing the password from everything to personal
   data only is cut short. Measured over USB debugging before e4477aa, which does not change it; File transfer mode reads the same way and was not tried.
+- Older than this work, seen on the way, not tried: a crash while a password is being set can leave older versions that count as changed for good.
+- F5: the rename that refuses a taken name was not looked at with very long Windows paths; when it fails, the files go one by one as before.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
@@ -132,11 +138,11 @@ commit of its own, before the one for new files; with it no version changes.
 
 | Fix | Change | What still protects | Test |
 |---|---|---|---|
-| F18 | `src/password/lists.rs`: a list's old signature goes in the save that adds the next list's new one; the last goes when the job ends, on an error too | Until then both are there, as between today's two saves. After a crash the next job tidies up before it saves | Cut at each step: no list of the app counts as changed; at the end one signature each |
-| F19 | `prune.rs`, `protect.rs`: signatures saved once after the loop, on an error too | Leftover lines are tidied before a name is used again; a signing that was cut off is finished next time | Cut in the loop, then prune again |
-| F8 | `archive.rs`: unpacked files are flushed in batches (200 files or 64 MB) with `flush_all_open` and the drive's own number of threads | The folder takes its name only after every flush went well | `an_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one`, with a flush that fails in the middle |
-| F5 | `pull.rs`: a folder the backup does not have is renamed once. Windows only. Announced first; link checks stay; any refusal goes back to file by file | The rename never replaces. Leftover staging folders of dead runs only are cleaned | Folder appears meanwhile, link in the way, cut before and after the rename; NTFS, FAT32 and exFAT |
-| F24 | `src/export/photos.rs`: plain renames that still refuse a taken name, then one flush of each target folder before "Done" | Each photo is flushed before its rename. **Only if a folder flush is shown to cover the renames; else it is left out** | Taken name refused; a failed folder flush is told to the user |
+| F18 **(built)** | `src/password/lists.rs`: a list's old signature goes in the save that adds the next list's new one; the last goes when the job ends, on an error too | Until then both are there, as between today's two saves. After a crash the next job tidies up before it saves | Cut at each step: no list of the app counts as changed; at the end one signature each |
+| F19 **(built)** | `prune.rs`, `protect.rs`: signatures saved once after the loop, on an error too | Leftover lines are tidied before a name is used again; a signing that was cut off is finished next time | Cut in the loop, then prune again |
+| F8 **(built)** | `archive.rs`: unpacked files are flushed in batches (200 files or 64 MB) with `flush_all_open` and the drive's own number of threads | The folder takes its name only after every flush went well | `an_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one`, with a flush that fails in the middle |
+| F5 **(built)** | `pull.rs`: a folder the backup does not have is renamed once. Windows only. Announced first; link checks stay; any refusal goes back to file by file | The rename never replaces. Leftover staging folders of dead runs only are cleaned | Folder appears meanwhile, link in the way, cut before and after the rename; NTFS, FAT32 and exFAT |
+| F24 **(left out)** | `src/export/photos.rs`: plain renames that still refuse a taken name, then one flush of each target folder before "Done" | Each photo is flushed before its rename. **Only if a folder flush is shown to cover the renames; else it is left out** | Taken name refused; a failed folder flush is told to the user |
 
 ## Group 6: not saved again when equal
 
