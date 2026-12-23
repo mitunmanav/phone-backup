@@ -62,7 +62,6 @@ fn heic_until(
     };
     let mut had = 0;
     let mut t = Tally::default();
-    let mut write_error = None;
     // Photos read and waiting to be converted side by side, and the memory they will take.
     let mut batch = Vec::new();
     let mut held = 0;
@@ -79,8 +78,8 @@ fn heic_until(
             Ok(false) => {}
             Err(e) => {
                 // The photos before it are saved first, as they were read first.
-                let before = photos.convert(std::mem::take(&mut batch), &mut t).err();
-                write_error = before.or(Some((dst.clone(), e)));
+                photos.convert(std::mem::take(&mut batch), &mut t, stop);
+                t.failed.push((dst.clone(), e));
                 break;
             }
         }
@@ -93,7 +92,7 @@ fn heic_until(
                 Ok(None) => Work::TooBig,
                 Err(e) if JobError::of_io(&e) == Some(JobError::Locked) => {
                     // The photos read before it are still saved.
-                    let _ = photos.convert(std::mem::take(&mut batch), &mut t);
+                    photos.convert(std::mem::take(&mut batch), &mut t, stop);
                     return Err(JobError::Locked);
                 }
                 Err(_) => Work::Unread,
@@ -102,22 +101,23 @@ fn heic_until(
         let need = work.memory();
         if !batch.is_empty() && (batch.len() == AT_ONCE || held + need > MEMORY_AT_ONCE) {
             held = 0;
-            if let Err(e) = photos.convert(std::mem::take(&mut batch), &mut t) {
-                write_error = Some(e);
+            photos.convert(std::mem::take(&mut batch), &mut t, stop);
+            if !t.failed.is_empty() {
                 break;
             }
         }
         held += need;
         batch.push((i, work));
     }
-    if write_error.is_none() {
-        write_error = photos.convert(batch, &mut t).err();
+    if t.failed.is_empty() {
+        photos.convert(batch, &mut t, stop);
     }
     let Tally {
         made,
         unread,
         too_big,
         bare,
+        failed,
     } = t;
     let mut msg = format!("Saved {} as JPG in the backup's jpg folder.", files(made));
     if had > 0 {
@@ -148,12 +148,20 @@ fn heic_until(
             too_big[..too_big.len().min(3)].join(", ")
         );
     }
-    if let Some((dst, e)) = write_error {
-        return Err(format!(
-            "{msg} Could not save {}: {e}. The rest were not converted.",
-            dst.display()
-        )
-        .into());
+    if let Some(((dst, e), others)) = failed.split_first() {
+        msg += &format!(" Could not save {}: {e}.", dst.display());
+        if !others.is_empty() {
+            let names: Vec<String> = others.iter().map(|(dst, _)| name(dst)).collect();
+            msg += &format!(
+                " {} could not be saved either: {}.",
+                files(others.len()),
+                names.join(", ")
+            );
+        }
+        if had + made + unread.len() + too_big.len() + failed.len() < heic.len() {
+            msg += " The rest were not converted.";
+        }
+        return Err(msg.into());
     }
     msg += &left_out;
     if stop() {
@@ -196,6 +204,8 @@ struct Tally {
     too_big: Vec<String>,
     /// JPGs saved without the photo's Exif: its date and location.
     bare: usize,
+    /// JPGs that could not be saved, and why.
+    failed: Vec<(PathBuf, String)>,
 }
 
 /// The photos of one conversion, and where their JPGs go.
@@ -216,9 +226,10 @@ impl Photos<'_> {
     }
 
     /// Converts the photos of `batch` (each with its number) side by side, then saves their
-    /// JPGs in order. Err with the JPG and why at the first that cannot be saved: the rest of
-    /// the batch is not saved.
-    fn convert(&self, batch: Vec<(usize, Work)>, t: &mut Tally) -> Result<(), (PathBuf, String)> {
+    /// JPGs in order. After one that cannot be saved the others still are, as they are converted
+    /// already, unless the reason is not that one file's ([`only_this_file`]). Ends early too
+    /// when `stop` answers true after a save. The job is to end when any could not be saved.
+    fn convert(&self, batch: Vec<(usize, Work)>, t: &mut Tally, stop: &dyn Fn() -> bool) {
         let mut shown = usize::MAX;
         let jpgs = par_map(
             &batch,
@@ -233,7 +244,12 @@ impl Photos<'_> {
                 }
             },
         );
+        let mut tried = false;
         for ((i, work), jpg) in batch.iter().zip(jpgs) {
+            // What was converted when Stop was pressed is worth one save, as before a first one.
+            if tried && stop() {
+                break;
+            }
             let (Some(src), Some(dst)) = (self.heic.get(*i), self.targets.get(*i)) else {
                 continue;
             };
@@ -252,12 +268,41 @@ impl Photos<'_> {
                     continue;
                 }
             };
-            save(self.folder, src, dst, &jpg).map_err(|e| (dst.clone(), e))?;
-            t.made += 1;
-            t.bare += usize::from(!kept);
+            tried = true;
+            match save(self.folder, src, dst, &jpg) {
+                Ok(()) => {
+                    t.made += 1;
+                    t.bare += usize::from(!kept);
+                }
+                Err(e) => {
+                    t.failed.push((dst.clone(), e.to_string()));
+                    if !only_this_file(&e) {
+                        break;
+                    }
+                }
+            }
         }
-        Ok(())
     }
+}
+
+/// True when a save failed for a reason of that one file's: another program has it open, it may
+/// not be changed, or its name is taken by a folder. Anything else (a full, write-protected or
+/// unplugged drive, a backup that was locked) would stop the next save too.
+fn only_this_file(e: &std::io::Error) -> bool {
+    use std::io::ErrorKind as Kind;
+    // A sharing or lock violation, which has no kind of its own.
+    let held = cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33));
+    let kind = matches!(
+        e.kind(),
+        Kind::PermissionDenied
+            | Kind::IsADirectory
+            | Kind::NotADirectory
+            | Kind::DirectoryNotEmpty
+            | Kind::AlreadyExists
+            | Kind::InvalidFilename
+    );
+    // A locked backup's error has a kind of the above.
+    JobError::of_io(e).is_none() && (held || kind)
 }
 
 /// The photo at `src`, or None when it holds more than `limit` bytes: it may have grown since it
@@ -373,11 +418,11 @@ fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, Strin
 }
 
 /// Writes the JPG whole, sealed when the backup's password protects it, with the photo's time.
-fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> Result<(), String> {
+fn save(folder: &Path, src: &Path, dst: &Path, jpg: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = dst.parent() {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir)?;
     }
-    let at = store::write_file(folder, dst, jpg).map_err(|e| e.to_string())?;
+    let at = store::write_file(folder, dst, jpg)?;
     if let Ok(t) = fs::metadata(src).and_then(|m| m.modified()) {
         set_time(&at, t);
     }
@@ -925,6 +970,113 @@ mod tests {
             let jpg = root.join(format!("jpg/files/DCIM/p{i:02}.jpg"));
             assert!(ends_whole(&jpg), "{}", jpg.display());
         }
+    }
+
+    /// A backup of `n` HEIC photos, `p00` and on, and the folder their JPGs go in.
+    fn photos(root: &Path, n: usize) -> PathBuf {
+        for i in 0..n {
+            put(root, &format!("files/DCIM/p{i:02}.heic"), TWO_COLORS);
+        }
+        root.join("jpg/files/DCIM")
+    }
+
+    /// The names in the folder `dir`, sorted.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn after_one_jpg_that_cannot_be_saved_the_others_converted_with_it_still_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jpgs = photos(root, AT_ONCE + 2);
+        // A folder that is not empty has the name of the third.
+        put(root, "jpg/files/DCIM/p02.jpg/mine.txt", b"mine");
+
+        let said = heic_until(root, &|_| {}, &|| false)
+            .unwrap_err()
+            .to_string();
+
+        let start = "Saved 7 files as JPG in the backup's jpg folder. Could not save ";
+        assert!(said.starts_with(start), "{said}");
+        assert!(said.contains("p02.jpg: "), "{said}");
+        assert!(said.ends_with(". The rest were not converted."), "{said}");
+        // All of the first eight are there, nothing after them, and nothing half written.
+        let wanted: Vec<String> = (0..AT_ONCE).map(|i| format!("p{i:02}.jpg")).collect();
+        assert_eq!(names_in(&jpgs), wanted);
+        for name in wanted.iter().filter(|n| *n != "p02.jpg") {
+            assert!(ends_whole(&jpgs.join(name)), "{name}");
+        }
+        assert_eq!(names_in(&jpgs.join("p02.jpg")), ["mine.txt"]);
+    }
+
+    #[test]
+    fn a_drive_that_fails_ends_the_conversion_at_once() {
+        for after in [crate::disk::After::Works, crate::disk::After::Fails] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let jpgs = photos(root, 5);
+
+            // A save has four steps: the second one fails.
+            let (said, cut) =
+                crate::disk::cut_off(4, after, || heic_until(root, &|_| {}, &|| false));
+
+            assert!(cut);
+            let said = said.unwrap_err().to_string();
+            assert!(said.starts_with("Saved 1 file as JPG"), "{said}");
+            assert!(said.contains("p01.jpg: a test cut"), "{said}");
+            assert!(said.ends_with(". The rest were not converted."), "{said}");
+            assert_eq!(names_in(&jpgs), ["p00.jpg"]);
+        }
+    }
+
+    #[test]
+    fn only_a_reason_of_one_file_s_lets_the_next_be_saved() {
+        use std::io::{Error, ErrorKind};
+        assert!(only_this_file(&ErrorKind::PermissionDenied.into()));
+        assert!(only_this_file(&ErrorKind::IsADirectory.into()));
+        for kind in [
+            ErrorKind::StorageFull,
+            ErrorKind::ReadOnlyFilesystem,
+            ErrorKind::NotFound,
+            ErrorKind::Other,
+        ] {
+            assert!(!only_this_file(&kind.into()), "{kind}");
+        }
+        let locked = JobError::Locked.into_io(ErrorKind::PermissionDenied);
+        assert!(!only_this_file(&locked));
+        // Windows' own numbers: open in another program, then a full drive (two ways), one
+        // that is write-protected, not ready, gone, and a folder that went with it.
+        #[cfg(windows)]
+        {
+            assert!(only_this_file(&Error::from_raw_os_error(32)));
+            for gone in [112, 39, 19, 21, 1167, 3] {
+                assert!(!only_this_file(&Error::from_raw_os_error(gone)), "{gone}");
+            }
+        }
+        #[cfg(not(windows))]
+        assert!(!only_this_file(&Error::from_raw_os_error(28)));
+    }
+
+    #[test]
+    fn stop_is_asked_between_the_saves_of_photos_converted_together() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let jpgs = photos(root, 5);
+
+        // Stop is pressed while the second JPG is saved.
+        let said = heic_until(root, &|_| {}, &|| jpgs.join("p01.jpg").exists()).unwrap();
+
+        assert_eq!(
+            said,
+            "You stopped converting. Saved 2 files as JPG in the backup's jpg folder."
+        );
+        assert_eq!(names_in(&jpgs), ["p00.jpg", "p01.jpg"]);
     }
 
     #[test]
