@@ -70,9 +70,15 @@ fn main() -> eframe::Result {
     // Windows would lose the size saved so far.
     #[cfg(target_os = "linux")]
     let viewport = viewport.with_app_id(lifecycle::APP_ID);
+    // The folder eframe keeps the window's size in, where the settings are too.
+    #[cfg(target_os = "linux")]
+    let dir = eframe::storage_dir(lifecycle::APP_ID);
+    #[cfg(not(target_os = "linux"))]
+    let dir = eframe::storage_dir(APP_NAME);
+    let loaded = prefs::load(dir, !test_run());
     let options = eframe::NativeOptions {
         viewport: viewport
-            .with_title("Phone Backup")
+            .with_title(APP_NAME)
             .with_inner_size([960.0, 700.0])
             .with_min_inner_size([360.0, 540.0])
             .with_icon({
@@ -83,15 +89,36 @@ fn main() -> eframe::Result {
                     height: n as u32,
                 }
             }),
-        persist_window: !test_run(),
+        // While the settings cannot be read, eframe must not save its file: they may be in it.
+        persist_window: !test_run() && matches!(loaded, prefs::Loaded::Ready(..)),
         wgpu_options: graphics(),
         ..Default::default()
     };
-    eframe::run_native(
-        "Phone Backup",
+    let ctx = window_context(&loaded);
+    eframe::run_native_ext(
+        APP_NAME,
         options,
-        Box::new(|cc| Ok(Box::new(App::new(cc)))),
+        Some(ctx),
+        Box::new(|cc| Ok(Box::new(App::new(cc, loaded)))),
     )
+}
+
+/// Also names eframe's folder in the user's application data on Windows.
+const APP_NAME: &str = "Phone Backup";
+
+/// The window's egui context, made as eframe makes its own, with the saved theme and zoom: the
+/// window is made in its saved size only when the zoom is known before it. eframe would load
+/// all egui remembered of each page here, which is no longer kept.
+fn window_context(loaded: &prefs::Loaded) -> egui::Context {
+    let ctx = egui::Context::default();
+    ctx.set_embed_viewports(false);
+    if let prefs::Loaded::Ready(prefs, _) = loaded {
+        ctx.options_mut(|o| {
+            o.theme_preference = prefs.theme;
+            o.zoom_factor = prefs.zoom;
+        });
+    }
+    ctx
 }
 
 /// DLLs loaded from now on come from System32 only, never from the folder the exe sits in: a
@@ -584,6 +611,10 @@ struct App {
     scrcpy: Option<PathBuf>,
     /// The backup open on the Read page.
     reading: Option<Reading>,
+    /// Saves the settings.
+    keeper: prefs::Keeper,
+    /// The settings are there and cannot be read: only that is shown until the user answers.
+    lost: Option<prefs::Lost>,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
     fixture: Fixture,
     /// Debug builds only: scroll position to open at, for screenshots.
@@ -713,7 +744,7 @@ impl App {
         }
     }
 
-    fn new(cc: &eframe::CreationContext) -> Self {
+    fn new(cc: &eframe::CreationContext, loaded: prefs::Loaded) -> Self {
         let ctx = &cc.egui_ctx;
         // When the window system does not say whether the desktop is dark, its settings may.
         #[cfg(target_os = "linux")]
@@ -770,10 +801,18 @@ impl App {
         });
         ctx.set_visuals_of(egui::Theme::Light, visuals(false));
         ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
-        let read = |key: &str| cc.storage.and_then(|s| s.get_string(key));
-        let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
+        let (prefs, keeper, lost) = match loaded {
+            prefs::Loaded::Ready(prefs, keeper) => (prefs, keeper, None),
+            prefs::Loaded::Lost(lost) => (
+                Box::new(prefs::Prefs::from_kv(|_| None, prefs::default_dest())),
+                prefs::Keeper::none(),
+                // Test data has settings of its own.
+                (!test_run()).then_some(lost),
+            ),
+        };
         GREY.store(prefs.grey, Ordering::Relaxed);
-        let mut app = App::with(ctx.clone(), prefs);
+        let mut app = App::with(ctx.clone(), *prefs);
+        (app.keeper, app.lost) = (keeper, lost);
         if app.auto_zoom.is_some() {
             app.auto_zoom = Some(ctx.zoom_factor());
         }
@@ -800,15 +839,18 @@ impl App {
         // it was unpacking (a slow or network drive must not hold up the window), and plain
         // copies on their way to a phone, left by a restore that crashed. A full temp folder
         // must not hold up the window either. Each skips what this run makes: its own folder,
-        // and push folders newer than a day.
-        let (dest, now) = (app.dest.clone(), std::time::SystemTime::now());
+        // and push folders newer than a day. Which backup folder it is may not be known.
+        let dest = app.lost.is_none().then(|| app.dest.clone());
+        let now = std::time::SystemTime::now();
         thread::spawn(move || {
             jobs::caught(|| {
                 remove_old_open_copies(&env::temp_dir(), std::process::id());
                 for home in restore::push_copy_folders() {
                     restore::remove_old_push_copies(&home, now);
                 }
-                library::remove_stale_unpacks(&dest)
+                if let Some(dest) = dest {
+                    library::remove_stale_unpacks(&dest);
+                }
             })
         });
         // A crash of the window itself still deletes this run's plain copies.
@@ -962,6 +1004,8 @@ impl App {
             confirm: None,
             scrcpy: None,
             reading: None,
+            keeper: prefs::Keeper::none(),
+            lost: None,
             fixture: Fixture::Real,
             scroll: None,
             shot: None,
@@ -982,6 +1026,42 @@ impl App {
             keep: self.keep,
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
+            zoom: self.ctx.zoom_factor(),
+            theme: self.ctx.options(|o| o.theme_preference),
+        }
+    }
+
+    /// Goes on with the settings `prefs`, read after the window was made.
+    fn use_prefs(&mut self, prefs: prefs::Prefs) {
+        self.ctx.set_theme(prefs.theme);
+        self.ctx.set_zoom_factor(prefs.zoom);
+        GREY.store(prefs.grey, Ordering::Relaxed);
+        self.ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
+        self.dest = prefs.dest;
+        self.intro = prefs.first_run.then_some(0);
+        self.pick = prefs.pick;
+        self.pair_addr = prefs.pair_addr;
+        self.connect_addr = prefs.connect_addr;
+        self.sound = prefs.sound;
+        self.sound_pick = prefs.sound_pick;
+        self.keep = prefs.keep;
+        self.auto_zoom = prefs.auto_zoom.then_some(prefs.zoom);
+    }
+
+    /// Saves the settings that changed. Looked at once a second at most: a frame before that
+    /// asks for one more, so the last change is saved though nothing moves after it.
+    fn keep_settings(&mut self) {
+        let mut keeper = std::mem::replace(&mut self.keeper, prefs::Keeper::none());
+        let ctx = self.ctx.clone();
+        let wait = keeper.look(
+            &self.dest,
+            self.intro.is_some(),
+            || self.prefs(),
+            move || ctx.request_repaint(),
+        );
+        self.keeper = keeper;
+        if let Some(wait) = wait {
+            self.ctx.request_repaint_after(wait);
         }
     }
 }
@@ -1035,6 +1115,12 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        if self.lost.is_some() {
+            self.closing_window(ui.ctx());
+            let t = tokens(ui.visuals().dark_mode);
+            self.lost_settings_page(ui, &t);
+            return;
+        }
         self.auto_zoom(ui.ctx());
         // About a second first, so measured sizes and fading scroll bars have settled.
         if let Some(path) = &self.shot
@@ -1111,9 +1197,12 @@ impl eframe::App for App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(main), |ui| {
             self.page(ui, &t, pad);
         });
+        self.keep_settings();
     }
 
     fn on_exit(&mut self) {
+        let prefs = self.prefs();
+        self.keeper.finish(&prefs);
         // Unlocked backup keys are wiped from memory, and opened copies of sealed files deleted.
         // A copy a viewer still holds after a few tries goes at the next start.
         password::forget_keys();
@@ -1129,16 +1218,14 @@ impl eframe::App for App {
         }
     }
 
+    /// Not kept: scrolling alone would change it, and it is a hundred times the settings.
     fn persist_egui_memory(&self) -> bool {
-        !test_run()
+        false
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if test_run() {
-            return;
-        }
-        for (key, value) in self.prefs().to_kv() {
-            storage.set_string(key, value);
+        if self.keeper.on_disk() && !test_run() {
+            prefs::leave_old_file(storage);
         }
     }
 }
@@ -1193,6 +1280,97 @@ mod tests {
 
         assert!(!app.running());
         assert!(app.verified.is_some());
+    }
+
+    #[test]
+    fn settings_read_after_the_window_was_made_are_all_used() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        let saved = |key: &str| {
+            let value = match key {
+                "dest" => env::temp_dir().join("Chosen").to_str()?.to_string(),
+                "pick" => "10111011".into(),
+                "pair_addr" => "192.168.1.5:37145".into(),
+                "connect_addr" => "phone.local:5555".into(),
+                "sound" | "sound_pick" | "keep" => "1".into(),
+                "auto_zoom" => "off".into(),
+                "zoom" => "1.5".into(),
+                "theme" => "dark".into(),
+                _ => return None,
+            };
+            Some(value)
+        };
+        let read = prefs::Prefs::from_kv(saved, env::temp_dir());
+
+        app.use_prefs(read.clone());
+        // A zoom set takes effect from the next frame.
+        ctx.run_ui(Default::default(), |_| {})
+            .textures_delta
+            .clear();
+
+        assert!(app.prefs() == read);
+        assert!(app.intro.is_none());
+    }
+
+    #[test]
+    fn settings_that_cannot_be_read_are_all_the_window_shows_until_they_are_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("settings.json");
+        fs::write(&file, "{").unwrap();
+        let prefs::Loaded::Lost(lost) = prefs::load(Some(dir.path().to_path_buf()), true) else {
+            panic!("read")
+        };
+        let ctx = egui::Context::default();
+        ctx.set_fonts(app_fonts(|_| None));
+        ctx.enable_accesskit();
+        let mut app = App::with(
+            ctx.clone(),
+            prefs::Prefs::from_kv(|_| None, env::temp_dir()),
+        );
+        app.lost = Some(lost);
+        let shown = |app: &mut App, events: Vec<egui::Event>| {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest())
+            });
+            out.textures_delta.clear();
+            let update = out.platform_output.accesskit_update.unwrap();
+            update.nodes
+        };
+        let button = |nodes: &[(egui::accesskit::NodeId, egui::accesskit::Node)], name: &str| {
+            let (id, _) = nodes.iter().find(|(_, n)| n.label() == Some(name))?;
+            Some(egui::Event::AccessKitActionRequest(
+                egui::accesskit::ActionRequest {
+                    action: egui::accesskit::Action::Click,
+                    target_tree: egui::accesskit::TreeId::ROOT,
+                    target_node: *id,
+                    data: None,
+                },
+            ))
+        };
+
+        shown(&mut app, vec![]);
+        let nodes = shown(&mut app, vec![]);
+        let again = button(&nodes, "Try again").unwrap();
+        assert!(button(&nodes, "Start with new settings").is_some());
+        assert!(button(&nodes, "Settings").is_none());
+        shown(&mut app, vec![again.clone()]);
+        assert!(app.lost.is_some());
+        assert_eq!(fs::read(&file).unwrap(), b"{");
+
+        let chosen = env::temp_dir().join("Chosen");
+        let kv = [("dest".to_string(), chosen.to_str().unwrap().to_string())];
+        disk::write_settings(&file, &kv.into()).unwrap();
+        shown(&mut app, vec![again]);
+
+        assert!(app.lost.is_none());
+        assert_eq!(app.dest, chosen);
     }
 
     #[test]

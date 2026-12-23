@@ -1,7 +1,7 @@
 # 17 Speed: writing less to every drive
 
 What the code review and the drive trials of 22 and 23 December 2026 found, checked again on 23 December, so the work can go on from this page alone.
-Waste means everything a drive receives beyond the new data. **No fix below is built or approved yet.**
+Waste means everything a drive receives beyond the new data. What is built is marked in [17-drive-writes-build.md](17-drive-writes-build.md).
 
 ## Rules for every fix
 

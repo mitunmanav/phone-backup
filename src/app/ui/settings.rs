@@ -41,6 +41,50 @@ impl App {
         );
     }
 
+    /// The whole window while the settings cannot be read. The backup folder is one of them, so
+    /// the app asks and does not go on with another.
+    pub(crate) fn lost_settings_page(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        let Some(lost) = &self.lost else { return };
+        let mut again = None;
+        ui.painter().rect_filled(ui.max_rect(), 0, t.layer);
+        egui::Frame::new().inner_margin(32).show(ui, |ui| {
+            ui.set_max_width(ui.available_width().min(560.0));
+            ui.spacing_mut().item_spacing.y = 12.0;
+            let wrap = |ui: &mut egui::Ui, text: RichText| {
+                ui.add(egui::Label::new(text).wrap());
+            };
+            let title = RichText::new("Your settings cannot be read").font(semibold(20.0));
+            wrap(ui, title);
+            wrap(ui, RichText::new("They say which folder your backups go to, so Phone Backup does not go on without asking you. Your backups are not touched."));
+            wrap(
+                ui,
+                RichText::new(format!("{}: {}.", lost.file.display(), lost.why)).color(t.error),
+            );
+            wrap(ui, RichText::new("Another program may be using the file: close it and press Try again. Or start with new settings: you choose the backup folder again, and the file is kept under another name."));
+            ui.horizontal(|ui| {
+                if primary(ui, t, "Try again", true) {
+                    again = Some(Ok(lost.try_again()));
+                }
+                if quiet(ui, t, "Start with new settings", true).clicked() {
+                    again = Some(lost.start_new());
+                }
+            });
+        });
+        match again {
+            Some(Ok(crate::prefs::Loaded::Ready(prefs, keeper))) => {
+                self.use_prefs(*prefs);
+                (self.keeper, self.lost) = (keeper, None);
+            }
+            Some(Ok(crate::prefs::Loaded::Lost(lost))) => self.lost = Some(lost),
+            Some(Err(why)) => {
+                if let Some(lost) = &mut self.lost {
+                    lost.why = why;
+                }
+            }
+            None => {}
+        }
+    }
+
     /// The backup folder in a read-only box, with Change… beside it.
     pub(crate) fn folder_row(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.running();
@@ -121,6 +165,10 @@ impl App {
         if change {
             self.change_folder();
         }
+        if let Some(e) = &self.keeper.problem {
+            let text = format!("Your settings could not be saved: {e}. The app tries again.");
+            ui.add(egui::Label::new(RichText::new(text).color(t.error)).wrap());
+        }
 
         plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -139,7 +187,6 @@ impl App {
                     (egui::ThemePreference::Dark, "Dark", &[true][..]),
                 ] {
                     if theme_card(ui, t, name, kinds, now == value) {
-                        // egui saves this with the window size, so it is remembered.
                         ui.ctx().set_theme(value);
                     }
                 }

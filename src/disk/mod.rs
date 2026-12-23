@@ -11,6 +11,7 @@ mod lock;
 pub(crate) mod odd;
 mod package;
 mod path;
+mod settings;
 mod staging;
 #[cfg(target_os = "linux")]
 mod trash;
@@ -23,6 +24,9 @@ pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
 #[cfg(test)]
 pub(crate) use path::same_on_windows;
 pub use path::{BackupRel, BackupRoot, FORBIDDEN, PhonePath, fit_part, fold_case, refused};
+pub use settings::{
+    SettingsFile, parse_settings, read_settings, set_settings_aside, write_settings,
+};
 #[cfg(all(test, target_os = "linux"))]
 pub(crate) use staging::drive_flushes;
 #[cfg(target_os = "linux")]
