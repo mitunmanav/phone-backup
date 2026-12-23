@@ -584,9 +584,10 @@ fn attachment(
 /// any attachment works.
 static NOT_SHOWN: std::sync::Mutex<Option<(PathBuf, String)>> = std::sync::Mutex::new(None);
 
-/// Shows the file at `path` in its folder: a plain copy of it when it is sealed.
+/// Shows the file at `path` in its folder: a plain copy of it when it is sealed, made only when
+/// its drive has room for one, as in the picker.
 fn show_copy(path: &Path) -> Result<(), String> {
-    let copy = store::open_copy(path, |_| Ok(())).map_err(|e| not_shown(&e))?;
+    let copy = store::open_copy(path, room_to_open).map_err(|e| not_shown(&e))?;
     show_in_folder(&copy.path).map_err(|e| not_shown(&e))
 }
 
@@ -594,6 +595,7 @@ fn show_copy(path: &Path) -> Result<(), String> {
 fn not_shown(e: &std::io::Error) -> String {
     match e.kind() {
         std::io::ErrorKind::NotFound => "This file is missing from the backup.".into(),
+        std::io::ErrorKind::StorageFull => e.to_string(),
         _ => format!("This file could not be shown: {e}"),
     }
 }
@@ -928,6 +930,26 @@ mod tests {
             not_shown(&other),
             "This file could not be shown: the disk is full"
         );
+    }
+
+    #[test]
+    fn an_attachment_with_no_room_for_its_plain_copy_says_how_much_it_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let sealed = dir.path().join("photo.jpg.pbenc");
+        fs::write(&sealed, [7; 1000]).unwrap();
+        FREE_TO_OPEN.set(Some(1000));
+
+        let said = show_copy(&sealed);
+
+        // The words the picker uses.
+        let need = size(1000 + (64 << 20));
+        assert_eq!(
+            said,
+            Err(format!(
+                "There is not enough free space to open it: it needs {need} free."
+            ))
+        );
+        FREE_TO_OPEN.set(None);
     }
 
     #[test]

@@ -700,9 +700,24 @@ fn fetching(ui: &mut egui::Ui, t: &Tokens, f: &Fetch) -> bool {
 /// Free room kept on the drive beyond a copy made for opening.
 const ROOM: u64 = 64 << 20;
 
+/// The free room of the temporary folder's drive, when the drive says.
+fn free_to_open() -> Option<u64> {
+    #[cfg(test)]
+    if let Some(free) = FREE_TO_OPEN.get() {
+        return Some(free);
+    }
+    disk::free_on(&std::env::temp_dir())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The free room a test wants this thread to find.
+    pub(crate) static FREE_TO_OPEN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 /// Why a copy of `need` bytes cannot be made in the temporary folder, or None when it can.
 fn no_room(need: u64) -> Option<String> {
-    disk::free_on(&std::env::temp_dir())
+    free_to_open()
         .is_some_and(|free| free < need + ROOM)
         .then(|| {
             format!(
@@ -712,6 +727,14 @@ fn no_room(need: u64) -> Option<String> {
         })
 }
 
+/// Err, in words for the user, when the temporary folder has no room for a copy of `need` bytes.
+pub(crate) fn room_to_open(need: u64) -> std::io::Result<()> {
+    match no_room(need) {
+        Some(why) => Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why)),
+        None => Ok(()),
+    }
+}
+
 /// Opens a photo, video or music file in the program Windows has for it; never any other file.
 /// A protected file is opened from a plain copy, when its drive has room for one: the folder of
 /// that copy is returned, to be deleted later. Err in words for the user.
@@ -719,11 +742,7 @@ fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }
-    let room = |len| match no_room(len) {
-        Some(why) => Err(std::io::Error::new(std::io::ErrorKind::StorageFull, why)),
-        None => Ok(()),
-    };
-    let opened = store::open_copy(path, room).map_err(|e| match e.kind() {
+    let opened = store::open_copy(path, room_to_open).map_err(|e| match e.kind() {
         std::io::ErrorKind::StorageFull => e.to_string(),
         _ => format!("It could not be opened: {e}"),
     })?;
