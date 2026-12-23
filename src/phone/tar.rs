@@ -53,7 +53,7 @@
 //! not ASCII and one longer than 100 bytes, in the form a backup asks for them. Only a `tar`
 //! whose archive is right, and that leaves out the file it cannot read (or reads it, on a phone
 //! where adb runs as root), is used. Even then each file whose data begins with a header or a
-//! block of zeros is copied again alone ([`Reader::read_data`]), and every file is checked
+//! block of zeros is copied again alone ([`Reader::read_first`]), and every file is checked
 //! against the size and time the listing gave.
 
 // Numbers in this module come from a phone: arithmetic that could overflow and indexing that
@@ -83,6 +83,24 @@ const NAME_MOST: u64 = 4096;
 
 /// How much data is read at once.
 const CHUNK: usize = 64 * 1024;
+
+/// The first block of an entry's data, read before anything is written of it.
+pub(crate) struct First {
+    block: [u8; BLOCK],
+    /// How many of its bytes are the entry's own; the rest is padding.
+    len: usize,
+    /// It looks like a header or is all zeros: what a tar that wrote a header for a file it then
+    /// could not read sends next (the tar of Android 9 and older writes the header before it
+    /// opens the file). Such a file is not to be trusted.
+    odd: bool,
+}
+
+impl First {
+    /// The entry's own bytes in it.
+    fn data(&self) -> &[u8] {
+        self.block.get(..self.len).unwrap_or_default()
+    }
+}
 
 /// What an entry is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -215,14 +233,36 @@ impl<R: Read> Reader<R> {
         Ok(())
     }
 
-    /// Copies the rest of the current entry's data to `out`, then reads past its padding. True
-    /// when its first block, padding included, looks like a header or is all zeros: what a tar
-    /// that wrote a header for a file it then could not read sends next (the tar of Android 9
-    /// and older writes the header before it opens the file). Such a file is not to be trusted.
+    /// Reads the first block of the current entry's data, padding included, whole however small
+    /// the pieces it comes in. An empty entry has none, and is not odd.
+    fn read_first(&mut self) -> io::Result<First> {
+        if self.left == 0 {
+            return Ok(First {
+                block: [0; BLOCK],
+                len: 0,
+                odd: false,
+            });
+        }
+        // Data and padding together are a whole number of blocks.
+        let block = self.block()?;
+        let len = usize::try_from(self.left).map_or(BLOCK, |left| left.min(BLOCK));
+        self.left = self.left.saturating_sub(len as u64);
+        self.pad = self.pad.saturating_sub(BLOCK.saturating_sub(len) as u64);
+        let odd = block.iter().all(|&b| b == 0) || Header::parse(&block).is_ok();
+        Ok(First { block, len, odd })
+    }
+
+    /// Copies the current entry's data to `out`, then reads past its padding. True when its
+    /// first block is odd ([`First`]).
     pub(crate) fn read_data(&mut self, out: &mut dyn Write) -> io::Result<bool> {
-        let mut first = [0u8; BLOCK];
-        let mut have = 0usize;
-        let had_data = self.left > 0;
+        let first = self.read_first()?;
+        out.write_all(first.data())?;
+        self.read_rest(out)?;
+        Ok(first.odd)
+    }
+
+    /// Copies what is left of the current entry's data to `out`, then reads past its padding.
+    fn read_rest(&mut self, out: &mut dyn Write) -> io::Result<()> {
         while self.left > 0 || self.pad > 0 {
             let from_data = self.left > 0;
             let want = if from_data { self.left } else { self.pad };
@@ -235,16 +275,8 @@ impl<R: Read> Reader<R> {
             } else {
                 self.pad = self.pad.saturating_sub(n as u64);
             }
-            if let (Some(slot), Some(came)) = (
-                first.get_mut(have..),
-                part.get(..BLOCK.saturating_sub(have).min(n)),
-            ) && let Some(slot) = slot.get_mut(..came.len())
-            {
-                slot.copy_from_slice(came);
-                have = have.saturating_add(came.len());
-            }
         }
-        Ok(had_data && (first.iter().all(|&b| b == 0) || Header::parse(&first).is_ok()))
+        Ok(())
     }
 
     fn block(&mut self) -> io::Result<[u8; BLOCK]> {
@@ -488,8 +520,8 @@ pub(crate) fn split(
 
 /// Writes the current entry's data to `want`'s `dest`, sealed on the way when `want` says how,
 /// hashing it as it is written, and gives the copy, still open, with its time set. None, with
-/// nothing left at `dest`, when its data looks like what a tar sends for a file it could not
-/// read. Err, with nothing left at `dest`, when the stream broke off.
+/// no file made, when its data looks like what a tar sends for a file it could not read: the next
+/// entry reads past it. Err, with nothing left at `dest`, when the stream broke off.
 fn land<R: Read>(reader: &mut Reader<R>, want: &Want<'_>) -> io::Result<Option<Landed>> {
     let time = u64::try_from(want.mtime)
         .ok()
@@ -498,13 +530,16 @@ fn land<R: Read>(reader: &mut Reader<R>, want: &Want<'_>) -> io::Result<Option<L
         // A time no file here can have: copied alone, as adb copies it.
         return Ok(None);
     };
+    let first = reader.read_first()?;
+    if first.odd {
+        return Ok(None);
+    }
     let file = crate::disk::create_copy(&want.dest)?;
     let write = || {
         let mut copy = Incoming::new(file, want.seal, false)?;
-        if reader.read_data(&mut copy)? {
-            return Ok(None);
-        }
-        // All of its data came, and it is the file's own: only now does a sealed copy get its end.
+        copy.write_all(first.data())?;
+        reader.read_rest(&mut copy)?;
+        // All of its data came: only now does a sealed copy get its end.
         let (file, sums) = copy.finish()?;
         file.set_modified(time)?;
         Ok(Some(Landed {
@@ -514,7 +549,7 @@ fn land<R: Read>(reader: &mut Reader<R>, want: &Want<'_>) -> io::Result<Option<L
         }))
     };
     let kept: io::Result<Option<Landed>> = write();
-    if !matches!(kept, Ok(Some(_))) {
+    if kept.is_err() {
         let _ = fs::remove_file(&want.dest);
     }
     kept
@@ -748,6 +783,131 @@ mod tests {
 
             assert!(odd);
         }
+    }
+
+    /// What is asked for so that `files` come as listed, into `dir`.
+    fn wants_of<'a>(files: &[(&str, Vec<u8>)], dir: &std::path::Path) -> Vec<Want<'a>> {
+        let want = |(name, bytes): &(&str, Vec<u8>)| Want {
+            name: name.as_bytes().to_vec(),
+            size: bytes.len() as u64,
+            mtime: 1_700_000_000,
+            dest: dir.join(name),
+            seal: None,
+        };
+        files.iter().map(want).collect()
+    }
+
+    fn archive(files: &[(&str, Vec<u8>)]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, bytes) in files {
+            tar.extend(file(name, bytes, 1_700_000_000));
+        }
+        tar.extend(end());
+        tar
+    }
+
+    fn nothing_landed(n: usize) -> Vec<Option<Landed>> {
+        std::iter::repeat_with(|| None).take(n).collect()
+    }
+
+    #[test]
+    fn no_file_is_made_for_data_that_starts_with_zeros_or_a_header() {
+        let mut inner = file("in.txt", b"inside", 1);
+        inner.extend(end());
+        let files = [
+            ("zeros", vec![0; 200_000]),
+            ("few-zeros", vec![0; 3]),
+            ("inner.tar", inner),
+            ("good.txt", b"good".to_vec()),
+        ];
+        let dir = tempfile::tempdir().unwrap();
+        let mut landed = nothing_landed(files.len());
+
+        split(
+            &archive(&files)[..],
+            &wants_of(&files, dir.path()),
+            &mut landed,
+        )
+        .unwrap();
+
+        let came: Vec<bool> = landed.iter().map(Option::is_some).collect();
+        assert_eq!(came, [false, false, false, true]);
+        assert_eq!(fs::read(dir.path().join("good.txt")).unwrap(), b"good");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        assert_eq!(crate::disk::opened_under(dir.path()), 1);
+    }
+
+    /// A stream that gives at most `most` bytes at a time.
+    struct Pieces<'a> {
+        bytes: &'a [u8],
+        most: usize,
+    }
+
+    impl Read for Pieces<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = buf.len().min(self.most);
+            self.bytes.read(&mut buf[..n])
+        }
+    }
+
+    #[test]
+    fn files_and_their_sums_are_right_however_the_stream_is_cut_in_pieces() {
+        use crate::{password, store};
+        let sizes = [
+            0,
+            1,
+            BLOCK - 1,
+            BLOCK,
+            BLOCK + 1,
+            2 * BLOCK,
+            CHUNK,
+            CHUNK + BLOCK,
+            CHUNK + BLOCK + 1,
+            200_000,
+        ];
+        let names: Vec<String> = sizes.iter().map(|n| format!("{n}.bin")).collect();
+        let files: Vec<(&str, Vec<u8>)> = names
+            .iter()
+            .zip(sizes)
+            .map(|(name, n)| (name.as_str(), (0..n).map(|i| (i % 251) as u8 + 1).collect()))
+            .collect();
+        let tar = archive(&files);
+        let top = tempfile::tempdir().unwrap();
+        let root = top.path();
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let key = store::seal_in(root, &root.join("files/a"))
+            .unwrap()
+            .unwrap();
+
+        for most in [1, 7, BLOCK - 1, BLOCK, BLOCK + 1, CHUNK, usize::MAX] {
+            for sealed in [false, true] {
+                let dir = root.join("files").join(format!("{most}-{sealed}"));
+                fs::create_dir_all(&dir).unwrap();
+                let mut wants = wants_of(&files, &dir);
+                for want in &mut wants {
+                    if sealed {
+                        want.dest.as_mut_os_string().push(".pbenc");
+                    }
+                }
+                let places: Vec<PathBuf> = wants.iter().map(|w| w.dest.clone()).collect();
+                for (want, at) in wants.iter_mut().zip(&places) {
+                    want.seal = sealed.then_some((&key, at.as_path()));
+                }
+                let mut landed = nothing_landed(files.len());
+
+                let from = Pieces { bytes: &tar, most };
+                split(from, &wants, &mut landed).unwrap();
+
+                for (((name, bytes), at), copy) in files.iter().zip(&places).zip(landed) {
+                    let what = format!("{name} in pieces of {most}, sealed: {sealed}");
+                    let copy = copy.unwrap();
+                    assert_eq!(copy.sealed, sealed, "{what}");
+                    assert_eq!(copy.sum, crate::backup::sha256(at).unwrap(), "{what}");
+                    assert!(*store::read_file(at).unwrap() == *bytes, "{what}");
+                }
+            }
+        }
+        password::forget(root);
     }
 
     #[test]
