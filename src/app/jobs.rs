@@ -226,8 +226,9 @@ impl App {
         let Some(&last) = self.auto.get(&look.root) else {
             return;
         };
-        // Unplugged, or another phone plugged in, while the folder was read.
-        if self.adb_phone().is_none_or(|(s, _)| s != serial) {
+        // Unplugged, swapped for another phone, or a second phone plugged in, while the folder
+        // was read.
+        if self.connected().0.len() != 1 || self.adb_phone().is_none_or(|(s, _)| s != serial) {
             return;
         }
         let now = std::time::SystemTime::now()
@@ -1288,6 +1289,45 @@ mod tests {
 
         assert!(!app.running());
         assert_eq!(app.auto_said, None);
+    }
+
+    #[test]
+    fn a_second_phone_plugged_in_meanwhile_stops_a_backup_by_itself() {
+        // A folder that cannot be made: when a backup starts it fails at once, with no phone
+        // touched.
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let root = file.path().join("backups").join("Galaxy A14_R58M");
+        let pixel = Phone::Adb {
+            serial: "X1".into(),
+            model: "Pixel 8".into(),
+            wifi: false,
+            battery: Some(8),
+            level: Some(8),
+            charging: Some(false),
+            form: phone::Form::Phone,
+        };
+
+        // A second phone before or after the chosen phone stops the backup.
+        let mut app = plugged(None, &root, 0);
+        for at in [0, 1] {
+            app.phones.as_mut().unwrap().insert(at, pixel.clone());
+            app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+            let started = app.running();
+            if started {
+                let id = app.job_id;
+                wait_for_end(&mut app, id);
+            }
+            assert!(!started, "a second phone stops the backup");
+            assert_eq!(app.auto[&root], 0, "nothing was counted");
+            assert!(app.auto_tries.is_empty(), "no try was counted");
+            app.phones.as_mut().unwrap().remove(at);
+        }
+
+        // With the second phone gone again, the backup starts.
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+        assert!(app.running(), "the one phone backs up by itself");
+        let id = app.job_id;
+        wait_for_end(&mut app, id);
     }
 
     #[test]
