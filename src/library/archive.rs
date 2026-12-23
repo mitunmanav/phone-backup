@@ -9,8 +9,8 @@ use crate::backup::{
     write_sums,
 };
 use crate::disk::{
-    self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
-    safe_name, walk,
+    self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, Unfinished, free_on, is_staging,
+    process_alive, safe_name, walk,
 };
 use crate::job::{JobError, Msg};
 use crate::library::history::stamp;
@@ -1040,8 +1040,9 @@ fn read_mark<R: Read + io::Seek>(
 }
 
 /// Writes every entry into the unfinished folder of `placing`, which is unfinished until it takes
-/// its real name: each file under its own name, or sealed under that of its sealed copy, and
-/// flushed to the drive before the next. Gives each file by the place of its own name.
+/// its real name: each file under its own name, or sealed under that of its sealed copy. They are
+/// flushed to the drive in batches, the last before this returns. Gives each file by the place of
+/// its own name.
 fn unpack<R: Read + io::Seek>(
     a: &mut zip::ZipArchive<R>,
     survey: &Survey,
@@ -1050,7 +1051,10 @@ fn unpack<R: Read + io::Seek>(
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
 ) -> Result<HashMap<PathBuf, UnpackedFile>, String> {
+    let not_flushed =
+        |(at, e): (PathBuf, io::Error)| format!("Cannot unpack {}: {e}", rel(placing.folder, &at));
     let mut unpacked = HashMap::new();
+    let mut unfinished = Unfinished::new(placing.folder);
     for i in 0..a.len() {
         if stop() {
             return Err(STOPPED_OPEN.into());
@@ -1095,8 +1099,8 @@ fn unpack<R: Read + io::Seek>(
         let mut too_big = false;
         let seal = seal_for(placing.seal.map(|(key, _)| key), &at);
         // Under its own name, with no rename: the whole folder is unfinished until it takes its
-        // name. Each file is still flushed before that.
-        let written = disk::write_in_unfinished(&at, |file| -> io::Result<Sums> {
+        // name. Each file is still flushed before that, in batches.
+        let written = unfinished.write(&at, |file| -> io::Result<Sums> {
             let to_file = BufWriter::with_capacity(WRITE_BUFFER, &mut *file);
             let mut out = Incoming::new(to_file, seal, true)?;
             let mut capped = (&mut f).take(declared.saturating_add(1));
@@ -1133,7 +1137,9 @@ fn unpack<R: Read + io::Seek>(
                 });
             }
         }
+        unfinished.flush_when_full().map_err(not_flushed)?;
     }
+    unfinished.flush().map_err(not_flushed)?;
     Ok(unpacked)
 }
 
@@ -2016,6 +2022,74 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    /// How many files are in the unfinished folder of an unpack in `dir`.
+    fn unpacked_so_far(dir: &Path) -> usize {
+        fs::read_dir(dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| is_staging(&e.file_name().to_string_lossy()))
+            .map(|e| walk(&e.path(), |_| false).files.len())
+            .sum()
+    }
+
+    /// The files of `zip` that are there at each step of its unpack in `out`.
+    fn files_at_each_step(zip: &Path, out: &Path) -> Vec<usize> {
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let (looked, at) = (std::rc::Rc::clone(&seen), out.to_path_buf());
+        let look = move || looked.borrow_mut().push(unpacked_so_far(&at));
+        let opened =
+            crate::disk::at_each_step(look, || open_archive(zip, out, None, &|_| {}, &|| false));
+        assert!(opened.is_ok());
+        seen.take()
+    }
+
+    /// 200 files are made, then each is flushed, before the next is made: never one flushed
+    /// alone before the next is there, nor more than 200 waiting.
+    #[test]
+    fn unpacked_files_are_flushed_in_batches_before_the_next_ones_are_made() {
+        let (zips, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let zip = zips.path().join("Pixel.zip");
+        let names: Vec<String> = (0..201).map(|n| format!("files/{n:03}.txt")).collect();
+        let entries: Vec<_> = names.iter().map(|n| (n.as_str(), None)).collect();
+        zip_with(&zip, &entries);
+
+        let steps = files_at_each_step(&zip, out.path());
+
+        let made = 0..200;
+        let batch = made.chain(std::iter::repeat_n(200, 200));
+        let want: Vec<usize> = batch.chain([200, 201]).collect();
+        assert_eq!(steps[..want.len()], want);
+    }
+
+    /// Each flush of a batch fails in turn, while those beside it work: the backup never takes
+    /// its name, and the message names the file, not the archive's password.
+    #[test]
+    fn a_flush_that_fails_in_the_middle_of_a_batch_leaves_no_backup() {
+        use crate::disk::{After, cut_off};
+        let (zips, probe) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let zip = zips.path().join("Pixel.zip");
+        let names = ["files/a.txt", "files/b.txt", "files/c.txt", "files/d.txt"];
+        zip_with(&zip, &names.map(|n| (n, None)));
+        let steps = files_at_each_step(&zip, probe.path());
+        assert_eq!(steps[..8], [0, 1, 2, 3, 4, 4, 4, 4]);
+        for (n, name) in names.iter().enumerate() {
+            let out = tempfile::tempdir().unwrap();
+
+            let (opened, cut) = cut_off(names.len() + n, After::Works, || {
+                open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            });
+
+            assert!(cut);
+            let said = opened.err().unwrap();
+            let file = name.trim_start_matches("files/");
+            assert!(
+                said.starts_with("Cannot unpack") && said.contains(file),
+                "{said}"
+            );
+            assert_eq!(left_beside_zip(out.path()), Vec::<String>::new(), "{name}");
         }
     }
 

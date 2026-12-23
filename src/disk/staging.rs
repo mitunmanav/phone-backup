@@ -437,27 +437,82 @@ pub(crate) fn drive_flushes() -> usize {
     FLUSHES.get()
 }
 
-/// Writes a new file at `path` with `write`, then flushes it to the drive, under its own name:
-/// no staging copy and no rename. Only for a folder that is itself unfinished, under a staging
-/// name, and takes its real name in one rename once every file in it is whole and flushed, as an
-/// archive being unpacked does: a crash there leaves no file under a real name, only that folder,
-/// which is removed whole. `path` must not exist yet. On error the file is removed.
-pub fn write_in_unfinished<T>(
-    path: &Path,
-    write: impl FnOnce(&mut File) -> io::Result<T>,
-) -> io::Result<T> {
-    reach(Step::Reserve)?;
-    let mut file = File::create_new(path)?;
-    let done = write(&mut file).and_then(|out| {
-        reach(Step::Sync)?;
-        file.sync_all()?;
-        Ok(out)
-    });
-    if done.is_err() {
-        drop(file);
-        let _ = fs::remove_file(path);
+/// Writes the files of a folder that is itself unfinished, under a staging name, and takes its
+/// real name in one rename once every file in it is whole and flushed, as an archive being
+/// unpacked does. Each is written under its own name: no staging copy and no rename. A crash
+/// there leaves no file under a real name, only that folder, which is removed whole. The files
+/// are flushed to the drive in batches, several at once where the drive gains from it, through
+/// the handles they were written with. The folder may take its name only after
+/// [`Unfinished::flush`] went well for the last of them.
+pub struct Unfinished {
+    /// Written, not flushed yet, and still open.
+    waiting: Vec<(PathBuf, File)>,
+    /// How much those hold.
+    bytes: u64,
+    threads: usize,
+}
+
+/// The most files that wait for their flush together, and the most bytes, so little is lost to a
+/// drive that is pulled out and a full drive says so soon. One big file may hold more.
+const WAITING_FILES: usize = 200;
+const WAITING_BYTES: u64 = 64 << 20;
+
+impl Unfinished {
+    /// For files to be written in the unfinished folder `dir`.
+    pub fn new(dir: &Path) -> Unfinished {
+        Unfinished {
+            waiting: Vec::new(),
+            bytes: 0,
+            threads: super::flush_threads(dir),
+        }
     }
-    done
+
+    /// Writes a new file at `path` with `write`; it is flushed later. `path` must not exist
+    /// yet. On error the file is removed.
+    pub fn write<T>(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce(&mut File) -> io::Result<T>,
+    ) -> io::Result<T> {
+        reach(Step::Reserve)?;
+        let mut file = File::create_new(path)?;
+        match write(&mut file).and_then(|out| Ok((out, file.metadata()?.len()))) {
+            Ok((out, len)) => {
+                self.bytes = self.bytes.saturating_add(len);
+                self.waiting.push((path.to_path_buf(), file));
+                Ok(out)
+            }
+            Err(e) => {
+                drop(file);
+                let _ = fs::remove_file(path);
+                Err(e)
+            }
+        }
+    }
+
+    /// [`Unfinished::flush`], once enough files wait for it.
+    pub fn flush_when_full(&mut self) -> Result<(), (PathBuf, io::Error)> {
+        match self.waiting.len() >= WAITING_FILES || self.bytes >= WAITING_BYTES {
+            true => self.flush(),
+            false => Ok(()),
+        }
+    }
+
+    /// Flushes every file written since the last flush. Err names the first that could not be:
+    /// the folder must then not take its name.
+    pub fn flush(&mut self) -> Result<(), (PathBuf, io::Error)> {
+        self.bytes = 0;
+        let (paths, open): (Vec<PathBuf>, Vec<File>) = self.waiting.drain(..).unzip();
+        let files = paths.iter().map(PathBuf::as_path);
+        let done = flush_all_open(
+            files.zip(open.into_iter().map(Some)).collect(),
+            self.threads,
+        );
+        for (path, flushed) in paths.into_iter().zip(done) {
+            flushed.map_err(|e| (path, e))?;
+        }
+        Ok(())
+    }
 }
 
 /// Copies the file at `from` to `to` whole, as [`write_whole`] writes: `to` is either as it
@@ -1253,26 +1308,56 @@ mod tests {
     fn a_file_in_an_unfinished_folder_is_written_whole_or_not_at_all() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("a.jpg");
-        for step in [Step::Reserve, Step::Sync] {
-            fail_at(Some(step));
-            let failed = write_in_unfinished(&path, |f| f.write_all(b"photo"));
-            fail_at(None);
-
-            assert!(failed.is_err(), "{step:?}");
-            assert!(!path.exists(), "{step:?}");
-        }
-        let failed = write_in_unfinished(&path, |f| {
+        let mut files = Unfinished::new(dir.path());
+        fail_at(Some(Step::Reserve));
+        let failed = files.write(&path, |f| f.write_all(b"photo"));
+        fail_at(None);
+        assert!(failed.is_err() && !path.exists());
+        let failed = files.write(&path, |f| {
             f.write_all(b"pho")?;
             Err::<(), _>(io::Error::other("cut off"))
         });
         assert!(failed.is_err() && !path.exists());
 
-        write_in_unfinished(&path, |f| f.write_all(b"photo")).unwrap();
+        files.write(&path, |f| f.write_all(b"photo")).unwrap();
+        files.flush().unwrap();
 
         assert_eq!(fs::read(&path).unwrap(), b"photo");
         assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-        assert!(write_in_unfinished(&path, |f| f.write_all(b"other")).is_err());
+        assert!(files.write(&path, |f| f.write_all(b"other")).is_err());
         assert_eq!(fs::read(&path).unwrap(), b"photo");
+    }
+
+    #[test]
+    fn a_flush_that_fails_in_an_unfinished_folder_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |n: usize| dir.path().join(format!("{n}.jpg"));
+        let mut files = Unfinished::new(dir.path());
+        for n in 0..4 {
+            files.write(&path(n), |f| f.write_all(b"photo")).unwrap();
+        }
+
+        let (flushed, cut) = cut_off(2, After::Works, || files.flush());
+
+        assert!(cut);
+        assert_eq!(flushed.unwrap_err().0, path(2));
+    }
+
+    #[test]
+    fn files_in_an_unfinished_folder_wait_for_their_flush_up_to_64_mb() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut files = Unfinished::new(dir.path());
+        // Only their length is set, so nothing much is written.
+        for (n, waiting) in [(0, 1), (1, 0), (2, 1)] {
+            let path = dir.path().join(format!("{n}.mp4"));
+            files.write(&path, |f| f.set_len(40 << 20)).unwrap();
+
+            files.flush_when_full().unwrap();
+
+            assert_eq!(files.waiting.len(), waiting, "{n}");
+        }
+        files.flush().unwrap();
+        assert!(files.waiting.is_empty());
     }
 
     #[test]
