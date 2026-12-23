@@ -61,6 +61,11 @@ pub fn is_sealed(path: &Path) -> bool {
     path.extension().is_some_and(|e| e == crypt::EXT)
 }
 
+/// How many bytes sealing adds to a file of `size` bytes kept at `path`; None for a plain one.
+pub(crate) fn sealing_adds(path: &Path, size: u64) -> Option<u64> {
+    is_sealed(path).then(|| crypt::sealed_len(size).saturating_sub(size))
+}
+
 /// `path` without `.pbenc`: the file's own name.
 pub fn plain_path(path: &Path) -> PathBuf {
     if is_sealed(path) {

@@ -323,18 +323,17 @@ fn room_needed(jobs: &[Job], stamp: impl Fn(&Path) -> Option<Stamp>, fat: bool) 
         .iter()
         .filter_map(|j| kept_bytes(stamp(&j.local), fat))
         .fold(0u64, u64::saturating_add);
-    let sealed = || {
-        jobs.iter()
-            .filter(|j| crate::store::is_sealed(&j.local))
-            .map(|j| j.size)
-    };
-    let longer = sealed()
-        .map(|size| crypt::sealed_len(size).saturating_sub(size))
-        .fold(0u64, u64::saturating_add);
+    let (mut longer, mut largest) = (0u64, 0);
+    for j in jobs {
+        if let Some(adds) = crate::store::sealing_adds(&j.local, j.size) {
+            longer = longer.saturating_add(adds);
+            largest = j.size.max(largest);
+        }
+    }
     jobs_size(jobs)
         .saturating_add(kept)
         .saturating_add(longer)
-        .saturating_add(sealed().max().unwrap_or(0))
+        .saturating_add(largest)
 }
 
 /// The files of one storage's listing, as (path inside it, size). A listing the phone did not
