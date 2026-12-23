@@ -141,10 +141,219 @@ fn the_drive_under_the_temporary_folder_is_told_apart() {
     assert_eq!(phone_backup::disk::ignores_case(&tmp), fat, "{kind}");
 }
 
+/// The bytes and writes this process has asked Windows for so far, in all its threads. What it
+/// writes does not depend on the drive, on what the drive does with it, or on other programs.
+#[cfg(windows)]
+fn asked() -> (u64, u64) {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
+    };
+    let mut mine = IO_COUNTERS::default();
+    // SAFETY: the handle is this process's own, and `mine` outlives the call.
+    assert_ne!(
+        unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut mine) },
+        0
+    );
+    (mine.WriteTransferCount, mine.WriteOperationCount)
+}
+
+/// `len` bytes that no drive can shrink, other ones for each `seed`.
+#[cfg(windows)]
+fn noise(seed: u64, len: usize) -> Vec<u8> {
+    let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    let mut out = Vec::with_capacity(len + 8);
+    while out.len() < len {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    out.truncate(len);
+    out
+}
+
+/// The write budget: how many bytes each kind of job may ask Windows to write. See the table in
+/// `docs/plans/17-drive-writes.md`. Windows only, as is the counter.
+#[cfg(windows)]
+mod budget {
+    use super::{asked, noise};
+    use crate::common::{FakeMtp, FakePhone, back_up, files_only, folder};
+    use phone_backup::backup::{CHECKSUMS, Pick, adb_backup, mtp_backup, verify};
+    use phone_backup::job::Msg;
+    use phone_backup::password::{Scope, forget, protect, set_password};
+    use std::fs;
+    use std::path::Path;
+
+    fn quiet(_: Msg) {}
+
+    const PHOTO: usize = 1_000_000;
+    const PHOTOS: usize = 5;
+    /// Enough small files that saving their checksum list once is far over [`NOTHING`].
+    const SMALL: usize = 600;
+
+    /// What a job may write besides the files it saves and their list: its lock, the log and the
+    /// record of the run, the report.
+    const RECORDS: usize = 10_000;
+    /// What a job that changes nothing may write.
+    const NOTHING: usize = RECORDS;
+
+    /// Runs `job` and checks that it writes at least `saved` bytes, those it saves, and no more
+    /// than `more` besides.
+    fn within<T>(name: &str, saved: usize, more: usize, job: impl FnOnce() -> T) -> T {
+        let before = asked().0;
+        let done = job();
+        let wrote = usize::try_from(asked().0 - before).unwrap();
+        println!(
+            "budget: {name}: {wrote} bytes for {saved} saved, {} may be",
+            saved + more
+        );
+        assert!(wrote >= saved, "{name}: only {wrote} bytes were counted");
+        assert!(
+            wrote <= saved + more,
+            "{name} wrote {wrote} bytes to save {saved}: more than the {} it may",
+            saved + more
+        );
+        done
+    }
+
+    fn list_len(root: &Path) -> usize {
+        usize::try_from(fs::metadata(root.join(CHECKSUMS)).unwrap().len()).unwrap()
+    }
+
+    /// Photos over USB debugging: a first backup, then new ones in a backup with a password.
+    fn photos_over_usb_debugging() {
+        for password in [false, true] {
+            let phone = FakePhone::new();
+            let dest = folder();
+            if password {
+                phone.put("/sdcard/DCIM/first.jpg", "first");
+                let root = back_up(&phone, dest.path());
+                set_password(&root, "pw", Scope::All).unwrap();
+                protect(&root, &quiet).unwrap();
+            }
+            for i in 0..PHOTOS {
+                phone.put(&format!("/sdcard/DCIM/{i}.jpg"), noise(i as u64, PHOTO));
+            }
+            let name = format!("new photos, USB debugging, password: {password}");
+            let root = within(&name, PHOTOS * PHOTO, RECORDS, || {
+                back_up(&phone, dest.path())
+            });
+            within("Verify", 0, NOTHING, || verify(&root, &quiet).unwrap());
+            forget(&root);
+        }
+    }
+
+    /// Photos in File transfer mode, with and without a password, then "Check file contents" with
+    /// nothing changed.
+    fn photos_in_file_transfer_mode() {
+        for password in [false, true] {
+            let phone = FakeMtp::new(&["Internal shared storage"]);
+            phone.put(0, &[("DCIM/first.jpg", "first")]);
+            let dest = folder();
+            let run = |check_contents: bool| {
+                let pick = Pick {
+                    check_contents,
+                    ..files_only()
+                };
+                let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+                assert!(s.errors.is_empty(), "{:?}", s.errors);
+                (s.root, s.copied)
+            };
+            let (root, _) = run(false);
+            if password {
+                set_password(&root, "pw", Scope::All).unwrap();
+                protect(&root, &quiet).unwrap();
+            }
+            for i in 0..PHOTOS {
+                let at = phone.storage(0).join(format!("DCIM/{i}.jpg"));
+                fs::write(at, noise(i as u64, PHOTO)).unwrap();
+            }
+            let name = format!("new photos, File transfer, password: {password}");
+            let (_, copied) = within(&name, PHOTOS * PHOTO, RECORDS, || run(false));
+            assert_eq!(copied, PHOTOS);
+            let name = format!("contents checked, nothing changed, password: {password}");
+            let (_, copied) = within(&name, 0, NOTHING, || run(true));
+            assert_eq!(copied, 0);
+            forget(&root);
+        }
+    }
+
+    /// A backup of many small files, messages and apps: again with nothing changed, then with
+    /// one new photo.
+    fn an_everyday_backup() {
+        let phone = FakePhone::with_helper();
+        for i in 0..SMALL {
+            phone.put(&format!("/sdcard/DCIM/D/IMG_{i:06}.jpg"), format!("{i}"));
+        }
+        phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+        phone.add_text("+919845012345", 1_700_000_000, 1, "See you soon");
+        phone.add_picture_message("+919845012345", 1_700_000_100, "", "a.jpg", b"picture");
+        phone.add_app("com.example", &[("base.apk", "installer")]);
+        let dest = folder();
+        let run = |apps: bool, data: bool| {
+            let pick = Pick {
+                apps,
+                data,
+                ..Pick::default()
+            };
+            let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            (s.root, s.copied)
+        };
+        let (root, _) = run(true, true);
+        let list = list_len(&root);
+        assert!(list > 5 * NOTHING, "the list is only {list} bytes long");
+        for (what, apps, data) in [
+            ("files", false, false),
+            ("files and messages", false, true),
+            ("files, messages and apps", true, true),
+        ] {
+            let name = format!("nothing changed, {what}");
+            let (_, copied) = within(&name, 0, NOTHING, || run(apps, data));
+            assert_eq!(copied, 0, "{what}");
+        }
+        phone.put("/sdcard/DCIM/new.jpg", noise(7, PHOTO));
+        // The list is saved whole, once, with one line more.
+        let (_, copied) = within("one new photo", PHOTO + list, RECORDS, || run(true, true));
+        assert_eq!(copied, 1);
+    }
+
+    /// Each kind of job, in a process of its own, as Windows counts the writes of a process and
+    /// other tests run in this one.
+    #[test]
+    fn each_kind_of_job_writes_no_more_than_its_budget() {
+        const ALONE: &str = "PHONE_BACKUP_BUDGET_ALONE";
+        if std::env::var_os(ALONE).is_some() {
+            photos_over_usb_debugging();
+            photos_in_file_transfer_mode();
+            an_everyday_backup();
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "disk::budget::each_kind_of_job_writes_no_more_than_its_budget",
+                "--exact",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(ALONE, "1")
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        println!("{said}");
+        assert!(
+            out.status.success() && said.contains("1 passed"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
 /// Timing runs: `cargo speed`. This one counts bytes, not seconds: how much a job writes to the
 /// drive for each byte it saves, which is what wears an SSD.
 #[cfg(windows)]
 mod speed {
+    use super::{asked, noise};
     use crate::common::{FakeMtp, FakePhone, back_up, files_only};
     use phone_backup::backup::{Pick, adb_backup, mtp_backup, verify};
     use phone_backup::job::Msg;
@@ -158,9 +367,6 @@ mod speed {
     use tempfile::TempDir;
     use windows_sys::Win32::System::IO::DeviceIoControl;
     use windows_sys::Win32::System::Ioctl::{DISK_PERFORMANCE, IOCTL_DISK_PERFORMANCE};
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentProcess, GetProcessIoCounters, IO_COUNTERS,
-    };
 
     const MB: f64 = 1_000_000.0;
 
@@ -200,12 +406,6 @@ mod speed {
         }
 
         fn now(&self) -> Written {
-            let mut mine = IO_COUNTERS::default();
-            // SAFETY: the handle is this process's own, and `mine` outlives the call.
-            assert_ne!(
-                unsafe { GetProcessIoCounters(GetCurrentProcess(), &mut mine) },
-                0
-            );
             let mut all = DISK_PERFORMANCE::default();
             let mut got = 0;
             // SAFETY: the handle is open, `all` is as long as the length given with it, and
@@ -224,7 +424,7 @@ mod speed {
             };
             assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
             Written {
-                asked: (mine.WriteTransferCount, mine.WriteOperationCount),
+                asked: asked(),
                 drive: (all.BytesWritten as u64, u64::from(all.WriteCount)),
             }
         }
@@ -273,20 +473,6 @@ mod speed {
             );
             done
         }
-    }
-
-    /// `len` bytes that no drive can shrink, other ones for each `seed`.
-    fn noise(seed: u64, len: usize) -> Vec<u8> {
-        let mut x = (seed + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut out = Vec::with_capacity(len + 8);
-        while out.len() < len {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            out.extend_from_slice(&x.to_le_bytes());
-        }
-        out.truncate(len);
-        out
     }
 
     /// Made-up files: a name, how many, and the size of each.

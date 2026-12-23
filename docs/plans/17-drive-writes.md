@@ -34,9 +34,10 @@ So the two goals rarely fight: **check by reading, write each thing once.**
 The second row fills a real gap. Today an older copy that goes bad on the drive, or a new one a poor stick stored wrongly, is noticed only when someone presses
 Verify, restores or frees up space. Its time limit (about a minute to start with) is a guess to be tested, and the read must be shown to come from the drive and not from memory.
 
-**A write budget for each job, kept by an automatic test.** The bytes the app asks Windows to write were the same in both runs of all 43 jobs, so a test can hold them to a limit:
+**A write budget for each job, kept by an automatic test.** The bytes the app asks Windows to write were the same in both runs of all 43 jobs, so a test holds them to a limit:
+`each_kind_of_job_writes_no_more_than_its_budget` in `tests/it/disk.rs`, with smaller backups and the same limits.
 
-| Job | Asked today | Budget |
+| Job | Asked before the fixes | Budget |
 |---|---|---|
 | Nothing changed, 20,000 files with messages and apps | 7.68 MB | 0.01 MB |
 | Photos and videos with a password | 2.00 times the data | 1.01 times |

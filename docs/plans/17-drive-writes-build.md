@@ -99,7 +99,7 @@ during a protected backup. F13's extra room is then needed only for adb.exe's co
 |---|---|---|---|
 | F4 **(built)** | `src/backup/data.rs`, `adb.rs`, `checksums.rs`: the sums of a group (personal data; app lists and old app pieces) are dropped in one save, just before the first real change in it, not at the start. `keep_data` says whether it wrote | The drop still comes before the change and a failed drop stops it. Both names of a file are dropped. A file with no sum still gets one. Attachments and removals are covered too | Second backup with messages and apps: no list write; cut between drop and change |
 | F6 **(built)** | `src/backup/mtp.rs` `download`: with "Check file contents", hash without a file; when it differs, download again as a normal copy. The second download is compared too: when it is what the backup has after all, nothing is replaced | Stop, length and the look at the phone afterwards stay in both passes; the kept copy is still staged and flushed | Unchanged: no file made; changed: replaced, old one in history |
-| Budget | A normal test in `tests/it/disk.rs` holds each job to the bytes it may ask Windows to write (table in 17-drive-writes.md) | It fails when a later change writes more | Itself |
+| Budget **(built)** | A normal test in `tests/it/disk.rs` holds each job to the bytes it may ask Windows to write (table in 17-drive-writes.md). Windows counts the writes of a whole process, so the test runs its jobs in a process of their own. Windows only, as the counter is | It fails when a later change writes more | Itself |
 
 ## Group 4: many files, one save
 
