@@ -111,6 +111,28 @@ const MEASURE_AGAIN: Duration = Duration::from_secs(30);
 /// How often the room left on the backup folder's drive is read again.
 const FREE_AGAIN: Duration = Duration::from_secs(30);
 
+/// The backup folder's drive last asked about: what it said (None while the drive was absent
+/// or had not answered yet), when it was asked or last answered, whether a question is still
+/// under way, and whether it must be asked again as a backup starts.
+pub(crate) struct DriveFailing {
+    pub(crate) dest: PathBuf,
+    pub(crate) answer: Option<bool>,
+    pub(crate) at: Instant,
+    pub(crate) asking: bool,
+    pub(crate) again: bool,
+}
+
+/// Whether `dest`'s drive says it may fail: None while the drive is not there, else what it
+/// says. Presence is asked before and after, so a drive unplugged between the two questions is
+/// not believed to be fine.
+fn drive_says(dest: &Path) -> Option<bool> {
+    disk::free_on(dest)?;
+    if disk::drive_failing(dest) {
+        return Some(true);
+    }
+    disk::free_on(dest).map(|_| false)
+}
+
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
     if file_transfer {
@@ -1215,30 +1237,68 @@ impl App {
         None
     }
 
-    /// Whether the drive the backups go to says it may fail, asked in the background once for
-    /// each backup folder.
+    /// Whether the drive the backups go to says it may fail: read in the background, and asked
+    /// again once the drive was absent for a while or when a backup starts. Only the newest
+    /// question's answer counts.
     fn drive_failing(&mut self) -> bool {
-        match &self.drive_failing {
-            Some((of, failing)) if *of == self.dest => return *failing,
-            _ => self.drive_failing = Some((self.dest.clone(), false)),
+        let dest = self.dest.clone();
+        let stale = match &self.drive_failing {
+            Some(d) if d.dest == dest => {
+                d.again || (d.answer.is_none() && !d.asking && d.at.elapsed() > FREE_AGAIN)
+            }
+            _ => true,
+        };
+        if self.fixture != Fixture::Real {
+            return self
+                .drive_failing
+                .as_ref()
+                .is_some_and(|d| d.dest == dest && d.answer == Some(true));
         }
-        if self.fixture == Fixture::Real {
-            let dest = self.dest.clone();
+        if stale {
+            // The last answer stays shown for the same folder while it is asked again.
+            let answer = self
+                .drive_failing
+                .take()
+                .filter(|d| d.dest == dest)
+                .and_then(|d| d.answer);
+            self.drive_failing = Some(DriveFailing {
+                dest: dest.clone(),
+                answer,
+                at: Instant::now(),
+                asking: true,
+                again: false,
+            });
+            self.drive_asked += 1;
+            let n = self.drive_asked;
             self.later(
-                {
-                    let dest = dest.clone();
-                    move || disk::drive_failing(&dest)
-                },
-                move |app, failing| {
-                    if let Some((of, now)) = &mut app.drive_failing
-                        && *of == dest
-                    {
-                        *now = failing.unwrap_or(false);
-                    }
-                },
+                move || drive_says(&dest),
+                move |app, r| app.drive_answer(n, r.ok().flatten()),
             );
         }
-        false
+        self.drive_failing
+            .as_ref()
+            .is_some_and(|d| d.dest == self.dest && d.answer == Some(true))
+    }
+
+    /// The answer to drive question number `n`. Only the newest question's answer counts, so
+    /// an old slow answer never replaces a newer one.
+    fn drive_answer(&mut self, n: u64, answer: Option<bool>) {
+        if n != self.drive_asked {
+            return;
+        }
+        if let Some(d) = &mut self.drive_failing {
+            d.answer = answer;
+            d.at = Instant::now();
+            d.asking = false;
+        }
+    }
+
+    /// Marks the backup folder's drive to be asked again, keeping the last answer meanwhile, as
+    /// a backup may start on another drive with the same letter.
+    pub(crate) fn ask_drive_again(&mut self) {
+        if let Some(d) = &mut self.drive_failing {
+            d.again = true;
+        }
     }
 
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;
@@ -1827,6 +1887,159 @@ mod tests {
     }
 
     #[test]
+    fn an_absent_drive_is_asked_again_after_the_wait_and_not_while_a_question_is_under_way() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let dest = app.dest.clone();
+        let state = |answer, at, asking| {
+            Some(DriveFailing {
+                dest: dest.clone(),
+                answer,
+                at,
+                asking,
+                again: false,
+            })
+        };
+
+        // Answered absent just now: not asked again before the wait.
+        let now = Instant::now();
+        app.drive_failing = state(None, now, false);
+        assert!(!app.drive_failing());
+        assert_eq!(app.drive_asked, 0);
+        assert_eq!(
+            app.drive_failing.as_ref().map(|d| (d.at, d.asking)),
+            Some((now, false))
+        );
+
+        // Long after, but a question is still under way: no second one.
+        let long_ago = Instant::now() - FREE_AGAIN * 2;
+        app.drive_failing = state(None, long_ago, true);
+        assert!(!app.drive_failing());
+        assert_eq!(app.drive_asked, 0);
+        assert_eq!(
+            app.drive_failing.as_ref().map(|d| (d.at, d.asking)),
+            Some((long_ago, true))
+        );
+
+        // Long after with no question under way: asked again.
+        app.drive_failing = state(None, long_ago, false);
+        assert!(!app.drive_failing());
+        assert_eq!(app.drive_asked, 1);
+        assert!(
+            app.drive_failing
+                .as_ref()
+                .is_some_and(|d| d.asking && d.at > long_ago)
+        );
+
+        // Its answer that the drive says it is failing shows.
+        app.drive_answer(1, Some(true));
+        assert!(app.drive_failing());
+        assert_eq!(app.drive_asked, 1);
+    }
+
+    #[test]
+    fn a_drive_marked_to_be_asked_again_is_asked_once_and_keeps_its_last_answer() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        for asking in [false, true] {
+            let dest = app.dest.clone();
+            app.drive_failing = Some(DriveFailing {
+                dest,
+                answer: Some(true),
+                at: Instant::now(),
+                asking,
+                again: true,
+            });
+            let before = app.drive_asked;
+
+            assert!(app.drive_failing());
+            assert_eq!(app.drive_asked, before + 1);
+            assert!(
+                app.drive_failing
+                    .as_ref()
+                    .is_some_and(|d| d.answer == Some(true) && d.asking && !d.again)
+            );
+
+            assert!(app.drive_failing());
+            assert_eq!(app.drive_asked, before + 1);
+
+            let n = app.drive_asked;
+            app.drive_answer(n, Some(false));
+            assert!(!app.drive_failing());
+        }
+    }
+
+    #[test]
+    fn a_drive_that_is_there_is_asked_once_and_kept() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let long_ago = Instant::now() - FREE_AGAIN * 2;
+        app.drive_failing = Some(DriveFailing {
+            dest: app.dest.clone(),
+            answer: Some(false),
+            at: long_ago,
+            asking: false,
+            again: false,
+        });
+
+        assert!(!app.drive_failing());
+        assert_eq!(app.drive_asked, 0);
+        assert_eq!(
+            app.drive_failing.as_ref().map(|d| (d.at, d.asking)),
+            Some((long_ago, false))
+        );
+    }
+
+    #[test]
+    fn an_old_answer_about_the_drive_is_not_taken_for_the_newest() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let (a, b) = (PathBuf::from("A"), PathBuf::from("B"));
+        // A, then B, then A again: three questions, answered in any order.
+        for dest in [&a, &b, &a] {
+            app.dest = dest.clone();
+            app.drive_failing();
+        }
+        assert_eq!(app.drive_asked, 3);
+
+        app.drive_answer(1, Some(true));
+        assert_eq!(
+            app.drive_failing.as_ref().map(|d| (d.answer, d.asking)),
+            Some((None, true))
+        );
+
+        app.drive_answer(3, Some(true));
+        assert_eq!(
+            app.drive_failing.as_ref().map(|d| (d.answer, d.asking)),
+            Some((Some(true), false))
+        );
+        assert!(app.drive_failing());
+        assert_eq!(app.drive_asked, 3);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn drive_says_none_for_a_missing_drive_and_some_inside_a_temp_folder() {
+        let Some(letter) = ('A'..='Z').find(|c| !PathBuf::from(format!("{c}:\\")).exists()) else {
+            return;
+        };
+        let absent = PathBuf::from(format!("{letter}:\\backups"));
+        assert_eq!(drive_says(&absent), None);
+
+        let dir = tempfile::tempdir().unwrap();
+        let future = dir.path().join("not made yet");
+        assert!(drive_says(&future).is_some());
+    }
+
+    #[test]
     fn an_old_answer_about_the_same_folder_is_not_taken_for_the_newest() {
         let mut app = App::with(
             egui::Context::default(),
@@ -2011,7 +2224,13 @@ mod tests {
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel").is_empty());
         let mut page = |of: PathBuf| {
-            app.drive_failing = Some((of, true));
+            app.drive_failing = Some(DriveFailing {
+                dest: of,
+                answer: Some(true),
+                at: Instant::now(),
+                asking: false,
+                again: false,
+            });
             drawn_text(&mut app, |app, ui, t| {
                 app.backup_tab(ui, t);
             })

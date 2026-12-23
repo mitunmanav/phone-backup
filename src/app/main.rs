@@ -429,8 +429,13 @@ struct App {
     report_err: Option<String>,
     /// What slows the cable to the phone with this serial, read once each time it is plugged in.
     cable: Option<(String, Option<phone::SlowCable>)>,
-    /// Whether the drive holding this backup folder says it is failing, asked once per folder.
-    drive_failing: Option<(PathBuf, bool)>,
+    /// Whether the drive holding the backup folder says it may fail: the folder last asked
+    /// about, what it said and when, whether a question is under way, and whether it must be
+    /// asked again.
+    drive_failing: Option<DriveFailing>,
+    /// The number of the newest question whether the backup folder's drive says it is failing;
+    /// only its answer is taken.
+    drive_asked: u64,
     dest: PathBuf,
     pick: Pick,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
@@ -883,6 +888,7 @@ impl App {
             report_err: None,
             cable: None,
             drive_failing: None,
+            drive_asked: 0,
             dest: prefs.dest,
             pick: prefs.pick,
             sizes: None,

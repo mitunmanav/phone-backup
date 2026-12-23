@@ -169,6 +169,9 @@ impl App {
         phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
+        if job == Job::Backup {
+            self.ask_drive_again();
+        }
         self.status = "Starting…".into();
         self.now.clear();
         self.fraction = None;
@@ -1135,6 +1138,35 @@ mod tests {
         assert!(app.begin(Job::Backup));
 
         assert!(reading.stopped());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn starting_a_backup_marks_the_drive_to_be_asked_again_and_keeps_its_last_answer() {
+        let mut app = app();
+        let dest = app.dest.clone();
+        let state = |again| {
+            Some(DriveFailing {
+                dest: dest.clone(),
+                answer: Some(true),
+                at: Instant::now(),
+                asking: false,
+                again,
+            })
+        };
+
+        app.drive_failing = state(false);
+        assert!(app.begin(Job::Backup));
+        let d = app.drive_failing.as_ref().expect("the drive asked about");
+        assert!(d.again);
+        assert_eq!((&d.dest, d.answer), (&dest, Some(true)));
+        app.busy.store(false, Ordering::Relaxed);
+
+        app.drive_failing = state(false);
+        assert!(app.begin(Job::Restore));
+        let d = app.drive_failing.as_ref().expect("the drive asked about");
+        assert!(!d.again);
+        assert_eq!((&d.dest, d.answer), (&dest, Some(true)));
         app.busy.store(false, Ordering::Relaxed);
     }
 
