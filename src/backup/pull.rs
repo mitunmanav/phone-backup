@@ -62,7 +62,8 @@ pub(crate) enum Keep {
 }
 
 /// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
-/// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
+/// slower). A file whose name in the backup differs from the phone's is pulled by itself, but
+/// takes its place in one step with the others of its folder. The pieces
 /// of one app (a folder under `apps`) go together: they take their place only when every one
 /// arrived, so an app is never left with old and new pieces mixed. After each pull the phone is
 /// asked again for each file's size and time, and a file that changed while it was copied is
@@ -299,25 +300,29 @@ struct Unit {
     now: String,
 }
 
-/// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
-/// Windows alone, and the pieces of each app all in one step.
+/// `jobs` in the steps they are pulled in: the files of one folder in batches, those that have
+/// another name here than on the phone in batches of their own, and the pieces of each app all in
+/// one step.
 fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
     let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
-    let mut single = Vec::new();
+    // Each of these is staged under a number, so two whose names clash never meet (see [`fetch`]).
+    let mut renamed: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     for job in jobs {
-        match job.local.parent() {
-            Some(dir) if dir.parent() == Some(apps_dir.as_path()) => {
-                apps.entry(dir.to_path_buf()).or_default().push(job)
-            }
-            Some(dir) if same_name(&job) => batches.entry(dir.to_path_buf()).or_default().push(job),
-            _ => single.push(job),
-        }
+        let dir = job.local.parent().unwrap_or(root).to_path_buf();
+        let to = if dir.parent() == Some(apps_dir.as_path()) {
+            &mut apps
+        } else if same_name(&job) {
+            &mut batches
+        } else {
+            &mut renamed
+        };
+        to.entry(dir).or_default().push(job);
     }
     let mut units = Vec::new();
-    for (dir, jobs) in batches {
+    for (dir, jobs) in batches.into_iter().chain(renamed) {
         // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
         let sizes: Vec<usize> = split(&jobs).iter().map(|b| b.len()).collect();
         let mut jobs = jobs.into_iter();
@@ -328,13 +333,6 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
                 now: shown(&dir),
             });
         }
-    }
-    for job in single {
-        units.push(Unit {
-            now: job.remote.clone(),
-            jobs: vec![job],
-            together: false,
-        });
     }
     for (dir, jobs) in apps {
         units.push(Unit {
@@ -414,7 +412,8 @@ fn listed<'a>(job: &'a Job, seal: Option<&'a crypt::Key>) -> Listed<'a> {
 
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
 /// came), with its open copy and sum when this app wrote it itself: files adb names right in
-/// one pull, each other file alone. A file the backup keeps sealed is asked for sealed with
+/// one pull, each other file alone, under its number in `jobs`, so whatever the names are no
+/// two files meet there. A file the backup keeps sealed is asked for sealed with
 /// `seal`; its [`Landed`] says whether it came so.
 fn fetch(
     phone: &dyn Device,
@@ -454,7 +453,11 @@ fn fetch(
             at.push((batch.at(&name), landed.remove(job.remote.as_str())));
         } else {
             let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
-            let came = phone.pull_landed(&[listed(job, seal)], &one);
+            // Pause waits here too, as many big files can come one after another.
+            let came = match hold() {
+                true => Vec::new(),
+                false => phone.pull_landed(&[listed(job, seal)], &one),
+            };
             at.push((one, came.into_iter().next().flatten()));
         }
     }
@@ -836,6 +839,17 @@ pub(crate) mod tests {
         ("/sdcard/D/d.jpg", "files/D/d.jpg", None, "new d"),
     ];
 
+    /// [`FOUR`] when the phone gives its files names this computer cannot hold, two and two apart
+    /// only in capitals, so that each has another name in the backup.
+    const FOUR_RENAMED: [(&str, &str, Option<&str>, &str); 4] = {
+        let mut four = FOUR;
+        four[0].0 = "/sdcard/D/a:.jpg";
+        four[1].0 = "/sdcard/D/A:.jpg";
+        four[2].0 = "/sdcard/D/c:.jpg";
+        four[3].0 = "/sdcard/D/C:.jpg";
+        four
+    };
+
     /// The backup `root` with the older copies of [`FOUR`].
     fn four_old(root: &Path) {
         fs::create_dir_all(root.join("files/D")).unwrap();
@@ -850,6 +864,12 @@ pub(crate) mod tests {
     fn pull_four(root: &Path) -> Pulled {
         let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
         pull_four_from(&phone, root)
+    }
+
+    /// Pulls [`FOUR_RENAMED`] as [`pull_four`] does [`FOUR`].
+    fn pull_four_renamed(root: &Path) -> Pulled {
+        let phone = FakePhone::new(&FOUR_RENAMED.map(|(remote, _, _, new)| (remote, new)));
+        pull_four_as(&phone, root, None, &FOUR_RENAMED)
     }
 
     /// Pulls [`FOUR`] as [`pull_four`] does, from a phone that sends them in one `tar` stream
@@ -876,13 +896,18 @@ pub(crate) mod tests {
 
     /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
     fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
-        pull_four_as(phone, root, None)
+        pull_four_as(phone, root, None, &FOUR)
     }
 
-    /// [`pull_four_from`], sealed with `seal` when given: then beside each copy a `.sum` file
-    /// holds the sum the pull gave for it.
-    fn pull_four_as(phone: &dyn Device, root: &Path, seal: Option<&crypt::Key>) -> Pulled {
-        let jobs = FOUR
+    /// Pulls `four`, [`FOUR`] by the names the phone gives them, sealed with `seal` when given:
+    /// then beside each copy a `.sum` file holds the sum the pull gave for it.
+    fn pull_four_as(
+        phone: &dyn Device,
+        root: &Path,
+        seal: Option<&crypt::Key>,
+        four: &[(&str, &str, Option<&str>, &str); 4],
+    ) -> Pulled {
+        let jobs = four
             .iter()
             .map(|(remote, local, _, new)| {
                 let mut job = job(root, remote, local, new.len());
@@ -931,6 +956,16 @@ pub(crate) mod tests {
     /// the whole new one, and only a file the pull says arrived is new.
     #[test]
     fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        cut_off_at_any_step(pull_four);
+    }
+
+    /// The same for files that all have another name in the backup than on the phone.
+    #[test]
+    fn a_pull_of_renamed_files_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        cut_off_at_any_step(pull_four_renamed);
+    }
+
+    fn cut_off_at_any_step(pull_four: fn(&Path) -> Pulled) {
         use crate::disk::{After, cut_off};
         for after in [After::Works, After::Fails] {
             for n in 0.. {
@@ -1056,6 +1091,8 @@ pub(crate) mod tests {
     enum Way {
         /// Each asked for alone, through the adb server: sealed as it comes.
         Alone,
+        /// As `Alone`, for files that all have another name in the backup than on the phone.
+        Renamed,
         /// All in one `tar` stream through the adb server: sealed as they come.
         Streamed,
         /// Copied by adb.exe: plain, then sealed.
@@ -1065,6 +1102,7 @@ pub(crate) mod tests {
     impl Way {
         /// The steps one file takes in a pull: a new file, a flush and a rename, each way.
         const STEPS: usize = 3;
+        const ALL: [Way; 4] = [Way::Alone, Way::Renamed, Way::Streamed, Way::AdbExe];
     }
 
     /// The key of the backups below, the same in a process of its own.
@@ -1094,15 +1132,19 @@ pub(crate) mod tests {
         let key = four_key();
         if way == Way::AdbExe {
             let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
-            return pull_four_as(&phone, root, Some(&key));
+            return pull_four_as(&phone, root, Some(&key), &FOUR);
         }
-        let files = FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes()));
+        let four = match way {
+            Way::Renamed => FOUR_RENAMED,
+            _ => FOUR,
+        };
+        let files = four.map(|(remote, _, _, new)| (remote, new.as_bytes()));
         let fake = FakeServer::start(&files, true);
         if way == Way::Alone {
             fake.tar_is(Tar::Missing);
         }
         let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
-        let got = pull_four_as(&phone, root, Some(&key));
+        let got = pull_four_as(&phone, root, Some(&key), &four);
         let lines = fake.lines.lock().unwrap();
         let streamed = lines.iter().any(|l| l.starts_with("tar -cf -"));
         assert_eq!(streamed, way == Way::Streamed);
@@ -1140,7 +1182,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
         use crate::disk::{After, cut_off};
-        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
+        for way in Way::ALL {
             for after in [After::Works, After::Fails] {
                 for n in 0.. {
                     let dir = tempfile::tempdir().unwrap();
@@ -1167,17 +1209,16 @@ pub(crate) mod tests {
     /// The same, killed at any step as a crash would end it.
     #[test]
     fn a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        let ways = [Way::Alone, Way::Streamed, Way::AdbExe];
         let app = crate::disk::Killable::new(
             "backup::pull::tests::a_sealed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
             |root| {
-                let way = ways
+                let way = Way::ALL
                     .into_iter()
                     .find(|w| root.join(format!("{w:?}")).exists());
                 pull_four_sealed(root, way.unwrap());
             },
         );
-        for way in ways {
+        for way in Way::ALL {
             for n in 0.. {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();
@@ -1212,7 +1253,7 @@ pub(crate) mod tests {
     #[test]
     fn a_sealed_pull_has_no_plain_copy_on_the_drive_unless_adb_exe_made_it() {
         use std::rc::Rc;
-        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
+        for way in Way::ALL {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             four_old_sealed(root);
@@ -1238,7 +1279,7 @@ pub(crate) mod tests {
     /// sealed afterwards is.
     #[test]
     fn a_file_sealed_as_it_comes_has_the_phones_time_and_its_sum() {
-        for way in [Way::Alone, Way::Streamed, Way::AdbExe] {
+        for way in Way::ALL {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
             four_old_sealed(root);
@@ -1460,6 +1501,55 @@ pub(crate) mod tests {
             *phone.asked.lock().unwrap(),
             [vec!["/sdcard/D/a.jpg"], vec!["/sdcard/D/b:c.txt"]]
         );
+    }
+
+    /// 250 files of one folder that all have another name here, two and two apart only in
+    /// capitals, and one that comes short: they go in two steps, so their record is written
+    /// twice, not 250 times. Each keeps its own bytes, and only the short one is left out.
+    #[test]
+    fn renamed_files_of_one_folder_go_together_and_never_meet() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let names: Vec<(String, String)> = (0..250)
+            .map(|i| match i % 2 {
+                0 => (format!("/sdcard/D/a{}:.jpg", i / 2), format!("own {i}")),
+                _ => (format!("/sdcard/D/A{}:.jpg", i / 2), format!("own {i}")),
+            })
+            .collect();
+        let files: Vec<(&str, &str)> = names.iter().map(|(n, b)| (&**n, &**b)).collect();
+        let phone = FakePhone::new(&files);
+        let local = |i: usize| format!("files/D/{i}_.jpg");
+        let mut jobs: Vec<Job> = (0..250)
+            .map(|i| job(root, files[i].0, &local(i), files[i].1.len()))
+            .collect();
+        jobs[77].size += 1;
+        let steps = RefCell::new(Vec::new());
+        let ahead = |js: &[&Job]| {
+            // None of them has its place before the record of all is written.
+            assert!(js.iter().all(|j| !j.local.exists()));
+            steps.borrow_mut().push(js.len());
+        };
+
+        let got = pull(
+            &phone,
+            jobs,
+            root,
+            None,
+            &ahead,
+            &|_, _| true,
+            &quiet,
+            &|_| {},
+        );
+
+        assert_eq!(*steps.borrow(), [199, 50]);
+        assert_eq!(got.arrived.len(), 249);
+        assert_eq!(got.errors.len(), 1);
+        assert!(got.errors[0].contains("/a38:.jpg") || got.errors[0].contains("/A38:.jpg"));
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            let now = fs::read_to_string(root.join(local(i))).ok();
+            assert_eq!(now.as_deref(), (i != 77).then_some(*bytes), "{i}");
+        }
+        assert!(!pulling(root).exists() && !pulling_next(root).exists());
     }
 
     #[test]
