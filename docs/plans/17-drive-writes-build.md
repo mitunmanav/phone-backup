@@ -51,9 +51,16 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 
 | Group | State | Measured after it |
 |---|---|---|
-| 1 | built, to be reviewed and measured | |
+| 1 | built and reviewed on 23 December 2026 | As before, as expected: this group protects. A backup with nothing new makes 3 writes in place of 5; with messages and apps 7.86 MB (7.89 before); 60 MB of locked photos on the stick 122.07 MB (122.06 before) |
+| 2 | next | |
 
-**Ideas found on the way:** none yet.
+**Ideas found on the way** (not approved, not built):
+
+- **Add to the checksum list, do not write it whole.** One new photo in a backup of 20,000 files writes the list of 1.92 MB again, a changed one writes it twice; at 100,000 files it is about 9.6 MB each time. New sums could go
+  in a small journal beside the list, as the list of renamed files already has, and be merged now and then. Up to 100 times less waste for the everyday backup. Risk: an older app, or `sha256sum -c`, does not see the journal, so how
+  and when it is merged needs a design of its own. After group 5.
+- A stopped backup that only added files is not shown as a version but counts when old ones are removed, so it can push out a real one.
+- With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
 ## Group 1: protect first
 
