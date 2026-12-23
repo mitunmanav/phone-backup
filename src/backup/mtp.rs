@@ -27,7 +27,7 @@ use crate::job::{Cancel, JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{TWO_MTP, is_phone};
-use crate::store::{Incoming, Sums, Tee, plain_path, plain_size, sealing_adds};
+use crate::store::{Incoming, Sums, Tee, plain_path, plain_size, sealing_adds, stored};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
@@ -208,9 +208,15 @@ impl Walked {
             .map(|(f, ..)| f.local.as_path())
             .collect();
         self.drop_sums(root, sums, &compared)?;
+        // A file the backup has under its other name (open, where the new copy is locked) is not
+        // announced as new: a run cut off before it came would take it out of the older versions
+        // that have it. It is noted as new once it is there and the other copy is in history.
         let ahead: Vec<(&Path, u64, bool)> = files
             .iter()
-            .map(|(f, ..)| (f.local.as_path(), f.obj.size, f.had.is_none()))
+            .map(|(f, ..)| {
+                let new = f.had.is_none() && stored(&plain_path(&f.local)).is_none();
+                (f.local.as_path(), f.obj.size, new)
+            })
             .collect();
         rec.expect(&ahead);
         for (f, ready, sum) in files {
@@ -2923,12 +2929,14 @@ mod tests {
     }
 
     /// Photos of one folder: the first two are in the backup and differ on the phone, by their
-    /// contents alone; the last is new.
-    fn three_names() -> Vec<String> {
-        ["a", "b", "c"].map(|n| format!("DCIM/{n}.jpg")).to_vec()
+    /// contents alone; the last two are new.
+    fn four_names() -> Vec<String> {
+        ["a", "b", "c", "d"]
+            .map(|n| format!("DCIM/{n}.jpg"))
+            .to_vec()
     }
 
-    /// A phone with [`three_names`] as they are now, its backup from when it had the first two
+    /// A phone with [`four_names`] as they are now, its backup from when it had the first two
     /// as they were, and a copy of that backup's folder.
     struct Changed {
         phone: Phone,
@@ -2939,16 +2947,24 @@ mod tests {
 
     impl Changed {
         fn new(password: bool) -> Changed {
+            Changed::with(password, password)
+        }
+
+        /// A backup with a password or none; with `locked` false its older copies are open still,
+        /// as when locking them was cut short.
+        fn with(password: bool, locked: bool) -> Changed {
             use crate::password::{Scope, protect, set_password};
             let phone = Phone::new();
-            put_all(phone.dir.path(), &three_names()[..2], "1st");
+            put_all(phone.dir.path(), &four_names()[..2], "1st");
             let dest = tempfile::tempdir().unwrap();
             let root = back_up(dest.path(), false).unwrap().root;
             if password {
                 set_password(&root, "pw", Scope::All).unwrap();
+            }
+            if locked {
                 protect(&root, &|_| {}).unwrap();
             }
-            put_all(phone.dir.path(), &three_names(), "2nd");
+            put_all(phone.dir.path(), &four_names(), "2nd");
             let kept = tempfile::tempdir().unwrap();
             copy_backups(dest.path(), kept.path());
             Changed {
@@ -2977,6 +2993,13 @@ mod tests {
     /// what it showed, and nothing is open that must not be. Returns how many photos are as they
     /// are now.
     fn right_after_a_cut(root: &Path, password: bool, at: &str) -> usize {
+        let (new, aside) = photos_after_a_cut(root, password, at);
+        assert_eq!(aside, 0, "{at}: only history has a photo");
+        new
+    }
+
+    /// [`right_after_a_cut`], with how many photos only the history still has.
+    fn photos_after_a_cut(root: &Path, password: bool, at: &str) -> (usize, usize) {
         let holds = |copy: &Path, name: &str, what: &str| {
             let copy = crate::store::stored(copy).unwrap_or_else(|| panic!("{at}: {name} is gone"));
             *crate::store::read_file(&copy).unwrap()
@@ -2985,11 +3008,11 @@ mod tests {
         assert_eq!(sha256sum_c_fails(root), Vec::<String>::new(), "{at}");
         let first = runs(root).into_iter().find(|r| r.finished).unwrap().name;
         let before = crate::library::as_of(root, &first).unwrap();
-        let mut new = 0;
-        for (i, name) in three_names().iter().enumerate() {
+        let (mut new, mut aside) = (0, 0);
+        for (i, name) in four_names().iter().enumerate() {
             let (rel, now) = (format!("files/{name}"), root.join("files").join(name));
             let there = crate::store::stored(&now).is_some();
-            if i == 2 {
+            if i >= 2 {
                 // The version from before never had it, whether it is there now or not.
                 assert!(
                     !there || before.file(root, &rel).is_none(),
@@ -3001,16 +3024,20 @@ mod tests {
             } else {
                 let old = before.file(root, &rel).unwrap();
                 assert!(holds(&old, name, "1st"), "{at}: the older {name}");
+                if !there {
+                    aside += 1;
+                    continue;
+                }
             }
             if holds(&now, name, "2nd") {
                 new += 1;
             } else {
-                assert!(i != 2 && holds(&now, name, "1st"), "{at}: a mixed {name}");
+                assert!(i < 2 && holds(&now, name, "1st"), "{at}: a mixed {name}");
             }
         }
         let open = files_holding(root, OPEN_BYTES);
         assert!(!password || open.is_empty(), "{at}: {open:?}");
-        new
+        (new, aside)
     }
 
     /// The staging files under `root`.
@@ -3026,7 +3053,9 @@ mod tests {
     fn a_batch_cut_off_at_any_step_leaves_each_photo_and_each_version_whole() {
         for password in [false, true] {
             let made = Changed::new(password);
-            for after in [After::Works, After::Fails] {
+            // One failure alone in a protected backup: the test of its photos cut off at any step.
+            let ways = [After::Fails, After::Works];
+            for after in ways.into_iter().take(if password { 1 } else { 2 }) {
                 for n in 0.. {
                     made.again();
                     let at = format!("step {n}, {after:?}, password: {password}");
@@ -3036,11 +3065,36 @@ mod tests {
                     let new = right_after_a_cut(&made.root, password, &at);
                     assert_eq!(staged_in(&made.root), Vec::<PathBuf>::new(), "{at}");
                     if !cut {
-                        assert_eq!((new, done.unwrap().copied), (3, 3));
+                        assert_eq!((new, done.unwrap().copied), (4, 4));
                         assert!(n > 15, "only {n} steps");
                         break;
                     }
                 }
+            }
+        }
+    }
+
+    /// Older copies still open in a backup with a password: each new one is locked, and counts as
+    /// new under its locked name. One announced that never came must not take the older copy out
+    /// of the version that had it.
+    #[test]
+    fn a_batch_cut_off_beside_open_copies_keeps_them_in_the_older_version() {
+        let made = Changed::with(true, false);
+        for n in 0.. {
+            made.again();
+            let at = format!("step {n}");
+
+            let (done, cut) = cut_off(n, After::Fails, || back_up(made.dest.path(), true));
+
+            // The open copy moves into history just before the locked one takes its place. With
+            // the drive gone in between it cannot come back, and only the history has it.
+            let (new, aside) = photos_after_a_cut(&made.root, false, &at);
+            assert!(aside <= 1, "{at}: {aside} photos only in history");
+            let open = files_holding(&made.root, &format!("2nd {OPEN_BYTES}"));
+            assert_eq!(open, Vec::<PathBuf>::new(), "{at}");
+            if !cut {
+                assert_eq!((new, done.unwrap().copied), (4, 4));
+                break;
             }
         }
     }
@@ -3063,6 +3117,7 @@ mod tests {
             },
         );
         let made = Changed::new(true);
+        let mut versions = 0;
         for n in 0.. {
             let dir = tempfile::tempdir().unwrap();
             copy_backups(made.kept.path(), &dir.path().join("backups"));
@@ -3074,11 +3129,31 @@ mod tests {
 
             let at = format!("killed at step {n}");
             right_after_a_cut(&root, true, &at);
+            // What the killed run left is a version of its own, when it is listed as one.
+            let photos = |version: Option<&crate::library::AsOf>| -> Vec<Option<Vec<u8>>> {
+                let file = |name: &String| {
+                    let rel = format!("files/{name}");
+                    let copy = crate::library::file_in(&root, version, &rel)?;
+                    Some(
+                        crate::store::read_file(&crate::store::stored(&copy)?)
+                            .ok()?
+                            .to_vec(),
+                    )
+                };
+                four_names().iter().map(file).collect()
+            };
+            let left = photos(None);
+            let cut_run = runs(&root).pop().filter(|r| !r.finished && r.seq > 0);
             if killed {
                 let s = back_up(&dir.path().join("backups"), true).unwrap();
                 assert!(s.errors.is_empty(), "{at}: {:?}", s.errors);
-                assert_eq!(right_after_a_cut(&root, true, &at), 3, "{at}");
+                assert_eq!(right_after_a_cut(&root, true, &at), 4, "{at}");
                 assert_eq!(staged_in(&root), Vec::<PathBuf>::new(), "{at}");
+                if let Some(run) = cut_run {
+                    let version = crate::library::as_of(&root, &run.name).unwrap();
+                    assert!(photos(Some(&version)) == left, "{at}: its own version");
+                    versions += 1;
+                }
             }
             crate::password::forget(&root);
             if !killed {
@@ -3086,6 +3161,7 @@ mod tests {
                 break;
             }
         }
+        assert!(versions > 0, "no killed run was listed");
     }
 
     /// Stop, or an unplugged phone, at each step of a backup: the photos that came whole before
@@ -3120,7 +3196,7 @@ mod tests {
 
                 let new = right_after_a_cut(&made.root, false, &at);
                 assert_eq!(staged_in(&made.root), Vec::<PathBuf>::new(), "{at}");
-                some += usize::from(done.is_err() && (1..3).contains(&new));
+                some += usize::from(done.is_err() && (1..4).contains(&new));
                 if step.get() <= n {
                     break;
                 }
@@ -3170,8 +3246,8 @@ mod tests {
     fn a_link_swapped_in_while_a_batch_takes_its_places_refuses_the_later_files() {
         let made = Changed::new(false);
         back_up(made.dest.path(), true).unwrap();
-        // Now all three are replaced together.
-        put_all(made.phone.dir.path(), &three_names(), "3rd");
+        // Now all four are replaced together.
+        put_all(made.phone.dir.path(), &four_names(), "3rd");
         let outside = tempfile::tempdir().unwrap();
         let folder = made.root.join("files").join("DCIM");
         let to = outside.path().to_path_buf();
