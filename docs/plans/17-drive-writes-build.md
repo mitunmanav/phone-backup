@@ -86,9 +86,12 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 - Older than this work, seen on the way: when a run is cut off before its record is saved, a later password change drops the sums of the copies it kept. The photos stay right, but Verify counts them as not checked.
 - Older than this work, seen on the way, not tried: a crash while a password is being set can leave older versions that count as changed for good.
 - F5: the rename that refuses a taken name was not looked at with very long Windows paths; when it fails, the files go one by one as before.
-- Older than this work, waiting for the owner's answer: a copy that a crashed run left half written is known by the number of its process. When Windows has given that number to another program, `remove_if_stale` in `src/disk/staging.rs` takes the copy for one
-  in use and leaves it, without a word, for up to 24 hours. After a crash while a password was removed, that can be an open copy of a protected file, and setting the password again says all is protected. Found by reading, after
-  `a_password_turned_off_and_killed_at_any_step_can_be_finished_or_undone` failed once in many runs with such a copy; that this was the cause is likely, not shown. A process that started after the copy was last written cannot be its writer.
+- Older than this work, **fixed on 23 December 2026** with the owner's yes, before group 7: a copy that a crashed run left half written is known by the number of its process, and stayed for up to 24 hours when Windows had given that number to another
+  program, or for good when the app itself got it. After a crash while a password was removed, that can be an open copy of a protected file. On Windows a copy created before the process with its number started now goes at the next cleanup
+  (commit cb41714). It goes by the creation time, as a copy still in use can have the phone's old date as its modified time. Names this run is using are never removed. Not covered: Linux keeps the old rule, and so does a number used again within
+  30 ms. Not tried on a real FAT32 or exFAT drive. That this fault made `a_password_turned_off_and_killed_at_any_step_can_be_finished_or_undone` fail once is likely, not shown. The tag `storage-fixes-group-7` is the commit before this fix.
+- Older than this work, seen on the way, not tried: "Delete copies" (`delete_one` in `src/tools/dupes.rs`) moves a copy to a staging name before it compares it. After a crash in that moment the next cleanup deletes it. Something is lost only when that copy
+  had changed since the search and so was no longer the same as the one that stays.
 - `a_command_that_prints_too_much_is_ended` runs into its time limit when many test programs run side by side. It passes alone and with all tests of `phone::`.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
