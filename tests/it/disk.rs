@@ -406,6 +406,7 @@ mod speed {
     use crate::common::{FakeMtp, FakePhone, back_up, files_only};
     use phone_backup::backup::{Pick, adb_backup, mtp_backup, verify};
     use phone_backup::job::Msg;
+    use phone_backup::library::{open_archive, prune, save_archive};
     use phone_backup::password::{Scope, forget, protect, set_password, unprotect};
     use phone_backup::restore::restore_files;
     use std::fs::{self, File};
@@ -783,6 +784,50 @@ mod speed {
             let name = format!("{set}, contents checked, nothing changed");
             assert_eq!(meter.count(&name, 0, || run(true)), 0);
         }
+    }
+
+    /// Many small folders that are new, saved, archived and unpacked, and older versions removed
+    /// from a backup with a password: jobs that rename, flush and sign a lot for few bytes.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_for_new_folders_an_unpack_and_older_versions() {
+        let (folders, each, len) = (40, 25, 8_000);
+        let new = folders * each * len;
+        let meter = Meter::new();
+        let phone = FakePhone::new();
+        for i in 0..folders * each {
+            let path = format!("/sdcard/Pictures/F{:02}/IMG_{i:04}.jpg", i / each);
+            phone.put(&path, noise(i as u64, len));
+        }
+        let dest = meter.folder();
+        let root = meter.count("40 new folders of 25 files of 8 KB", new, || {
+            back_up(&phone, dest.path())
+        });
+        // On the drive of the temporary folder, so only the unpack is counted.
+        let zips = tempfile::tempdir().unwrap();
+        let zip = zips.path().join("Pixel.zip");
+        save_archive(&root, &zip, None, &|_| {}, &|| false).unwrap();
+        let out = meter.folder();
+        meter.count("the same, unpacked from an archive", new, || {
+            open_archive(&zip, out.path(), None, &|_| {}, &|| false).unwrap()
+        });
+
+        let phone = FakePhone::new();
+        let dest = meter.folder();
+        let root = protected(&phone, dest.path());
+        for i in 0..10 {
+            phone.put(&format!("/sdcard/DCIM/{i}.jpg"), format!("photo {i}"));
+            back_up(&phone, dest.path());
+        }
+        phone.put("/sdcard/DCIM/last.jpg", "last");
+        meter.count("1 tiny new file, password", 4, || {
+            back_up(&phone, dest.path())
+        });
+        let gone = meter.count("10 older versions removed, password", 0, || {
+            prune(&root, Some(1), None).unwrap()
+        });
+        println!("writes: {gone} removed");
+        forget(&root);
     }
 
     /// A few photos over USB debugging, with and without a password: small enough for a slow
