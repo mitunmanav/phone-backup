@@ -60,6 +60,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 7 | built and reviewed on 23 December 2026 | Not measured in bytes, as the gain is small and rare. Shown by tests: a stream with three odd files and a normal one makes 1 file in place of 4 (an odd file cost at most 512 KB); a sealed JPG is not opened a second time for its time; when the third of eight JPGs cannot be saved, 7 are saved in place of 2 |
 | 8 | built and reviewed on 23 December 2026 | Not measured on a drive; what is spared is one plain copy, as large as the file, for each repeated click. Shown by tests: two clicks on one locked file and one on another make 2 copies in place of 3; a locked file opened again makes no second copy; a second click on a phone file no longer starts its copy again. An open that uses the old copy reads that copy and the locked file whole, so it is not faster |
 | 9 | F25, F27, F28 and F29 built and reviewed on 23 December 2026; F32 left out, see below. F28 with Google's own zip and F29 on **Linux** still have to pass in the checks on GitHub | Not measured in bytes; nothing here writes to the backup drive. Shown by tests: the tools folder is tried once in place of at every look; a folder that is there already is refused before the download of about 8 MB; only the three files that are kept are unpacked |
+| 10 | **begun and paused** on 23 December 2026: the first half of F43 is in, not yet used by anything and not yet reviewed in full; see "Where group 10 stands" | - |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -210,6 +211,14 @@ commit of its own, before the one for new files; with it no version changes.
 5. **F20.** `src/phone/tar.rs`: remember a finished test for this connection, forget it at every disconnect; the test folder has a name of its own. A stopped test is never remembered.
 
 Tests: the fake phone for every answer and every error, then the phone tests on Android 6 and 14, with a damaged installer that must not be installed.
+
+**Where group 10 stands** (paused on 23 December 2026):
+
+- **In** (commit d23ea07): `Link::install` in `src/phone/link.rs` and `Device::install_streamed` send each installer as a stream, hash it on the way, and commit only when all went whole and matched. A phone without `cmd` (before Android 7) is sent nothing and goes today's way.
+  Nothing calls it yet, so the app behaves as before. The 229 tests of `phone::` pass with a made-up package manager; it has not run on a phone or an emulator.
+- **Next:** `src/restore/apps.rs` uses it for locked installers, with the scratch copy only as the way back, and the time of that copy set once; the `on_phone` tests (an app of one piece, one of several, a damaged one that must not be installed and leaves no open session). Then F26, then F14, F59 and F20 as a second part.
+- **To settle in the review:** when `install-create` gives no answer within 60 seconds, a session may stay open on the phone without its number being known; whether the options equal those of today's `adb install` on every Android version (today without `-r`, so an app that is there is not replaced); and Stop while a commit waits, where the
+  phone may still install the app after the restore says it was stopped.
 
 ## Group 11: restore
 
