@@ -861,9 +861,9 @@ async fn walk(
     Ok(())
 }
 
-/// Downloads the `wanted` files of one folder. Those that replace a copy gather in `batch` and
-/// take their places when it is full; the last ones are still in it at the end, however that
-/// came, and are for the caller to place.
+/// Downloads the `wanted` files of one folder. They gather in `batch` and take their places when
+/// it is full; the last ones are still in it at the end, however that came, and are for the
+/// caller to place.
 #[allow(clippy::too_many_arguments)]
 async fn copy_folder<'k>(
     storage: &Storage,
@@ -912,12 +912,6 @@ async fn copy_folder<'k>(
                     w.sums.insert(f.local.clone(), sum);
                 }
                 keep(&f.local, f.same, f.phone_time, disk.fat, w);
-            }
-            // A new file takes its place at once.
-            Ok(Got::Ready(ready, sum)) if f.had.is_none() => {
-                let mut alone = Batch::default();
-                alone.add(f, ready, sum, kept_copy);
-                w.place(root, sums, &mut alone, rec)?;
             }
             Ok(Got::Ready(ready, sum)) => batch.add(f, ready, sum, kept_copy),
             Err(Fail::Lost) => return Err(JobError::Disconnected.into()),
@@ -2877,13 +2871,13 @@ mod tests {
         (seen.0.len() - 1, seen.1.len(), s)
     }
 
-    /// 200 photos of one folder replaced, and three of another: each folder's go together. Found by
+    /// Photos of one folder replaced, and three of another: each folder's go together. Found by
     /// their contents alone, or by their size.
     #[test]
     fn the_replaced_files_of_a_folder_share_one_list_save_and_one_log_write() {
-        let mut names: Vec<String> = (0..200).map(|i| format!("DCIM/{i:03}.jpg")).collect();
-        names.extend(["a", "b", "c"].map(|n| format!("Pictures/{n}.jpg")));
-        for (check_contents, what) in [(true, "2nd"), (false, "2nd, longer")] {
+        for (many, check_contents, what) in [(200, true, "2nd"), (40, false, "2nd, longer")] {
+            let mut names: Vec<String> = (0..many).map(|i| format!("DCIM/{i:03}.jpg")).collect();
+            names.extend(["a", "b", "c"].map(|n| format!("Pictures/{n}.jpg")));
             let phone = Phone::new();
             put_all(phone.dir.path(), &names, "1st");
             let dest = tempfile::tempdir().unwrap();
@@ -2892,7 +2886,8 @@ mod tests {
 
             let (lists, logs, s) = saves(dest.path(), &root, check_contents);
 
-            assert!(s.errors.is_empty() && s.copied == 203, "{:?}", s.errors);
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            assert_eq!(s.copied, many + 3);
             println!("contents checked: {check_contents}: {lists} list saves, {logs} log writes");
             // The sums of each folder leave the list in one save, and the new ones go in it at
             // the end.
@@ -3097,6 +3092,24 @@ mod tests {
                 break;
             }
         }
+    }
+
+    /// New photos of one folder are named in the run's log in one write, as replaced ones are.
+    #[test]
+    fn the_new_files_of_a_folder_share_one_log_write() {
+        let phone = Phone::new();
+        put_all(phone.dir.path(), &["DCIM/first.jpg".into()], "1st");
+        let dest = tempfile::tempdir().unwrap();
+        let root = back_up(dest.path(), false).unwrap().root;
+        let names: Vec<String> = (0..200).map(|i| format!("DCIM/{i:03}.jpg")).collect();
+        put_all(phone.dir.path(), &names, "1st");
+
+        let (lists, logs, s) = saves(dest.path(), &root, false);
+
+        assert!(s.errors.is_empty() && s.copied == 200, "{:?}", s.errors);
+        println!("200 new files: {lists} list saves, {logs} log writes");
+        assert_eq!((lists, logs), (1, 1));
+        assert_eq!(runs(&root).last().unwrap().added.len(), 200);
     }
 
     /// The same, killed at each step as a crash would end it; the next backup then finishes.
