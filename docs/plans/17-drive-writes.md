@@ -44,7 +44,7 @@ Verify, restores or frees up space. Its time limit (about a minute to start with
 | One new photo of 3 MB, 20,000 files | 4.92 MB | as today: the photo and the list once |
 | Photos and videos without a password; Verify | 1.00 times; nothing | as today |
 
-**Where a check does cost writing, the check wins:** the flush of each file (F7, F8), both saves of the signatures (F18), the flush of temporary copies (F12, F43), and the list
+**Where a check does cost writing, the check wins:** the flush of each file (F7, F8, made cheaper below), both saves of the signatures (F18), the flush of a copy opened in another program (F12), and the list
 saved before a file is replaced. These cost most with thousands of tiny files, and little with photos and videos.
 
 ## What the second check of the numbers changed
@@ -60,7 +60,7 @@ were unproven or gave a wrong picture:
    times. At 100,000 files that is about 38.4 MB, worked out from this.
 4. **F6 is now measured, and matters on slow drives.** The drive received, on the stick and on the SSD: a 300 MB video 319.2 and 0.4 MB, 60 MB of photos 64.3 and 0.4 MB, 1,000 files
    of 8 KB 26.7 and 3.8 MB. Windows drops most of it on the SSD.
-5. **F5 may gain almost nothing on an SSD.** The trial's stand-in for USB debugging wrote 108 to 110 MB, the app itself 94.8 to 100.4 MB, and the folder renamed once 94.4 to 94.5 MB. It stays as it is.
+5. **F5 may gain almost nothing on an SSD.** The trial's stand-in for USB debugging wrote 108 to 110 MB, the app itself 94.8 to 100.4 MB, and the folder renamed once 94.4 to 94.5 MB. The third look below keeps it for sticks.
 6. **All byte counts are what Windows sends to the drive.** What the drive then writes inside itself cannot be seen, and is worse for small writes.
 7. **Not measured, still from the code:** F2 (300 changed folders, 578 MB) and the archive import. Few people replace files in 300 folders at once, so 578 MB is an extreme case.
 
@@ -125,6 +125,8 @@ Tiny files of 8,000 bytes: 40 MB on the SSD, 8 MB on the stick. Every file was r
 5. **Last:** F9, F11, F19, F33, F39, F41, F42. Agreed as safe, but they touch passwords, damaged records and the removal of old versions, and
    save almost nothing. They stay on the list, as every true finding does, one change at a time.
 
+6. **From the third look:** F36, F8, F43 with F26, F52, F5, F24. Then the nine that save time or reading, each after its test.
+
 The write budget test comes with group 2. The little check at every backup is a change of its own, after group 2.
 
 Before any code: a build plan, one review of it by a second reader, then the owner's go.
@@ -172,18 +174,57 @@ Before any code: a build plan, one review of it by a second reader, then the own
 | N2 | A second job writes a lock file for nothing | Read the lock first, then count up |
 | N3 | If the lock file is deleted from outside, one job can remove the lock while another works | Add to the count, never set it back to one |
 
-## Stays as it is
+## Third look: the same check for less (proposed, not reviewed yet)
 
-F5 (rename a new folder once: 1.3x on the SSD, 1.9x on the stick; needs proof on each file system), F7 (one `syncfs` for a batch on Linux: not tested), F8
-(flush of each unpacked file), F10 (unfinished marker), F12 and F43 (flush of temporary plain copies), F15 (full listing of the phone before a restore), F17 (thumbnails), F18 (two saves
-of the signatures), F24 (write-through rename of exports), F26 (helper file written for each install), F31 (unbuffered writes), F32 (adb checked at every command), F34 (search for
-leftovers in history), F35 (second read of adb's own copies), F36 (renamed files one by one), F44 (restore report), F46 (inbox folder), F48 (full compare of exported photos), F49 (second hash before a
-photo leaves the phone), F50 (walk after a duplicate is deleted), F52 (attachment copied out again), F56 (list of backups read again), F59 (last question before the
-uninstall). Dropped: N4, the final flush after a job that only read, as a pulled drive could keep an old lock.
+The review left 24 findings as they are and dropped one (N4). The owner asked to look at each again: not "is it a check?" but "can the same check cost less?". Sixteen can. These designs are
+new: each needs the plan review and its own cut-off tests before it is built.
 
-## Two small faults found on the way
+**Saves writing (7)**
+
+| Id | How the check stays | Gain |
+|---|---|---|
+| F36 | Files that get another name here are fetched up to 200 at a time from one folder, each under its number in one staging folder, as `fetch` already can. Every file is still flushed and looked at again on the phone | Measured: the SSD received 35 MB before and 19 MB after, the stick 13.4 and 6.0 MB; 2 to 4 times faster. The review's "no extra bytes" was wrong |
+| F8 | Unpack a batch, flush every file of it, and only then go on. The folder still takes its name after the last flush. Limit a batch by bytes too | Measured: 37 and 30 MB on the SSD, 2.5 times faster; 8.6 and 7.8 MB on the stick, about 2 times faster (8 threads; the app uses 1 on a stick, not tested) |
+| F5 | A folder that is new in the backup is renamed once, never over an existing one; on any refusal, file by file as today. Its files are announced in the log first; links are checked; Windows first | Trial: 1.9 times less waste on the stick, little on the SSD |
+| F24 | Plain renames, then one flush of each target folder before "Done". The photo is still flushed before its rename, and the backup still has it. That the folder flush covers the renames must be shown first | Measured: 62.3 and 58.3 MB on the SSD for 500 photos, nothing on the stick |
+| F43 | App installers go to the phone as a stream, as adb itself does (`install-create`, `install-write ... -`, `install-commit`). The checksum is compared before the commit; when it is wrong, `install-abandon`. Older phones: as today | With a password: the whole size of the apps, once, no longer written to the computer |
+| F26 | The helper goes the same way, straight from the app's memory: no file another program could change | One helper file for each install |
+| F52 | Before an opened copy is shown again it is hashed and compared with the hash made when it was written, and the locked file must still be the same one. Never after the backup is locked again | One whole copy for each repeated click |
+
+The adb steps are in [adb_install.cpp](https://raw.githubusercontent.com/LineageOS/android_packages_modules_adb/lineage-21.0/client/adb_install.cpp).
+
+**Saves time or reading (9)**
+
+| Id | How the check stays | First |
+|---|---|---|
+| F7 | One `syncfs` for a batch, through a folder opened before the first write, so an earlier error counts and a pulled drive is noticed; then one `fsync`, because on FAT `syncfs` does not tell the drive to empty its own memory. Kernels before 5.8: as today | A test on Linux |
+| N4 | A job that only read flushes the folder that held its lock, not the whole drive | With F7 |
+| F15 | The same listing, only of the folders the restore touches; a storage that does not answer still stops the restore | A phone test |
+| F46 | The inbox folder is made once, and again after a failed batch | With F16 |
+| F49 | The first look uses size and time; the full hash right before each delete stays | N6 first, then a phone test |
+| F48 | A photo compared in full once is skipped while both files keep the same ID, size, time and change time. FAT and exFAT: as today | A test with changed files |
+| F34 | A finished run notes in its record that nothing was left over; only runs without that note are searched | Measure the search |
+| F17 | A plain photo's preview is read alone once the little check at every backup finds damage instead. Locked photos: as today | The little check |
+| F10 | The marker is skipped only when a look first finds no file, list, leftover or old password file to change | Last: two tiny files on a rare press |
+
+**Stays: nothing worth gaining (9)**
+
+- F12: the flush of a copy opened in another program. A 300 MB copy looked at for ten seconds: 300 MB with the flush, 104 MB without it. Windows writes the rest when it is open for longer, and
+  the flush is what reports a failed write.
+- F18: both saves of the signatures. F2, F4 and F19 make them rare.
+- F31: no wasted byte is proven. F32: four small looks per command guard the adb signature. F35: adb's own copies must be read once to get a sum.
+- F44: a few KB for each restore. F50: a walk that only reads. F56: a few small looks. F59: one short question that must stay the last one.
+
+So 55 of the 64 get a fix and 9 stay.
+
+Measured on 23 December with made-up files, two rounds on each drive, every file read back and equal: 1,000 (SSD) and 200 (stick) renamed files of 8 KB, 2,000 and 400 unpacked files of 8 KB,
+500 and 100 photos of 100 KB. It is a stand-in, not the app.
+
+## Small faults found on the way
 
 - N6: "Free up space" can put a changed file back over a new one that appeared on the phone in between. `mv -n` and a look afterwards close it.
+- N8 (Linux): the flush before "Free up space" deletes from the phone opens the drive only then, so it can miss an earlier failed write, and on FAT it does not empty the drive's own memory. Each copy was flushed
+  on its own when it was made, so this is a second safeguard with a gap. The fix is the one of F7.
 - N7: when Explorer does not start, the plain copy just made is forgotten until the app closes.
 
 ## Questions for the owner
