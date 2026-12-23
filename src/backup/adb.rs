@@ -223,10 +223,15 @@ pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), Strin
 }
 
 /// Lists what the top of the storage at `root` holds, folders with a `/` after their name, then
-/// an end line with the exit code.
+/// an end line with the exit code. It asks the phone's own shell (mksh) instead of `ls`: the
+/// `ls` in Android 6 is toolbox's, which knows only `l n s R d Z a F i` and fails on `ls -1Ap`
+/// with "Unknown option" (<https://android.googlesource.com/platform/system/core/+/refs/tags/android-6.0.1_r81/toolbox/ls.c>).
+/// `ls -aF` is no help: Android 6 prints the kind before the name and newer Androids after it.
+/// `print -r --` is a mksh builtin, so no program starts per name. A storage that cannot be
+/// read ends with a code other than 0, from `cd` and `[ -r . ]`.
 fn tops_command(root: &str) -> String {
     format!(
-        "echo; ls -1Ap {}; echo {DATA_END}$?",
+        "echo; cd {} && [ -r . ] && for f in * .*; do case $f in .|..) continue ;; esac; if [ -d \"$f\" ]; then print -r -- \"$f/\"; elif [ -f \"$f\" ]; then print -r -- \"$f\"; fi; done; echo {DATA_END}$?",
         sh_quote(&format!("{root}/"))
     )
 }
@@ -1833,6 +1838,14 @@ mod tests {
         assert_eq!(crate::disk::walks() - walks, 1);
     }
 
+    #[test]
+    fn tops_command_quotes_a_root_with_a_quote_and_space_and_calls_no_ls() {
+        let cmd = tops_command("/sdcard/Jo's phone");
+
+        assert!(cmd.contains("cd '/sdcard/Jo'\\''s phone/' &&"), "{cmd}");
+        assert!(!cmd.contains("ls "), "{cmd}");
+    }
+
     /// A sealed copy is hashed as it is sealed: it is not queued to be read again. A plain one
     /// still is.
     #[test]
@@ -2991,6 +3004,36 @@ mod tests {
             let list = complete(&said).expect("the end line, saying no error");
             assert!(list.starts_with("Row:"), "{said}");
             assert_eq!(list, shell(&serial(), contacts));
+        }
+
+        /// The quick folder list names the same top folders as the whole listing, including a
+        /// top folder whose name has a quote, a space, a `$` and a non-ASCII letter.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_folders_to_choose_from_are_the_ones_the_whole_listing_finds() {
+            let folder = "E2E top's $x é";
+            let path = format!("/sdcard/{folder}");
+            shell(
+                &serial(),
+                &format!(
+                    "mkdir -p {} && echo x > {}",
+                    sh_quote(&path),
+                    sh_quote(&format!("{path}/small.txt"))
+                ),
+            );
+            let folders = read_folders(&phone());
+            let sizes = read_sizes(&phone());
+            shell(&serial(), &format!("rm -rf {}", sh_quote(&path)));
+            let (folders, (files, _)) = (folders.unwrap(), sizes.unwrap());
+
+            assert!(folders.iter().any(|f| f == folder), "{folders:?}");
+            assert!(folders.iter().any(|f| f == "E2E"), "{folders:?}");
+            let wrong: Vec<&str> = files
+                .iter()
+                .map(|(p, _)| p.split_once('/').map_or("", |(top, _)| top))
+                .filter(|top| !folders.iter().any(|f| f == top))
+                .collect();
+            assert!(wrong.is_empty(), "{wrong:?} are not in {folders:?}");
         }
 
         /// The files under files/E2E that the backup's report lists as copied by its latest run,

@@ -1416,11 +1416,11 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .collect();
         return names(out + "__pb_end=0\n");
     }
-    if let Some(rest) = line.strip_prefix("echo; ls -1Ap ") {
-        let root = words(rest.trim_end_matches("; echo __pb_end=$?"))
-            .first()
-            .cloned()
-            .unwrap_or_default();
+    if let Some(rest) = line.strip_prefix("echo; cd ") {
+        let root = words(rest).first().cloned().unwrap_or_default();
+        if s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
+            return "__pb_end=1\n".to_string();
+        }
         let tops: std::collections::BTreeSet<String> = s
             .files
             .keys()

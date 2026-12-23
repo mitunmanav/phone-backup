@@ -803,6 +803,17 @@ fn the_folders_to_choose_from_come_without_listing_every_file() {
     assert!(!phone.shell_lines().iter().any(|l| l.contains("find ")));
 }
 
+#[test]
+fn an_unreadable_storage_gives_an_error_for_the_folders_to_choose_from() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.unreadable("/sdcard");
+
+    let folders = read_folders(&phone);
+
+    assert!(folders.is_err(), "{folders:?}");
+}
+
 /// A job that starts presses Stop on the reading of the sizes: it ends at once and asks the
 /// phone nothing more, so it never reads the phone beside the job.
 #[test]

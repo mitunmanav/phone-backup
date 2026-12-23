@@ -625,7 +625,8 @@ Numbers 154 to 216 belong to branches of later versions.
      it to add platform-tools by hand and press Check again. Look for: the phone shows up.
 221. [manual] Folders before sizes: on a phone with over 50,000 files, open Choose folders and files
      right after plugging it in. Look for: the folders can be ticked within a few seconds, and
-     their sizes come later.
+     their sizes come later. The phone test `the_folders_to_choose_from_are_the_ones_the_whole_listing_finds`
+     checks the same list on the Android 6 and 14 emulators.
 
 ## Linux
 
