@@ -524,21 +524,35 @@ fn install_adb(
     dir: &Path,
     signed: &dyn Fn(&Path) -> bool,
 ) -> Result<(), String> {
+    let missing = "The download did not contain adb. Try again.";
+    // Only the files that are kept are unpacked. tar fails when the zip lacks one.
     run_tool(
         windows_tool("tar.exe")
             .arg("-xf")
             .arg(zip)
             .arg("-C")
-            .arg(part),
+            .arg(part)
+            .args(
+                ["adb.exe"]
+                    .iter()
+                    .chain(&ADB_DLLS)
+                    .map(|f| format!("platform-tools/{f}")),
+            ),
     )
-    .map_err(|e| format!("Could not unpack adb ({e}). Try again."))?;
+    .map_err(|e| {
+        if e.contains("Not found in archive") {
+            missing.into()
+        } else {
+            format!("Could not unpack adb ({e}). Try again.")
+        }
+    })?;
     let unpacked = part.join("platform-tools");
     if !["adb.exe"]
         .iter()
         .chain(&ADB_DLLS)
         .all(|f| unpacked.join(f).is_file())
     {
-        return Err("The download did not contain adb. Try again.".into());
+        return Err(missing.into());
     }
     if !["adb.exe"]
         .iter()
@@ -720,7 +734,7 @@ mod tests {
         assert!(install_adb(&broken, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
 
-        fs::remove_dir_all(part.join("platform-tools")).unwrap();
+        fs::remove_dir_all(part.join("platform-tools")).ok();
         install_adb(&whole, &part, &dir, &|_| true).unwrap();
         assert!(dir.join("platform-tools/adb.exe").is_file());
 
@@ -746,6 +760,37 @@ mod tests {
 
         assert!(install_adb(&zip, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn only_the_three_files_adb_needs_are_unpacked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        let tools = src.join("platform-tools");
+        fs::create_dir_all(tools.join("lib64")).unwrap();
+        fs::create_dir_all(&part).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for file in ["adb.exe", "fastboot.exe", "lib64/other.dll"]
+            .iter()
+            .chain(&ADB_DLLS)
+        {
+            fs::write(tools.join(file), "").unwrap();
+        }
+        let whole = zip_platform_tools(&src, &root.join("whole.zip"));
+        fs::remove_file(tools.join(ADB_DLLS[1])).unwrap();
+        let short = zip_platform_tools(&src, &root.join("short.zip"));
+
+        let said = install_adb(&short, &part, &dir, &|_| true).unwrap_err();
+        assert_eq!(said, "The download did not contain adb. Try again.");
+        assert!(!dir.join("platform-tools").exists());
+
+        fs::remove_dir_all(part.join("platform-tools")).unwrap();
+        install_adb(&whole, &part, &dir, &|_| true).unwrap();
+        assert!(dir.join("platform-tools/adb.exe").is_file());
+        assert!(!part.join("platform-tools/fastboot.exe").exists());
+        assert!(!part.join("platform-tools/lib64").exists());
     }
 
     #[cfg(windows)]
