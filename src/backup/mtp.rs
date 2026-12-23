@@ -27,7 +27,7 @@ use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, locked};
 use crate::phone::{TWO_MTP, is_phone};
-use crate::store::{Incoming, Sums, plain_path, plain_size, sealing_adds};
+use crate::store::{Incoming, Sums, Tee, plain_path, plain_size, sealing_adds};
 use crate::words::{count, size};
 use bytes::Bytes;
 use futures_util::stream;
@@ -1021,8 +1021,12 @@ impl From<mtp_rs::Error> for Fail {
 /// Downloads one file beside its place and, once it is whole, hands it back ready to take it
 /// (see `Walked::replace`). `local` ends in `.pbenc` when it is sealed with `seal`: then the
 /// bytes are sealed as they arrive, and never reach the drive open. The copy keeps `phone_time`,
-/// the file's time on the phone, when the phone gave one. When the download has the SHA-256
-/// `same_as` (the backup's copy's), it is dropped and the copy stays.
+/// the file's time on the phone, when the phone gave one.
+///
+/// With `same_as`, the SHA-256 of the backup's copy, the file is first only compared: its bytes
+/// are hashed as they arrive and nothing is written here. When they are the copy's, it stays. When
+/// not, the file is downloaded once more, to be kept, with every check made again: it may have
+/// changed in between, so nothing of the first download counts for the second.
 async fn download(
     storage: &Storage,
     handle: ObjectHandle,
@@ -1032,17 +1036,53 @@ async fn download(
     seal: Option<&crypt::Key>,
     same_as: Option<&str>,
 ) -> Result<Got, Fail> {
+    if let Some(same_as) = same_as {
+        let mut hashed = Tee::new(io::sink(), true);
+        receive(storage, handle, size, phone_time, &mut hashed).await?;
+        let sum = hashed.finish().1;
+        if let Some(sum) = sum.filter(|sum| sum.eq_ignore_ascii_case(same_as)) {
+            // A plain copy's checksum is that of the file's own bytes; a sealed copy's is of its
+            // sealed bytes, which are not read here.
+            return Ok(Got::Kept(seal.is_none().then_some(sum)));
+        }
+        // No download runs now, so Pause can wait here too.
+        if hold() {
+            return Err(Fail::Stopped);
+        }
+    }
     if let Some(dir) = local.parent() {
         fs::create_dir_all(dir)?;
     }
     let mut staged = Staged::new(local)?;
-    let mut dl = storage.download(handle, ByteRange::Full).await?;
-    let mut got = 0;
     let mut out = Incoming::new(
         staged.file()?,
         seal.map(|key| (key, local)),
         same_as.is_some(),
     )?;
+    receive(storage, handle, size, phone_time, &mut out).await?;
+    // Only now is the copy ended: one that failed a check does not open when it is sealed.
+    let (_, Sums { own, sum }) = out.finish()?;
+    // Changed back since it was compared: the copy stays after all.
+    if let Some(same_as) = same_as
+        && own.is_some_and(|own| own.eq_ignore_ascii_case(same_as))
+    {
+        return Ok(Got::Kept(seal.is_none().then_some(sum)));
+    }
+    date(&mut staged, phone_time)?;
+    Ok(Got::Ready(staged, sum))
+}
+
+/// Downloads one file of `size` bytes, dated `phone_time`, into `out`. Ok only when it came whole
+/// and the phone says it is still the file that was listed.
+async fn receive(
+    storage: &Storage,
+    handle: ObjectHandle,
+    size: u64,
+    phone_time: Option<i64>,
+    out: &mut impl Write,
+) -> Result<(), Fail> {
+    let mut dl = storage.download(handle, ByteRange::Full).await?;
+    let mut got = 0;
     while let Some(chunk) = dl.next_chunk().await {
         if stopped() {
             return Err(Fail::Stopped);
@@ -1066,17 +1106,7 @@ async fn download(
     if !unchanged_during_copy((size, phone_time), after) {
         return Err(Fail::Other(CHANGED.into()));
     }
-    // Only now is the copy ended: one that failed a check above does not open when it is sealed.
-    let (_, Sums { own, sum }) = out.finish()?;
-    if let Some(same_as) = same_as
-        && own.is_some_and(|own| own.eq_ignore_ascii_case(same_as))
-    {
-        // The plain copy's checksum is the download's; a sealed copy's is of its sealed bytes,
-        // which differ each time.
-        return Ok(Got::Kept(seal.is_none().then_some(sum)));
-    }
-    date(&mut staged, phone_time)?;
-    Ok(Got::Ready(staged, sum))
+    Ok(())
 }
 
 /// What became of a whole download, with the checksum of the copy the backup keeps, as
@@ -2456,6 +2486,181 @@ mod tests {
                     break;
                 }
             }
+        }
+    }
+
+    /// The bytes of three photos of one size: one is told from another by its contents alone.
+    const FIRST: &str = "the 1st";
+    const SECOND: &str = "the 2nd";
+    const THIRD: &str = "the 3rd";
+
+    /// Saves the photo a.jpg, made of `what`, on `phone`, always with the same time.
+    fn put_dated(phone: &Path, what: &str) {
+        let at = phone.join("DCIM/a.jpg");
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, photo(what)).unwrap();
+        let at = fs::File::options().write(true).open(at).unwrap();
+        at.set_modified(system_time(PHONE_TIME).unwrap()).unwrap();
+    }
+
+    /// A phone with [`FIRST`], and a backup of it in the folder returned, with a password or none.
+    fn backed_up_first(password: bool) -> (Phone, tempfile::TempDir, PathBuf) {
+        use crate::password::{Scope, protect, set_password};
+        let phone = Phone::new();
+        put_dated(phone.dir.path(), FIRST);
+        let dest = tempfile::tempdir().unwrap();
+        let root = back_up(dest.path(), false).unwrap().root;
+        if password {
+            set_password(&root, "pw", Scope::All).unwrap();
+            protect(&root, &|_| {}).unwrap();
+        }
+        (phone, dest, root)
+    }
+
+    /// The backup's copy of a.jpg, whole and with its own sum when it has one.
+    fn copy_of_a(root: &Path, at: &str) -> Vec<u8> {
+        let copy = crate::store::stored(&root.join("files/DCIM/a.jpg")).expect("the photo is gone");
+        if let Some(sum) = load_sums(root)
+            .unwrap()
+            .get(&backup_rel(root, &copy).unwrap())
+        {
+            assert_eq!(*sum, sha256(&copy).unwrap(), "{at}");
+        }
+        crate::store::read_file(&copy).unwrap().to_vec()
+    }
+
+    #[test]
+    fn checking_the_contents_of_unchanged_files_makes_no_file() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        for password in [false, true] {
+            let (_phone, dest, root) = backed_up_first(password);
+            back_up(dest.path(), false).unwrap();
+            // Each file made, flushed, renamed or removed is a step.
+            let steps = |check_contents: bool| {
+                let steps = Rc::new(Cell::new(0));
+                let counted = Rc::clone(&steps);
+                let look = move || counted.set(counted.get() + 1);
+                let s = at_each_step(look, || back_up(dest.path(), check_contents)).unwrap();
+                assert!(s.errors.is_empty() && s.copied == 0, "{:?}", s.errors);
+                steps.get()
+            };
+
+            assert_eq!(steps(true), steps(false), "password: {password}");
+
+            assert!(copy_of_a(&root, "unchanged") == photo(FIRST));
+            crate::password::forget(&root);
+        }
+    }
+
+    /// A photo changed in its contents alone, found by "Check file contents", in a backup cut off
+    /// at each step, alone or with nothing working after.
+    #[test]
+    fn a_photo_that_differs_inside_is_replaced_whole_or_not_at_all_cut_off_at_any_step() {
+        for password in [false, true] {
+            let (phone, dest, root) = backed_up_first(password);
+            put_dated(phone.dir.path(), SECOND);
+            let kept = tempfile::tempdir().unwrap();
+            copy_backups(dest.path(), kept.path());
+            for after in [After::Works, After::Fails] {
+                for n in 0.. {
+                    fs::remove_dir_all(&root).unwrap();
+                    copy_backups(kept.path(), dest.path());
+                    let at = format!("step {n}, {after:?}, password: {password}");
+
+                    let (done, cut) = cut_off(n, after, || back_up(dest.path(), true));
+
+                    let now = copy_of_a(&root, &at);
+                    assert!(now == photo(FIRST) || now == photo(SECOND), "{at}");
+                    let open = files_holding(dest.path(), OPEN_BYTES);
+                    assert!(!password || open.is_empty(), "{at}: {open:?}");
+                    if !cut {
+                        assert_eq!(done.unwrap().copied, 1);
+                        assert!(now == photo(SECOND));
+                        let old = runs(&root).pop().unwrap().replaced.pop().unwrap();
+                        assert!(old.sum.is_some(), "the old copy is in history with its sum");
+                        break;
+                    }
+                    back_up(dest.path(), true).unwrap();
+                    assert!(copy_of_a(&root, &at) == photo(SECOND), "{at}");
+                }
+            }
+            crate::password::forget(&root);
+        }
+    }
+
+    /// The phone's photo changes, or Stop is pressed, at each step of a backup that checks
+    /// contents, so also after its photo was compared and before it is downloaded to be kept: the
+    /// copy kept is the one that came last, with its own sum, or the older one.
+    #[test]
+    fn a_photo_that_changes_after_it_was_compared_is_kept_as_it_came_last() {
+        use crate::job::Cancel;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Then {
+            /// It holds other bytes, its size and time the same.
+            Third,
+            /// It holds what the backup's copy holds again.
+            Back,
+            /// It is cut short.
+            Shorter,
+            Stop,
+        }
+        for password in [false, true] {
+            let (phone, dest, root) = backed_up_first(password);
+            let kept = tempfile::tempdir().unwrap();
+            copy_backups(dest.path(), kept.path());
+            for then in [Then::Third, Then::Back, Then::Shorter, Then::Stop] {
+                let mut results = HashSet::new();
+                for n in 0.. {
+                    fs::remove_dir_all(&root).unwrap();
+                    copy_backups(kept.path(), dest.path());
+                    put_dated(phone.dir.path(), SECOND);
+                    let at = format!("step {n}, {then:?}, password: {password}");
+                    let (on_phone, cancel) = (phone.dir.path().to_path_buf(), Cancel::default());
+                    let job = cancel.enter();
+                    let step = Rc::new(Cell::new(0));
+                    let steps = Rc::clone(&step);
+                    let look = move || {
+                        if steps.replace(steps.get() + 1) != n {
+                            return;
+                        }
+                        match then {
+                            Then::Third => put_dated(&on_phone, THIRD),
+                            Then::Back => put_dated(&on_phone, FIRST),
+                            Then::Shorter => fs::write(on_phone.join("DCIM/a.jpg"), "x").unwrap(),
+                            Then::Stop => cancel.stop(),
+                        }
+                    };
+
+                    let done = at_each_step(look, || back_up(dest.path(), true));
+                    drop(job);
+
+                    let now = copy_of_a(&root, &at);
+                    let whole = [FIRST, SECOND, THIRD].into_iter().find(|w| now == photo(w));
+                    let left = every_file(&root.join("files"));
+                    assert_eq!(left.len(), 1, "{at}: {left:?}");
+                    results.insert((
+                        whole.unwrap_or_else(|| panic!("{at}: a mixed copy")),
+                        done.as_ref().map_or(0, |s| s.copied),
+                        done.is_ok_and(|s| s.errors.is_empty()),
+                    ));
+                    if step.get() <= n {
+                        break;
+                    }
+                }
+                // What each moment of the change led to: what is kept, copied, and without error.
+                let mut want = vec![(SECOND, 1, true)];
+                want.extend(match then {
+                    Then::Third => vec![(THIRD, 1, true)],
+                    Then::Back => vec![(FIRST, 0, true)],
+                    Then::Shorter => vec![(FIRST, 0, false)],
+                    Then::Stop => vec![(FIRST, 0, false), (SECOND, 0, false)],
+                });
+                assert_eq!(results, want.into_iter().collect(), "{then:?}, {password}");
+            }
+            crate::password::forget(&root);
         }
     }
 
