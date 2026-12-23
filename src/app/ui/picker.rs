@@ -661,6 +661,8 @@ fn said(ui: &mut egui::Ui, t: &Tokens, p: &Picker, seen: &mut Seen) {
 
 /// A phone file being copied to this computer, to be opened once it is here.
 pub(crate) struct Fetch {
+    /// The serial number of the phone it comes from.
+    serial: String,
     /// Its place on the phone, as the picker lists it.
     key: PathBuf,
     /// Where it is copied to.
@@ -762,6 +764,19 @@ fn start_viewer(path: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     phone::start_alone(phone::explorer().arg(path))
+}
+
+/// Copies the phone's file `rel` to `to`. A test asks no phone.
+fn pull_from_phone(
+    serial: &str,
+    rel: &str,
+    to: &Path,
+    stop: &std::sync::atomic::AtomicBool,
+) -> Result<(), String> {
+    if cfg!(test) {
+        return Err("A test has no phone.".into());
+    }
+    backup::pull_one(serial, rel, to, stop)
 }
 
 /// The order the picker shows its files in.
@@ -1435,6 +1450,21 @@ impl App {
         };
         let serial = serial.clone();
         let Some(p) = &mut self.picker else { return };
+        // Already coming from this phone: the copy goes on, only what follows it may change.
+        // Before the look for free room, which what has come already counts against.
+        if let Some(f) = &mut p.fetch
+            && f.key == key
+            && f.serial == serial
+        {
+            f.large = large;
+            p.said = None;
+            if large {
+                p.big = Some((key, None));
+            } else {
+                p.big.take_if(|(k, _)| *k == key);
+            }
+            return;
+        }
         let total = p
             .files
             .as_ref()
@@ -1460,6 +1490,7 @@ impl App {
         let to = copy_path(&dir, &key);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         p.fetch = Some(Fetch {
+            serial: serial.clone(),
             key: key.clone(),
             to: to.clone(),
             total,
@@ -1472,7 +1503,7 @@ impl App {
         let rel = key.to_string_lossy().into_owned();
         let into = to.clone();
         self.later(
-            move || backup::pull_one(&serial, &rel, &into, &stop),
+            move || pull_from_phone(&serial, &rel, &into, &stop),
             move |app, r| app.fetched(&to, r.and_then(|r| r)),
         );
     }
@@ -1863,6 +1894,99 @@ mod tests {
         close(app, root);
     }
 
+    /// A window copying `a.mp4` from the phone "one", to open `large` or not.
+    fn copying(large: bool) -> (App, PathBuf, Arc<AtomicBool>) {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.sizes = Some(("one".into(), None));
+        app.picker = Some(picker_of(vec![
+            ("a.mp4".into(), 1, 0),
+            ("b.mp4".into(), 1, 0),
+        ]));
+        app.fetch("a.mp4".into(), large);
+        let f = fetch_of(&app);
+        let (to, stop) = (f.to.clone(), f.stop.clone());
+        (app, to, stop)
+    }
+
+    fn fetch_of(app: &App) -> &Fetch {
+        app.picker.as_ref().unwrap().fetch.as_ref().unwrap()
+    }
+
+    /// Removes the folders made for copies to `first` and to where one is coming now.
+    fn remove_slots(app: &App, first: &Path) {
+        for to in [first, &fetch_of(app).to] {
+            let _ = fs::remove_dir(to.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_second_click_on_a_file_being_copied_from_the_phone_lets_the_copy_go_on() {
+        let (mut app, to, stop) = copying(false);
+        // What has come of it already counts against the free room.
+        FREE_TO_OPEN.set(Some(0));
+
+        app.fetch("a.mp4".into(), false);
+
+        FREE_TO_OPEN.set(None);
+        assert!(!stop.load(Ordering::Relaxed));
+        assert_eq!(fetch_of(&app).to, to);
+        assert!(app.picker.as_ref().unwrap().said.is_none());
+        remove_slots(&app, &to);
+    }
+
+    #[test]
+    fn a_newer_wish_to_see_it_large_keeps_the_running_copy() {
+        let (mut app, to, stop) = copying(false);
+
+        app.fetch("a.mp4".into(), true);
+
+        assert!(!stop.load(Ordering::Relaxed));
+        assert_eq!(fetch_of(&app).to, to);
+        assert!(fetch_of(&app).large);
+        let big = &app.picker.as_ref().unwrap().big;
+        assert!(big.as_ref().is_some_and(|(k, _)| k == Path::new("a.mp4")));
+        remove_slots(&app, &to);
+    }
+
+    #[test]
+    fn a_newer_wish_to_open_it_elsewhere_keeps_the_running_copy() {
+        let (mut app, to, stop) = copying(true);
+
+        app.fetch("a.mp4".into(), false);
+
+        assert!(!stop.load(Ordering::Relaxed));
+        assert_eq!(fetch_of(&app).to, to);
+        assert!(!fetch_of(&app).large);
+        assert!(app.picker.as_ref().unwrap().big.is_none());
+        remove_slots(&app, &to);
+    }
+
+    #[test]
+    fn another_phone_file_ends_the_running_copy() {
+        let (mut app, to, stop) = copying(false);
+
+        app.fetch("b.mp4".into(), false);
+
+        assert!(stop.load(Ordering::Relaxed));
+        assert_eq!(fetch_of(&app).key, Path::new("b.mp4"));
+        remove_slots(&app, &to);
+    }
+
+    #[test]
+    fn the_same_file_of_another_phone_ends_the_running_copy() {
+        let (mut app, to, stop) = copying(false);
+        app.sizes = Some(("two".into(), None));
+
+        app.fetch("a.mp4".into(), false);
+
+        assert!(stop.load(Ordering::Relaxed));
+        assert_ne!(fetch_of(&app).to, to);
+        remove_slots(&app, &to);
+    }
+
     #[test]
     fn a_quick_a_b_a_shows_a_and_each_copy_goes_with_the_picker_once_it_ends() {
         let mut app = App::with(
@@ -1877,6 +2001,7 @@ mod tests {
             Path::new("slot3").join("a.jpg"),
         );
         p.fetch = Some(Fetch {
+            serial: "one".into(),
             key: a.clone(),
             to: third.clone(),
             total: 1,
