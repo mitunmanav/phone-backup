@@ -1224,9 +1224,7 @@ impl eframe::App for App {
     }
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        if self.keeper.on_disk() && !test_run() {
-            prefs::leave_old_file(storage);
-        }
+        self.keeper.leave_old_file(storage);
     }
 }
 

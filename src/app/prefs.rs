@@ -231,6 +231,9 @@ const OLD_FILE: &str = "app.ron";
 /// as that move, so it is never read again: it could name an earlier backup folder.
 const MOVED: &str = "settings_moved";
 
+/// The key of the window's size and place in [`OLD_FILE`], which eframe reads itself.
+const WINDOW: &str = "window";
+
 /// The key egui's memory had in [`OLD_FILE`]: read once for the theme and the zoom.
 const EGUI: &str = "egui";
 
@@ -275,6 +278,8 @@ pub(crate) struct Keeper {
     saving: Option<(Values, mpsc::Receiver<io::Result<()>>)>,
     /// Why the last save failed.
     pub(crate) problem: Option<String>,
+    /// The settings of older versions in [`OLD_FILE`] that nothing reads any more.
+    unread: Vec<String>,
 }
 
 /// One text as eframe's storage, whatever the key: eframe's own reader then takes it apart.
@@ -319,14 +324,19 @@ pub(crate) fn load(dir: Option<PathBuf>, save: bool) -> Loaded {
             why,
         })
     };
-    match disk::read_settings(&path, disk::parse_settings) {
+    let old = dir.join(OLD_FILE);
+    let in_old = disk::read_settings(&old, parse_old);
+    let names: Vec<String> = match &in_old {
+        disk::SettingsFile::Read(kv) => kv.keys().cloned().collect(),
+        _ => Vec::new(),
+    };
+    let mut loaded = match disk::read_settings(&path, disk::parse_settings) {
         disk::SettingsFile::Read(kv) => ready(kept, kv, true),
         disk::SettingsFile::Unreadable(why) => lost(path, why),
         disk::SettingsFile::Missing => {
-            let old = dir.join(OLD_FILE);
             // Settings of their own were here and could not be read: the old ones are older.
             let set_aside = dir.join(format!("{FILE}.unreadable")).exists();
-            match disk::read_settings(&old, parse_old) {
+            match in_old {
                 disk::SettingsFile::Unreadable(why) => lost(old, why),
                 disk::SettingsFile::Read(kv)
                     if kv.contains_key("dest") && !kv.contains_key(MOVED) && !set_aside =>
@@ -340,7 +350,12 @@ pub(crate) fn load(dir: Option<PathBuf>, save: bool) -> Loaded {
                 _ => first_start(kept),
             }
         }
+    };
+    if let Loaded::Ready(_, keeper) = &mut loaded {
+        let read = |name: &str| keeper.held.contains_key(name) || [WINDOW, MOVED].contains(&name);
+        keeper.unread = names.into_iter().filter(|name| !read(name)).collect();
     }
+    loaded
 }
 
 fn first_start(path: Option<PathBuf>) -> Loaded {
@@ -358,21 +373,10 @@ fn ready(path: Option<PathBuf>, kv: Values, on_disk: bool) -> Loaded {
         next_look: None,
         saving: None,
         problem: None,
+        unread: Vec::new(),
     };
     keeper.held = keeper.to_save(&prefs);
     Loaded::Ready(Box::new(prefs), keeper)
-}
-
-/// eframe's file no longer needs to hold what it held of egui, and says that its settings moved.
-/// Its other lines stay, so an older version still starts with them. Only once the settings are
-/// safe in their own file.
-pub(crate) fn leave_old_file(storage: &mut dyn eframe::Storage) {
-    if storage.get_string("dest").is_some() && storage.get_string(MOVED).is_none() {
-        storage.set_string(MOVED, "1".into());
-    }
-    if storage.get_string(EGUI).is_some() {
-        storage.remove_string(EGUI);
-    }
 }
 
 impl Lost {
@@ -401,12 +405,25 @@ impl Keeper {
             next_look: None,
             saving: None,
             problem: None,
+            unread: Vec::new(),
         }
     }
 
-    /// The settings are in their own file.
-    pub(crate) fn on_disk(&self) -> bool {
-        self.on_disk
+    /// eframe's file no longer needs to hold what it held of egui, nor settings nothing reads,
+    /// and says that its settings moved. Its other lines stay, so an older version still starts with them. Only once the
+    /// settings are safe in their own file.
+    pub(crate) fn leave_old_file(&self, storage: &mut dyn eframe::Storage) {
+        if self.path.is_none() || !self.on_disk {
+            return;
+        }
+        if storage.get_string("dest").is_some() && storage.get_string(MOVED).is_none() {
+            storage.set_string(MOVED, "1".into());
+        }
+        for name in self.unread.iter().map(String::as_str).chain([EGUI]) {
+            if storage.get_string(name).is_some() {
+                storage.remove_string(name);
+            }
+        }
     }
 
     fn to_save(&self, prefs: &Prefs) -> Values {
@@ -658,6 +675,11 @@ mod tests {
         fn flush(&mut self) {}
     }
 
+    /// What eframe reads from its file at the start.
+    fn old_storage(old: &Path) -> Kv {
+        Kv(eframe::get_value(&Text(&fs::read_to_string(old).unwrap()), "").unwrap())
+    }
+
     fn ready_in(dir: &Path) -> (Box<Prefs>, Keeper) {
         match load(Some(dir.to_path_buf()), true) {
             Loaded::Ready(prefs, keeper) => (prefs, keeper),
@@ -707,7 +729,7 @@ mod tests {
         assert_eq!(prefs.theme, egui::ThemePreference::Light);
         assert_eq!(prefs.zoom, 1.25);
         // Safe in their own file before the window is made; the old file is as it was.
-        assert!(keeper.on_disk());
+        assert!(keeper.on_disk);
         assert!(dir.path().join(FILE).is_file());
         assert_eq!(fs::read(&old).unwrap(), before);
         // From now on the old file is not asked.
@@ -719,12 +741,10 @@ mod tests {
     fn an_old_file_whose_settings_moved_never_gives_its_backup_folder_again() {
         let dir = tempfile::tempdir().unwrap();
         let old = old_file(dir.path(), &folder("Old backups"));
-        ready_in(dir.path());
+        let (_, keeper) = ready_in(dir.path());
         // What eframe saves after that.
-        let mut kv: BTreeMap<String, String> =
-            eframe::get_value(&Text(&fs::read_to_string(&old).unwrap()), "").unwrap();
-        let mut storage = Kv(std::mem::take(&mut kv));
-        leave_old_file(&mut storage);
+        let mut storage = old_storage(&old);
+        keeper.leave_old_file(&mut storage);
         let mut whole = Kv::default();
         eframe::set_value(&mut whole, "file", &storage.0);
         fs::write(&old, &whole.0["file"]).unwrap();
@@ -736,6 +756,35 @@ mod tests {
         let (prefs, _) = ready_in(dir.path());
         assert!(prefs.first_run);
         assert_eq!(prefs.dest, default_dest());
+    }
+
+    #[test]
+    fn settings_of_older_versions_that_nothing_reads_are_saved_nowhere() {
+        // Moved now, or in an earlier run that ended before eframe saved its file.
+        for moved_before in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let old = old_file(dir.path(), &folder("Old backups"));
+            if moved_before {
+                ready_in(dir.path());
+            }
+
+            let (prefs, keeper) = ready_in(dir.path());
+            let mut storage = old_storage(&old);
+            assert!(storage.0.contains_key("clouds"));
+            keeper.leave_old_file(&mut storage);
+
+            assert_eq!(prefs.dest, Path::new(&folder("Old backups")));
+            let disk::SettingsFile::Read(own) =
+                disk::read_settings(&dir.path().join(FILE), disk::parse_settings)
+            else {
+                panic!("not saved")
+            };
+            for kept in [&own, &storage.0] {
+                assert!(!kept.keys().any(|k| k.starts_with("cloud")), "{kept:?}");
+                assert_eq!(kept["dest"], folder("Old backups"));
+            }
+            assert_eq!(storage.0["window"], "(size:1)");
+        }
     }
 
     #[test]
@@ -825,13 +874,13 @@ mod tests {
 
         assert!(look(&mut keeper, &prefs));
         assert!(!look(&mut keeper, &prefs), "not at once");
-        assert!(keeper.problem.is_some() && !keeper.on_disk());
+        assert!(keeper.problem.is_some() && !keeper.on_disk);
 
         fs::remove_dir_all(&file).unwrap();
         keeper.next_look = None;
         assert!(look(&mut keeper, &prefs));
         assert!(!look(&mut keeper, &prefs));
-        assert!(keeper.problem.is_none() && keeper.on_disk());
+        assert!(keeper.problem.is_none() && keeper.on_disk);
     }
 
     #[test]
