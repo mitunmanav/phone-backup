@@ -77,7 +77,7 @@ After F1 a file is no longer there twice, except when adb.exe copies it. F13 is 
 
 ## Group 2: locked files written once (F1, F21)
 
-1. **A sealing writer in `src/store.rs`.** Bytes go in, locked bytes come out. It holds one chunk back, because the last chunk is marked in the file, and ends only on an explicit "finished". It gives both sums, of the plain
+1. **A sealing writer in `src/store.rs` (built).** Bytes go in, locked bytes come out. It holds one chunk back, because the last chunk is marked in the file, and ends only on an explicit "finished". It gives both sums, of the plain
    and of the locked bytes. Dropped without that call, it leaves a file that does not open. Tests: same result as today's sealing for sizes 0, 1, one chunk less one, one chunk, one chunk more one, many; cut at every step.
 2. **File transfer** (`src/backup/mtp.rs` `download`): writes through it. Size and second look at the phone come before "finished".
 3. **USB debugging, one file at a time** (`src/phone/link.rs` `fetch_on`, `src/backup/pull.rs`): the final place, and so the key's place, is passed down. adb.exe's own copies: as today.

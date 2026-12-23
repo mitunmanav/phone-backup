@@ -441,23 +441,151 @@ fn encrypt_chunks(
         };
         let last = m == 0;
         let msg = cur.get_mut(..n).ok_or_else(chunk_too_long)?;
-        let nonce = chunk_nonce(i, last);
-        // Sealed where it lies, then written with its tag after it: the same bytes as a sealed
-        // copy made beside it, without a new buffer for each chunk.
-        let tag = cipher
-            .encrypt_inout_detached(&nonce, aad.as_deref().unwrap_or_default(), msg.into())
-            .map_err(|_| io::Error::other("could not seal a chunk"))?;
-        w.write_all(msg)?;
-        w.write_all(&tag)?;
+        let aad = aad.as_deref().unwrap_or_default();
+        seal_chunk(&cipher, aad, (i, last), msg, w)?;
         total = total.saturating_add(n as u64);
         if last {
             return Ok(total);
         }
-        i = i
-            .checked_add(1)
-            .ok_or_else(|| io::Error::other("the file is too large to protect"))?;
+        i = i.checked_add(1).ok_or_else(too_large)?;
         std::mem::swap(&mut cur, &mut next);
         n = m;
+    }
+}
+
+fn too_large() -> io::Error {
+    io::Error::other("the file is too large to protect")
+}
+
+/// Seals the chunk `msg`, number `i` and maybe the `last`, where it lies, then writes it with
+/// its tag after it: the same bytes as a sealed copy made beside it, without a new buffer for
+/// each chunk.
+fn seal_chunk(
+    cipher: &Aes256Gcm,
+    aad: &[u8],
+    (i, last): (u32, bool),
+    msg: &mut [u8],
+    w: &mut impl Write,
+) -> io::Result<()> {
+    let tag = cipher
+        .encrypt_inout_detached(&chunk_nonce(i, last), aad, (&mut *msg).into())
+        .map_err(|_| io::Error::other("could not seal a chunk"))?;
+    w.write_all(msg)?;
+    w.write_all(&tag)
+}
+
+/// Seals what is written to it into `w`, as [`encrypt`] seals what it reads: for bytes that
+/// arrive a piece at a time. The last chunk is marked, so a whole chunk is held back until more
+/// comes or [`Sealer::finish`] says that was all. Dropped without that call, or after a write
+/// failed, what `w` got has no last chunk and does not open.
+pub struct Sealer<W: Write> {
+    w: W,
+    cipher: Aes256Gcm,
+    aad: Vec<u8>,
+    chunk: usize,
+    /// The plain bytes of the chunk held back, its first `n`. Zeroed when dropped or outgrown.
+    held: Zeroizing<Vec<u8>>,
+    n: usize,
+    i: u32,
+    /// A chunk could not be written whole: nothing after it may be.
+    broken: bool,
+}
+
+impl<W: Write> Sealer<W> {
+    /// Writes the head of the file kept at `place`, with a random id of its own, to `w`.
+    fn new(key: &Key, place: &str, w: W) -> io::Result<Self> {
+        Sealer::with_chunk(key, &random(), place, CHUNK, w)
+    }
+
+    /// [`Sealer::new`] with the id `id`, in chunks of `chunk` bytes.
+    fn with_chunk(
+        key: &Key,
+        id: &[u8; ID],
+        place: &str,
+        chunk: usize,
+        mut w: W,
+    ) -> io::Result<Self> {
+        w.write_all(MAGIC)?;
+        w.write_all(id)?;
+        Ok(Sealer {
+            w,
+            cipher: file_cipher(key, id),
+            aad: place_data(place),
+            chunk,
+            held: Zeroizing::new(Vec::new()),
+            n: 0,
+            i: 0,
+            broken: false,
+        })
+    }
+
+    /// Seals and writes the chunk held back.
+    fn seal_held(&mut self, last: bool) -> io::Result<()> {
+        if self.broken {
+            return Err(io::Error::other("an earlier part could not be written"));
+        }
+        // The chunk is sealed where it lies, so after a failed write it cannot be sealed again.
+        self.broken = true;
+        let msg = self.held.get_mut(..self.n).ok_or_else(chunk_too_long)?;
+        seal_chunk(&self.cipher, &self.aad, (self.i, last), msg, &mut self.w)?;
+        self.n = 0;
+        self.broken = false;
+        Ok(())
+    }
+
+    /// Makes room in `held` for more bytes, by doubling up to a chunk. The buffer left behind
+    /// is zeroed, as it holds plain bytes.
+    fn grow(&mut self) -> io::Result<()> {
+        let room = self.held.len().saturating_mul(2).max(FIRST_BUFFER);
+        let mut bigger = Zeroizing::new(vec![0; room.min(self.chunk)]);
+        bigger
+            .get_mut(..self.n)
+            .ok_or_else(chunk_too_long)?
+            .copy_from_slice(self.held.get(..self.n).ok_or_else(chunk_too_long)?);
+        self.held = bigger;
+        Ok(())
+    }
+
+    /// Every byte of the file was written: seals the last chunk, marked as the last, and gives
+    /// back what was written to. Only this makes a file that opens.
+    pub fn finish(mut self) -> io::Result<W> {
+        self.seal_held(true)?;
+        Ok(self.w)
+    }
+}
+
+impl<W: Write> Write for Sealer<W> {
+    fn write(&mut self, plain: &[u8]) -> io::Result<usize> {
+        if plain.is_empty() {
+            return Ok(0);
+        }
+        if self.n == self.chunk {
+            // More comes after the chunk held back, so it is not the last.
+            let next = self.i.checked_add(1).ok_or_else(too_large)?;
+            self.seal_held(false)?;
+            self.i = next;
+        }
+        if self.n == self.held.len() {
+            self.grow()?;
+        }
+        let room = self.held.get_mut(self.n..).ok_or_else(chunk_too_long)?;
+        let k = room.len().min(plain.len());
+        let (to, _) = room.split_at_mut(k);
+        let (from, _) = plain.split_at(k);
+        to.copy_from_slice(from);
+        self.n = self.n.saturating_add(k);
+        Ok(k)
+    }
+
+    /// Flushes what was sealed so far; the chunk held back stays held.
+    fn flush(&mut self) -> io::Result<()> {
+        self.w.flush()
+    }
+}
+
+impl<W: Write> std::fmt::Debug for Sealer<W> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Sealer(…)")
     }
 }
 
@@ -637,6 +765,11 @@ pub fn seal(
     w: &mut impl Write,
 ) -> io::Result<u64> {
     encrypt(key, place, r, w)
+}
+
+/// [`Sealer::new`], for `store`.
+pub fn sealer<W: Write>(_: &Sealing, key: &Key, place: &str, w: W) -> io::Result<Sealer<W>> {
+    Sealer::new(key, place, w)
 }
 
 /// [`decrypt`], for `store`.
@@ -1036,6 +1169,42 @@ mod tests {
                     .read_to_end(&mut opened)
                     .unwrap();
                 assert!(opened == plain, "{bound:?}, {n} bytes in chunks of {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn sealing_what_arrives_writes_the_same_bytes_as_sealing_what_is_read() {
+        let place = "files/dcim/a.jpg";
+        for (chunk, n) in [
+            (CHUNK, 0),
+            (CHUNK, 1),
+            (CHUNK, FIRST_BUFFER),
+            (CHUNK, FIRST_BUFFER + 1),
+            (CHUNK, CHUNK - 1),
+            (CHUNK, CHUNK),
+            (CHUNK, CHUNK + 1),
+            (CHUNK, 2 * CHUNK),
+            (CHUNK, 3 * CHUNK + 5),
+            (100, 1000),
+            (100, 1001),
+        ] {
+            let plain = sample(n);
+            for piece in [1, 7, 4099, CHUNK + 1] {
+                // Single bytes only for a file they do not make slow.
+                if n / piece > 1 << 17 {
+                    continue;
+                }
+                let sealer = Sealer::with_chunk(&key(1), &[2; ID], place, chunk, Vec::new());
+                let mut sealer = sealer.unwrap();
+                for part in plain.chunks(piece) {
+                    sealer.write_all(part).unwrap();
+                }
+                assert!(
+                    sealer.finish().unwrap()
+                        == sealed_the_old_way(&[2; ID], Bound::Place(place), chunk, &plain),
+                    "{n} bytes in chunks of {chunk}, in pieces of {piece}"
+                );
             }
         }
     }

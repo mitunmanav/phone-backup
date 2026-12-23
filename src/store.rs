@@ -535,19 +535,65 @@ pub(crate) fn seal_staged_hashed(
 ) -> io::Result<(Staged, String)> {
     let mut staged = Staged::new(sealed)?;
     let sum = {
-        let file = staged.file()?;
-        let mut r = BufReader::new(fs::File::open(plain)?);
-        let mut w = Tee::new(BufWriter::new(&mut *file), true);
-        crypt::seal(&LEAVE, key, &place_of(sealed)?, &mut r, &mut w)?;
-        w.flush()?;
-        let Tee { inner, hash } = w;
-        inner.into_inner().map_err(|e| e.into_error())?;
-        hash.map(hex_sum)
+        let mut r = BufReader::with_capacity(1 << 18, fs::File::open(plain)?);
+        let mut w = SealingWriter::new(staged.file()?, key, sealed, false)?;
+        io::copy(&mut r, &mut w)?;
+        w.finish()?.1.sum
     };
-    Ok((
-        staged,
-        sum.ok_or_else(|| io::Error::other("no sum was made"))?,
-    ))
+    Ok((staged, sum))
+}
+
+/// Seals a file's own bytes as they arrive, a piece at a time, so only the sealed ones reach the
+/// drive. Nothing in it says when the file is whole: only [`SealingWriter::finish`] does, called
+/// once every check of the transfer passed. Dropped without it, what was written does not open,
+/// and whoever made the staging file removes it.
+pub(crate) struct SealingWriter<W: Write>(Tee<crypt::Sealer<Tee<BufWriter<W>>>>);
+
+/// The SHA-256 of a file sealed by a [`SealingWriter`].
+pub(crate) struct SealedSums {
+    /// Of its own bytes, when asked for.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "for downloads and archives sealed as they arrive")
+    )]
+    pub own: Option<String>,
+    /// Of the sealed bytes, as `checksums.sha256` lists the copy.
+    pub sum: String,
+}
+
+impl<W: Write> SealingWriter<W> {
+    /// Seals into `w`, a staging file, with `key` for the file's place at `sealed`. Hashes the
+    /// file's own bytes too with `hash_own`.
+    pub(crate) fn new(
+        w: W,
+        key: &crypt::Key,
+        sealed: &Path,
+        hash_own: bool,
+    ) -> io::Result<SealingWriter<W>> {
+        let out = Tee::new(BufWriter::new(w), true);
+        let sealer = crypt::sealer(&LEAVE, key, &place_of(sealed)?, out)?;
+        Ok(SealingWriter(Tee::new(sealer, hash_own)))
+    }
+
+    /// The whole file was written: seals its end, and gives back what was written to with the
+    /// sums. Not flushed to the drive yet.
+    pub(crate) fn finish(self) -> io::Result<(W, SealedSums)> {
+        let (sealer, own) = self.0.finish();
+        let (out, sum) = sealer.finish()?.finish();
+        let w = out.into_inner().map_err(|e| e.into_error())?;
+        let sum = sum.ok_or_else(|| io::Error::other("no sum was made"))?;
+        Ok((w, SealedSums { own, sum }))
+    }
+}
+
+impl<W: Write> Write for SealingWriter<W> {
+    fn write(&mut self, plain: &[u8]) -> io::Result<usize> {
+        self.0.write(plain)
+    }
+    /// Hands on what was sealed so far; the last piece waits for [`SealingWriter::finish`].
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.flush()
+    }
 }
 
 /// The place in backup `root` that a file sealed at `path` is bound to: its path there,
@@ -994,6 +1040,140 @@ mod tests {
     use crate::password::crypt::Key;
     use crate::password::{forget, set_password};
     use std::time::UNIX_EPOCH;
+
+    /// `plain` written to a sealing writer for `at` in pieces of `piece` bytes, not finished.
+    fn sealing(key: &Key, at: &Path, plain: &[u8], piece: usize) -> SealingWriter<Vec<u8>> {
+        let mut w = SealingWriter::new(Vec::new(), key, at, true).unwrap();
+        for part in plain.chunks(piece) {
+            w.write_all(part).unwrap();
+        }
+        w
+    }
+
+    /// The sizes round a sealed chunk of 1 MiB, each with bytes that differ along the file.
+    fn sizes() -> impl Iterator<Item = Vec<u8>> {
+        let chunk = 1 << 20;
+        [0, 1, chunk - 1, chunk, chunk + 1, 2 * chunk, 3 * chunk + 7]
+            .into_iter()
+            .map(|n| (0..n).map(|i| (i % 251) as u8 ^ (i >> 16) as u8).collect())
+    }
+
+    #[test]
+    fn bytes_sealed_as_they_arrive_open_as_they_were_and_both_sums_are_right() {
+        let root = Protected::new(Scope::All);
+        let at = root.path().join("files/a.jpg.pbenc");
+        let key = key(root.path()).unwrap();
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        for plain in sizes() {
+            for piece in [977, 65_536, (1 << 20) + 3] {
+                let what = format!("{} bytes in pieces of {piece}", plain.len());
+                let (sealed, sums) = sealing(&key, &at, &plain, piece).finish().unwrap();
+
+                assert_eq!(sums.own.unwrap(), hex(&sum_of(&plain)), "{what}");
+                assert_eq!(sums.sum, hex(&sum_of(&sealed)), "{what}");
+                assert_eq!(sealed.len() as u64, crypt::sealed_len(plain.len() as u64));
+                // Read as every sealed file is, also by the versions before.
+                fs::write(&at, &sealed).unwrap();
+                assert!(*read_file(&at).unwrap() == plain, "{what}");
+                // Kept anywhere else, it does not open.
+                let other = root.path().join("files/b.jpg.pbenc");
+                assert!(open_bytes(&key, &other, &sealed).is_err(), "{what}");
+            }
+        }
+        // Each file has an id of its own, so the same bytes never give the same file.
+        let again = || sealing(&key, &at, b"same", 4).finish().unwrap().0;
+        assert_ne!(again(), again());
+    }
+
+    #[test]
+    fn a_file_whose_end_was_never_said_does_not_open() {
+        let root = Protected::new(Scope::All);
+        let at = root.path().join("files/a.jpg.pbenc");
+        let key = key(root.path()).unwrap();
+        for plain in sizes() {
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let out = Shared(Arc::clone(&got));
+            let mut w = SealingWriter::new(out, &key, &at, false).unwrap();
+            w.write_all(&plain).unwrap();
+            w.flush().unwrap();
+            drop(w);
+            let got = got.lock().unwrap();
+            assert!(!got.is_empty());
+            let said = open_bytes(&key, &at, &got);
+            assert!(said.is_err(), "{} bytes", plain.len());
+        }
+    }
+
+    /// Bytes written where a test still sees them once the writer is gone.
+    struct Shared(Arc<Mutex<Vec<u8>>>);
+
+    impl Write for Shared {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().write(b)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Takes `room` bytes, then says once that the drive is full; after that it takes all.
+    struct FullOnce {
+        room: usize,
+        got: Shared,
+        said: bool,
+    }
+
+    impl Write for FullOnce {
+        fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+            if !self.said && self.room == 0 {
+                self.said = true;
+                return Err(io::ErrorKind::StorageFull.into());
+            }
+            let n = if self.said {
+                b.len()
+            } else {
+                b.len().min(self.room)
+            };
+            self.room -= n.min(self.room);
+            self.got.write(&b[..n])
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_failed_write_is_said_and_never_gives_a_file_with_other_bytes() {
+        let root = Protected::new(Scope::All);
+        let at = root.path().join("files/a.jpg.pbenc");
+        let key = key(root.path()).unwrap();
+        let plain = vec![7; (2 << 20) + 100];
+        let whole = crypt::sealed_len(plain.len() as u64) as usize;
+        for room in [0, 10, 36, 5000, (1 << 20) + 40, (1 << 20) + 60, whole - 1] {
+            let got = Arc::new(Mutex::new(Vec::new()));
+            let out = FullOnce {
+                room,
+                got: Shared(Arc::clone(&got)),
+                said: false,
+            };
+            let mut w = SealingWriter::new(out, &key, &at, false).unwrap();
+            // Every write is tried, also after one failed, and then the end is said.
+            let failed = plain
+                .chunks(65_536)
+                .filter(|part| w.write_all(part).is_err())
+                .count();
+            let ended = w.finish();
+            assert!(failed > 0 || ended.is_err(), "{room} bytes of room");
+            assert!(ended.is_err(), "{room} bytes of room");
+            // Only when nothing but the end was held up can the file be whole after all.
+            let got = got.lock().unwrap();
+            let opened = open_bytes(&key, &at, &got);
+            assert!(
+                opened.is_ok_and(|o| *o == plain) == (room == whole - 1),
+                "{room}"
+            );
+        }
+    }
 
     /// Only a copy that takes its place as it is gets flushed: a missing one then fails. One
     /// to be sealed is left to its seal, so a missing one is not even looked at.
