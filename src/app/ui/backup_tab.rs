@@ -63,10 +63,11 @@ const INSTALL_CARD: (&str, &str) = (
     "Most phones show nothing. If yours asks, tap Install. Android may call the helper harmful, because it is not from the Play Store and reads contacts, calls, messages and the calendar: tap More details, then Install anyway. It is removed again at the end, unless Settings keeps it between backups.",
 );
 
-/// Under "Ready to back up" while contacts and messages are picked.
 /// Under the backup button while two phones are in File transfer mode.
 const TWO_PHONES: &str =
     "Two phones are in File transfer mode. Unplug one, or turn on USB debugging on it.";
+
+/// Under "Ready to back up" while contacts and messages are picked.
 const HELPER_NOTE: &str = "To save personal data, a helper app goes on the phone and is removed after. Android may warn about it, as it is not from the Play Store.";
 
 /// Above the tiles when the drive the backups go to says it is failing.
