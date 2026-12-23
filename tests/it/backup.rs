@@ -1980,6 +1980,35 @@ fn a_folder_renamed_only_in_capitals_leaves_nothing_gone_from_the_phone() {
     assert!(said.starts_with("All "), "{said}");
 }
 
+/// A backup that finds nothing to do is no version of its own: the versions stay as they were.
+#[test]
+fn a_backup_of_an_unchanged_phone_adds_no_version() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "first");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/DCIM/a.jpg", "edited", TIME + 60);
+    back_up(&phone, dest.path());
+    let before = runs(&root);
+
+    for _ in 0..3 {
+        back_up(&phone, dest.path());
+    }
+
+    assert_eq!(before.len(), 2);
+    assert_eq!(runs(&root), before);
+    // A change after them still follows the second backup.
+    phone.put_at("/sdcard/DCIM/a.jpg", "again", TIME + 120);
+    back_up(&phone, dest.path());
+    let at = |run: &str| {
+        let old = file_as_of(&root, Some(run), "files/DCIM/a.jpg").unwrap();
+        fs::read_to_string(old.unwrap()).unwrap()
+    };
+    assert_eq!(runs(&root).len(), 3);
+    assert_eq!(at(&before[0].name), "first");
+    assert_eq!(at(&before[1].name), "edited");
+}
+
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).
 
 #[test]
@@ -2004,7 +2033,9 @@ fn a_backup_in_file_transfer_mode_copies_every_file_and_checks_out() {
 
     // Nothing changed on the phone, so the next run copies nothing.
     let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
-    assert_eq!((again.root, again.files, again.copied), (s.root, 2, 0));
+    assert_eq!((again.files, again.copied), (2, 0));
+    assert_eq!(again.root, s.root);
+    assert_eq!(runs(&s.root).len(), 1, "and is no version of its own");
 }
 
 #[test]

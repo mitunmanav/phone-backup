@@ -29,8 +29,10 @@ fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
 }
 
 /// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
-/// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
-/// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
+/// `months` months, stay. Nothing in the latest folder is touched. Returns how many went. Only
+/// runs that changed something count, and the newest of them always stays: older versions of
+/// the app kept a run for every backup, also one that changed nothing.
+/// Age never removes a run after one that is not old, and nothing goes by
 /// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
 /// ages read from it would be too. Fewer go when a damaged record would change places.
 pub fn prune(root: &Path, keep: Option<usize>, months: Option<u32>) -> Result<usize, String> {
@@ -102,14 +104,24 @@ const PRUNING: &str = "pruning-";
 
 /// How many of `runs`, oldest first, [`prune`] removes.
 pub(super) fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, now: i64) -> usize {
-    let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    let changed = || (0..runs.len()).filter(|&i| !runs[i].nothing());
+    let too_many = keep.map_or(0, |k| {
+        let over = changed().count().saturating_sub(k.max(1));
+        // Up to the last run too many.
+        changed().take(over).last().map_or(0, |i| i + 1)
+    });
+    // Age stops before the newest run that changed something, or the newest when none did.
+    let newest_kept = changed()
+        .next_back()
+        .or(runs.len().checked_sub(1))
+        .unwrap_or(0);
     let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
     let by_age = months.filter(|_| now >= newest);
     // Runs go by age oldest first, only up to the first one that is not old: a middle run that
     // only looks old (the clock was wrong when it ran) stays, or an older version would show a
     // later copy.
     let old = by_age.map_or(0, |m| {
-        runs[..runs.len().saturating_sub(1)]
+        runs[..newest_kept]
             .iter()
             .take_while(|run| now.saturating_sub(run.when) > i64::from(m) * 30 * 86_400)
             .count()

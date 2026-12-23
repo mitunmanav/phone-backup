@@ -212,7 +212,7 @@ fn history_list(
     }
     if runs.is_empty() {
         ui.label(muted(
-            "No older versions yet. Each backup from now on adds one.",
+            "No older versions yet. Each backup that changes something adds one.",
         ));
     }
     // The newest run is the latest itself, so it is listed for what it did but not picked.

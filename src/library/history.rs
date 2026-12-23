@@ -1,7 +1,7 @@
 //! Older versions of a backup. The phone's folder always holds the latest copy of everything,
-//! as plain files. Each run also gets a folder in `history/` that holds the copies it replaced
-//! and a `run.json` listing what it added, replaced and found gone from the phone. Any earlier
-//! state is the latest folder with later runs' replaced copies swapped back in.
+//! as plain files. Each run that changed something also gets a folder in `history/` that holds
+//! the copies it replaced and a `run.json` listing what it added, replaced and found gone from
+//! the phone. Any earlier state is the latest folder with later runs' replaced copies swapped back in.
 
 use super::record::{Record, RecordOut, Want, parse_record, read_log_line};
 use crate::backup::{backup_rel, load_sums, rel, sha256};
@@ -111,6 +111,17 @@ impl Run {
             said += " (stopped part way)";
         }
         said
+    }
+
+    /// True for a run that changed no file and found none gone: it is no version of its own, as
+    /// the backup after it is the backup before it. A record that is damaged, or lists paths this
+    /// app never writes, may leave out what it changed.
+    pub(super) fn nothing(&self) -> bool {
+        self.added.is_empty()
+            && self.replaced.is_empty()
+            && self.gone.is_empty()
+            && self.bad_paths == 0
+            && !self.damaged
     }
 
     fn to_json(&self) -> String {
@@ -1133,9 +1144,12 @@ impl Recorder {
             return;
         }
         let mut run = self.run.borrow_mut();
-        let empty = run.added.is_empty() && run.replaced.is_empty() && run.gone.is_empty();
-        // A run that did nothing before it stopped is not a version worth listing.
-        if (empty && !run.finished) || !self.root.is_dir() {
+        // A run that did nothing is not a version worth listing. The log of one that stopped
+        // stays: it may name a file that arrived just before.
+        if (run.nothing() && !run.finished) || !self.root.is_dir() {
+            return;
+        }
+        if run.nothing() && !self.notes_phone_times(&run) && self.leave_nothing() {
             return;
         }
         run.added.sort();
@@ -1149,6 +1163,36 @@ impl Recorder {
             }
             Err(e) => self.failed_with(&e),
         }
+    }
+
+    /// True when `run` says that every copy carries the phone's time and the newest run kept
+    /// does not: File transfer backups compare times by that note, so it is saved.
+    fn notes_phone_times(&self, run: &Run) -> bool {
+        let noted = |r: &Run| r.finished && r.phone_times;
+        run.phone_times && !run_records(&self.root).last().is_some_and(noted)
+    }
+
+    /// Removes what a finished run that changed nothing left in history: its log and its
+    /// folders, each only when it is empty. False when its record was saved while it went on, or
+    /// its folder holds any copy, which its record must then list.
+    fn leave_nothing(&self) -> bool {
+        // Closed first: Windows does not delete a file that is open.
+        self.log.borrow_mut().take();
+        if !self.dir.exists() {
+            return true;
+        }
+        let log = self.dir.at(&BackupRel::fixed(LOG));
+        if self.saved.get().is_some()
+            || !kept_in(&self.dir).is_empty()
+            || (delete(&log).is_err() && log.exists())
+        {
+            return false;
+        }
+        remove_empty_folders(&self.dir);
+        if let Some(history) = self.dir.parent() {
+            let _ = fs::remove_dir(history);
+        }
+        true
     }
 
     fn failed_with(&self, e: &std::io::Error) {
@@ -1169,6 +1213,17 @@ impl Drop for Recorder {
     fn drop(&mut self) {
         self.save_last();
     }
+}
+
+/// Removes `dir` and the folders in it that hold no file. A folder that is not empty is not
+/// removed by any system, and a link is not looked into.
+fn remove_empty_folders(dir: &Path) {
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        if entry.file_type().is_ok_and(|t| t.is_dir()) {
+            remove_empty_folders(&entry.path());
+        }
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 /// Copies `from` to `to` whole and with its time (`meta` is `from`'s), through a staging file,
@@ -1297,7 +1352,7 @@ pub(crate) fn stamp(secs: i64) -> String {
 mod tests {
     use super::*;
     use crate::backup::{keep_data, update_sums};
-    use crate::disk::{After, cut_off};
+    use crate::disk::{After, cut_off, opened_under};
     use crate::library::prune::{prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
     use crate::password::{forget, key, set_password};
@@ -1377,10 +1432,21 @@ mod tests {
                 as_of_in(root, &runs, &run.name)
             );
         }
+        let real = |runs: &[Run]| runs.iter().filter(|r| !r.nothing()).count();
+        // The newest run that changed something stays, whatever is asked.
+        prop_assert!(real(&left) >= real(&runs).min(1));
+        // The runs that go by number alone: up to the last one too many that changed something.
+        let mut over = 0;
         if let Some(k) = keep {
-            prop_assert!(left.len() <= k || runs.iter().any(|r| r.damaged));
+            let k = k.max(1);
+            prop_assert!(real(&left) <= k || runs.iter().any(|r| r.damaged));
+            while real(&runs[over..]) > k {
+                over += 1;
+            }
+            if months.is_none() {
+                prop_assert!(real(&left) >= real(&runs).min(k), "a run too few");
+            }
         }
-        let over = keep.map_or(0, |k| runs.len().saturating_sub(k));
         let age = |run: &Run| i128::from(now) - i128::from(run.when);
         let most = i128::from(months.unwrap_or(0)) * 30 * i128::from(DAY);
         for run in &runs[over..gone.max(over)] {
@@ -2211,14 +2277,164 @@ mod tests {
     }
 
     #[test]
-    fn a_stopped_empty_run_leaves_nothing() {
+    fn a_run_that_changed_nothing_leaves_nothing_stopped_or_finished() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
+        set_password(root, "pw", Scope::Data).unwrap();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let kept = runs(root);
+        let written = opened_under(root);
+        let sigs = || fs::read(root.join(crate::password::SIGNED_LISTS)).unwrap();
+        let signed = sigs();
+
         drop(Recorder::start(root, "test").unwrap());
-        assert!(runs(root).is_empty());
-        Recorder::start(root, "test").unwrap().finish();
-        assert_eq!(runs(root).len(), 1);
-        assert_eq!(runs(root)[0].said(), "Nothing changed");
+        assert_eq!(Recorder::start(root, "test").unwrap().finish(), None);
+
+        assert_eq!(runs(root), kept);
+        assert_eq!(fs::read_dir(root.join(HISTORY)).unwrap().count(), 1);
+        assert_eq!(opened_under(root), written, "nothing is written");
+        assert!(sigs() == signed);
+        forget(root);
+    }
+
+    /// A run that announced a file and kept a copy, and then put the copy back.
+    fn undone_run(root: &Path, name: &str) -> Recorder {
+        let a = root.join("files/a.txt");
+        let rec = Recorder::named(root, name, 2);
+        rec.expect(&[(&a, 3, false), (&root.join("files/never.txt"), 3, true)]);
+        rec.keep_old(&a).unwrap();
+        rec.put_back(&a).unwrap();
+        rec
+    }
+
+    #[test]
+    fn a_run_that_put_back_all_it_changed_goes_with_its_log_and_empty_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+
+        let rec = undone_run(root, "r2");
+        assert!(root.join("history/r2").join(LOG).exists());
+        assert_eq!(rec.finish(), None);
+
+        assert!(!root.join("history/r2").exists());
+        assert_eq!(names(root), ["r1"]);
+        // The first backup of all, when it changed nothing: no history either.
+        let first = tempfile::tempdir().unwrap();
+        fs::create_dir_all(first.path().join("files")).unwrap();
+        fs::write(first.path().join("files/a.txt"), "one").unwrap();
+        undone_run(first.path(), "r1").finish();
+        assert!(!first.path().join(HISTORY).exists());
+    }
+
+    #[test]
+    fn a_run_folder_that_holds_any_copy_stays_and_is_listed() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let rec = undone_run(root, "r2");
+        fs::write(root.join("history/r2/files/b.txt"), "a copy").unwrap();
+
+        rec.finish();
+
+        assert_eq!(names(root), ["r1", "r2"]);
+        assert_eq!(runs(root)[1].replaced[0].path, *"files/b.txt");
+        assert!(root.join("history/r2").join(RUN).exists());
+    }
+
+    #[test]
+    fn an_empty_run_cut_off_while_it_goes_changes_no_version() {
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let dir = tempfile::tempdir().unwrap();
+                let root = dir.path();
+                backup(root, "r1", 1, &[("files/a.txt", "one")]);
+                let rec = undone_run(root, "r2");
+
+                let (_, cut) = cut_off(n, after, || rec.finish());
+
+                let at = format!("step {n}, {after:?}");
+                let one = file_as_of(root, Some("r1"), "files/a.txt")
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(fs::read_to_string(one).unwrap(), "one", "{at}");
+                assert!(
+                    runs(root).iter().skip(1).all(|r| r.replaced.is_empty()),
+                    "{at}"
+                );
+                if !cut {
+                    assert!(n > 0);
+                    break;
+                }
+            }
+        }
+    }
+
+    /// A finished run that changed nothing, as older versions of the app left one.
+    fn empty_run_of_before(root: &Path, name: &str, when: i64, seq: u64) {
+        let run = Run {
+            name: name.into(),
+            when,
+            seq,
+            finished: true,
+            ..Run::default()
+        };
+        let dir = root.join(HISTORY).join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(RUN), run.to_json()).unwrap();
+    }
+
+    #[test]
+    fn ten_backups_that_changed_nothing_push_no_version_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        for n in 4..14 {
+            empty_run_of_before(root, &format!("r{n}"), n, n as u64);
+        }
+        for _ in 0..10 {
+            Recorder::start(root, "test").unwrap().finish();
+            assert_eq!(prune(root, Some(3), None), Ok(0));
+        }
+        let old = file_as_of(root, Some("r1"), "files/a.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "one");
+
+        // One too many goes, and still by the versions that changed something.
+        assert_eq!(prune(root, Some(2), None), Ok(1));
+        assert_eq!(names(root)[..2], ["r2", "r3"]);
+        assert_eq!(prune(root, Some(1), None), Ok(1));
+        assert_eq!(names(root)[0], "r3");
+    }
+
+    #[test]
+    fn age_keeps_the_newest_version_that_changed_something() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        empty_run_of_before(root, "r4", 500 * DAY, 4);
+
+        assert_eq!(prune_at(root, None, Some(1), 501 * DAY), Ok(2));
+
+        assert_eq!(names(root), ["r3", "r4"]);
+    }
+
+    /// The note that every copy carries the phone's time decides how the next File transfer
+    /// backup compares files, so an empty run still leaves it when the newest run kept has none.
+    #[test]
+    fn an_empty_run_still_notes_phone_times_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        for name in ["r2", "r3"] {
+            let rec = Recorder::named(root, name, 2);
+            rec.phone_times();
+            rec.finish();
+        }
+
+        assert_eq!(names(root), ["r1", "r2"]);
+        assert!(runs(root)[1].phone_times);
     }
 
     #[test]
@@ -2270,6 +2486,7 @@ mod tests {
             when,
             seq,
             damaged,
+            added: vec![(BackupRel::fixed("files/a.txt"), 1)],
             ..Run::default()
         };
         let mut runs = [

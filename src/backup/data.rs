@@ -920,7 +920,9 @@ mod tests {
         let dir = root.path().join("data").join("mms");
         fs::create_dir_all(&dir).unwrap();
         saved_before(&dir, "old photo", "4", "100");
-        Recorder::named(root.path(), "r1", 1).finish();
+        let rec = Recorder::named(root.path(), "r1", 1);
+        rec.added(&dir.join("1_a.jpg"), 9);
+        rec.finish();
         let rec = Recorder::named(root.path(), "r2", 2);
         let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
         save_attachments(
