@@ -58,6 +58,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 5 | F18, F19, F8 and F5 built and reviewed on 23 December 2026; F24 left out, see below | Before and after, two rounds that agree. 1,000 files of 8 KB in 40 new folders over USB debugging: stick 28.8 MB (41.8 before), SSD 18.5 MB (20.8 before). The same unpacked from an archive: SSD 15.7 MB (20.5 before), stick as before (26.8), where files are flushed one at a time. Ten older versions removed, password: stick 0.27 MB (0.51 before), SSD 0.21 MB (0.46 before), 2 writes by the app in place of 22. One tiny new file, password: stick 0.289 MB (0.301 before) |
 | 6 | built and reviewed on 23 December 2026 | Not measured in bytes: tests show that each file is not written at all when nothing in it changed. The gain is the size of those files, a small one |
 | 7 | built and reviewed on 23 December 2026 | Not measured in bytes, as the gain is small and rare. Shown by tests: a stream with three odd files and a normal one makes 1 file in place of 4 (an odd file cost at most 512 KB); a sealed JPG is not opened a second time for its time; when the third of eight JPGs cannot be saved, 7 are saved in place of 2 |
+| 8 | built and reviewed on 23 December 2026 | Not measured on a drive; what is spared is one plain copy, as large as the file, for each repeated click. Shown by tests: two clicks on one locked file and one on another make 2 copies in place of 3; a locked file opened again makes no second copy; a second click on a phone file no longer starts its copy again. An open that uses the old copy reads that copy and the locked file whole, so it is not faster |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -95,6 +96,7 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
   had changed since the search and so was no longer the same as the one that stays.
 - After a JPG that cannot be saved, the conversion still ends with that batch of at most eight photos. When a folder has a JPG's name for good, each run so adds at most seven photos. It could go on with the later batches and name the failed one at the end. A choice for the owner; nothing is lost.
 - Stop is asked between the saves of a batch since F38, so up to seven photos already converted are converted again the next time.
+- A phone copy that fails or is cancelled leaves its empty folder until the list of files closes, as a locked file's copy did before F55. No bytes, only an empty folder.
 - `a_command_that_prints_too_much_is_ended` runs into its time limit when many test programs run side by side. It passes alone and with all tests of `phone::`.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
@@ -178,10 +180,10 @@ commit of its own, before the one for new files; with it no version changes.
 
 | Fix | Change | What still protects | Test |
 |---|---|---|---|
-| F55 | `src/store.rs` `open_copy`: remove the empty folder after a failure | Only an empty folder goes | A failed copy leaves nothing |
-| F51 | `picker.rs`: a second click while the first copy is made does nothing | - | Two clicks, one copy |
-| F52 | `store.rs`: remember each copy with its sum and the locked file's random ID and size. Used again only when all three still fit and the backup is unlocked; else a new copy | A copy another program changed has another sum | Changed copy, changed backup file, locked again: each gives a new copy |
-| F53 | `picker.rs` `fetch`: the running copy goes on when phone and file are the same | Another phone or file ends it as today | Same file twice, another file, another phone |
+| F55 **(built)** | `src/store.rs` `open_copy`: remove the empty folder after a failure | Only an empty folder goes | A failed copy leaves nothing |
+| F51 **(built)** | `picker.rs`: a second click while the first copy is made does nothing | - | Two clicks, one copy |
+| F52 **(built)** | `store.rs`: remember each copy with its sum and the locked file's random ID and size. Used again only when all three still fit, the backup is unlocked and was not locked since, and the locked file, read whole again, holds the same; else a new copy | A copy another program changed has another sum. A file damaged in place keeps its ID and size, so it is read again: added in the review (commit c84c29c) | Changed copy, changed backup file, locked again: each gives a new copy |
+| F53 **(built)** | `picker.rs` `fetch`: the running copy goes on when phone and file are the same | Another phone or file ends it as today | Same file twice, another file, another phone |
 
 ## Group 9: adb on the computer
 
