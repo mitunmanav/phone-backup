@@ -5,7 +5,7 @@ use crate::backup::{
     RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
     load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
-use crate::disk::{BackupRel, BackupRoot, Found, safe_name, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, safe_name, walk};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
@@ -401,15 +401,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 }
                 map
             };
-            let names = write_whole(
-                &into.at(&BackupRel::fixed(RENAMED)),
-                carried(&map, &from_names)
-                    .iter()
-                    .map(|(l, r)| format!("{l}\t{r}\n"))
-                    .collect::<String>()
-                    .as_bytes(),
-            )
-            .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
+            let names = save_names(into, RENAMED, &carried(&map, &from_names))
+                .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
             (
                 names,
                 update_sums_with(into, &[], targets, made.clone(), report),
@@ -585,6 +578,7 @@ mod tests {
     use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
+    use std::time::UNIX_EPOCH;
 
     fn put(root: &Path, files: &[(&str, &str)]) {
         fs::create_dir_all(root).unwrap();
@@ -776,6 +770,60 @@ mod tests {
         );
         // The list describes its own backup, so it is never copied over as a file.
         assert!(!b.join("card-names (2).txt").exists());
+    }
+
+    #[test]
+    fn a_merge_without_renamed_files_writes_no_list_of_them() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/new.txt", "new")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/new.txt").exists());
+        assert!(!b.join(RENAMED).exists());
+    }
+
+    #[test]
+    fn a_merge_that_brings_no_renamed_file_leaves_the_list_as_it_is() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/new.txt", "new")]);
+        let list = "files/a_b.jpg\t/sdcard/a:b.jpg\n";
+        put(&b, &[("files/a_b.jpg", "renamed"), (RENAMED, list)]);
+        let file = fs::File::options().write(true).open(b.join(RENAMED));
+        file.unwrap().set_modified(UNIX_EPOCH).unwrap();
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(fs::read_to_string(b.join(RENAMED)).unwrap(), list);
+        let when = fs::metadata(b.join(RENAMED)).unwrap().modified().unwrap();
+        assert_eq!(when, UNIX_EPOCH, "saved again");
+    }
+
+    /// The changes a backup that was cut short left beside the list go into it, as before, and
+    /// are then no longer needed beside it.
+    #[test]
+    fn a_merge_saves_the_changes_waiting_beside_the_list_in_it() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/new.txt", "new")]);
+        put(
+            &b,
+            &[
+                ("files/a_b.jpg", "renamed"),
+                (RENAMED_JOURNAL, "+files/a_b.jpg\t/sdcard/a:b.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join(RENAMED)).unwrap(),
+            "files/a_b.jpg\t/sdcard/a:b.jpg\n"
+        );
+        assert!(!b.join(RENAMED_JOURNAL).exists());
     }
 
     #[test]
