@@ -54,7 +54,12 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 1 | built and reviewed on 23 December 2026 | As before, as expected: this group protects. A backup with nothing new makes 3 writes in place of 5; with messages and apps 7.86 MB (7.89 before); 60 MB of locked photos on the stick 122.07 MB (122.06 before) |
 | 2 | built and reviewed on 23 December 2026 | 60 MB of locked photos: the app asks for 60.01 MB in place of 120.01; the stick receives 61.65 MB in place of 122.07; the SSD 60.67 in place of about 60.95. Without a password as before. One thread locks big files at about 1,350 MB/s, 3 MB photos at 950 and files of 20 KB at 285, on a computer with AES and SHA instructions |
 | 3 | built and reviewed on 23 December 2026 | SSD, 20,000 files with nothing changed: with messages 0.09 MB (4.0 before), with messages and apps 0.08 MB (7.9 before). "Check file contents" with nothing changed, stick: a 300 MB video 0.07 MB (319.2 before), 60 MB of photos 0.07 MB (64.3 before), 1,000 small files 0.08 MB (26.7 before); SSD: small files 0.5 to 0.7 MB (3.8 before), the rest 0.1 to 0.2 MB (0.4 before) |
-| 4 | next | |
+| 4 | built and reviewed on 23 December 2026; **the check of F31 on the stick is not finished** | SSD, File transfer mode, groups 2 to 4 together: 5,000 files of 8 KB 91 MB (170 before), locked 92 MB (202 before); 100 photos of 3 MB 301.6 MB (303.7 before). Stick, 20 photos over USB debugging: locked 61.7 MB (61.65 after group 2), open 61.55 MB (60.88 after group 2), see below |
+| 5 | not started; the work was paused here | |
+
+**Open in group 4:** open photos on the stick went from 60.88 to 61.55 MB after F31 (commit d6d403e). The likely reason, not shown yet, is the test: its made-up phone hands over a whole photo at once, which was one long write before and is three now,
+while a real phone sends 64 KB at a time. To settle it: run `bytes_written_for_a_few_photos_with_and_without_a_password` on the stick with the code before and after group 4, both with `pull_alone` in `src/phone/link.rs` writing in pieces of 64 KB, and once with `GATHERED` at 4 MB. If F31
+really writes more, it is changed or reverted before group 5.
 
 **Ideas found on the way** (not approved, not built):
 
@@ -68,6 +73,9 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 - Older than this work, seen on the way, not tried: a made-up archive with a file `encryption.json` inside a `history` run could make that run's locked copies unreadable.
 - An app update saves the checksum list twice before the end: for the installers, then for the app's list of pieces. Dropping both sums together would save one.
 - Older than this work, a real fault, waiting for the owner's answer: on Windows, a new picture of a picture message that reuses an old part number, with a file name that differs only in capitals, is saved and then deleted as "the older file", while the backup says all were saved. The next backup reads it again. Place: `save_attachments` in `src/backup/data.rs`, the loop over `by_id`. In the same loop, an older picture that cannot be moved away is left there without a word.
+- Older than this work, waiting for the owner's answer, found by reading and not tried: over USB debugging, when locking a backup was cut short and a later backup breaks off, a photo that was still open can go missing from the older versions. `existed` in `src/backup/adb.rs` looks only for the locked name. The same fault
+  in File transfer mode was fixed in group 4 (commit 4a37966), as F3 needed it.
+- A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
 ## Group 1: protect first
