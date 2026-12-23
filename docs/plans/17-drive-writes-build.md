@@ -52,7 +52,8 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | Group | State | Measured after it |
 |---|---|---|
 | 1 | built and reviewed on 23 December 2026 | As before, as expected: this group protects. A backup with nothing new makes 3 writes in place of 5; with messages and apps 7.86 MB (7.89 before); 60 MB of locked photos on the stick 122.07 MB (122.06 before) |
-| 2 | next | |
+| 2 | built and reviewed on 23 December 2026 | 60 MB of locked photos: the app asks for 60.01 MB in place of 120.01; the stick receives 61.65 MB in place of 122.07; the SSD 60.67 in place of about 60.95. Without a password as before. One thread locks big files at about 1,350 MB/s, 3 MB photos at 950 and files of 20 KB at 285, on a computer with AES and SHA instructions |
+| 3 | next | |
 
 **Ideas found on the way** (not approved, not built):
 
@@ -60,6 +61,10 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
   in a small journal beside the list, as the list of renamed files already has, and be merged now and then. Up to 100 times less waste for the everyday backup. Risk: an older app, or `sha256sum -c`, does not see the journal, so how
   and when it is merged needs a design of its own. After group 5.
 - A stopped backup that only added files is not shown as a version but counts when old ones are removed, so it can push out a real one.
+- A locked file reaches the drive in more pieces than an open one: 565 writes in place of 282 for 20 photos on the stick, for the same bytes. A buffer of one locked chunk in `SealingWriter` would bring that down. It belongs to F31 in group 4.
+- Older than this work, seen on the way: on Linux, a protected archive with names too long for the drive is opened with "settings do not match", though they do. Everything is then locked, so it errs on the safe side.
+- Older than this work, seen on the way: a file that had gone bad in a backup before it was saved as an archive by an older version gets a fresh sum on import, so the damage no longer shows.
+- Older than this work, seen on the way, not tried: a made-up archive with a file `encryption.json` inside a `history` run could make that run's locked copies unreadable.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
 
 ## Group 1: protect first
