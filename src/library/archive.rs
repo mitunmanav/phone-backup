@@ -17,9 +17,13 @@ use crate::library::history::stamp;
 use crate::library::survey::{Survey, directory_fits, entry_time, survey};
 use crate::password::{
     LOCK, LOCK_COPY, SIGNED_LISTS, Scope, crypt, finished_lock_of, forget, hex, key, key_settings,
-    make_recovery, protect_until, relist, set_password, unhex,
+    make_recovery, protect_until, relist, sealed_without_lock, set_password, set_scope, sign_lists,
+    unhex,
 };
-use crate::store::{StoredFile, is_scratch_folder, one_form_each, plain_path, plain_size};
+use crate::store::{
+    Incoming, StoredFile, Sums, is_scratch_folder, one_form_each, plain_path, plain_size, protects,
+    seal_for,
+};
 use crate::words::{changed_since_backup, count, files, size, were};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -474,8 +478,7 @@ pub fn open_archive(
     if !ours {
         return Err("This archive does not hold a phone backup.".into());
     }
-    let pw = password.unwrap_or_default().as_bytes();
-    if survey.encrypted && pw.is_empty() {
+    if survey.encrypted && password.is_none_or(str::is_empty) {
         return Err("This archive has a password. Type it to open it.".into());
     }
     let needed = room_needed(&survey);
@@ -490,41 +493,19 @@ pub fn open_archive(
     }
     let stem = safe_name(&zip_file.file_stem().unwrap_or_default().to_string_lossy());
     remove_stale_unpacks(dest);
-    // Everything is unpacked, and protected again, under a staging name, which the backup
-    // list never shows, and takes the real name only once it is whole and sealed: a stop, a
-    // crash or a failed seal never leaves half a backup, nor one without its password.
+    // Everything is unpacked, sealed on the way, under a staging name, which the backup list
+    // never shows, and takes the real name only once it is whole and sealed: a stop, a crash or
+    // a failed seal never leaves half a backup, nor one without its password.
     let staging = reserve_unpack_folder(dest)
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
-    let shorter = shorter_names(&survey.names);
-    let mut shortened = 0;
-    let made = unpack(&mut a, &survey, &shorter, &staging, pw, say, stop)
-        .and_then(|(n, fresh, mark)| {
-            let contents = fresh
-                .iter()
-                .map(|(at, sum)| (rel(&staging, at), sum.clone()))
-                .collect();
-            // Only files: a folder entry is not unpacked by itself.
-            let moved: Vec<(&BackupRel, &BackupRel)> = shorter
-                .iter()
-                .filter(|(_, to)| fresh.contains_key(&staging.at(to)))
-                .filter_map(|(&i, to)| Some((survey.names.get(i)?, to)))
-                .collect();
-            shortened = moved.len();
-            Ok((n, list_unpacked(&staging, fresh, &moved)?, mark, contents))
-        })
-        .and_then(|(n, (mismatched, missing), mark, contents)| {
-            let sealed = seal_again(
-                &staging,
-                mark.as_ref(),
-                &contents,
-                survey.encrypted,
-                password,
-                say,
-                stop,
-            )?;
-            Ok((n, mismatched, missing, sealed))
-        });
-    let (n, mismatched, missing, sealed) = match made {
+    let made = make_backup(&mut a, &survey, &staging, password, say, stop);
+    let Made {
+        n,
+        shortened,
+        mismatched,
+        missing,
+        sealed,
+    } = match made {
         Ok(done) => done,
         Err(e) => {
             forget(&staging);
@@ -601,46 +582,127 @@ fn password_note(made: Recovery, said: &mut String) -> Option<Zeroizing<String>>
     }
 }
 
-/// Gives the unpacked backup in `staging` the archive's password again and seals what it
-/// protected, when the backup it came from had one (its `mark` says how much, and its check
-/// over `contents`, what was unpacked, says the mark belongs to this archive). Some with its
-/// recovery key and how far the mark was trusted; None when it had no password.
-fn seal_again(
-    staging: &Path,
-    mark: Option<&serde_json::Value>,
-    contents: &BTreeMap<String, String>,
-    encrypted: bool,
-    password: Option<&str>,
-    say: &dyn Fn(String),
-    stop: &dyn Fn() -> bool,
-) -> Result<Option<(Recovery, Marked)>, String> {
-    let Some(pw) = password.filter(|p| !p.is_empty()) else {
-        return Ok(None);
-    };
+/// What the archive's `mark` claims the backup's password protected, before what was unpacked
+/// can prove it: what each file is sealed by as it is unpacked. None when it claims there was
+/// no password. In a zip with a password, everything when the mark is missing or can prove
+/// nothing: anyone can take it out without the password.
+fn claimed_scope(mark: Option<&serde_json::Value>, encrypted: bool) -> Option<Scope> {
     let said = match mark.map(|m| &m["scope"]) {
         Some(serde_json::Value::String(s)) if s == "data" => Some(Scope::Data),
         Some(serde_json::Value::String(s)) if s == "all" => Some(Scope::All),
         _ => None,
     };
-    let (scope, marked) = if encrypted {
-        match (check_mark(mark, pw, contents), said) {
-            (Marked::Trusted, Some(scope)) => (scope, Marked::Trusted),
-            // Saved from a backup with no password into a zip with one.
-            (Marked::Trusted, None) => return Ok(None),
-            // Anyone can take the mark out of a zip without its password, or put in the mark
-            // of another: leaving the backup open, or less protected, would undo its password
-            // quietly.
-            (marked, _) => (Scope::All, marked),
-        }
-    } else {
+    if !encrypted {
         // A zip without a password has no password to check its mark with: the mark says how
         // much the password typed protects.
-        match said {
-            Some(scope) => (scope, Marked::Trusted),
-            None => return Ok(None),
+        return said;
+    }
+    match mark {
+        Some(m) if m["check"].is_string() && m["scope"].is_null() => None,
+        Some(m) if m["check"].is_string() => said.or(Some(Scope::All)),
+        _ => Some(Scope::All),
+    }
+}
+
+/// What [`make_backup`] made.
+struct Made {
+    /// Files unpacked.
+    n: usize,
+    /// Files whose names were too long for this drive.
+    shortened: usize,
+    /// Files that did not match the archive's checksums.
+    mismatched: usize,
+    /// Files the archive's checksums list that it did not hold.
+    missing: usize,
+    /// The recovery key and how far the mark was trusted; None for a backup with no password.
+    sealed: Option<(Recovery, Marked)>,
+}
+
+/// Unpacks the archive into the empty folder `staging`, with its lists as the files are there. A
+/// backup that had a password gets the archive's again, before its first file: each file its mark
+/// claims was protected is sealed as it is unpacked, so no plain copy of it reaches the drive.
+/// Once everything is unpacked the mark's check says whether the mark belongs to this archive;
+/// when it does not, whatever is still plain is sealed too.
+fn make_backup<R: Read + io::Seek>(
+    a: &mut zip::ZipArchive<R>,
+    survey: &Survey,
+    staging: &Path,
+    password: Option<&str>,
+    say: &dyn Fn(String),
+    stop: &dyn Fn() -> bool,
+) -> Result<Made, String> {
+    let password = password.filter(|p| !p.is_empty());
+    let pw = password.unwrap_or_default().as_bytes();
+    let mark = read_mark(a, survey, pw)?;
+    let claimed = password
+        .and_then(|p| claimed_scope(mark.as_ref(), survey.encrypted).map(|scope| (p, scope)));
+    let seal = match claimed {
+        Some((p, scope)) => {
+            set_password(staging, p, scope)?;
+            Some((key(staging).ok_or(JobError::Locked)?, scope))
         }
+        None => None,
     };
-    set_password(staging, pw, scope)?;
+    let shorter = shorter_names(&survey.names);
+    let placing = Placing {
+        folder: staging,
+        shorter: &shorter,
+        seal: seal.as_ref().map(|(key, scope)| (key, *scope)),
+    };
+    let files = unpack(a, survey, &placing, pw, say, stop)?;
+    // Only files: a folder entry is not unpacked by itself.
+    let moved: Vec<(&BackupRel, &BackupRel)> = shorter
+        .iter()
+        .filter(|(_, to)| files.contains_key(&staging.at(to)))
+        .filter_map(|(&i, to)| Some((survey.names.get(i)?, to)))
+        .collect();
+    let (mismatched, missing) = list_unpacked(staging, &files, &moved)?;
+    if seal.is_some() {
+        // The lists that needed no change are still the archive's, not signed yet.
+        sign_lists(staging);
+    }
+    let mut made = Made {
+        n: files.len(),
+        shortened: moved.len(),
+        mismatched,
+        missing,
+        sealed: None,
+    };
+    let Some(password) = password else {
+        return Ok(made);
+    };
+    let marked = if survey.encrypted {
+        let contents = files
+            .iter()
+            .map(|(at, file)| (rel(staging, at), file.own.clone()))
+            .collect();
+        check_mark(mark.as_ref(), password, &contents)
+    } else {
+        Marked::Trusted
+    };
+    match (marked, seal.map(|(_, scope)| scope)) {
+        // Saved from a backup with no password.
+        (Marked::Trusted, None) => return Ok(made),
+        // All it protects was sealed as it was unpacked.
+        (Marked::Trusted, Some(_)) | (_, Some(Scope::All)) => {}
+        // Anyone can put in the mark of another archive: leaving the backup open, or less
+        // protected, would undo its password quietly.
+        (_, Some(Scope::Data)) => {
+            set_scope(staging, Scope::All)?;
+            seal_rest(staging, say, stop)?;
+        }
+        (_, None) => {
+            set_password(staging, password, Scope::All)?;
+            seal_rest(staging, say, stop)?;
+        }
+    }
+    made.sealed = Some((make_recovery(staging), marked));
+    Ok(made)
+}
+
+/// Seals the files of the unpacked backup in `staging` that its password protects and that are
+/// still plain, as after a mark that proved false.
+fn seal_rest(staging: &Path, say: &dyn Fn(String), stop: &dyn Fn() -> bool) -> Result<(), String> {
     let sealed = protect_until(
         staging,
         &|m| {
@@ -658,8 +720,7 @@ fn seal_again(
     if stop() {
         return Err(STOPPED_OPEN.into());
     }
-    sealed?;
-    Ok(Some((make_recovery(staging), marked)))
+    sealed.map(drop)
 }
 
 /// How many files are sealed at once ([`crate::job::par_map`]'s most threads), each beside its
@@ -667,7 +728,8 @@ fn seal_again(
 const SEALED_AT_ONCE: u64 = 4;
 
 /// Free room an unpack needs: its files, the room every job leaves Windows ([`disk::SPARE`]),
-/// and for an archive with a password, room to seal its biggest files again side by side.
+/// and for an archive with a password, room to seal its biggest files again side by side, as
+/// when its mark proves false once everything is unpacked.
 fn room_needed(survey: &Survey) -> u64 {
     let again = match survey.encrypted {
         true => SEALED_AT_ONCE.saturating_mul(crypt::sealed_len(survey.largest)),
@@ -901,36 +963,99 @@ fn keep_names(folder: &Path, moved: &[(&BackupRel, &BackupRel)]) -> Result<(), S
     save_names(folder, CARD_NAMES, &cards).map_err(cannot)
 }
 
-/// What [`unpack`] gives: files unpacked, the SHA-256 of each, and the archive's mark.
-type Unpacked = (usize, HashMap<PathBuf, String>, Option<serde_json::Value>);
+/// A file as [`unpack`] wrote it.
+struct UnpackedFile {
+    /// Where its copy is: its own place, or that of its sealed copy.
+    at: PathBuf,
+    /// The SHA-256 of its own bytes, as the archive's lists give it.
+    own: String,
+    /// The SHA-256 of its copy, as the backup lists it.
+    sum: String,
+}
 
-/// Writes every entry into `folder`, which is unfinished until it takes its real name: each file
-/// under its own name, flushed to the drive before the next.
+/// Where [`unpack`] puts each file, and how.
+struct Placing<'a> {
+    /// The unfinished folder they go in.
+    folder: &'a Path,
+    /// The shorter names some get ([`shorter_names`]).
+    shorter: &'a BTreeMap<usize, BackupRel>,
+    /// The key of that folder's password, and what it protects.
+    seal: Option<(&'a crypt::Key, Scope)>,
+}
+
+/// Opens entry `i` of the archive, with its password when it has one.
+fn open_entry<'a, R: Read + io::Seek>(
+    a: &'a mut zip::ZipArchive<R>,
+    i: usize,
+    encrypted: bool,
+    pw: &[u8],
+) -> Result<zip::read::ZipFile<'a, R>, String> {
+    if encrypted {
+        a.by_index_decrypt(i, pw)
+    } else {
+        a.by_index(i)
+    }
+    .map_err(|e| match e {
+        zip::result::ZipError::InvalidPassword if encrypted => {
+            "That password does not open this archive.".to_string()
+        }
+        _ => DAMAGED_OR_UNKNOWN.to_string(),
+    })
+}
+
+/// The archive's mark, wherever in it it is: read before anything is unpacked, as it says what
+/// is sealed on the way. None when it has none.
+fn read_mark<R: Read + io::Seek>(
+    a: &mut zip::ZipArchive<R>,
+    survey: &Survey,
+    pw: &[u8],
+) -> Result<Option<serde_json::Value>, String> {
+    let mut mark = None;
+    for (i, name) in survey.names.iter().enumerate() {
+        if !is_named(name, &[MARK]) {
+            continue;
+        }
+        let f = open_entry(a, i, survey.encrypted, pw)?;
+        if f.is_dir() {
+            continue;
+        }
+        // A few hundred bytes when this app wrote it: a damaged archive must not make it fill
+        // this computer's memory.
+        let mut text = String::new();
+        f.take(MAX_MARK + 1)
+            .read_to_string(&mut text)
+            .map_err(|_| match survey.encrypted {
+                true => "That password does not open this archive, or it is damaged.",
+                false => DAMAGED_OR_UNKNOWN,
+            })?;
+        if text.len() as u64 > MAX_MARK {
+            return Err("This archive is damaged.".into());
+        }
+        mark = Some(
+            serde_json::from_str::<serde_json::Value>(&text)
+                .map_err(|_| "This archive is damaged.".to_string())?,
+        );
+    }
+    Ok(mark)
+}
+
+/// Writes every entry into the unfinished folder of `placing`, which is unfinished until it takes
+/// its real name: each file under its own name, or sealed under that of its sealed copy, and
+/// flushed to the drive before the next. Gives each file by the place of its own name.
 fn unpack<R: Read + io::Seek>(
     a: &mut zip::ZipArchive<R>,
     survey: &Survey,
-    shorter: &BTreeMap<usize, BackupRel>,
-    folder: &Path,
+    placing: &Placing<'_>,
     pw: &[u8],
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
-) -> Result<Unpacked, String> {
-    let (mut n, mut fresh, mut mark) = (0, HashMap::new(), None);
+) -> Result<HashMap<PathBuf, UnpackedFile>, String> {
+    let mut unpacked = HashMap::new();
     for i in 0..a.len() {
         if stop() {
             return Err(STOPPED_OPEN.into());
         }
-        let mut f = if survey.encrypted {
-            a.by_index_decrypt(i, pw)
-        } else {
-            a.by_index(i)
-        }
-        .map_err(|e| match e {
-            zip::result::ZipError::InvalidPassword if survey.encrypted => {
-                "That password does not open this archive.".to_string()
-            }
-            _ => DAMAGED_OR_UNKNOWN.to_string(),
-        })?;
+        let mut f = open_entry(a, i, survey.encrypted, pw)?;
         // The survey read every entry's name as a place in the backup, in the same order.
         let name = survey
             .names
@@ -941,28 +1066,8 @@ fn unpack<R: Read + io::Seek>(
         }
         let name_s = name.as_str();
         // A password file is never taken from an archive: the backup gets its own, and with
-        // it signatures of its own.
-        if is_named(name_s, &[LOCK, LOCK_COPY, SIGNED_LISTS]) {
-            continue;
-        }
-        if is_named(name_s, &[MARK]) {
-            // A few hundred bytes when this app wrote it: a damaged archive must not make it
-            // fill this computer's memory.
-            let mut text = String::new();
-            (&mut f)
-                .take(MAX_MARK + 1)
-                .read_to_string(&mut text)
-                .map_err(|_| match survey.encrypted {
-                    true => "That password does not open this archive, or it is damaged.",
-                    false => DAMAGED_OR_UNKNOWN,
-                })?;
-            if text.len() as u64 > MAX_MARK {
-                return Err("This archive is damaged.".into());
-            }
-            mark = Some(
-                serde_json::from_str::<serde_json::Value>(&text)
-                    .map_err(|_| "This archive is damaged.".to_string())?,
-            );
+        // it signatures of its own. The mark was read already.
+        if is_named(name_s, &[LOCK, LOCK_COPY, SIGNED_LISTS, MARK]) {
             continue;
         }
         say(format!(
@@ -970,7 +1075,16 @@ fn unpack<R: Read + io::Seek>(
             count(i + 1),
             count(survey.names.len())
         ));
-        let to = folder.at(shorter.get(&i).unwrap_or(name));
+        let named = placing.shorter.get(&i).unwrap_or(name);
+        let to = placing.folder.at(named);
+        let at = match placing.seal {
+            // Sealed by some other backup, whose key is not here.
+            Some(_) if named.ends_with(&format!(".{}", crypt::EXT)) => {
+                return Err(sealed_without_lock());
+            }
+            Some((_, scope)) if protects(scope, named) => crypt::sealed_path(&to),
+            _ => to.clone(),
+        };
         if let Some(dir) = to.parent() {
             fs::create_dir_all(dir).map_err(|e| format!("Cannot create {}: {e}", dir.display()))?;
         }
@@ -979,10 +1093,12 @@ fn unpack<R: Read + io::Seek>(
         // sizes, so a crafted archive cannot fill the drive.
         let declared = f.size();
         let mut too_big = false;
+        let seal = seal_for(placing.seal.map(|(key, _)| key), &at);
         // Under its own name, with no rename: the whole folder is unfinished until it takes its
         // name. Each file is still flushed before that.
-        let written = disk::write_in_unfinished(&to, |file| -> io::Result<String> {
-            let mut out = Hashing::new(BufWriter::with_capacity(WRITE_BUFFER, &mut *file));
+        let written = disk::write_in_unfinished(&at, |file| -> io::Result<Sums> {
+            let to_file = BufWriter::with_capacity(WRITE_BUFFER, &mut *file);
+            let mut out = Incoming::new(to_file, seal, true)?;
             let mut capped = (&mut f).take(declared.saturating_add(1));
             // AES archives are checked at the end of each file, so a wrong byte fails here.
             // The zip crate also stops at the declared size; the cap holds whatever it does.
@@ -993,16 +1109,19 @@ fn unpack<R: Read + io::Seek>(
                 too_big = true;
                 return Err(io::Error::from(io::ErrorKind::InvalidData));
             }
-            out.flush()?;
-            let sum = out.sum();
+            // All of it came and passed: only now does a sealed copy get its end.
+            let (mut to_file, sums) = out.finish()?;
+            to_file.flush()?;
+            drop(to_file);
             if let Some(t) = when {
                 file.set_modified(UNIX_EPOCH + Duration::from_secs(t))?;
             }
-            Ok(sum)
+            Ok(sums)
         });
         match written {
-            Ok(sum) => {
-                fresh.insert(to, sum);
+            Ok(Sums { own, sum }) => {
+                let own = own.unwrap_or_else(|| sum.clone());
+                unpacked.insert(to, UnpackedFile { at, own, sum });
             }
             Err(_) if stop() => return Err(STOPPED_OPEN.into()),
             Err(_) if too_big => return Err("This archive is damaged.".into()),
@@ -1014,25 +1133,24 @@ fn unpack<R: Read + io::Seek>(
                 });
             }
         }
-        n += 1;
     }
-    Ok((n, fresh, mark))
+    Ok(unpacked)
 }
 
 /// Sets the unpacked backup's lists: `checksums.sha256` keeps only the backup's own files
 /// (older archives also listed reports and history, which change), and every run's lists
-/// name the files as they are now, all plain. A file whose bytes differ from the archive's
-/// sum keeps that sum, so Verify lists it. Returns how many differed, and how many the
-/// archive's checksums list that it did not hold.
+/// name the files as they are now, plain or sealed. A file whose bytes differ from the archive's
+/// sum keeps that sum, so Verify lists it. Each list is saved once. Returns how many differed,
+/// and how many the archive's checksums list that it did not hold.
 fn list_unpacked(
     folder: &Path,
-    mut fresh: HashMap<PathBuf, String>,
+    unpacked: &HashMap<PathBuf, UnpackedFile>,
     moved: &[(&BackupRel, &BackupRel)],
 ) -> Result<(usize, usize), String> {
     let listed = load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
     // A file unpacked under a shorter name is listed under that name.
     let now: HashMap<&BackupRel, &BackupRel> = moved.iter().copied().collect();
-    let kept: BTreeMap<BackupRel, String> = listed
+    let own_files: BTreeMap<BackupRel, String> = listed
         .iter()
         .filter(|(path, _)| path.contains('/') && !path.starts_with("history/"))
         .map(|(p, s)| ((*now.get(p).unwrap_or(&p)).clone(), s.clone()))
@@ -1040,20 +1158,30 @@ fn list_unpacked(
     if !moved.is_empty() {
         keep_names(folder, moved)?;
     }
+    let mut fresh: HashMap<PathBuf, String> = unpacked
+        .values()
+        .map(|f| (f.at.clone(), f.sum.clone()))
+        .collect();
+    let (mut mismatched, mut missing) = (0, 0);
+    let mut kept = BTreeMap::new();
+    for (path, sum) in own_files {
+        let Some(file) = unpacked.get(&folder.at(&path)) else {
+            missing += 1;
+            kept.insert(path, sum);
+            continue;
+        };
+        let to_list = if file.own == sum {
+            file.sum.clone()
+        } else {
+            mismatched += 1;
+            fresh.insert(file.at.clone(), sum.clone());
+            sum
+        };
+        let named = BackupRel::new(&rel(folder, &file.at)).unwrap_or(path);
+        kept.insert(named, to_list);
+    }
     if kept != listed {
         write_sums(folder, &kept).map_err(|e| format!("Cannot save the checksums: {e}"))?;
-    }
-    let (mut mismatched, mut missing) = (0, 0);
-    for (path, sum) in &kept {
-        let at = folder.at(path);
-        match fresh.get(&at) {
-            None => missing += 1,
-            Some(s) if s != sum => {
-                mismatched += 1;
-                fresh.insert(at, sum.clone());
-            }
-            Some(_) => {}
-        }
     }
     relist(folder, &fresh)?;
     Ok((mismatched, missing))
@@ -1090,22 +1218,20 @@ pub fn fuzz_zip(data: &[u8]) {
     let Ok(folder) = reserve_unpack_folder(&std::env::temp_dir()) else {
         return;
     };
-    let made = unpack(
-        &mut a,
-        &found,
-        &BTreeMap::new(),
-        &folder,
-        b"password",
-        &|_| {},
-        &|| false,
-    );
-    if let Ok((n, fresh, _)) = made {
-        let places: std::collections::HashSet<String> = fresh
+    let placing = Placing {
+        folder: &folder,
+        shorter: &BTreeMap::new(),
+        seal: None,
+    };
+    let made = read_mark(&mut a, &found, b"password")
+        .and_then(|_| unpack(&mut a, &found, &placing, b"password", &|_| {}, &|| false));
+    if let Ok(unpacked) = made {
+        let places: std::collections::HashSet<String> = unpacked
             .keys()
             .map(|at| disk::fold_case(&at.to_string_lossy()))
             .collect();
-        assert_eq!(places.len(), n, "two files in one place");
-        for at in fresh.keys() {
+        assert_eq!(places.len(), unpacked.len(), "two files in one place");
+        for at in unpacked.keys() {
             let inside = at.strip_prefix(&folder).is_ok_and(|rel| {
                 let mut parts = rel.components().peekable();
                 parts.peek().is_some()
@@ -1113,7 +1239,7 @@ pub fn fuzz_zip(data: &[u8]) {
             });
             assert!(inside, "{} is outside its folder", at.display());
         }
-        let _ = list_unpacked(&folder, fresh, &[]);
+        let _ = list_unpacked(&folder, &unpacked, &[]);
     }
     let _ = fs::remove_dir_all(&folder);
 }
@@ -1492,8 +1618,12 @@ mod tests {
         protect(root, &|_| {}).unwrap();
         let zip = out.path().join("Locked.zip");
         save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        // The mark of another archive proves false, so the files it did not have sealed as they
+        // were unpacked are sealed at the end.
+        let other = tempfile::tempdir().unwrap();
+        with_entry_from(&zip, &protected_zip(other.path(), Scope::Data), MARK);
 
-        // Stop is pressed once the unpack has started protecting the files again.
+        // Stop is pressed once the unpack has started protecting the rest.
         let sealing = std::cell::Cell::new(false);
         let say = |line: String| sealing.set(sealing.get() || line.starts_with("Protecting"));
         let err = open_archive(&zip, dest.path(), Some("zip pw"), &say, &|| sealing.get())
@@ -1501,7 +1631,46 @@ mod tests {
             .unwrap();
 
         assert_eq!(err, STOPPED_OPEN);
+        assert!(sealing.get());
         assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+        forget(root);
+    }
+
+    /// Stop pressed while a file is sealed as it is unpacked: nothing is kept.
+    #[test]
+    fn stop_while_files_are_sealed_as_they_are_unpacked_keeps_nothing() {
+        let (zips, dest) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let zip = protected_zip(zips.path(), Scope::All);
+        let begun = std::cell::Cell::new(0);
+        let say = |line: String| begun.set(begun.get() + i32::from(line.starts_with("Unpacking")));
+
+        let err = open_archive(&zip, dest.path(), Some("zip pw"), &say, &|| begun.get() > 1)
+            .err()
+            .unwrap();
+
+        assert_eq!(err, STOPPED_OPEN);
+        assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
+    }
+
+    /// A file of many sealed pieces comes back as it was, sealed as it is unpacked.
+    #[test]
+    fn a_big_file_sealed_as_it_is_unpacked_comes_back_byte_for_byte() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, out) = (root.path(), out.path());
+        backup(root);
+        let big: Vec<u8> = (0..2_500_000u32).map(|i| (i * 7 / 3) as u8).collect();
+        fs::write(root.join("files/DCIM/big.mp4"), &big).unwrap();
+        set_password(root, "backup pw", Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+        let zip = out.join("Pixel.zip");
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        let opened = open_archive(&zip, out, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        let at = opened.folder.join("files/DCIM/big.mp4");
+        assert!(!at.exists());
+        assert!(*crate::store::read_file(&at).unwrap() == big);
+        forget(&opened.folder);
         forget(root);
     }
 
@@ -1886,6 +2055,301 @@ mod tests {
                 Vec::<String>::new(),
                 "step {n}"
             );
+        }
+    }
+
+    /// In every protected file of [`protected_zip`], so an open copy is known wherever it is.
+    const OPEN_BYTES: &str = "the file's own bytes, open to anyone";
+
+    /// The files of [`protected_zip`]: an empty one and one with an older copy in history too.
+    fn protected_files() -> [(&'static str, String); 5] {
+        let lines = |many: usize| format!("{OPEN_BYTES}\n").repeat(many);
+        [
+            ("files/DCIM/a.jpg", lines(100)),
+            ("files/DCIM/empty.jpg", String::new()),
+            ("files/DCIM/b.jpg", lines(3)),
+            ("data/sms.txt", lines(2)),
+            ("history/r1/files/DCIM/b.jpg", lines(1)),
+        ]
+    }
+
+    /// Saves in `dir` the archive, with the password "zip pw", of a backup whose password
+    /// protects `scope`.
+    fn protected_zip(dir: &Path, scope: Scope) -> PathBuf {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        for (name, text) in protected_files() {
+            let at = root.join(name);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            if !name.starts_with(crate::library::HISTORY) {
+                fs::write(at, text).unwrap();
+            }
+        }
+        // The run replaces b.jpg, so it keeps the older copy and lists it.
+        let new = fs::read(root.join("files/DCIM/b.jpg")).unwrap();
+        fs::write(root.join("files/DCIM/b.jpg"), &protected_files()[4].1).unwrap();
+        let all: Vec<PathBuf> = protected_files()[..4]
+            .iter()
+            .map(|(name, _)| root.join(name))
+            .collect();
+        update_sums(root, &all, &all, &|_| {}).unwrap();
+        let rec = crate::library::Recorder::named(root, "r1", 1);
+        rec.added(&root.join("files/DCIM/a.jpg"), 1);
+        rec.replace(&root.join("files/DCIM/b.jpg"), None, || {
+            disk::write_whole(&root.join("files/DCIM/b.jpg"), &new)
+        })
+        .unwrap();
+        assert!(rec.finish().is_none());
+        update_sums(root, &all, &all, &|_| {}).unwrap();
+        set_password(root, "backup pw", scope).unwrap();
+        protect(root, &|_| {}).unwrap();
+        let zip = dir.join("Pixel.zip");
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        forget(root);
+        zip
+    }
+
+    /// The backup in `folder` holds every file of [`protected_zip`] whole, sealed when `scope`
+    /// protects it and never in both forms, and its lists name each as it is on the drive.
+    fn assert_protected_whole(folder: &Path, scope: Scope, at: &str) {
+        assert_eq!(lock_of(folder).unwrap().unwrap().scope, scope, "{at}");
+        for (name, text) in protected_files() {
+            let plain = folder.join(name);
+            let sealed = crypt::sealed_path(&plain);
+            let is = (plain.exists(), sealed.exists());
+            let protects = crate::store::protects(scope, name);
+            assert_eq!(is, (!protects, protects), "{at}: {name}");
+            assert!(*read_text(&plain).unwrap() == text, "{at}: {name}");
+        }
+        assert!(verify(folder, &|_| {}).is_ok(), "{at}");
+        let run = &crate::library::runs(folder)[0];
+        let ending = |rel: &str| match crate::store::protects(scope, rel) {
+            true => format!("{rel}.pbenc"),
+            false => rel.to_string(),
+        };
+        assert_eq!(run.added[0].0.as_str(), ending("files/DCIM/a.jpg"), "{at}");
+        let kept = &run.replaced[0];
+        assert_eq!(kept.path.as_str(), ending("files/DCIM/b.jpg"), "{at}");
+        let copy = folder.join("history/r1").join(kept.path.as_str());
+        let sum = crate::backup::sha256(&copy).unwrap();
+        assert_eq!(kept.sum.as_deref(), Some(sum.as_str()), "{at}");
+        assert!(!run.damaged, "{at}");
+    }
+
+    /// Opens `zip` in `dest` and gives the backup with the open copies of protected files, and
+    /// the texts the record of the run had, that were there at any step.
+    fn opened_watched(zip: &Path, dest: &Path) -> (Opened, Vec<PathBuf>, Vec<String>) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        let seen = Rc::new(RefCell::new((Vec::new(), Vec::<String>::new())));
+        let (looked, at) = (Rc::clone(&seen), dest.to_path_buf());
+        let look = move || {
+            let mut seen = looked.borrow_mut();
+            seen.0.extend(disk::files_holding(&at, OPEN_BYTES));
+            for run in disk::every_file(&at) {
+                let text = fs::read_to_string(&run).unwrap_or_default();
+                if run.ends_with("history/r1/run.json") && seen.1.last() != Some(&text) {
+                    seen.1.push(text);
+                }
+            }
+        };
+        let opened = disk::at_each_step(look, || {
+            open_archive(zip, dest, Some("zip pw"), &|_| {}, &|| false).unwrap()
+        });
+        let (open, records) = seen.take();
+        (opened, open, records)
+    }
+
+    #[test]
+    fn a_protected_archive_opens_with_no_open_copy_on_the_drive_and_saves_each_record_once() {
+        let zips = tempfile::tempdir().unwrap();
+        let zip = protected_zip(zips.path(), Scope::All);
+        let dest = tempfile::tempdir().unwrap();
+
+        let (opened, open, records) = opened_watched(&zip, dest.path());
+
+        assert!(open.is_empty(), "open on the drive: {open:?}");
+        // As it came out of the archive, then as it stays.
+        assert_eq!(records.len(), 2, "{records:?}");
+        assert!(!opened.said.contains("every file was protected"));
+        assert_protected_whole(&opened.folder, Scope::All, "All");
+        forget(&opened.folder);
+    }
+
+    /// The mark says what the password protected, wherever it is in the zip, and only that is
+    /// sealed. With no mark, or one that already shows it proves nothing, everything is, from
+    /// the start.
+    #[test]
+    fn an_archive_is_sealed_as_it_is_unpacked_with_what_its_mark_says() {
+        let zips = tempfile::tempdir().unwrap();
+        let zip = protected_zip(zips.path(), Scope::Data);
+        let dest = tempfile::tempdir().unwrap();
+        let sms = |open: &[PathBuf]| open.iter().any(|p| p.ends_with("data/sms.txt"));
+
+        let (opened, open, records) = opened_watched(&zip, dest.path());
+
+        assert!(!sms(&open), "{open:?}");
+        // No name in it changed, so it stays as it came.
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert!(!opened.said.contains("every file was protected"));
+        assert_protected_whole(&opened.folder, Scope::Data, "Data");
+        forget(&opened.folder);
+
+        without_entry(&zip, MARK);
+        let (opened, open, _) = opened_watched(&zip, dest.path());
+        let left: Vec<_> = open
+            .iter()
+            .filter(|p| !p.starts_with(dest.path().join("Pixel")))
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
+        assert!(opened.said.contains("settings were missing"));
+        assert_protected_whole(&opened.folder, Scope::All, "no mark");
+        forget(&opened.folder);
+    }
+
+    /// A mark that proves false at the end, here of another archive with the same password,
+    /// said too little: the rest is sealed before the folder takes its name.
+    #[test]
+    fn a_mark_that_proves_false_has_everything_sealed_before_the_backup_is_there() {
+        let (zips, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let zip = protected_zip(zips.path(), Scope::All);
+        // Not the same files, so its mark does not fit.
+        let other = protected_zip(others.path(), Scope::Data);
+        with_entry_from(&zip, &other, MARK);
+        let dest = tempfile::tempdir().unwrap();
+
+        let (opened, open, _) = opened_watched(&zip, dest.path());
+
+        assert!(opened.said.contains("do not match the archive"));
+        for at in &open {
+            let top = at.strip_prefix(dest.path()).unwrap().iter().next().unwrap();
+            assert!(is_staging(&top.to_string_lossy()), "{}", at.display());
+        }
+        assert!(disk::files_holding(dest.path(), OPEN_BYTES).is_empty());
+        assert_protected_whole(&opened.folder, Scope::All, "false mark");
+        forget(&opened.folder);
+    }
+
+    /// A file that had changed since it was backed up keeps its old sum in the archive's list:
+    /// it is counted, and Verify names it, sealed or not.
+    #[test]
+    fn a_damaged_file_sealed_as_it_is_unpacked_is_still_named() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (root, out) = (root.path(), out.path());
+        backup(root);
+        set_password(root, "backup pw", Scope::All).unwrap();
+        for name in ["files/DCIM/a.jpg", "data/sms.txt"] {
+            fs::write(root.join(name), "rotted").unwrap();
+        }
+        protect(root, &|_| {}).unwrap();
+        let zip = out.join("Pixel.zip");
+        save_archive(root, &zip, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        let opened = open_archive(&zip, out, Some("zip pw"), &|_| {}, &|| false).unwrap();
+
+        assert!(
+            opened
+                .said
+                .contains("2 files did not match the archive's checksums"),
+            "{}",
+            opened.said
+        );
+        let named = verify(&opened.folder, &|_| {}).unwrap_err();
+        assert!(
+            named.contains("a.jpg") && named.contains("sms.txt"),
+            "{named}"
+        );
+        forget(&opened.folder);
+        forget(root);
+    }
+
+    /// Cuts the unpack of `zip`, of a backup with all of it protected, off at each step in turn,
+    /// as [`an_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one`] does.
+    fn cut_off_at_each_step(zip: &Path) {
+        use crate::disk::{After, cut_off};
+        for after in [After::Works, After::Fails] {
+            for n in 0.. {
+                let out = tempfile::tempdir().unwrap();
+                let at = format!("step {n}, {after:?}");
+
+                let (opened, cut) = cut_off(n, after, || {
+                    open_archive(zip, out.path(), Some("zip pw"), &|_| {}, &|| false)
+                });
+
+                match opened {
+                    Ok(opened) => {
+                        let open = disk::files_holding(out.path(), OPEN_BYTES);
+                        assert!(open.is_empty(), "{at}: {open:?}");
+                        assert_protected_whole(&opened.folder, Scope::All, &at);
+                        forget(&opened.folder);
+                    }
+                    Err(_) => {
+                        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new(), "{at}");
+                    }
+                }
+                if !cut {
+                    assert!(n > 12, "only {n} steps");
+                    break;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_protected_unpack_cut_off_at_any_step_leaves_no_backup_or_a_whole_one() {
+        let zips = tempfile::tempdir().unwrap();
+        cut_off_at_each_step(&protected_zip(zips.path(), Scope::All));
+    }
+
+    #[test]
+    fn an_unpack_with_a_false_mark_cut_off_at_any_step_leaves_no_backup_or_a_whole_one() {
+        let (zips, others) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let zip = protected_zip(zips.path(), Scope::All);
+        with_entry_from(&zip, &protected_zip(others.path(), Scope::Data), MARK);
+        cut_off_at_each_step(&zip);
+    }
+
+    /// Killed at any step it leaves no backup under a real name, and in the unfinished folder
+    /// that the next start removes no protected file is open.
+    #[test]
+    fn a_protected_unpack_killed_at_any_step_leaves_nothing_open_and_no_backup() {
+        let open_it = |dir: &Path| {
+            open_archive(
+                &dir.join("Pixel.zip"),
+                dir,
+                Some("zip pw"),
+                &|_| {},
+                &|| false,
+            )
+        };
+        let app = crate::disk::Killable::new(
+            "library::archive::tests::a_protected_unpack_killed_at_any_step_leaves_nothing_open_and_no_backup",
+            |dir| {
+                open_it(dir).unwrap();
+            },
+        );
+        let zips = tempfile::tempdir().unwrap();
+        let zip = protected_zip(zips.path(), Scope::All);
+        for n in 0.. {
+            let dir = tempfile::tempdir().unwrap();
+            fs::copy(&zip, dir.path().join("Pixel.zip")).unwrap();
+
+            let killed = app.run(n, dir.path());
+
+            let open = disk::files_holding(dir.path(), OPEN_BYTES);
+            assert!(open.is_empty(), "step {n}: {open:?}");
+            if !killed {
+                assert!(n > 12, "only {n} steps");
+                let folder = dir.path().join("Pixel");
+                unlock(&folder, "zip pw").unwrap();
+                assert_protected_whole(&folder, Scope::All, "whole run");
+                forget(&folder);
+                break;
+            }
+            assert!(!dir.path().join("Pixel").exists(), "step {n}");
+            remove_stale_unpacks(dir.path());
+            let left = left_beside_zip(dir.path());
+            assert_eq!(left, Vec::<String>::new(), "step {n}");
         }
     }
 

@@ -555,9 +555,9 @@ pub fn to_finish_signing(root: &Path) -> Option<&'static str> {
 }
 
 /// Signs the backup's lists as they are now, once it is unlocked: for a password just set, or a
-/// password file from before 2.1.1 signed for the first time, which find them unsigned. One
-/// that cannot be signed stays unsigned, and then counts as changed.
-fn sign_lists(root: &Path) {
+/// password file from before 2.1.1 signed for the first time, which find them unsigned, and for
+/// lists an archive brought. One that cannot be signed stays unsigned, and then counts as changed.
+pub(crate) fn sign_lists(root: &Path) {
     let _ = crate::backup::sign_sums(root);
     let _ = crate::library::sign_records(root);
 }
@@ -595,15 +595,20 @@ pub(super) fn sign_old(
     save(root, &lock).is_ok() || was_signed
 }
 
+/// Why a backup that already holds a sealed file gets no new password.
+pub(crate) fn sealed_without_lock() -> String {
+    format!(
+        "This backup holds protected files, but its {LOCK} is gone, so a new password would not open them. Put {LOCK} back from a copy of the backup first."
+    )
+}
+
 /// Refuses a new password when a file under the walked folder is sealed: a backup whose
 /// password file went missing still has them, and a new password would not open them. A folder
 /// that could not be read may hold one too, so it also refuses.
 fn no_sealed_files(walk: &crate::disk::Walk) -> Result<(), String> {
     let ending = format!(".{}", crypt::EXT);
     if walk.files.iter().any(|f| f.rel.ends_with(&ending)) {
-        return Err(format!(
-            "This backup holds protected files, but its {LOCK} is gone, so a new password would not open them. Put {LOCK} back from a copy of the backup first."
-        ));
+        return Err(sealed_without_lock());
     }
     // A folder that is not there holds nothing.
     if let Some((folder, e)) = walk

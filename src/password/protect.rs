@@ -456,7 +456,8 @@ fn rename_lists(
 }
 
 /// Points a backup's lists at its files as they are now: for a backup unpacked from an
-/// archive, whose files are all plain. `fresh` gives the SHA-256 of each file unpacked.
+/// archive, whose runs may name them otherwise. `fresh` gives the SHA-256 to list for each file
+/// unpacked.
 pub fn relist(root: &Path, fresh: &HashMap<PathBuf, String>) -> Result<(), String> {
     let scope = lock_of(root).ok().flatten().map(|l| l.scope);
     rename_lists(root, scope, fresh).map(drop)

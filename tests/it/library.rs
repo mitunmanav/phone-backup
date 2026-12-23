@@ -423,7 +423,10 @@ fn an_opened_protected_archive_has_its_password_before_it_is_listed() {
     let sealing = Cell::new(0);
     let listed_meanwhile = Cell::new(0);
     let say = |words: String| {
-        if words.starts_with("Protecting") {
+        // Each protected file is sealed as it is unpacked, so the password is there by then.
+        if words.starts_with("Unpacking") && words.contains(": data/") {
+            let mut folders = fs::read_dir(out.path()).unwrap().flatten();
+            assert!(folders.any(|f| f.path().join("encryption.json").is_file()));
             sealing.set(sealing.get() + 1);
         }
         listed_meanwhile.set(listed_meanwhile.get() + saved_backups(out.path()).len());
