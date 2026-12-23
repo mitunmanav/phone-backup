@@ -146,7 +146,7 @@ fn the_drive_under_the_temporary_folder_is_told_apart() {
 #[cfg(windows)]
 mod speed {
     use crate::common::{FakeMtp, FakePhone, back_up, files_only};
-    use phone_backup::backup::{adb_backup, mtp_backup, verify};
+    use phone_backup::backup::{Pick, adb_backup, mtp_backup, verify};
     use phone_backup::job::Msg;
     use phone_backup::password::{Scope, forget, protect, set_password, unprotect};
     use phone_backup::restore::restore_files;
@@ -474,6 +474,103 @@ mod speed {
                 "writes: backup of {many}{how}: its checksum file is {:.3} MB",
                 sums as f64 / MB
             );
+            forget(&root);
+        }
+    }
+
+    /// A repeat backup of a phone with files, contacts, messages and an app, when nothing changed
+    /// on it: what the checksum list costs when the sums of the personal data and of the app's
+    /// list of pieces are taken out and put back.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_when_messages_and_apps_did_not_change() {
+        const MANY: usize = 20_000;
+        let meter = Meter::new();
+        let phone = FakePhone::with_helper();
+        for i in 0..MANY {
+            phone.put(&format!("/sdcard/{}", at(i)), format!("photo {i}"));
+        }
+        phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+        phone.add_text("+919845012345", 1_700_000_000, 1, "See you soon");
+        phone.add_app("com.example", &[("base.apk", "installer")]);
+        let dest = meter.folder();
+        let run = |apps: bool, data: bool| {
+            let pick = Pick {
+                apps,
+                data,
+                ..Pick::default()
+            };
+            let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            (s.root, s.copied)
+        };
+        let (root, _) = run(true, true);
+        for (what, apps, data) in [
+            ("files only", false, false),
+            ("files and messages", false, true),
+            ("files, messages and apps", true, true),
+        ] {
+            let name = format!("backup of {MANY}, nothing changed, {what}");
+            let (_, copied) = meter.count(&name, 0, || run(apps, data));
+            println!("writes: {what}: {copied} copied");
+        }
+        let sums = fs::metadata(root.join("checksums.sha256")).unwrap().len();
+        println!("writes: its checksum file is {:.3} MB", sums as f64 / MB);
+    }
+
+    /// "Check file contents" in File transfer mode, when no file changed.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_when_contents_are_checked_in_file_transfer_mode() {
+        let meter = Meter::new();
+        for (set, many, len) in [
+            ("1,000 files of 8 KB", 1_000, 8_000),
+            ("20 photos of 3 MB", 20, 3_000_000),
+            ("1 video of 300 MB", 1, 300_000_000),
+        ] {
+            let phone = FakeMtp::new(&["Internal shared storage"]);
+            for i in 0..many {
+                let path = phone.storage(0).join(at(i));
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, noise(i as u64, len)).unwrap();
+            }
+            let dest = meter.folder();
+            let run = |check_contents: bool| {
+                let pick = Pick {
+                    check_contents,
+                    ..files_only()
+                };
+                let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+                assert!(s.errors.is_empty(), "{:?}", s.errors);
+                s.copied
+            };
+            assert_eq!(run(false), many);
+            let name = format!("{set}, contents checked, nothing changed");
+            assert_eq!(meter.count(&name, 0, || run(true)), 0);
+        }
+    }
+
+    /// A few photos over USB debugging, with and without a password: small enough for a slow
+    /// drive.
+    #[test]
+    #[ignore = "timing run"]
+    fn bytes_written_for_a_few_photos_with_and_without_a_password() {
+        let (many, len) = (20, 3_000_000);
+        let meter = Meter::new();
+        for (password, how) in [(false, "no password"), (true, "password")] {
+            let phone = FakePhone::new();
+            let dest = meter.folder();
+            let root = protected(&phone, dest.path());
+            if !password {
+                unprotect(&root, &quiet).unwrap();
+            }
+            fill(&phone, many, len);
+            meter.count(&format!("20 photos of 3 MB, {how}"), many * len, || {
+                back_up(&phone, dest.path())
+            });
+            meter.count(&format!("20 photos of 3 MB, {how}, Verify"), 0, || {
+                verify(&root, &quiet).unwrap()
+            });
             forget(&root);
         }
     }

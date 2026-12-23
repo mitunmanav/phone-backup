@@ -1,6 +1,6 @@
 # 17 Speed: writing less to every drive
 
-What the code review and the two drive trials of 22 and 23 December 2026 found, so the work can go on from this page alone.
+What the code review and the drive trials of 22 and 23 December 2026 found, checked again on 23 December, so the work can go on from this page alone.
 Waste means everything a drive receives beyond the new data. **No fix below is built or approved yet.**
 
 ## Rules for every fix
@@ -11,13 +11,69 @@ Waste means everything a drive receives beyond the new data. **No fix below is b
 4. Each group of fixes is measured before and after with the `writes` timing runs ([TESTING.md](../../TESTING.md)).
 5. Backups stay byte for byte.
 
+## The balance between checking and wear (proposed, not approved)
+
+What the drive makers say:
+
+- **Flash (SSD, USB stick):** writing wears it, reading hardly does. Western Digital: reads "do not meaningfully affect" the part of a cell that wears out
+  ([white paper](https://documents.westerndigital.com/content/dam/doc-library/en_us/assets/public/western-digital/collateral/white-paper/white-paper-ssd-endurance-and-hdd-workloads.pdf)).
+  Very many reads of one block can still make a drive move its data.
+- **Small scattered writes wear flash far more than long ones.** One industrial 32 GB stick is rated for 3,216 TB of long writes but 184 TB of small ones, 17 times less
+  ([Swissbit U-500](https://www.swissbit.com/data/U-500/U-500_fact_sheet.pdf)). No rating was found for an ordinary stick.
+- **Hard disks:** makers count reads and writes together ([Seagate](https://www.seagate.com/support/kb/annualized-workload-rate-005902en)), so reading has a limit too, but a high one.
+
+So the two goals rarely fight: **check by reading, write each thing once.**
+
+| When | What is checked | Cost | Today |
+|---|---|---|---|
+| Every file, every backup | Size and time on the phone after the copy, SHA-256 made as the bytes pass, flush before the real name, old version kept | About 1% more writing for photos and videos | yes, stays |
+| A little at every backup | The new copies are read back from the drive itself, and a part of the older ones in turn, up to a time limit | Reading only | **no: new, needs the owner's go** |
+| Before anything is deleted or put back | Full proof of the very files concerned | Reading only | yes, stays |
+| When the user presses Verify | Everything | Reading only | yes, stays. The app may suggest it, never start it |
+
+The second row fills a real gap. Today an older copy that goes bad on the drive, or a new one a poor stick stored wrongly, is noticed only when someone presses
+Verify, restores or frees up space. Its time limit (about a minute to start with) is a guess to be tested, and the read must be shown to come from the drive and not from memory.
+
+**A write budget for each job, kept by an automatic test.** The bytes the app asks Windows to write were the same in both runs of all 43 jobs, so a test can hold them to a limit:
+
+| Job | Asked today | Budget |
+|---|---|---|
+| Nothing changed, 20,000 files with messages and apps | 7.68 MB | 0.01 MB |
+| Photos and videos with a password | 2.00 times the data | 1.01 times |
+| "Check file contents", nothing changed, File transfer | all the data once | 0.01 MB |
+| One new photo of 3 MB, 20,000 files | 4.92 MB | as today: the photo and the list once |
+| Photos and videos without a password; Verify | 1.00 times; nothing | as today |
+
+**Where a check does cost writing, the check wins:** the flush of each file (F7, F8), both saves of the signatures (F18), the flush of temporary copies (F12, F43), and the list
+saved before a file is replaced. These cost most with thousands of tiny files, and little with photos and videos.
+
+## What the second check of the numbers changed
+
+Both trial tables were built again from the raw runs and match. The code behind each finding was opened again, and the agreed fixes describe it correctly. These points
+were unproven or gave a wrong picture:
+
+1. **"119x" is about waste, not about the life of the drive.** The app itself on the USB stick, 60 MB of photos: 122.06 / 122.05 MB with a password, 60.84 / 60.82 MB
+   without. Locking in memory halves the writing; it does not make it 119 times less.
+2. **On a fast SSD, F1 gains only with big files over USB debugging.** A 300 MB video there made the SSD write 583.6 MB, but 300.6 MB in File transfer mode; photos cost 1.01 to
+   1.02 times the data in both.
+3. **F4 is now measured:** 20,000 files, nothing changed. Files only 0.14 / 0.12 MB, with messages 4.02 / 4.01 MB, with messages and apps 7.89 / 7.89 MB. The list is written four
+   times. At 100,000 files that is about 38.4 MB, worked out from this.
+4. **F6 is now measured, and matters on slow drives.** The drive received, on the stick and on the SSD: a 300 MB video 319.2 and 0.4 MB, 60 MB of photos 64.3 and 0.4 MB, 1,000 files
+   of 8 KB 26.7 and 3.8 MB. Windows drops most of it on the SSD.
+5. **F5 may gain almost nothing on an SSD.** The trial's stand-in for USB debugging wrote 108 to 110 MB, the app itself 94.8 to 100.4 MB, and the folder renamed once 94.4 to 94.5 MB. It stays as it is.
+6. **All byte counts are what Windows sends to the drive.** What the drive then writes inside itself cannot be seen, and is worse for small writes.
+7. **Not measured, still from the code:** F2 (300 changed folders, 578 MB) and the archive import. Few people replace files in 300 folders at once, so 578 MB is an extreme case.
+
+For a healthy SSD none of this decides its life: 14 GB a year (F4, 100,000 files, a backup every day) is far below the hundreds of TB such drives are rated for. The gain is for USB sticks, memory
+cards and old drives, and in time.
+
 ## Where 100 times less waste is possible
 
 | Case | Verdict | Why |
 |---|---|---|
-| Photos and videos with a password | reachable | Trial, 60 MB on a USB stick: 60.96 MB of waste became 0.51 MB (119x). A 300 MB video in the app today makes the SSD write 583.6 MB |
-| Repeat backup, messages and apps unchanged | likely, not measured | About 38.8 MB of list writes at 100,000 files, worked out from the code |
-| "Check file contents", nothing changed | likely, not measured | Every file is saved again, then deleted |
+| Photos and videos with a password | reachable | Trial, 60 MB on a USB stick: 60.96 MB of waste became 0.51 MB (119x), so half the writing in all. A 300 MB video over USB debugging makes the SSD write 583.6 MB today |
+| Repeat backup, messages and apps unchanged | at least 56x less writing in all | Measured: 7.89 MB at 20,000 files, against 0.12 to 0.14 MB for files only |
+| "Check file contents", nothing changed | reachable on a slow drive | Measured: every file is saved again, then deleted. 319.2 MB on the stick for a 300 MB video, 0.4 MB on the SSD |
 | Photos and videos without a password | nothing left to gain | The drive writes 1.00 to 1.01 times the data |
 | One new photo in a big backup | not with today's list | `checksums.sha256` is written whole each time: 1.92 MB at 20,000 files |
 | Tiny files, kept as normal files | not reachable | Windows alone, with no safety steps, wastes only 2.5 to 2.7x less than a USB debugging backup |
@@ -66,8 +122,10 @@ Tiny files of 8,000 bytes: 40 MB on the SSD, 8 MB on the stick. Every file was r
 2. **The big savings:** F1 with F21, then F4, then F6.
 3. **Wait for proof:** F2 and F3 (the agreed safe parts miss most of the saving), F14 and F16 (need a phone).
 4. **Small and harmless, later:** F20, F22, F23, F25, F27, F28, F29, F30, F37, F38, F40, F45, F47, F51, F53, F55.
-5. **The owner decides:** F9, F11, F19, F33, F39, F41, F42. Agreed as safe, but they touch passwords, damaged records and the removal of
-   old versions, and save almost nothing. Advice: skip.
+5. **Last:** F9, F11, F19, F33, F39, F41, F42. Agreed as safe, but they touch passwords, damaged records and the removal of old versions, and
+   save almost nothing. They stay on the list, as every true finding does, one change at a time.
+
+The write budget test comes with group 2. The little check at every backup is a change of its own, after group 2.
 
 Before any code: a build plan, one review of it by a second reader, then the owner's go.
 
@@ -132,5 +190,5 @@ uninstall). Dropped: N4, the final flush after a job that only read, as a pulled
 
 - N1: should backups that changed nothing stop counting as versions? Advice: yes.
 - F57: scroll places and open sections would start fresh at each start. Advice: fine.
-- Group 5 above: skip those seven, or build them all?
+- The little check at every backup: build it? Advice: yes, after group 2.
 - "Carry on where it stopped" for big files, after these fixes.

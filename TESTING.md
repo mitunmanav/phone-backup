@@ -68,7 +68,7 @@ which `docs/plans/17-speed.md` uses in its Targets table:
 | `courier` | one frame of the courier walking, drawn when he asks | `src/app/ui/courier.rs` |
 | `helper` | 100,000 text messages from the helper saved as text and JSON, and a restore's requests | `src/phone/helper.rs` |
 | `ready` | what a backup reads and writes on this computer around the copy, on a backup of 100,000 files and 50 past runs | `src/backup/adb.rs` |
-| `writes` | bytes written to the drive for each byte saved, by the app and by Windows: backups over USB debugging and File transfer, with and without a password, Verify, restore. Windows only; set `PB_WRITES_DIR` to a folder on a drive nothing else writes to | `tests/it/disk.rs` |
+| `writes` | bytes written to the drive for each byte saved, by the app and by Windows: backups over USB debugging and File transfer, with and without a password, Verify, restore, a repeat with nothing changed, and "Check file contents". Windows only; set `PB_WRITES_DIR` to a folder on a drive nothing else writes to | `tests/it/disk.rs` |
 
 Each writes its files in a fresh folder, so Defender looks at new files the same way each run.
 Run it three times and take the middle number. `runjson` and `runs` start a process of their
