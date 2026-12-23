@@ -31,7 +31,6 @@ pub use settings::{
 pub(crate) use staging::drive_flushes;
 #[cfg(target_os = "linux")]
 pub use staging::flush_drive;
-pub(crate) use staging::{count_open, rename_new_folder};
 #[cfg(test)]
 pub(crate) use staging::{
     After, Killable, Step as WriteStep, at_each_step, count_walk, cut_here, cut_off, every_file,
@@ -43,6 +42,7 @@ pub use staging::{
     rename_patiently, reserve, staging_path, stale_staging_note, write_private, write_streamed,
     write_whole,
 };
+pub(crate) use staging::{count_open, rename_new_folder};
 #[cfg(target_os = "linux")]
 pub use trash::{NO_TRASH, Trashed, put as move_to_trash, with_home_trash};
 pub use walk::{Found, Walk, walk};
