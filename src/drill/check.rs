@@ -46,7 +46,7 @@ struct Found {
 }
 
 /// What a test restore says when Stop ends it.
-const STOPPED: &str = "You stopped the test restore. The backup was not changed.";
+const STOPPED_TEST: &str = "You stopped the test restore. The backup was not changed.";
 
 /// Restores a sample of the backup at `root` to a temporary folder on this computer, never to
 /// a phone: about 50 files from all its folders and its biggest one, every personal-data file
@@ -98,7 +98,7 @@ fn drill_until(
         .collect();
     for (n, (rel, app)) in all.iter().enumerate() {
         if stop() {
-            return Err(STOPPED.into());
+            return Err(STOPPED_TEST.into());
         }
         report(Msg::Progress {
             done: n,
@@ -111,7 +111,7 @@ fn drill_until(
             None => Err(Problem::Unread),
         };
         if stop() {
-            return Err(STOPPED.into());
+            return Err(STOPPED_TEST.into());
         }
         if let Err(problem) = checked {
             match problem {
@@ -850,7 +850,7 @@ mod tests {
         };
         let got = drill_until(root.path(), 1, &quiet, &stop);
 
-        assert_eq!(got, Err(STOPPED.into()));
+        assert_eq!(got, Err(STOPPED_TEST.into()));
         // Once before the file, twice in it, and once after it.
         assert_eq!(asked.get(), 4);
         assert_eq!(contents(root.path()), before);
