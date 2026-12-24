@@ -19,7 +19,7 @@ pub use files::{
     FLAGS, Listing, SPACE_UNKNOWN, backup_files, backup_listing, backup_root, changed_list_lines,
     flags, no_files_saved, restore_files, restore_version, saved_files,
 };
-pub(crate) use files::{backup_sums, rescan, storage_of};
+pub(crate) use files::{all_saved_files, backup_sums, rescan, storage_of};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use items::fuzz_items;

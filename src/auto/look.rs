@@ -4,7 +4,7 @@
 
 use crate::backup::{Pick, next_folder};
 use crate::disk::space_on;
-use crate::estimate::{Room, held_apps, held_files, new_apps, new_since, room};
+use crate::estimate::{Held, Room, held_apps, held_files, new_apps, new_since, room};
 use crate::phone::Device;
 use std::path::{Path, PathBuf};
 
@@ -48,8 +48,13 @@ pub fn look(
     let Some((dest, root, pick)) = chosen else {
         return Ok(None);
     };
+    let files_held = if pick.files {
+        held_files(&root)
+    } else {
+        Ok(Held::new())
+    };
     let apps_held = if pick.apps { held_apps(&root) } else { Ok(0) };
-    let room = match (sizes(), held_files(&root), apps_held) {
+    let room = match (sizes(), files_held, apps_held) {
         (Ok((list, apps)), Ok(held), Ok(apps_held)) => {
             let files = if pick.files {
                 new_since(&list, &held, &pick).bytes

@@ -1310,7 +1310,7 @@ impl App {
                 let phone = phone::AdbDevice::new(asked.as_str());
                 match backup::next_folder(&phone, &model, &at)? {
                     Some(root) => {
-                        let held = estimate::held_files(&root)?;
+                        let held = estimate::held_files(&root).ok();
                         let apps = estimate::held_apps(&root).ok();
                         Ok(Some((root, held, apps)))
                     }
@@ -1339,8 +1339,8 @@ impl App {
 
     /// The estimate before a backup of the one USB-debugging phone: its line, and a warning when
     /// the backup drive is short of room. None until the phone's sizes and its backup folder are
-    /// read, when either could not be read, or with apps picked when the backup's apps folder
-    /// could not be read.
+    /// read, when either could not be read, or with files picked when the backup's files could
+    /// not be read, or with apps picked when the backup's apps folder could not be read.
     fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
         let (serial, model, wifi) = self.phones.iter().flatten().find_map(|p| match p {
             Phone::Adb {
@@ -1364,10 +1364,13 @@ impl App {
         let none = estimate::Held::new();
         let (held, held_apps) = match reading {
             Some((_, files, apps)) => {
+                if files_on && files.is_none() {
+                    return None;
+                }
                 if apps_on && apps.is_none() {
                     return None;
                 }
-                (files, apps.unwrap_or(0))
+                (files.as_ref().unwrap_or(&none), apps.unwrap_or(0))
             }
             None => (&none, 0),
         };
@@ -1976,7 +1979,7 @@ mod tests {
             for (rel, size) in files {
                 h.entry(rel.to_string()).or_default().insert(*size);
             }
-            (app.dest.join("Galaxy A14_R58M"), h, apps)
+            (app.dest.join("Galaxy A14_R58M"), Some(h), apps)
         });
         app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
         app
@@ -2144,6 +2147,22 @@ mod tests {
         assert_eq!(
             app.estimate(true, false).unwrap().0,
             "About 1.0 GB new since the last backup, under a minute over this cable."
+        );
+        assert_eq!(app.auto_folder(), Some(app.dest.join("Galaxy A14_R58M")));
+    }
+
+    #[test]
+    fn no_estimate_with_files_picked_when_the_backup_files_cannot_be_read() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], Some(10 * GB))));
+        if let Some((_, _, Some(Ok(Some((_, files, _)))))) = &mut app.held {
+            *files = None;
+        }
+
+        assert_eq!(app.estimate(true, false), None);
+        assert_eq!(app.estimate(true, true), None);
+        assert_eq!(
+            app.estimate(false, true).unwrap().0,
+            "Any apps new or updated since the last backup will be copied."
         );
         assert_eq!(app.auto_folder(), Some(app.dest.join("Galaxy A14_R58M")));
     }

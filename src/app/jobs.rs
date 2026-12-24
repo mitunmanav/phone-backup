@@ -1598,7 +1598,11 @@ mod tests {
         app.held = Some((
             "R58M".into(),
             app.dest.clone(),
-            Some(Ok(Some((root.clone(), estimate::Held::new(), Some(0))))),
+            Some(Ok(Some((
+                root.clone(),
+                Some(estimate::Held::new()),
+                Some(0),
+            )))),
         ));
         assert_eq!(app.auto_folder(), Some(root.clone()));
 

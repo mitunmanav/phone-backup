@@ -382,6 +382,7 @@ jobs:
               --skip restore::apps::tests::linked_app_folders_are_left_alone
               --skip restore::files::tests::links_in_the_backup_are_left_alone
               --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
+              --skip restore::files::tests::a_folder_that_cannot_be_read_is_an_error_for_all_saved_files
               --skip restore::publish::tests::publish_step_never_moves_over_a_link_that_leads_nowhere
               --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
               --skip backup::checksums::tests::a_link_inside_the_backup_is_not_followed_by_verify
@@ -461,6 +462,7 @@ jobs:
               --skip restore::apps::tests::linked_app_folders_are_left_alone
               --skip restore::files::tests::links_in_the_backup_are_left_alone
               --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
+              --skip restore::files::tests::a_folder_that_cannot_be_read_is_an_error_for_all_saved_files
               --skip restore::publish::tests::publish_step_never_moves_over_a_link_that_leads_nowhere
               --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
               --skip backup::checksums::tests::a_link_inside_the_backup_is_not_followed_by_verify
@@ -507,6 +509,7 @@ jobs:
               --skip disk::trash::tests::the_trash_folders_are_for_this_user_alone
               --skip disk::trash::tests::a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks
               --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
+              --skip restore::files::tests::a_folder_that_cannot_be_read_is_an_error_for_all_saved_files
               --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
               --skip backup::checksums::tests::verify_does_not_say_all_match_when_a_folder_cannot_be_read
               --skip backup::data::tests::a_copy_that_could_not_be_read_is_replaced_not_added

@@ -187,9 +187,9 @@ type Measured = (Vec<(String, u64)>, u64);
 /// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
 type TopFolders = Result<Vec<String>, String>;
 /// The files and apps size a phone's backup folder holds (None before its first backup there),
-/// or why they could not be read. The apps size is None when the backup's apps folder could
-/// not be read.
-type HeldReading = Result<Option<(PathBuf, estimate::Held, Option<u64>)>, String>;
+/// or why they could not be read. The files are None when the backup's files could not be read.
+/// The apps size is None when the backup's apps folder could not be read.
+type HeldReading = Result<Option<(PathBuf, Option<estimate::Held>, Option<u64>)>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -491,8 +491,9 @@ struct App {
     /// The files and apps the connected phone's backup folder holds, for the estimate of what
     /// the next backup copies: the phone's serial, the backup folder setting it was read for,
     /// and None while it is read, then the backup folder, its files and the size of its apps
-    /// (None when the apps folder could not be read) or why they could not be read; all None
-    /// before the phone's first backup there.
+    /// (the files None when the backup's files could not be read, the apps size None when the
+    /// apps folder could not be read) or why they could not be read; all None before the
+    /// phone's first backup there.
     held: Option<(String, PathBuf, Option<HeldReading>)>,
     /// The number of the newest reading of what a phone's backup folder holds; only its
     /// answer is taken.

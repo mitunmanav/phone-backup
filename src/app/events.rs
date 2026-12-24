@@ -929,7 +929,7 @@ mod tests {
             &dest,
             Ok(Some((
                 dir.path().join("Trip"),
-                estimate::Held::new(),
+                Some(estimate::Held::new()),
                 Some(0),
             ))),
         );

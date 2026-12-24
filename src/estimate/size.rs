@@ -2,7 +2,7 @@
 
 use crate::backup::Pick;
 use crate::disk::{BackupRel, BackupRoot, walk};
-use crate::restore::saved_files;
+use crate::restore::all_saved_files;
 use crate::store::plain_size;
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -21,12 +21,14 @@ pub struct New {
 }
 
 /// The files the backup folder `folder` holds, by their path on the phone. Reads only. A folder
-/// that holds no files at all, as one with only apps or personal data, holds none.
+/// that holds no files at all, as one with only apps or personal data, holds none. What cannot
+/// be read is an error, as skipping it would make the estimate too high; a sealed file of an
+/// odd length is left out, as the next backup copies it again.
 pub fn held_files(folder: &Path) -> Result<Held, String> {
-    let (jobs, _) = match saved_files(folder, None) {
-        Ok(saved) => saved,
-        // saved_files also says "no saved files" when an entry could not be read, which may be
-        // the files folder itself; only a folder that can be read in full holds nothing.
+    let jobs = match all_saved_files(folder) {
+        Ok(jobs) => jobs,
+        // all_saved_files also says "no saved files" when an entry could not be read, which may
+        // be the files folder itself; only a folder that can be read in full holds nothing.
         Err(e) if crate::restore::no_files_saved(&e) => {
             readable(folder)?;
             return Ok(Held::new());
@@ -204,6 +206,16 @@ mod tests {
         fs::write(app.join("base.apk"), "1234").unwrap();
 
         assert_eq!(held_files(dir.path()).unwrap(), Held::new());
+    }
+
+    #[test]
+    fn held_files_leaves_out_a_sealed_file_of_an_odd_length() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+        fs::write(dir.path().join("files/a.jpg"), "photo").unwrap();
+        fs::write(dir.path().join("files/bad.jpg.pbenc"), [0u8]).unwrap();
+
+        assert_eq!(held_files(dir.path()).unwrap(), held(&[("a.jpg", 5)]));
     }
 
     #[test]
