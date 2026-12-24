@@ -60,7 +60,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 7 | built and reviewed on 23 December 2026 | Not measured in bytes, as the gain is small and rare. Shown by tests: a stream with three odd files and a normal one makes 1 file in place of 4 (an odd file cost at most 512 KB); a sealed JPG is not opened a second time for its time; when the third of eight JPGs cannot be saved, 7 are saved in place of 2 |
 | 8 | built and reviewed on 23 December 2026 | Not measured on a drive; what is spared is one plain copy, as large as the file, for each repeated click. Shown by tests: two clicks on one locked file and one on another make 2 copies in place of 3; a locked file opened again makes no second copy; a second click on a phone file no longer starts its copy again. An open that uses the old copy reads that copy and the locked file whole, so it is not faster |
 | 9 | F25, F27, F28 and F29 built and reviewed on 23 December 2026; F32 left out, see below. F28 with Google's own zip and F29 on **Linux** still have to pass in the checks on GitHub | Not measured in bytes; nothing here writes to the backup drive. Shown by tests: the tools folder is tried once in place of at every look; a folder that is there already is refused before the download of about 8 MB; only the three files that are kept are unpacked |
-| 10 | **begun and paused** on 23 December 2026: the first half of F43 is in, not yet used by anything and not yet reviewed in full; see "Where group 10 stands" | - |
+| 10 | F43, F26, F14 and F59 built and reviewed on 24 December 2026; F20 not begun; nothing run on a **phone** yet, see "Where group 10 stands" | Not measured in bytes. Shown by tests: a locked installer is sent with no open copy on the computer; the helper is sent from memory; a helper the user keeps is not installed again by a restore; its end takes one command in place of up to five |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -103,6 +103,10 @@ would likely notice that and check the signature again. Holding would also stop 
 - Stop is asked between the saves of a batch since F38, so up to seven photos already converted are converted again the next time.
 - A phone copy that fails or is cancelled leaves its empty folder until the list of files closes, as a locked file's copy did before F55. No bytes, only an empty folder.
 - Since F25, an app folder that turns read-only while the app runs is noticed only by "Get adb" or after a restart. Until then adb is not searched in the tools folder under LocalAppData. No file of the user is touched by this.
+- Older than this work, seen in group 10, not fixed: during a transfer with a safety backup, the backup's notice on the phone uses the key of the transfer's notice, so the end of that backup closes the transfer's notice before the
+  restore is finished. No file is touched; the phone only stops showing that it is being changed.
+- Older than this work, seen in group 10, not fixed: when the phone is unplugged just after the helper was installed, a restore still tries to open its notice. The cleanup afterwards is as always.
+- Android 7.0 may say nothing after an app was installed well. The restore then counts it as refused, as adb itself does.
 - `a_command_that_prints_too_much_is_ended` runs into its time limit when many test programs run side by side. It passes alone and with all tests of `phone::`.
 - A run killed before its first log line leaves an empty history folder, listed as a run without a number.
 - With the automatic zoom, resizing the window can save the settings once a second. The zoom need only be saved when it was set by hand.
@@ -212,13 +216,18 @@ commit of its own, before the one for new files; with it no version changes.
 
 Tests: the fake phone for every answer and every error, then the phone tests on Android 6 and 14, with a damaged installer that must not be installed.
 
-**Where group 10 stands** (paused on 23 December 2026):
+**Where group 10 stands** (stopped by the owner on 24 December 2026, between two fixes):
 
-- **In** (commit d23ea07): `Link::install` in `src/phone/link.rs` and `Device::install_streamed` send each installer as a stream, hash it on the way, and commit only when all went whole and matched. A phone without `cmd` (before Android 7) is sent nothing and goes today's way.
-  Nothing calls it yet, so the app behaves as before. The 229 tests of `phone::` pass with a made-up package manager; it has not run on a phone or an emulator.
-- **Next:** `src/restore/apps.rs` uses it for locked installers, with the scratch copy only as the way back, and the time of that copy set once; the `on_phone` tests (an app of one piece, one of several, a damaged one that must not be installed and leaves no open session). Then F26, then F14, F59 and F20 as a second part.
-- **To settle in the review:** when `install-create` gives no answer within 60 seconds, a session may stay open on the phone without its number being known; whether the options equal those of today's `adb install` on every Android version (today without `-r`, so an app that is there is not replaced); and Stop while a commit waits, where the
-  phone may still install the app after the restore says it was stopped.
+- **Built and reviewed:** F43 (d23ea07, 412ef2b, 84a0f7e and the phone tests 795060b), F26 (13ca437), F14 (8f96151), F59 (b5c0bd6). All tests that run without a phone pass.
+- **Not run on any phone yet:** checklist steps 154, 155 and 156 and the addition to step 20 run on the Android 6 and 14 emulators on GitHub. The group is done only when they pass. The branch that is pushed for it leaves out the mock-up commits fb5e38f and afd9c14.
+- **F20 is not begun:** no code of it is written. Its design is settled:
+  - The result is kept in `Server` (`src/phone/wire.rs`), one for the whole app, for each phone, together with a connection from `Server::follow` that was opened **before** the test was sent. The adb server sends the whole device list on it at every change of
+    a phone's state (`update_transports` in adb's `transport.cpp`), so a phone that was away always leaves a list without `<serial><tab>device`.
+  - When the result is asked for, that connection is read without waiting (a non-blocking `peek`, then `next_list`). A list without this phone as `device`, the end of the connection or any error forgets the result, and the test runs again. A change of another phone does not. No thread, no timer.
+  - Kept: a test that ended and passed, and one that ended with an answer that is not empty and is wrong. A test that was stopped, late or cut off, an empty answer (the phone's storage may be full), and any result when the list cannot be followed count for that job only.
+  - The folder is `/data/local/tmp/pb-tar-probe.$$`. The line first removes folders left by tests that no longer run: `for o in /data/local/tmp/pb-tar-probe*; do [ -d "/proc/${o##*.}" ] || rm -rf "$o"; done`. That takes the old name without a number, too.
+  - Tests: two jobs of one server test once; a phone gone or offline and back, the server ended, or a phone gone during the test: tested again; another phone, or one whose serial only starts the same, does not count; the line run by a real shell; on a phone, two jobs in turn and no folder left.
+- **Settled in the review of F43:** the options equal those of `adb install-multiple`; an `install-create` that gives no answer leaves at most an empty session, which Android drops after some days; Stop while a commit waits may still let the phone install that app, as before.
 
 ## Group 11: restore
 
