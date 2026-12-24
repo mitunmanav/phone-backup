@@ -115,12 +115,17 @@ pub trait Device: Send + Sync {
         run(c)
     }
 
-    /// Puts the helper app on the phone as `put` says (see `helper_put`), starts it and connects
-    /// to it, for contacts, calls, calendar and messages. Dropping the returned `Helper` removes
-    /// the app again, unless told to keep it. Err says why it did not start, in words for the
-    /// user. `say` hears each step, in words for the user.
+    /// Puts the helper on the phone as `put` says (see `helper_put`, `restore_put`), starts it and
+    /// connects to it, for contacts, calls, calendar and messages. Dropping the returned `Helper`
+    /// removes the app again, unless told to keep or stay. Err says why it did not start, in words
+    /// for the user. `say` hears each step, in words for the user.
     fn helper(&self, put: Put, say: &dyn Fn(&str)) -> Result<Helper, String> {
         helper::start(self.serial(), put, say)
+    }
+
+    /// Whether the user keeps the helper on the phone between jobs (`pick.keep_helper`).
+    fn keeps_helper(&self) -> bool {
+        false
     }
 
     /// How the helper goes on the phone for a job: fresh, unless the user `keep`s it between
@@ -133,12 +138,21 @@ pub trait Device: Send + Sync {
         helper::put_for(self.shell_to_end(helper::DUMPSYS).ok().as_deref())
     }
 
+    /// How the helper goes on the phone for a restore: fresh unless the user keeps it and the
+    /// copy on the phone is surely this app's own and can work (`put_for_restore`).
+    fn restore_put(&self) -> Put {
+        if !self.keeps_helper() {
+            return Put::Fresh;
+        }
+        helper::put_for_restore(self.shell_to_end(helper::RESTORE_LOOK).ok().as_deref())
+    }
+
     /// Installs the helper app and opens its full-screen notice asking the user to leave the phone
     /// alone while a restore (or, with `transfer`, a transfer) changes it. Dropping the returned
-    /// `Notice` closes it and removes the app again. Err, in words for the user, when the phone
-    /// would not take the helper: the restore goes on without the notice.
+    /// `Notice` closes it and removes the app again, unless the helper stays. Err, in words for
+    /// the user, when the phone would not take the helper: the restore goes on without the notice.
     fn notice(&self, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
-        helper::notice(self.serial(), transfer, say)
+        helper::notice(self.serial(), self.restore_put(), transfer, say)
     }
 
     /// Copies the phone files `remotes` with their times: one file to the path `to`, or several
@@ -328,6 +342,7 @@ pub(crate) fn answered(out: &str) -> Option<&str> {
 pub struct AdbDevice {
     pub serial: String,
     link: Arc<Link>,
+    keep_helper: bool,
 }
 
 impl std::fmt::Debug for AdbDevice {
@@ -349,7 +364,14 @@ impl AdbDevice {
         AdbDevice {
             serial: serial.into(),
             link: Arc::new(Link::new()),
+            keep_helper: false,
         }
+    }
+
+    /// Whether the user keeps the helper on the phone between jobs.
+    pub fn keeping_helper(mut self, keep: bool) -> Self {
+        self.keep_helper = keep;
+        self
     }
 
     /// The way this phone is reached, for tests.
@@ -364,6 +386,7 @@ impl AdbDevice {
         AdbDevice {
             serial: serial.into(),
             link: Arc::new(link),
+            keep_helper: false,
         }
     }
 }
@@ -371,6 +394,10 @@ impl AdbDevice {
 impl Device for AdbDevice {
     fn serial(&self) -> &str {
         &self.serial
+    }
+
+    fn keeps_helper(&self) -> bool {
+        self.keep_helper
     }
 
     fn id(&self) -> String {

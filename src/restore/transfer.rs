@@ -275,7 +275,12 @@ pub fn transfer_now(
     }
     let (mut said, mut missed) = (String::new(), 0);
     if safety {
-        let s = adb_backup(to.0, to.1, dest, Pick::default(), report)
+        // A helper the user keeps on the phone is used and left there by this backup too.
+        let all = Pick {
+            keep_helper: to.0.keeps_helper(),
+            ..Pick::default()
+        };
+        let s = adb_backup(to.0, to.1, dest, all, report)
             .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
         if !safety_ok(&s) {
             return Err(format!(

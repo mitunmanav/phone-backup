@@ -341,6 +341,7 @@ impl App {
         let check_before_restore = self.pick.check_before_restore;
         let check_after_restore = self.pick.check_after_restore;
         self.restore_report = (!check).then(|| folder.join(backup::RESTORE_REPORT));
+        let keep_helper = self.pick.keep_helper;
         let fail = |e| End::Msg(Msg::Restored(Err(e)));
         self.spawn_job(fail, move |report| {
             let pick = Pick {
@@ -358,7 +359,7 @@ impl App {
                 Ok(lock) => lock,
                 Err(e) => return End::Msg(Msg::Restored(Err(e))),
             };
-            let device = phone::AdbDevice::new(serial);
+            let device = phone::AdbDevice::new(serial).keeping_helper(keep_helper);
             let _awake = phone::stay_awake(&device, &phone::awake_marks());
             let run = || {
                 restore::restore_version(
@@ -494,6 +495,7 @@ impl App {
         self.restore_msg = None;
         self.preview = None;
         let (dest, safety) = (self.dest.clone(), self.safety);
+        let keep_helper = self.pick.keep_helper;
         match plan {
             Some(((_, folder, _, _, Some(ran), _), false)) => {
                 // Files chosen in the picker narrow what the check backed up. Apps are not in
@@ -514,7 +516,7 @@ impl App {
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
                 self.spawn_job(fail, move |report| {
-                    let device = phone::AdbDevice::new(to);
+                    let device = phone::AdbDevice::new(to).keeping_helper(keep_helper);
                     let _awake = phone::stay_awake(&device, &phone::awake_marks());
                     let r =
                         restore::take_over(&device, &restore::marks_dir(), true, report, || {
@@ -546,7 +548,7 @@ impl App {
                 self.spawn_job(fail, move |report| {
                     let (from_phone, to_phone) = (
                         phone::AdbDevice::new(from.as_str()),
-                        phone::AdbDevice::new(to),
+                        phone::AdbDevice::new(to).keeping_helper(keep_helper),
                     );
                     let marks = phone::awake_marks();
                     let _awake = (

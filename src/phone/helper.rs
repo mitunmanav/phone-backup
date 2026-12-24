@@ -1,5 +1,6 @@
 //! Runs the Android helper app for one job: installed fresh, then removed again, unless the user
-//! keeps it on the phone between backups.
+//! keeps it on the phone between jobs. A restore uses the kept copy when it is surely this app's
+//! own and can work, and leaves it there.
 //! See docs/android-design.md section 3.2.
 //!
 //! Three layers: installing and removing the helper (`start_with`, `Installed`, and
@@ -86,12 +87,15 @@ struct Installed {
     /// Left on the phone: it is still the phone's messages app, and removing that leaves some
     /// phones with none.
     keep: bool,
+    /// This copy was on the phone before the job, at the user's wish: leave it there if it is
+    /// not the messages app.
+    stays: bool,
 }
 
 impl Installed {
-    /// Removes the helper from the phone now, unless it stays as the phone's messages app. The
-    /// note says so when the phone still has it afterwards, or did not say. Done once: dropping
-    /// it after does nothing more.
+    /// Removes the helper from the phone now, unless it stays as the phone's messages app or was
+    /// there at the user's wish. The note says so when the phone still has it afterwards, or did
+    /// not say. Done once: dropping it after does nothing more.
     fn remove(&mut self) -> Option<String> {
         let serial = self.serial.as_str();
         if self.port != 0 {
@@ -105,8 +109,10 @@ impl Installed {
         // Also when the user made it the messages app after this job stopped waiting for that,
         // or an earlier restore cut short left it so.
         self.keep = true;
-        if let Leave::Stay(note) = leave(sms_app(serial)) {
-            return Some(note.to_string());
+        match leave(self.stays, sms_app(serial)) {
+            Leave::Stay(note) => return Some(note.to_string()),
+            Leave::StayQuietly => return None,
+            Leave::Uninstall => {}
         }
         let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
         let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
@@ -129,18 +135,22 @@ enum Leave {
     Uninstall,
     /// It stays on the phone, with what the user is told.
     Stay(&'static str),
+    /// It was there at the user's wish and is not the messages app: it stays without a word.
+    StayQuietly,
 }
 
-/// What happens to the helper at the end of a job, from whether it is the phone's messages app
-/// (None: the phone did not say). One still the messages app stays, as removing it leaves some
-/// phones with none, and the user is told to choose theirs again: a restore cut short by an
-/// unplug left it so, and Android hands it the picture messages it cannot keep. One the phone
-/// said nothing about stays too, and the user is told it may still be there.
-fn leave(holder: Option<bool>) -> Leave {
-    match holder {
-        Some(false) => Leave::Uninstall,
-        Some(true) => Leave::Stay(STILL_MESSAGES_APP),
-        None => Leave::Stay(NOT_REMOVED),
+/// What happens to the helper at the end of a job, from whether it was there at the user's wish
+/// and whether it is the phone's messages app (None: the phone did not say). One still the
+/// messages app stays, as removing it leaves some phones with none, and the user is told to
+/// choose theirs again: a restore cut short by an unplug left it so, and Android hands it the
+/// picture messages it cannot keep. A kept copy stays without a word, or the user is told it may
+/// still be there when it was not kept.
+fn leave(stays: bool, holder: Option<bool>) -> Leave {
+    match (stays, holder) {
+        (_, Some(true)) => Leave::Stay(STILL_MESSAGES_APP),
+        (true, _) => Leave::StayQuietly,
+        (false, Some(false)) => Leave::Uninstall,
+        (false, None) => Leave::Stay(NOT_REMOVED),
     }
 }
 
@@ -182,18 +192,19 @@ fn start_with(
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
-    // The copy a notice on screen put there serves this job too; the notice removes it. It also
-    // keeps the notice's key, which closes the notice at the end.
-    let borrowed = showing(serial);
+    // The copy a notice on screen put there serves this job too; the notice keeps or removes it.
+    // It also keeps the notice's key, which closes the notice at the end.
+    let (key, install) = borrow_notice(serial, put);
     let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
-        keep: borrowed.is_some(),
+        keep: key.is_some(),
+        stays: false,
     };
-    if borrowed.is_none() {
+    if install {
         put_on(serial, put, say)?;
     }
-    let key = borrowed.unwrap_or_else(self::token);
+    let key = key.unwrap_or_else(self::token);
 
     say(STARTING);
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
@@ -273,7 +284,8 @@ pub enum Put {
     /// Installed over the copy the user keeps, which is older than this app's or lost its
     /// permissions: the install grants them again.
     Over,
-    /// The kept copy is this app's own version and still has its permissions: nothing to install.
+    /// The kept copy is this app's own and can work (see `put_for`, `put_for_restore`): nothing
+    /// to install.
     Ready,
 }
 
@@ -283,10 +295,22 @@ pub const UNINSTALL: &str = "pm uninstall org.phonebackup.companion";
 /// The shell line that describes the helper on the phone, read by `put_for`.
 pub const DUMPSYS: &str = "dumpsys package org.phonebackup.companion";
 
+/// The shell line a restore reads to see whether the kept helper is this app's own copy with
+/// its permissions and enabled for the user: `DUMPSYS`, a marker, then the APK's SHA-256.
+pub const RESTORE_LOOK: &str = "dumpsys package org.phonebackup.companion; echo __pb_sum; p=$(pm path org.phonebackup.companion); sha256sum \"${p#package:}\"";
+
 /// The helper's versionCode this app carries, read from companion/build.gradle.kts when the app
 /// was built (see build.rs).
 pub fn carried_version() -> u32 {
     env!("HELPER_VERSION").parse().unwrap_or(0)
+}
+
+/// The SHA-256 of the helper APK this app carries, or None when it carries none.
+pub fn carried_sum() -> Option<String> {
+    if APK.is_empty() {
+        return None;
+    }
+    Some(hex(&<sha2::Sha256 as sha2::Digest>::digest(APK)))
 }
 
 /// The helper's versionCode in what `DUMPSYS` printed; None when the phone has no helper or
@@ -306,17 +330,124 @@ const READS: [&str; 4] = [
     "android.permission.READ_CALENDAR",
 ];
 
+/// The permissions a restore needs the helper to hold, which installing it grants.
+const RESTORE_PERMS: [&str; 9] = [
+    "android.permission.READ_CONTACTS",
+    "android.permission.READ_SMS",
+    "android.permission.READ_CALL_LOG",
+    "android.permission.READ_CALENDAR",
+    "android.permission.WRITE_CONTACTS",
+    "android.permission.WRITE_CALL_LOG",
+    "android.permission.WRITE_CALENDAR",
+    "android.permission.RECEIVE_SMS",
+    "android.permission.RECEIVE_MMS",
+];
+
+/// A notification permission newer Androids list, which must not be taken away either.
+const NOTIFICATION_PERMISSION: &str = "android.permission.POST_NOTIFICATIONS";
+
 /// Whether what `DUMPSYS` printed shows every one of `READS` granted: a line
 /// "<permission>: granted=true" for each, and none saying granted=false.
 fn reads_granted(said: &str) -> bool {
-    READS.iter().all(|perm| {
-        let states: Vec<&str> = said
-            .lines()
-            .filter_map(|line| line.trim().strip_prefix(perm)?.strip_prefix(": "))
-            .collect();
-        states.iter().any(|s| s.starts_with("granted=true"))
-            && !states.iter().any(|s| s.starts_with("granted=false"))
-    })
+    permissions_granted(said, &READS, &[])
+}
+
+/// Whether each of `required` has a line "<permission>: granted=true" and none of them, nor
+/// any of `optional`, has a line saying granted=false.
+fn permissions_granted(said: &str, required: &[&str], optional: &[&str]) -> bool {
+    required.iter().all(|perm| {
+        let (granted, denied) = permission_states(said, perm);
+        granted && !denied
+    }) && optional.iter().all(|perm| !permission_states(said, perm).1)
+}
+
+/// The lines of user 0's own part of a restore's `dumpsys`: after the `User 0:` line that has
+/// ` installed=`, up to the next line starting with `User ` or the `__pb_sum` marker.
+fn user_zero_part(said: &str) -> String {
+    let mut out = String::new();
+    let mut inside = false;
+    for line in said.lines() {
+        let trimmed = line.trim();
+        if trimmed == "__pb_sum" {
+            break;
+        }
+        if trimmed.starts_with("User ") {
+            inside = trimmed.starts_with("User 0:") && trimmed.contains(" installed=");
+            continue;
+        }
+        if inside {
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// Whether user 0's own part has every one of `RESTORE_PERMS` granted, and none of them or
+/// `POST_NOTIFICATIONS` says granted=false anywhere in the dump.
+fn restore_permissions_granted(said: &str) -> bool {
+    let user_zero = user_zero_part(said);
+    let granted = RESTORE_PERMS
+        .iter()
+        .all(|perm| permission_states(&user_zero, perm).0);
+    let denied = RESTORE_PERMS
+        .iter()
+        .chain(std::iter::once(&NOTIFICATION_PERMISSION))
+        .any(|perm| permission_states(said, perm).1);
+    granted && !denied
+}
+
+/// Whether `said` has a granted=true and a granted=false line for `perm`.
+fn permission_states(said: &str, perm: &str) -> (bool, bool) {
+    let mut granted = false;
+    let mut denied = false;
+    for line in said.lines() {
+        if let Some(state) = line
+            .trim()
+            .strip_prefix(perm)
+            .and_then(|rest| rest.strip_prefix(": "))
+        {
+            granted |= state.starts_with("granted=true");
+            denied |= state.starts_with("granted=false");
+        }
+    }
+    (granted, denied)
+}
+
+/// The SHA-256 printed after the `__pb_sum` marker, or None when there is not exactly one.
+fn sum_after_marker(said: &str) -> Option<&str> {
+    let mut lines = said.lines();
+    lines.by_ref().find(|line| line.trim() == "__pb_sum")?;
+    let mut sum = None;
+    for line in lines {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if sum.is_some() {
+            return None;
+        }
+        let hash = line.split_whitespace().next()?;
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        sum = Some(hash);
+    }
+    sum
+}
+
+/// Whether the `User 0:` line says the helper is installed, not hidden, not suspended (Android 6
+/// does not say) and enabled for user 0 (enabled=0 is the default state, 1 is enabled).
+fn user_zero_ready(said: &str) -> bool {
+    let state = said
+        .lines()
+        .map(str::trim)
+        .find(|line| line.starts_with("User 0:") && line.contains(" installed="));
+    let has = |word: &str| state.is_some_and(|line| line.split_whitespace().any(|w| w == word));
+    has("installed=true")
+        && has("hidden=false")
+        && !has("suspended=true")
+        && (has("enabled=0") || has("enabled=1"))
 }
 
 /// How a helper the user keeps between backups goes on the phone, from what `DUMPSYS` printed
@@ -337,11 +468,38 @@ pub fn put_for(said: Option<&str>) -> Put {
     }
 }
 
+/// How a kept helper goes on the phone for a restore, from what `RESTORE_LOOK` printed (None:
+/// the phone did not answer). Only this app's own APK, with every permission it needs and
+/// enabled for user 0, is used as it is; anything less goes on fresh.
+pub fn put_for_restore(said: Option<&str>) -> Put {
+    put_for_restore_with(carried_sum().as_deref(), said)
+}
+
+/// [`put_for_restore`] with this app's carried APK sum given, for a build that carries no APK.
+pub fn put_for_restore_with(carried: Option<&str>, said: Option<&str>) -> Put {
+    let Some(carried) = carried.filter(|sum| !sum.is_empty()) else {
+        return Put::Fresh;
+    };
+    let Some(said) = said else {
+        return Put::Fresh;
+    };
+    let Some(sum) = sum_after_marker(said) else {
+        return Put::Fresh;
+    };
+    if !sum.eq_ignore_ascii_case(carried)
+        || !restore_permissions_granted(said)
+        || !user_zero_ready(said)
+    {
+        return Put::Fresh;
+    }
+    Put::Ready
+}
+
 /// Installs the helper as `put` says, replacing an older copy.
 fn put_on(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<(), String> {
     // A copy left by an earlier job because it is still the messages app stays; the install
     // below replaces it in place, so one the phone could not answer about stays too. A copy
-    // the user keeps between backups is replaced in place as well.
+    // the user keeps between jobs is replaced in place as well.
     match put {
         Put::Ready => return Ok(()),
         Put::Over => {}
@@ -399,41 +557,86 @@ fn install_from_file(serial: &str) -> Result<(), String> {
 }
 
 /// The helper's full-screen notice on a phone (see `Device::notice`). Dropping it closes the
-/// notice and removes the helper, unless the helper is the phone's messages app.
+/// notice and removes the helper, unless the helper is the phone's messages app or was there at
+/// the user's wish.
 pub struct Notice {
     installed: Installed,
     /// The key the notice was opened with, which closes it too.
     key: String,
 }
 
-/// The adb serials of phones showing a notice, each with the notice's key. A helper started on
-/// one of them meanwhile uses the copy already there: installing it again would close the
-/// notice, and some phones ask the user to tap Install each time.
-static SHOWING: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
-
-/// The key of the notice the phone `serial` shows, if it shows one.
-fn showing(serial: &str) -> Option<String> {
-    let list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
-    list.iter()
-        .find(|(s, _)| s == serial)
-        .map(|(_, key)| key.clone())
+/// A phone that shows a notice.
+struct Showing {
+    serial: String,
+    key: String,
+    /// The notice uses a copy the user kept: it stays unless a job puts its own copy there.
+    kept: bool,
 }
 
-/// Installs the helper and opens its notice that a restore (or, with `transfer`, a transfer) is
-/// changing the phone.
-pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice, String> {
+/// The adb serials of phones showing a notice, each with the notice's key and whether it uses
+/// a copy the user kept. A helper started on one of them meanwhile uses the copy already there:
+/// installing it again would close the notice, and some phones ask the user to tap Install each
+/// time.
+static SHOWING: Mutex<Vec<Showing>> = Mutex::new(Vec::new());
+
+/// For `serial` and `put`: the notice's key when a helper is borrowed from it, and whether the
+/// helper must be put on the phone first. No notice installs. A notice whose copy was installed
+/// for this job is always borrowed; one that uses a kept copy is borrowed only for `Put::Ready`,
+/// and any other put installs over it and marks the notice's copy as one the job removes.
+fn borrow_notice(serial: &str, put: Put) -> (Option<String>, bool) {
+    let mut list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(entry) = list.iter_mut().find(|entry| entry.serial == serial) else {
+        return (None, true);
+    };
+    let key = Some(entry.key.clone());
+    if entry.kept && put != Put::Ready {
+        entry.kept = false;
+        return (key, true);
+    }
+    (key, false)
+}
+
+/// Takes the notice for `serial` off the list of phones showing one, giving whether it uses a
+/// copy the user kept.
+fn take_showing(serial: &str) -> Option<bool> {
+    let mut list = SHOWING.lock().unwrap_or_else(|e| e.into_inner());
+    let at = list.iter().position(|entry| entry.serial == serial)?;
+    Some(list.remove(at).kept)
+}
+
+/// Puts the helper on the phone as `put` says and opens its notice that a restore (or, with
+/// `transfer`, a transfer) is changing the phone.
+pub fn notice(
+    serial: &str,
+    put: Put,
+    transfer: bool,
+    say: &dyn Fn(&str),
+) -> Result<Notice, String> {
     if APK.is_empty() {
         return Err(NO_HELPER.into());
     }
-    let installed = Installed {
+    let mut installed = Installed {
         serial: serial.to_string(),
         port: 0,
         keep: false,
+        stays: put == Put::Ready,
     };
-    put_on(serial, Put::Fresh, say)?;
+    put_on(serial, put, say)?;
     let key = token();
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
-    let _ = logged(adb().args(["-s", serial, "shell", &service_start(am, &key, None)]));
+    let start = service_start(am, &key, None);
+    let started = logged(adb().args(["-s", serial, "shell", &start]));
+    let refused = started.as_ref().ok().and_then(am_refused).is_some();
+    if refused && put == Put::Ready {
+        if let Some(e) = interrupted(serial) {
+            // Leave the kept copy alone: this notice was never opened.
+            installed.keep = true;
+            return Err(e.into());
+        }
+        installed.stays = false;
+        put_on(serial, Put::Fresh, say)?;
+        let _ = logged(adb().args(["-s", serial, "shell", &start]));
+    }
     let shown = if transfer {
         Shown::Transfer
     } else {
@@ -441,35 +644,40 @@ pub fn notice(serial: &str, transfer: bool, say: &dyn Fn(&str)) -> Result<Notice
     };
     let open = notice_line(&key, shown, false);
     let _ = logged(adb().args(["-s", serial, "shell", &open]));
+    let kept = installed.stays;
     SHOWING
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .push((serial.to_string(), key.clone()));
+        .push(Showing {
+            serial: serial.to_string(),
+            key: key.clone(),
+            kept,
+        });
     Ok(Notice { installed, key })
 }
 
 impl Notice {
-    /// Closes the notice and removes the helper now, as dropping it does. The note says when
-    /// the phone may still have the helper afterwards, or keeps it as the messages app.
+    /// Closes the notice and removes the helper now, as dropping it does, unless it stays. The
+    /// note says when the phone may still have the helper afterwards, or keeps it as the
+    /// messages app.
     pub fn remove(mut self) -> Option<String> {
         self.close();
         self.installed.remove()
     }
 
-    /// Takes the phone off the list of those showing a notice. A helper that stays as the
-    /// messages app is told to close it; removing the helper closes it otherwise. Done once.
+    /// Takes the phone off the list of those showing a notice. A helper that stays is told to
+    /// close it; removing the helper closes it otherwise. Done once.
     fn close(&mut self) {
         if self.installed.keep {
             return;
         }
         let serial = self.installed.serial.clone();
-        SHOWING
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .retain(|(s, _)| *s != serial);
-        // Removing the helper closes the notice. One that stays as the messages app is told to
-        // close it; removing it afterwards asks again, and says why it stays.
-        if !removable(sms_app(&serial)) {
+        if let Some(kept) = take_showing(&serial) {
+            self.installed.stays = kept;
+        }
+        // Removing the helper closes the notice. One that stays is told to close it; removing
+        // it afterwards asks again, and says why it stays.
+        if self.installed.stays || !removable(sms_app(&serial)) {
             let close = notice_line(&self.key, Shown::Restore, true);
             let _ = logged(adb().args(["-s", &serial, "shell", &close]));
         }
@@ -982,6 +1190,15 @@ impl Helper {
         self.stays = true;
         if let Some(installed) = &mut self.installed {
             installed.keep = true;
+        }
+    }
+
+    /// Leaves the helper on the phone after this job because it was there before, at the user's
+    /// wish (see `Installed::stays`). The messages-app note is still said, unlike `keep`.
+    pub fn stay(&mut self) {
+        self.stays = true;
+        if let Some(installed) = &mut self.installed {
+            installed.stays = true;
         }
     }
 }
@@ -1608,15 +1825,22 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_left_as_the_messages_app_stays_and_says_so() {
-        // A restore cut short by an unplug left it so: the next job must not keep it quietly.
-        assert_eq!(leave(Some(true)), Leave::Stay(STILL_MESSAGES_APP));
-        assert_eq!(leave(Some(false)), Leave::Uninstall);
-    }
-
-    #[test]
-    fn a_phone_that_did_not_say_may_still_have_the_helper() {
-        assert_eq!(leave(None), Leave::Stay(NOT_REMOVED));
+    fn the_helper_stays_for_the_messages_app_or_when_it_was_kept_and_otherwise_goes() {
+        let table = [
+            (false, Some(false), Leave::Uninstall),
+            (false, Some(true), Leave::Stay(STILL_MESSAGES_APP)),
+            (false, None, Leave::Stay(NOT_REMOVED)),
+            (true, Some(false), Leave::StayQuietly),
+            (true, Some(true), Leave::Stay(STILL_MESSAGES_APP)),
+            (true, None, Leave::StayQuietly),
+        ];
+        for (stays, holder, want) in table {
+            assert_eq!(
+                leave(stays, holder),
+                want,
+                "stays={stays} holder={holder:?}"
+            );
+        }
     }
 
     #[test]
@@ -1775,6 +1999,73 @@ mod tests {
         assert!(notice_line("k", Shown::Restore, true).ends_with("--ez done true"));
     }
 
+    fn show_for_test(serial: &str, key: &str, kept: bool) {
+        SHOWING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(Showing {
+                serial: serial.into(),
+                key: key.into(),
+                kept,
+            });
+    }
+
+    #[test]
+    fn no_notice_installs_and_taking_a_notice_off_returns_only_its_own() {
+        let serial = "unit-no-notice";
+        assert_eq!(borrow_notice(serial, Put::Ready), (None, true));
+        assert_eq!(borrow_notice(serial, Put::Fresh), (None, true));
+
+        let (a, b) = ("unit-take-a", "unit-take-b");
+        show_for_test(a, "key-a", true);
+        show_for_test(b, "key-b", false);
+        assert_eq!(take_showing(a), Some(true));
+        assert_eq!(take_showing(a), None);
+        assert_eq!(take_showing(b), Some(false));
+        assert_eq!(take_showing(b), None);
+    }
+
+    #[test]
+    fn a_notice_is_borrowed_for_the_job_it_installed_for_whatever_put_is_given() {
+        for (i, put) in [Put::Ready, Put::Fresh, Put::Over].into_iter().enumerate() {
+            let serial = format!("unit-job-notice-{i}");
+            show_for_test(&serial, "key-job", false);
+            assert_eq!(
+                borrow_notice(&serial, put),
+                (Some("key-job".into()), false),
+                "{put:?}"
+            );
+            assert_eq!(take_showing(&serial), Some(false), "{put:?}");
+        }
+    }
+
+    #[test]
+    fn a_kept_notice_is_borrowed_for_ready_and_replaced_once_for_other_puts() {
+        let serial = "unit-kept-ready";
+        show_for_test(serial, "key-kept", true);
+        assert_eq!(
+            borrow_notice(serial, Put::Ready),
+            (Some("key-kept".into()), false)
+        );
+        assert_eq!(take_showing(serial), Some(true));
+
+        for (i, put) in [Put::Fresh, Put::Over].into_iter().enumerate() {
+            let serial = format!("unit-kept-replaced-{i}");
+            show_for_test(&serial, "key-kept", true);
+            assert_eq!(
+                borrow_notice(&serial, put),
+                (Some("key-kept".into()), true),
+                "{put:?}"
+            );
+            assert_eq!(
+                borrow_notice(&serial, put),
+                (Some("key-kept".into()), false),
+                "{put:?} second try"
+            );
+            assert_eq!(take_showing(&serial), Some(false), "{put:?}");
+        }
+    }
+
     /// What `dumpsys package` prints about the helper, cut to its kinds of lines: the helper of
     /// `version` with its read permissions `granted` or taken back.
     fn dumpsys(version: u32, granted: &str) -> String {
@@ -1831,6 +2122,144 @@ mod tests {
             Put::Fresh
         );
         assert_eq!(put_for(None), Put::Fresh);
+    }
+
+    const CARRIED_SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+    /// One good answer to `RESTORE_LOOK`: this app's helper with every permission it needs and
+    /// enabled for user 0.
+    fn restore_look(sum: &str) -> String {
+        let perms: String = RESTORE_PERMS
+            .iter()
+            .chain([NOTIFICATION_PERMISSION].iter())
+            .map(|perm| {
+                format!("        {perm}: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n")
+            })
+            .collect();
+        format!(
+            "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode=7 minSdk=23 targetSdk=36\n    User 0: ceDataInode=401 installed=true hidden=false suspended=false stopped=false notLaunched=false enabled=0\n      runtime permissions:\n{perms}__pb_sum\n{sum}  /data/app/org.phonebackup.companion/base.apk\n"
+        )
+    }
+
+    #[test]
+    fn a_restore_uses_only_this_apps_helper_with_every_permission_and_user_state_ready() {
+        let carried = CARRIED_SUM;
+        let good = restore_look(carried);
+        assert_eq!(put_for_restore_with(Some(carried), Some(&good)), Put::Ready);
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&good.replace('\n', "\r\n"))),
+            Put::Ready
+        );
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&good.replace("enabled=0", "enabled=1"))),
+            Put::Ready
+        );
+        // A build with no APK cannot match a copy on the phone.
+        assert_eq!(put_for_restore_with(None, Some(&good)), Put::Fresh);
+        assert_eq!(put_for_restore_with(Some(""), Some(&good)), Put::Fresh);
+
+        let user10 = |permissions: &str| {
+            format!(
+                "    User 10: ceDataInode=402 installed=true hidden=false suspended=false enabled=0\n      runtime permissions:\n{permissions}__pb_sum\n"
+            )
+        };
+        let write_line = "        android.permission.WRITE_CONTACTS: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n";
+        let only_on_user10 = good.replace(write_line, "").replace(
+            "__pb_sum\n",
+            &user10(
+                "        android.permission.WRITE_CONTACTS: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n",
+            ),
+        );
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&only_on_user10)),
+            Put::Fresh,
+            "WRITE_CONTACTS missing for user 0 and granted only for user 10"
+        );
+        let all_perms: String = RESTORE_PERMS
+            .iter()
+            .chain([NOTIFICATION_PERMISSION].iter())
+            .map(|perm| {
+                format!("        {perm}: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n")
+            })
+            .collect();
+        let both_granted = good.replace("__pb_sum\n", &user10(&all_perms));
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&both_granted)),
+            Put::Ready,
+            "all permissions granted for both users"
+        );
+        let denied_on_user10 = good.replace(
+            "__pb_sum\n",
+            &user10(
+                "        android.permission.READ_CONTACTS: granted=false, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n",
+            ),
+        );
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&denied_on_user10)),
+            Put::Fresh,
+            "granted for user 0 but granted=false for user 10"
+        );
+
+        let before_marker = good.split("__pb_sum").next().unwrap();
+        let mut cases: Vec<(String, Option<String>)> = vec![
+            ("no answer".into(), None),
+            ("other sum".into(), Some(restore_look(&"f".repeat(64)))),
+            ("no sum".into(), Some(format!("{before_marker}__pb_sum\n"))),
+            (
+                "sum only before marker".into(),
+                Some(format!("{carried}  /old.apk\n{before_marker}__pb_sum\n")),
+            ),
+            (
+                "disabled".into(),
+                Some(good.replace("enabled=0", "enabled=3")),
+            ),
+            (
+                "hidden".into(),
+                Some(good.replace("hidden=false", "hidden=true")),
+            ),
+            (
+                "suspended".into(),
+                Some(good.replace("suspended=false", "suspended=true")),
+            ),
+            (
+                "not installed for user 0".into(),
+                Some(good.replace("installed=true", "installed=false")),
+            ),
+        ];
+        for perm in RESTORE_PERMS {
+            let line =
+                format!("        {perm}: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n");
+            cases.push((format!("{perm} missing"), Some(good.replace(&line, ""))));
+            cases.push((
+                format!("{perm} denied"),
+                Some(good.replace(
+                    &format!("{perm}: granted=true"),
+                    &format!("{perm}: granted=false"),
+                )),
+            ));
+        }
+        let post_line = format!(
+            "        {NOTIFICATION_PERMISSION}: granted=true, flags=[ USER_SENSITIVE_WHEN_GRANTED ]\n"
+        );
+        cases.push((
+            format!("{NOTIFICATION_PERMISSION} denied"),
+            Some(good.replace(
+                &format!("{NOTIFICATION_PERMISSION}: granted=true"),
+                &format!("{NOTIFICATION_PERMISSION}: granted=false"),
+            )),
+        ));
+        for (name, said) in &cases {
+            assert_eq!(
+                put_for_restore_with(Some(carried), said.as_deref()),
+                Put::Fresh,
+                "{name}"
+            );
+        }
+        // Not listed on older Androids: missing is fine.
+        assert_eq!(
+            put_for_restore_with(Some(carried), Some(&good.replace(&post_line, ""))),
+            Put::Ready
+        );
     }
 
     #[test]
@@ -2152,6 +2581,7 @@ mod tests {
     /// the helper and read the phone's own data; they change nothing else on it.
     mod on_phone {
         use super::*;
+        use crate::phone::{AdbDevice, Device};
 
         fn serial() -> String {
             std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
@@ -2224,6 +2654,37 @@ mod tests {
             let forwards = logged(adb().args(["-s", &serial, "forward", "--list"])).unwrap();
             let forwards = String::from_utf8_lossy(&forwards.stdout).into_owned();
             assert!(!forwards.contains(&format!("tcp:{port} ")), "{forwards}");
+        }
+
+        /// Checklist step 155: a kept helper that is right is used by a restore and stays; on a
+        /// phone without sha256sum or after losing a permission it goes on fresh and is removed.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_kept_helper_is_used_by_a_restore_and_stays() {
+            let serial = serial();
+            let mut helper = start(&serial, Put::Fresh, &|_| {}).unwrap();
+            helper.keep();
+            drop(helper);
+            let device = AdbDevice::new(serial.as_str()).keeping_helper(true);
+            let hashed = device.can_hash();
+            assert_eq!(
+                device.restore_put(),
+                if hashed { Put::Ready } else { Put::Fresh },
+                "{:?}",
+                device.shell_to_end(RESTORE_LOOK)
+            );
+            let notice = device.notice(false, &|_| {}).unwrap();
+            let _ = notice.remove();
+            let listed = shell(&serial, &format!("pm path {PACKAGE}"));
+            assert_eq!(!listed.trim().is_empty(), hashed, "{listed}");
+            if hashed {
+                shell(
+                    &serial,
+                    &format!("pm revoke {PACKAGE} android.permission.WRITE_CONTACTS"),
+                );
+                assert_eq!(device.restore_put(), Put::Fresh);
+            }
+            shell(&serial, &format!("pm uninstall {PACKAGE}"));
         }
 
         /// Turns the phone's calendar off for a moment, then on again.

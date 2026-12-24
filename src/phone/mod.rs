@@ -41,7 +41,8 @@ pub use devices::{TWO_MTP, detect, detect_in};
 pub use helper::fuzz_helper;
 pub use helper::{
     DUMPSYS as HELPER_DUMPSYS, HOLDS_MESSAGES_ROLE, Helper, INSTALLING as HELPER_INSTALLING,
-    Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
+    Notice, Put, RESTORE_LOOK as HELPER_RESTORE_LOOK, SMS_APP, UNINSTALL as HELPER_UNINSTALL,
+    carried_sum as helper_sum, carried_version as helper_version, put_for_restore_with,
 };
 #[doc(hidden)]
 pub use link::{pull_alone, pull_listed_by_streams};

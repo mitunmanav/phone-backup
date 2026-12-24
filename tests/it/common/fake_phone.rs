@@ -8,8 +8,9 @@ use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
-    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Piece, Put,
-    Seal, Sent, StreamedInstall, helper_version, pull_alone, pull_listed_by_streams,
+    Device, HELPER_DUMPSYS, HELPER_RESTORE_LOOK, HELPER_UNINSTALL, Helper, Landed, Listed, Notice,
+    Outgoing, Piece, Put, Seal, Sent, StreamedInstall, helper_sum, helper_version, pull_alone,
+    pull_listed_by_streams, put_for_restore_with,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -87,6 +88,14 @@ struct State {
     helper_on_phone: Option<(u32, bool)>,
     /// Times the helper app was installed.
     helper_installs: usize,
+    /// The user keeps the helper app on the phone between jobs (`Device::keeps_helper`).
+    keep_helper: bool,
+    /// The SHA-256 `RESTORE_LOOK` reports for the helper, when not this app's own.
+    helper_sum: Option<String>,
+    /// Permissions `RESTORE_LOOK` shows as not granted.
+    helper_denied: BTreeSet<String>,
+    /// The next helper start fails.
+    helper_start_fails: bool,
     /// Reading the senders of picture messages on the phone fails, as when its provider throws.
     mms_senders_fail: bool,
     /// Files reach the phone only by push: it has no direct way (`Device::send`).
@@ -755,6 +764,26 @@ impl FakePhone {
         self.state().helper_on_phone = Some((version, granted));
     }
 
+    /// Turns on the setting that keeps the helper on the phone between jobs.
+    pub fn keep_helper_between_jobs(&self) {
+        self.state().keep_helper = true;
+    }
+
+    /// Makes `RESTORE_LOOK` report `sum` as the helper's SHA-256 instead of this app's own.
+    pub fn helper_sum_is(&self, sum: &str) {
+        self.state().helper_sum = Some(sum.into());
+    }
+
+    /// Makes `RESTORE_LOOK` show `permission` as not granted.
+    pub fn helper_lacks_permission(&self, permission: &str) {
+        self.state().helper_denied.insert(permission.into());
+    }
+
+    /// Makes the next helper start fail.
+    pub fn fail_next_helper_start(&self) {
+        self.state().helper_start_fails = true;
+    }
+
     /// The versionCode of the helper app on the phone, if it has one.
     pub fn helper_on_phone(&self) -> Option<u32> {
         self.state().helper_on_phone.map(|(v, _)| v)
@@ -1015,6 +1044,15 @@ impl FakePhone {
                 None => "Unable to find package: org.phonebackup.companion\n".into(),
             });
         }
+        if line == HELPER_RESTORE_LOOK {
+            return Ok(match s.helper_on_phone {
+                Some((version, granted)) => {
+                    let sum = s.helper_sum.clone().unwrap_or_else(fake_helper_sum);
+                    restore_look_answer(version, granted, &sum, &s.helper_denied)
+                }
+                None => "Unable to find package: org.phonebackup.companion\n".into(),
+            });
+        }
         if let Some(rest) = line.strip_prefix("cmd connectivity airplane-mode") {
             return Ok(match (s.airplane, rest.trim()) {
                 // What an older phone prints for a command its shell does not have.
@@ -1141,6 +1179,19 @@ impl Device for FakePhone {
         }
     }
 
+    fn keeps_helper(&self) -> bool {
+        self.state().keep_helper
+    }
+
+    fn restore_put(&self) -> Put {
+        if !self.state().keep_helper {
+            return Put::Fresh;
+        }
+        let carried = fake_helper_sum();
+        let said = self.shell_to_end(HELPER_RESTORE_LOOK).ok();
+        put_for_restore_with(Some(&carried), said.as_deref())
+    }
+
     fn helper(&self, put: Put, _say: &dyn Fn(&str)) -> Result<Helper, String> {
         self.state().helpers += 1;
         if !self.helper || self.state().gone {
@@ -1149,11 +1200,19 @@ impl Device for FakePhone {
                     .into(),
             );
         }
+        if std::mem::take(&mut self.state().helper_start_fails) {
+            return Err(
+                "The phone would not start Phone Backup Helper. Restart the phone, then try again."
+                    .into(),
+            );
+        }
         // Installed as the job asked; a kept copy that is ready is used as it is.
         if put != Put::Ready {
             let mut s = self.state();
             s.helper_installs += 1;
             s.helper_on_phone = Some((helper_version(), true));
+            s.helper_sum = None;
+            s.helper_denied.clear();
         }
         let state = Arc::clone(&self.state);
         let inbox = move |name: &str| {
@@ -1166,10 +1225,10 @@ impl Device for FakePhone {
         let phone = Arc::clone(&self.state);
         let shell = move |line: &str| {
             if line == HELPER_UNINSTALL {
-                phone
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .helper_on_phone = None;
+                let mut s = phone.lock().unwrap_or_else(|e| e.into_inner());
+                s.helper_on_phone = None;
+                s.helper_sum = None;
+                s.helper_denied.clear();
                 return String::new();
             }
             let mut p = personal.lock().unwrap_or_else(|e| e.into_inner());
@@ -1871,5 +1930,46 @@ fn dumpsys_helper(version: u32, granted: bool) -> String {
         .collect();
     format!(
         "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode={version} minSdk=23 targetSdk=36\n    versionName=0.1\n    requested permissions:\n      android.permission.READ_CONTACTS\n      android.permission.READ_SMS\n    User 0: ceDataInode=0 installed=true hidden=false\n      runtime permissions:\n{perms}"
+    )
+}
+
+/// The SHA-256 a fake phone reports for the helper when the build carries no APK of its own.
+const FAKE_HELPER_SUM: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The SHA-256 this build's helper APK has, or the fake phone's own when it carries none.
+fn fake_helper_sum() -> String {
+    helper_sum().unwrap_or_else(|| FAKE_HELPER_SUM.to_string())
+}
+
+/// What `RESTORE_LOOK` prints: the helper's `dumpsys package`, a marker, then its SHA-256.
+fn restore_look_answer(
+    version: u32,
+    granted: bool,
+    sum: &str,
+    denied: &BTreeSet<String>,
+) -> String {
+    let permissions = [
+        "android.permission.READ_CONTACTS",
+        "android.permission.READ_SMS",
+        "android.permission.READ_CALL_LOG",
+        "android.permission.READ_CALENDAR",
+        "android.permission.WRITE_CONTACTS",
+        "android.permission.WRITE_CALL_LOG",
+        "android.permission.WRITE_CALENDAR",
+        "android.permission.RECEIVE_SMS",
+        "android.permission.RECEIVE_MMS",
+        "android.permission.POST_NOTIFICATIONS",
+    ];
+    let perms: String = permissions
+        .iter()
+        .map(|perm| {
+            let ok = granted && !denied.contains(*perm);
+            format!(
+                "        {perm}: granted={ok}, flags=[ USER_SENSITIVE_WHEN_GRANTED|USER_SENSITIVE_WHEN_DENIED]\n"
+            )
+        })
+        .collect();
+    format!(
+        "Packages:\n  Package [org.phonebackup.companion] (7e1c2a9):\n    versionCode={version} minSdk=23 targetSdk=36\n    User 0: ceDataInode=401 installed=true hidden=false suspended=false stopped=false notLaunched=false enabled=0\n      runtime permissions:\n{perms}__pb_sum\n{sum}  /data/app/org.phonebackup.companion/base.apk\n"
     )
 }

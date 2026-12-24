@@ -218,22 +218,31 @@ pub(crate) fn restore_personal(
         return Ok((said.join("\n"), failed_all));
     }
     let say = |s: &str| report(Msg::Status(s.into()));
-    let helper = match device.helper(Put::Fresh, &say) {
-        Ok(helper) => helper,
-        Err(_) if stopped() => return Err(STOPPED_DATA.into()),
-        Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),
-        // Files and apps may still come back; the line says why these did not.
-        Err(e) if check => {
-            said.push(format!(
-                "Contacts, calls, calendar and messages cannot be restored: {e}"
-            ));
-            return Ok((said.join("\n"), failed_all));
-        }
-        Err(e) => {
-            said.push(format!(
-                "Contacts, calls, calendar and messages were not restored: {e}"
-            ));
-            return Ok((said.join("\n"), failed_all + 1));
+    let mut put = device.restore_put();
+    let helper = loop {
+        match device.helper(put, &say) {
+            Ok(mut helper) => {
+                if put == Put::Ready {
+                    helper.stay();
+                }
+                break helper;
+            }
+            Err(_) if stopped() => return Err(STOPPED_DATA.into()),
+            Err(_) if !device.connected() => return Err(DISCONNECTED_DATA.into()),
+            Err(_) if put == Put::Ready => put = Put::Fresh,
+            // Files and apps may still come back; the line says why these did not.
+            Err(e) if check => {
+                said.push(format!(
+                    "Contacts, calls, calendar and messages cannot be restored: {e}"
+                ));
+                return Ok((said.join("\n"), failed_all));
+            }
+            Err(e) => {
+                said.push(format!(
+                    "Contacts, calls, calendar and messages were not restored: {e}"
+                ));
+                return Ok((said.join("\n"), failed_all + 1));
+            }
         }
     };
     let mut todo = Vec::new();

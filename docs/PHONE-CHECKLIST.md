@@ -684,3 +684,8 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Android 7 or newer, restore an app from a backup with a password, once
      with its installer damaged and once whole. Look for: the damaged one is named as damaged, is
      not on the phone and leaves no open install session; the whole one is installed.
+155. [auto: `a_kept_helper_is_used_by_a_restore_and_stays`] On Android 6 and on Android 14, turn on
+     "Keep the helper app on the phone between backups" and restore contacts. Look for: on
+     Android 14 the helper is not installed again and stays on the phone, and revoking
+     WRITE_CONTACTS makes it go on fresh at the next restore; on Android 6 the restore installs
+     it and removes it again.

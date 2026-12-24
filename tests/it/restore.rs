@@ -8,7 +8,7 @@ use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, protect, set_password};
-use phone_backup::phone::{Device, LINE};
+use phone_backup::phone::{Device, HELPER_RESTORE_LOOK, LINE, helper_version};
 use phone_backup::restore::{
     SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
     remove_old_push_copies, restore_apps, restore_files, restore_version, take_over,
@@ -1579,6 +1579,204 @@ fn a_second_personal_restore_adds_nothing() {
         before
     );
     assert_eq!(new.picture_messages().len(), 1);
+}
+
+/// Contacts only, for a restore.
+fn contacts_only() -> Pick {
+    Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    }
+}
+
+/// A phone that keeps the helper between jobs and has a right copy on it already.
+fn phone_with_a_kept_helper() -> FakePhone {
+    let new = FakePhone::with_helper();
+    new.keeps_helper(helper_version(), true);
+    new.keep_helper_between_jobs();
+    new
+}
+
+#[test]
+fn a_kept_helper_that_is_right_is_used_as_it_is_by_a_restore() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = phone_with_a_kept_helper();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.helper_installs(), 0);
+    assert_eq!(new.helper_on_phone(), Some(helper_version()));
+    assert_eq!(new.contacts(), old.contacts());
+}
+
+#[test]
+fn a_check_uses_a_kept_helper_as_it_is_and_leaves_it() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = phone_with_a_kept_helper();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        true,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Contacts: will add all 2."), "{said}");
+    assert_eq!(new.helper_installs(), 0);
+    assert_eq!(new.helper_on_phone(), Some(helper_version()));
+    assert!(new.contacts().is_empty(), "{:?}", new.contacts());
+}
+
+#[test]
+fn a_kept_helper_with_another_sum_is_installed_again_and_removed() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = phone_with_a_kept_helper();
+    new.helper_sum_is(&"f".repeat(64));
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.helper_installs(), 1);
+    assert_eq!(new.helper_on_phone(), None);
+    assert_eq!(new.contacts(), old.contacts());
+}
+
+#[test]
+fn a_kept_helper_that_lost_write_contacts_is_installed_again_and_removed() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = phone_with_a_kept_helper();
+    new.helper_lacks_permission("android.permission.WRITE_CONTACTS");
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.helper_installs(), 1);
+    assert_eq!(new.helper_on_phone(), None);
+    assert_eq!(new.contacts(), old.contacts());
+}
+
+#[test]
+fn with_the_keep_setting_off_a_restore_installs_fresh_without_asking_restore_look() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.keeps_helper(helper_version(), true);
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.helper_installs(), 1);
+    assert_eq!(new.helper_on_phone(), None);
+    assert_eq!(new.contacts(), old.contacts());
+    assert!(
+        !new.shell_lines()
+            .iter()
+            .any(|line| line == HELPER_RESTORE_LOOK),
+        "{:?}",
+        new.shell_lines()
+    );
+}
+
+#[test]
+fn a_ready_kept_helper_that_fails_to_start_is_installed_fresh_once() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = phone_with_a_kept_helper();
+    new.fail_next_helper_start();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        contacts_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.helper_installs(), 1);
+    assert_eq!(new.helper_on_phone(), None);
+    assert_eq!(new.contacts(), old.contacts());
+}
+
+#[test]
+fn a_transfer_with_a_safety_backup_uses_a_kept_helper_as_it_is() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let new = phone_with_a_kept_helper();
+    let pick = contacts_only();
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        pick.clone(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (root, ran) = made.unwrap();
+
+    let (said, _) =
+        transfer_now((&new, "New"), dest.path(), &root, &ran, pick, true, &quiet).unwrap();
+
+    assert!(said.contains("Contacts: added 1 of 1."), "{said}");
+    assert_eq!(new.helper_installs(), 0);
+    assert_eq!(new.helper_on_phone(), Some(helper_version()));
+    assert_eq!(new.contacts(), old.contacts());
 }
 
 /// The messages part of a backup.
