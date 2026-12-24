@@ -432,6 +432,8 @@ pub(crate) struct SyncConn {
     socket: TcpStream,
     /// Bytes the phone has sent on this connection.
     heard: u64,
+    /// See [`SyncConn::broke`].
+    broke: bool,
 }
 
 /// How often a copy waiting for the phone looks at Stop and whether the phone is still there.
@@ -441,13 +443,25 @@ impl SyncConn {
     pub(crate) fn open(server: &Server, serial: &str) -> Got<SyncConn> {
         let socket = server.open(serial, "sync:")?;
         socket.set_read_timeout(Some(LOOK))?;
-        Ok(SyncConn { socket, heard: 0 })
+        Ok(SyncConn {
+            socket,
+            heard: 0,
+            broke: false,
+        })
     }
 
     /// How many bytes the phone has sent on this connection: a request that failed with none
     /// more heard failed on the connection, not on an answer from the phone.
     pub(crate) fn heard(&self) -> u64 {
         self.heard
+    }
+
+    /// True when the connection itself failed: it closed, or a read from it or a request of
+    /// `stat` or `recv` on it gave an error. False when the phone only answered wrongly or this
+    /// computer could not write the file. A `send` that could not write to it does not say so,
+    /// as nothing sent is tried again for that.
+    pub(crate) fn broke(&self) -> bool {
+        self.broke
     }
 
     /// A sync request: its id, its length in 4 little-endian bytes, then `text`.
@@ -468,7 +482,10 @@ impl SyncConn {
         let mut at = 0;
         while let Some(rest) = buf.get_mut(at..).filter(|r| !r.is_empty()) {
             match self.socket.read(rest) {
-                Ok(0) => return Err(failed("the connection closed")),
+                Ok(0) => {
+                    self.broke = true;
+                    return Err(failed("the connection closed"));
+                }
                 Ok(n) => {
                     at = at.saturating_add(n);
                     self.heard = self.heard.saturating_add(n as u64);
@@ -479,7 +496,10 @@ impl SyncConn {
                     }
                 }
                 Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Err(e) => return Err(e.into()),
+                Err(e) => {
+                    self.broke = true;
+                    return Err(e.into());
+                }
             }
         }
         Ok(())
@@ -538,8 +558,11 @@ impl SyncConn {
 
     /// The mode, size and time of `path` on the phone.
     pub(crate) fn stat(&mut self, path: &str, go_on: &mut dyn FnMut() -> bool) -> Got<Stat> {
-        self.socket
-            .write_all(&Self::request(b"STAT", path.as_bytes())?)?;
+        let request = Self::request(b"STAT", path.as_bytes())?;
+        if let Err(e) = self.socket.write_all(&request) {
+            self.broke = true;
+            return Err(e.into());
+        }
         self.stat_answer(go_on)
     }
 
@@ -555,7 +578,10 @@ impl SyncConn {
     ) -> Got<Stat> {
         let mut both = Self::request(b"STAT", path.as_bytes())?;
         both.extend(Self::request(b"RECV", path.as_bytes())?);
-        self.socket.write_all(&both)?;
+        if let Err(e) = self.socket.write_all(&both) {
+            self.broke = true;
+            return Err(e.into());
+        }
         let stat = self.stat_answer(go_on)?;
         // A link or a folder is left to adb.exe, which knows what to do with each, and so is a
         // file an old phone cannot describe (mode 0 for one of 4 GB or more): its bytes are not
@@ -681,6 +707,14 @@ pub(crate) mod fake {
         Hangs,
         /// Closes the connection half way through a file's bytes.
         CutMidFile,
+        /// Closes the connection half way through a file's first bytes, once: the next
+        /// connection is fine.
+        CutMidFileOnce,
+        /// Closes the connection half way through a file's bytes on the second `RECV`, once:
+        /// the next connection is fine.
+        CutMidFileSecondOnce,
+        /// Closes the connection as soon as a `SEND` request comes.
+        CutSend,
         /// Says a `DATA` chunk is longer than any may be.
         LongChunk,
         /// Sends a file without its last byte, then `DONE`.
@@ -989,7 +1023,14 @@ pub(crate) mod fake {
                         syncs.clone(),
                         followers.clone(),
                     );
-                    let fault = *fault.lock().unwrap();
+                    let fault = {
+                        let mut fault = fault.lock().unwrap();
+                        let now = *fault;
+                        if matches!(now, Fault::CutMidFileOnce | Fault::CutMidFileSecondOnce) {
+                            *fault = Fault::None;
+                        }
+                        now
+                    };
                     let tar = *tar.lock().unwrap();
                     let packages = packages.clone();
                     std::thread::spawn(move || {
@@ -1402,10 +1443,15 @@ pub(crate) mod fake {
                         }
                         _ => {}
                     }
+                    let cut = match fault {
+                        Fault::CutMidFile | Fault::CutMidFileOnce => true,
+                        Fault::CutMidFileSecondOnce => recvs.load(Ordering::Relaxed) == 2,
+                        _ => false,
+                    };
                     for (i, chunk) in bytes.chunks(DATA_MAX).enumerate() {
                         let mut d = b"DATA".to_vec();
                         d.extend_from_slice(&(chunk.len() as u32).to_le_bytes());
-                        if fault == Fault::CutMidFile && i == 0 {
+                        if cut && i == 0 {
                             d.extend_from_slice(&chunk[..chunk.len() / 2]);
                             return socket.write_all(&d);
                         }
@@ -1415,6 +1461,9 @@ pub(crate) mod fake {
                     status(&mut socket, b"DONE", "")?;
                 }
                 b"SEND" => {
+                    if fault == Fault::CutSend {
+                        return Ok(());
+                    }
                     if fault == Fault::Stalls {
                         std::thread::park();
                     }
@@ -1743,7 +1792,14 @@ mod tests {
         });
         let socket = TcpStream::connect(addr).unwrap();
         socket.set_read_timeout(Some(LOOK)).unwrap();
-        (SyncConn { socket, heard: 0 }, kept)
+        (
+            SyncConn {
+                socket,
+                heard: 0,
+                broke: false,
+            },
+            kept,
+        )
     }
 
     /// A file that comes in reads of the sizes given; `None` is a read that was interrupted.

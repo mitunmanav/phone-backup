@@ -8,7 +8,8 @@
 //! A shell command goes to adb.exe only when it failed before the phone took it. Once the phone
 //! runs it, it is never sent a second time: what it printed is its answer, cut short or not, as
 //! adb.exe's would be. A copy is safe to make again, so a file whose copy failed at any point
-//! is copied again by adb.exe.
+//! is copied again by adb.exe. One from the phone whose connection broke is first tried once
+//! more, whole, on a new connection.
 
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::stopped;
@@ -550,8 +551,9 @@ impl Link {
     /// here) or into the folder `to` under its own name, with its time on the phone. Gives, for
     /// each in order, the copy written here, still open, with the SHA-256 of its bytes: None
     /// for one adb.exe brought instead, or that did not come. A file that fails is not there.
-    /// Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`), the files are
-    /// shared out over that many sync connections, each on a thread of its own.
+    /// A copy whose connection broke is tried once more, whole, on a new connection before
+    /// adb.exe takes over. Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`),
+    /// the files are shared out over that many sync connections, each on a thread of its own.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
         let all = remotes.iter().enumerate();
         self.pull_all(serial, all.map(|(i, r)| (i, *r, None)).collect(), to)
@@ -723,7 +725,8 @@ impl Link {
     }
 
     /// Pulls `files`, some of a pull of `count` files, one after another on one sync
-    /// connection, as [`Link::pull_landed`] says.
+    /// connection, as [`Link::pull_landed`] says. A file whose connection broke is tried once
+    /// more, whole, on a new connection before adb.exe takes over.
     fn pull_lane(
         &self,
         serial: &str,
@@ -740,7 +743,7 @@ impl Link {
             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
             let got = match &dest {
-                Some(dest) => self.on_sync(&mut conn, serial, |sync| {
+                Some(dest) => self.on_sync(&mut conn, serial, true, |sync| {
                     fetch_on(sync, remote, dest, seal, &mut go_on)
                 }),
                 None => Err(Miss::Failed(
@@ -786,13 +789,17 @@ impl Link {
 
     /// Runs `job` on the sync connection `conn`, opened when there is none. A connection kept
     /// from before may have closed since, as when the server restarted: a failure on one with no
-    /// answer from the phone is tried once more on a new connection. One the phone answered (no
-    /// such file, not a plain file) would fail the same way again, and is not. After any error `conn` is dropped: the phone ends
-    /// sync mode after a failure.
+    /// answer from the phone is tried once more on a new connection. With `again_broke`, so is one
+    /// whose connection broke at any point: `job` then starts again from nothing. One the phone
+    /// answered (no such file, not a plain file) would fail the same way again, and is not; nor
+    /// is one this computer could not write, so a full drive is not filled a second time. After
+    /// Stop nothing is tried again. After any error `conn` is dropped: the phone ends sync mode
+    /// after a failure.
     fn on_sync<T>(
         &self,
         conn: &mut Option<SyncConn>,
         serial: &str,
+        again_broke: bool,
         mut job: impl FnMut(&mut SyncConn) -> Got<T>,
     ) -> Got<T> {
         let kept = conn.is_some();
@@ -803,8 +810,13 @@ impl Link {
         let heard = sync.heard();
         let mut done = job(sync);
         let answered = conn.as_ref().is_some_and(|sync| sync.heard() > heard);
-        if kept && !answered && matches!(done, Err(Miss::Failed(_))) {
+        let broke = conn.as_ref().is_some_and(SyncConn::broke);
+        let try_again = (again_broke && broke) || (kept && !answered);
+        if try_again && matches!(done, Err(Miss::Failed(_))) {
             *conn = None;
+            if stopped() {
+                return Err(Miss::Halted);
+            }
             done = job(conn.insert(SyncConn::open(&self.server, serial)?));
         }
         if done.is_err() {
@@ -981,7 +993,7 @@ impl Link {
         for local in locals {
             let started = Instant::now();
             let args = words(&["-s", serial, "push", &local.to_string_lossy(), to]);
-            let sent = self.on_sync(&mut conn, serial, |sync| {
+            let sent = self.on_sync(&mut conn, serial, false, |sync| {
                 send_on(sync, locals.len(), local, to, &mut go_on)
             });
             match sent {
@@ -1015,7 +1027,7 @@ impl Link {
             let target = format!("{dir}{}", file.name);
             let args = words(&["-s", serial, "push", file.name, &target]);
             let mtime = u32::try_from(file.mtime.max(0)).unwrap_or(u32::MAX);
-            let done = self.on_sync(&mut conn, serial, |sync| {
+            let done = self.on_sync(&mut conn, serial, false, |sync| {
                 let mut from = (file.open)()?;
                 sync.send(&target, PUSHED_MODE, mtime, &mut from, &mut go_on)
             });
@@ -1984,6 +1996,187 @@ pub(crate) mod tests {
             none.pull(SERIAL, &["/sdcard/a.bin"], &to);
             assert!(!to.exists(), "{fault:?}");
         }
+    }
+
+    #[test]
+    fn a_pull_cut_mid_file_once_is_tried_again_whole() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+        fake.fail_with(Fault::CutMidFileOnce);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("a.bin");
+
+        let landed = link.pull(SERIAL, &["/sdcard/a.bin"], &to);
+
+        assert_eq!(fs::read(&to).unwrap(), data);
+        let copy = landed[0].as_ref().unwrap();
+        assert_eq!(copy.sum, crate::backup::sha256(&to).unwrap());
+        assert_eq!(link.took_over(), 0);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_sealed_pull_cut_mid_file_once_is_tried_again_whole() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+        fake.fail_with(Fault::CutMidFileOnce);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("encryption.json"), b"{}").unwrap();
+        let at = dir.path().join("a.bin.pbenc");
+        let key = crate::password::crypt::Key::random();
+        let listed = [Listed {
+            remote: "/sdcard/a.bin",
+            size: data.len() as u64,
+            mtime: TIME.into(),
+            seal: Some((&key, &at)),
+        }];
+
+        let landed = link.pull_landed(SERIAL, &listed, &at);
+
+        let copy = landed[0].as_ref().unwrap();
+        assert!(copy.sealed);
+        let stored = fs::read(&at).unwrap();
+        assert_eq!(copy.sum, crate::backup::sha256(&at).unwrap());
+        assert_eq!(*crate::store::open_bytes(&key, &at, &stored).unwrap(), data);
+        assert_eq!(link.took_over(), 0);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_pull_cut_mid_file_once_on_its_second_file_brings_all_three_and_keeps_the_new_connection() {
+        let files = [
+            ("/sdcard/a.bin", vec![1u8; 100_000]),
+            ("/sdcard/b.bin", vec![2u8; 100_000]),
+            ("/sdcard/c.bin", vec![3u8; 100_000]),
+        ];
+        let on_phone: Vec<(&str, &[u8])> = files.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+        let fake = FakeServer::start(&on_phone, true);
+        fake.fail_with(Fault::CutMidFileSecondOnce);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| *p).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(fs::read(&at).unwrap(), *bytes);
+            assert_eq!(
+                copy.as_ref().unwrap().sum,
+                crate::backup::sha256(&at).unwrap()
+            );
+        }
+        assert_eq!(link.took_over(), 0);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 4);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn a_pull_cut_every_time_is_tried_once_more_then_adb_exe_brings_it_or_leaves_nothing() {
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+        fake.fail_with(Fault::CutMidFile);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let to = dir.path().join("a.bin");
+
+        link.pull(SERIAL, &["/sdcard/a.bin"], &to);
+
+        assert_eq!(fs::read(&to).unwrap(), data);
+        assert_eq!(link.took_over(), 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 2);
+
+        fs::remove_file(&to).unwrap();
+        let none = Link::faked(fake.server(), Arc::new(|_: &[String]| Vec::new()));
+        none.pull(SERIAL, &["/sdcard/a.bin"], &to);
+        assert!(!to.exists());
+    }
+
+    #[test]
+    fn a_pull_the_phone_refuses_or_answers_with_a_bad_chunk_is_not_tried_again() {
+        let data = b"whole";
+        for fault in [Fault::SyncFail, Fault::LongChunk] {
+            let fake = FakeServer::start(&[("/sdcard/a.bin", data)], true);
+            fake.fail_with(fault);
+            let link = link(&fake);
+            let dir = tempfile::tempdir().unwrap();
+            let to = dir.path().join("a.bin");
+
+            link.pull(SERIAL, &["/sdcard/a.bin"], &to);
+
+            assert_eq!(fs::read(&to).unwrap(), data, "{fault:?}");
+            assert_eq!(link.took_over(), 1, "{fault:?}");
+            assert_eq!(fake.recvs.load(Ordering::Relaxed), 1, "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_write_failure_on_this_computer_is_not_tried_again() {
+        struct FailsToWrite;
+        impl Write for FailsToWrite {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::other("the drive is full"))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let fake = FakeServer::start(&[("/sdcard/a.bin", &data)], true);
+        let link = link(&fake);
+        let mut conn = Some(SyncConn::open(&fake.server(), SERIAL).unwrap());
+        let mut out = FailsToWrite;
+        let mut tries = 0;
+        let mut go_on = || true;
+
+        let got = link.on_sync(&mut conn, SERIAL, true, |sync| {
+            tries += 1;
+            sync.recv("/sdcard/a.bin", &mut out, &mut go_on)
+        });
+
+        assert!(matches!(got, Err(Miss::Failed(_))));
+        assert_eq!(tries, 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1);
+        assert!(conn.is_none());
+    }
+
+    #[test]
+    fn a_copy_whose_connection_breaks_as_stop_is_pressed_ends_there() {
+        let fake = FakeServer::start(&[("/sdcard/a.bin", b"a")], true);
+        let link = link(&fake);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let mut conn = None;
+        let mut tries = 0;
+
+        let got = link.on_sync(&mut conn, SERIAL, true, |sync| {
+            tries += 1;
+            cancel.stop();
+            sync.cut();
+            sync.recv("/sdcard/a.bin", &mut Vec::new(), &mut || true)
+        });
+
+        assert!(matches!(got, Err(Miss::Halted)), "{got:?}");
+        assert_eq!(tries, 1);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
+        assert!(conn.is_none());
+    }
+
+    #[test]
+    fn a_push_whose_connection_breaks_is_not_sent_again() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::CutSend);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.txt");
+        fs::write(&a, "aaa").unwrap();
+
+        link.push(SERIAL, &[a], "/sdcard/a.txt");
+
+        assert_eq!(link.took_over(), 1);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
     }
 
     #[test]
