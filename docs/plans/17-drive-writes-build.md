@@ -220,7 +220,11 @@ Tests: the fake phone for every answer and every error, then the phone tests on 
 
 - **Built and reviewed:** F43 (d23ea07, 412ef2b, 84a0f7e and the phone tests 795060b), F26 (13ca437), F14 (8f96151), F59 (b5c0bd6) and F20. All tests that run without a phone pass.
 - **Not run on any phone yet:** checklist steps 154 to 157 and the addition to step 20 run on the Android 6 and 14 emulators on GitHub. The group is done only when they pass. The branch that is pushed for it leaves out the mock-up commits fb5e38f and afd9c14.
-- **Left for F20:** it was reviewed twice, and the points of both reviews are fixed. The check of the fixes after the second review was stopped before it ended: do it before the push.
+- **Left for F20, before the push:** it was reviewed twice, and the points of both reviews are fixed (8886e57). A third check was stopped before it ended; what it had found by then is not fixed yet:
+  1. `pull_listed` (`src/phone/link.rs`) asks `streams` once for a whole batch of files, then sends one `tar` line for each folder and part. A phone that left and came back between two of these lines is not tested again until the next batch. Ask before each line.
+     The comment in `streams` and the words "between two folders" below are true only once that is done.
+  2. The clean-up line (`src/phone/tar.rs`) also removes a plain file with exactly the name of a test folder. Check that it is a folder.
+  3. The test `a_phone_whose_leaving_would_not_be_heard_of_does_not_stream_and_is_tested_once_a_job` could fail by chance with `Fault::FollowEnds`, if the end of the connection arrives late. The explanation was cut off: look at it again.
 - **How F20 works:**
   - The result is kept in `Server` (`src/phone/wire.rs`), one for the whole app, for each phone, together with a connection from `Server::follow` that was opened **before** the test was sent. The adb server sends the whole device list on it at every change of
     a phone's state (`update_transports` in adb's `transport.cpp`), so a phone that was away always leaves a list without `<serial><tab>device`.
