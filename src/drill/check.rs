@@ -24,6 +24,9 @@ enum Problem {
     Unread,
     /// This computer had no room for the test copy; nothing about the backup.
     NoRoom,
+    /// This computer did not keep the test copy as it was written, such as when an antivirus
+    /// program took it away; nothing about the backup.
+    NoCopy,
 }
 
 /// What a test restore found.
@@ -43,6 +46,9 @@ struct Found {
     /// Files with no room for a test copy on this computer, each with true for an app
     /// installer.
     no_room: Vec<(String, bool)>,
+    /// Test copies this computer did not keep as they were written, each with true for an app
+    /// installer.
+    no_copy: Vec<(String, bool)>,
 }
 
 /// What a test restore says when Stop ends it.
@@ -116,6 +122,7 @@ fn drill_until(
         if let Err(problem) = checked {
             match problem {
                 Problem::NoRoom => found.no_room.push((rel.to_string(), *app)),
+                Problem::NoCopy => found.no_copy.push((rel.to_string(), *app)),
                 problem => found.bad.push((rel.to_string(), problem)),
             }
         }
@@ -142,7 +149,8 @@ fn no_room(e: io::Error) -> String {
 /// Copies the backup's file `rel` into the folder `into` as a restore reads it, opening it if
 /// it is sealed, and checks the copy: what was read must match `sum`, its line in the
 /// checksums, and the copy must hold the file's own bytes. An app installer must also open as
-/// one. The copy is deleted after.
+/// one. The copy is deleted after. When the backup's own file is whole, a test copy this
+/// computer did not keep, or could not open, is [`Problem::NoCopy`], not a fault of the backup.
 fn read_back(
     root: &Path,
     rel: &str,
@@ -160,24 +168,82 @@ fn read_back(
     let copy = match Scratch::opened_if_whole_until(&path, &name, Some(into), sum, stop) {
         Ok(Some(copy)) => copy,
         Ok(None) => return Err(Problem::Changed),
-        Err(e) => return Err(problem(&e)),
+        Err(e) => {
+            let problem = problem(&e);
+            if matches!(problem, Problem::Missing | Problem::Unread)
+                && !stop()
+                && whole_in_backup(&path, sum, stop)
+            {
+                return Err(Problem::NoCopy);
+            }
+            return Err(problem);
+        }
     };
-    let whole = plain_sha256_until(&copy, stop)
-        .ok()
-        .map(|own| own.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        .zip(own_sum_until(&path, Some(sum), stop))
-        .is_some_and(|(read, want)| read.eq_ignore_ascii_case(&want));
-    let opens = !app || opens_as_installer(&copy);
+    let checked = check_copy(&path, &copy, sum, app, stop);
     let _ = fs::remove_file(&copy);
-    if whole && opens {
-        Ok(())
-    } else {
-        Err(Problem::Changed)
+    checked
+}
+
+/// True when the copy at `copy` reads whole with the SHA-256 `want`.
+fn copy_reads_whole(copy: &Path, want: &str, stop: &dyn Fn() -> bool) -> bool {
+    plain_sha256_until(copy, stop)
+        .ok()
+        .is_some_and(|read| hex_text(&read).eq_ignore_ascii_case(want))
+}
+
+/// Checks the made copy at `copy` against the backup's file at `path`, whose checksum line is
+/// `sum`, and opens it as an installer when `app` is true. A copy this computer did not keep is
+/// [`Problem::NoCopy`]. A sealed file whose own sum cannot be taken is a fault of the backup.
+fn check_copy(
+    path: &Path,
+    copy: &Path,
+    sum: &str,
+    app: bool,
+    stop: &dyn Fn() -> bool,
+) -> Result<(), Problem> {
+    let Some(want) = own_sum_until(path, Some(sum), stop) else {
+        if stop() {
+            return Err(Problem::Unread);
+        }
+        // The backup's drive may be gone: a file that cannot be read is not called different.
+        return Err(match plain_sha256_until(path, stop) {
+            Ok(_) => Problem::Changed,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Problem::Missing,
+            Err(_) => Problem::Unread,
+        });
+    };
+    if !copy_reads_whole(copy, &want, stop) {
+        return Err(Problem::NoCopy);
+    }
+    if !app {
+        return Ok(());
+    }
+    match opens_as_installer(copy) {
+        Ok(true) => Ok(()),
+        Ok(false) if copy_reads_whole(copy, &want, stop) => Err(Problem::Changed),
+        Ok(false) => Err(Problem::NoCopy),
+        Err(_) => Err(Problem::NoCopy),
     }
 }
 
-/// What a failed read back says about the backup. A drive with no room on this computer says
-/// nothing about the backup: a test restore writes only the copy there.
+/// True when the backup's own file at `path` is whole: its stored bytes hash to `sum`, its
+/// line in the checksums, and a sealed file opens with its key.
+fn whole_in_backup(path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> bool {
+    plain_sha256_until(path, stop)
+        .ok()
+        .is_some_and(|own| hex_text(&own).eq_ignore_ascii_case(sum))
+        && own_sum_until(path, Some(sum), stop).is_some()
+}
+
+/// SHA-256 bytes as 64 lower-case hex digits, as `checksums.sha256` holds them.
+fn hex_text(hash: &[u8; 32]) -> String {
+    hash.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// What an error from making the test copy says about the backup. [`read_back`] turns Missing
+/// and Unread into [`Problem::NoCopy`] when the backup's own file is whole. A drive with no
+/// room on this computer says nothing about the backup: a test restore writes only the copy
+/// there.
 fn problem(e: &io::Error) -> Problem {
     match e.kind() {
         io::ErrorKind::NotFound => Problem::Missing,
@@ -187,12 +253,14 @@ fn problem(e: &io::Error) -> Problem {
     }
 }
 
-/// True when the file at `path` is an Android app installer: a zip holding a manifest.
-fn opens_as_installer(path: &Path) -> bool {
-    fs::File::open(path)
-        .ok()
-        .and_then(|f| zip::ZipArchive::new(io::BufReader::new(f)).ok())
-        .is_some_and(|zip| zip.index_for_name("AndroidManifest.xml").is_some())
+/// True when the file at `path` is an Android app installer: a zip holding a manifest. Err
+/// when the file itself cannot be opened.
+fn opens_as_installer(path: &Path) -> io::Result<bool> {
+    let file = fs::File::open(path)?;
+    let Ok(zip) = zip::ZipArchive::new(io::BufReader::new(file)) else {
+        return Ok(false);
+    };
+    Ok(zip.index_for_name("AndroidManifest.xml").is_some())
 }
 
 /// What one kind of personal data's items are called in a count.
@@ -209,11 +277,14 @@ fn items(kind: &str, n: usize) -> String {
 
 /// The result in words: Ok when everything came back whole, Err with what did not.
 fn words(found: &Found) -> Result<String, String> {
-    let (no_room_files, no_room_apps) = no_room_counts(found);
-    let tested = (found.files + found.installers).saturating_sub(found.no_room.len());
+    let tested =
+        (found.files + found.installers).saturating_sub(found.no_room.len() + found.no_copy.len());
     if found.bad.is_empty() && found.unread_kinds.is_empty() {
         if !found.no_room.is_empty() {
-            return Err(no_room_words(found, no_room_files, no_room_apps));
+            return Err(no_room_words(found));
+        }
+        if !found.no_copy.is_empty() {
+            return Err(no_copy_words(found));
         }
         let apps = match found.apps {
             0 => String::new(),
@@ -243,12 +314,11 @@ fn words(found: &Found) -> Result<String, String> {
             .map(|(f, _)| f.as_str())
             .collect();
         if !paths.is_empty() {
-            let shown: Vec<&str> = paths.iter().take(3).copied().collect();
             said += &format!(
                 " {} of the {} read back {words}, for example {}.",
                 count(paths.len()),
                 count(tested),
-                shown.join(", ")
+                some_paths(paths.iter().copied())
             );
         }
     }
@@ -257,16 +327,19 @@ fn words(found: &Found) -> Result<String, String> {
         said += &format!(" {} could not be read back.", or_list(&kinds));
     }
     if !found.no_room.is_empty() {
-        let shown: Vec<&str> = found
-            .no_room
-            .iter()
-            .take(3)
-            .map(|(path, _)| path.as_str())
-            .collect();
+        let (no_room_files, no_room_apps) = copy_counts(&found.no_room);
         said += &format!(
             " {} could not be tested because this computer has no room, for example {}.",
             copies(no_room_files, no_room_apps),
-            shown.join(", ")
+            some_paths(found.no_room.iter().map(|(path, _)| path.as_str()))
+        );
+    }
+    if !found.no_copy.is_empty() {
+        let (no_copy_files, no_copy_apps) = copy_counts(&found.no_copy);
+        said += &format!(
+            " {} could not be tested because this computer did not keep the test copy, for example {}.",
+            copies(no_copy_files, no_copy_apps),
+            some_paths(found.no_copy.iter().map(|(path, _)| path.as_str()))
         );
     }
     said += " Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them.";
@@ -283,17 +356,33 @@ fn read_fine(found: &Found) -> String {
     }
 }
 
-/// How many files and apps have no room for a test copy: an app may have several installers.
-fn no_room_counts(found: &Found) -> (usize, usize) {
-    let files = found.no_room.iter().filter(|(_, app)| !*app).count();
+/// How many files and apps are in one list of test copies that could not be made or were not
+/// kept: an app may have several installers.
+fn copy_counts(list: &[(String, bool)]) -> (usize, usize) {
+    let files = list.iter().filter(|(_, app)| !*app).count();
     let apps = app_count(
-        found
-            .no_room
-            .iter()
+        list.iter()
             .filter(|(_, app)| *app)
             .map(|(path, _)| path.as_str()),
     );
     (files, apps)
+}
+
+/// How many apps have a test copy in either list that could not be made or was not kept.
+fn affected_apps(found: &Found) -> usize {
+    app_count(
+        found
+            .no_room
+            .iter()
+            .chain(&found.no_copy)
+            .filter(|(_, app)| *app)
+            .map(|(path, _)| path.as_str()),
+    )
+}
+
+/// Up to three paths joined for the user, with ", " between them.
+fn some_paths<'a>(paths: impl Iterator<Item = &'a str>) -> String {
+    paths.take(3).collect::<Vec<_>>().join(", ")
 }
 
 /// How many apps the installer files at `paths` belong to: an app may come in several.
@@ -318,31 +407,79 @@ fn copies(file_count: usize, app_count: usize) -> String {
     }
 }
 
-/// The words for a test restore that found nothing wrong with the backup but had no room on
-/// this computer for some copies.
-fn no_room_words(found: &Found, no_room_files: usize, no_room_apps: usize) -> String {
+/// The words for a test restore that found nothing wrong with the backup but could not make
+/// some test copies on this computer: no room for those in `no_room`, and an antivirus program
+/// may have taken those in `no_copy`.
+fn no_room_words(found: &Found) -> String {
+    let (no_room_files, no_room_apps) = copy_counts(&found.no_room);
+    let (no_copy_files, no_copy_apps) = copy_counts(&found.no_copy);
     let mut said = match found.no_room.as_slice() {
         [(path, _)] => format!(
             "The test restore could not finish: this computer has no room for a test copy of {path}."
         ),
-        many => {
-            let shown: Vec<&str> = many.iter().take(3).map(|(path, _)| path.as_str()).collect();
-            format!(
-                "The test restore could not finish: this computer has no room for test copies of {}, for example {}.",
-                copies(no_room_files, no_room_apps),
-                shown.join(", ")
-            )
-        }
+        many => format!(
+            "The test restore could not finish: this computer has no room for test copies of {}, for example {}.",
+            copies(no_room_files, no_room_apps),
+            some_paths(many.iter().map(|(path, _)| path.as_str()))
+        ),
     };
+    if !found.no_copy.is_empty() {
+        match found.no_copy.as_slice() {
+            [(path, _)] => {
+                said += &format!(
+                    " It also did not keep the test copy of {path}. An antivirus program may have taken it away."
+                );
+            }
+            many => {
+                said += &format!(
+                    " It also did not keep the test copies of {}, for example {}. An antivirus program may have taken them away.",
+                    copies(no_copy_files, no_copy_apps),
+                    some_paths(many.iter().map(|(path, _)| path.as_str()))
+                );
+            }
+        }
+    }
     let other = copies(
-        found.files.saturating_sub(no_room_files),
-        found.apps.saturating_sub(no_room_apps),
+        found
+            .files
+            .saturating_sub(no_room_files)
+            .saturating_sub(no_copy_files),
+        found.apps.saturating_sub(affected_apps(found)),
     );
     if !other.is_empty() {
         said += &format!(" The other {other} came back exactly as they were backed up.");
     }
     said += &read_fine(found);
-    said + " Free some space on the system drive, then try again. The backup was not changed."
+    if found.no_copy.is_empty() {
+        said + " Free some space on the system drive, then try again. The backup was not changed."
+    } else {
+        said + " Free some space on the system drive and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+    }
+}
+
+/// The words for a test restore that found nothing wrong with the backup but this computer did
+/// not keep some test copies.
+fn no_copy_words(found: &Found) -> String {
+    let (no_copy_files, no_copy_apps) = copy_counts(&found.no_copy);
+    let mut said = match found.no_copy.as_slice() {
+        [(path, _)] => format!(
+            "The test restore could not finish: this computer did not keep the test copy of {path}. An antivirus program may have taken it away."
+        ),
+        many => format!(
+            "The test restore could not finish: this computer did not keep the test copies of {}, for example {}. An antivirus program may have taken them away.",
+            copies(no_copy_files, no_copy_apps),
+            some_paths(many.iter().map(|(path, _)| path.as_str()))
+        ),
+    };
+    let other = copies(
+        found.files.saturating_sub(no_copy_files),
+        found.apps.saturating_sub(no_copy_apps),
+    );
+    if !other.is_empty() {
+        said += &format!(" The other {other} came back exactly as they were backed up.");
+    }
+    said += &read_fine(found);
+    said + " Look in your antivirus program for what it blocked, then try again. The backup was not changed."
 }
 
 #[cfg(test)]
@@ -517,8 +654,9 @@ mod tests {
         let text = dir.path().join("split.apk");
         fs::write(&text, "not an installer").unwrap();
 
-        assert!(opens_as_installer(&apk));
-        assert!(!opens_as_installer(&text));
+        assert!(opens_as_installer(&apk).unwrap());
+        assert!(!opens_as_installer(&text).unwrap());
+        assert!(opens_as_installer(&dir.path().join("missing.apk")).is_err());
     }
 
     #[test]
@@ -615,6 +753,124 @@ mod tests {
                 "1 file could not be tested because this computer has no room, for example files/DCIM/film.mp4."
             ),
             "{said}"
+        );
+    }
+
+    #[test]
+    fn one_file_not_kept_names_it_and_says_the_others_came_back() {
+        let found = Found {
+            files: 52,
+            apps: 2,
+            installers: 2,
+            no_copy: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer did not keep the test copy of files/DCIM/film.mp4. An antivirus program may have taken it away. The other 51 files and 2 apps came back exactly as they were backed up. Look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        );
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn several_files_not_kept_are_counted_and_named() {
+        let found = Found {
+            files: 52,
+            apps: 2,
+            installers: 2,
+            no_copy: vec![
+                ("files/DCIM/a.mp4".into(), false),
+                ("files/DCIM/b.mp4".into(), false),
+            ],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer did not keep the test copies of 2 files, for example files/DCIM/a.mp4, files/DCIM/b.mp4. An antivirus program may have taken them away. The other 50 files and 2 apps came back exactly as they were backed up. Look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        );
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn no_copy_words_say_personal_data_read_back_fine() {
+        let found = Found {
+            files: 1,
+            kinds: vec![("Contacts", 812)],
+            no_copy: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        assert_eq!(
+            words(&found).unwrap_err(),
+            "The test restore could not finish: this computer did not keep the test copy of files/DCIM/film.mp4. An antivirus program may have taken it away. Personal data read back fine: 812 contacts. Look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        );
+    }
+
+    #[test]
+    fn no_room_and_lost_copies_say_both() {
+        let found = Found {
+            files: 52,
+            apps: 2,
+            installers: 2,
+            no_room: vec![("files/DCIM/film.mp4".into(), false)],
+            no_copy: vec![("files/DCIM/photo.jpg".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. It also did not keep the test copy of files/DCIM/photo.jpg. An antivirus program may have taken it away. The other 50 files and 2 apps came back exactly as they were backed up. Free some space on the system drive and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        );
+        assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn both_lists_count_an_app_they_share_once() {
+        let found = Found {
+            files: 10,
+            apps: 3,
+            installers: 4,
+            no_room: vec![
+                ("files/DCIM/film.mp4".into(), false),
+                ("apps/com.a/base.apk".into(), true),
+            ],
+            no_copy: vec![
+                ("apps/com.a/split_config.en.apk".into(), true),
+                ("files/DCIM/photo.jpg".into(), false),
+            ],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for test copies of 1 file and 1 app, for example files/DCIM/film.mp4, apps/com.a/base.apk. It also did not keep the test copies of 1 file and 1 app, for example apps/com.a/split_config.en.apk, files/DCIM/photo.jpg. An antivirus program may have taken them away. The other 8 files and 2 apps came back exactly as they were backed up. Free some space on the system drive and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        );
+    }
+
+    #[test]
+    fn a_lost_copy_with_a_damaged_file_still_fails() {
+        let found = Found {
+            files: 10,
+            bad: vec![("files/DCIM/a.jpg".into(), Problem::Changed)],
+            no_copy: vec![("files/DCIM/film.mp4".into(), false)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "Test restore failed. 1 of the 9 read back came back different from what was backed up, for example files/DCIM/a.jpg. 1 file could not be tested because this computer did not keep the test copy, for example files/DCIM/film.mp4. Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them."
         );
     }
 
@@ -728,7 +984,7 @@ mod tests {
         };
         let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &stop);
         assert_eq!(got, Err(Problem::Unread));
-        assert_eq!(asked.get(), 2);
+        assert_eq!(asked.get(), 3);
         assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
         assert_eq!(fs::read(root.path().join(REL)).unwrap(), bytes);
 
@@ -742,7 +998,7 @@ mod tests {
         };
         let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
         assert_eq!(got, Err(Problem::Unread));
-        assert_eq!(asked.get(), 2);
+        assert_eq!(asked.get(), 3);
         assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
         assert_eq!(fs::read(root.path().join(&rel)).unwrap(), before);
     }
@@ -759,7 +1015,7 @@ mod tests {
         let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &|| {
             stops.stop()
         });
-        assert_eq!(got, Err(Problem::Changed));
+        assert_eq!(got, Err(Problem::NoCopy));
         assert_eq!(stops.count.get(), 2);
         assert!(!copy.exists());
         assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
@@ -771,7 +1027,7 @@ mod tests {
         let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
             stops.stop()
         });
-        assert_eq!(got, Err(Problem::Changed));
+        assert_eq!(got, Err(Problem::Unread));
         assert_eq!(stops.count.get(), 2);
         assert!(!copy.exists());
         assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
@@ -783,28 +1039,205 @@ mod tests {
         let (root, rel, sum) = sealed_file(&bytes);
         let into = tempfile::tempdir().unwrap();
         let copy = into.path().join("0-big.bin");
-        // How often the second and third read ask when nothing stops them.
+        // How often the second and third read ask when nothing stops them; the first read's asks
+        // do not count because the copy is not there yet.
         let never = Stops::new(copy.clone(), usize::MAX);
         let whole = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
             never.stop()
         });
         assert_eq!(whole, Ok(()));
-        // The second read asks once per 256 KB block and once at the end, so this is early in the
-        // third.
-        let after_second = BIG.div_ceil(1 << 18) + 1 + 3;
-        assert!(
-            after_second + 3 < never.count.get(),
-            "{}",
-            never.count.get()
-        );
-        let stops = Stops::new(copy.clone(), after_second);
+        // The third read, of the copy, asks once per 256 KB block and once at the end.
+        let third_read_asks = BIG.div_ceil(1 << 18) + 1;
+        let all_asks = never.count.get();
+        assert!(third_read_asks + 3 < all_asks, "{all_asks}");
+        // Stop on the third ask of the third read: early in the read of the copy.
+        let stop_in_third = all_asks - third_read_asks + 3;
+        let stops = Stops::new(copy.clone(), stop_in_third);
         let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
             stops.stop()
         });
-        assert_eq!(got, Err(Problem::Changed));
-        assert_eq!(stops.count.get(), after_second);
+        assert_eq!(got, Err(Problem::NoCopy));
+        assert_eq!(stops.count.get(), stop_in_third);
         assert!(!copy.exists());
         assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_copy_lost_before_it_is_read_back_is_no_problem_of_the_backup() {
+        let (root, rel, sum) = sealed_file(b"photo");
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        // The copy is deleted while the backup's own file is read, before the copy is opened.
+        let stop = || {
+            let _ = fs::remove_file(&copy);
+            false
+        };
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::NoCopy));
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_missing_copy_folder_is_no_problem_of_the_backup_only_when_the_file_is_whole() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        let missing = root.path().join("no-such-folder");
+
+        let got = read_back(root.path(), REL, &sum, &missing, 0, false, &|| false);
+        assert_eq!(got, Err(Problem::NoCopy));
+
+        let damaged = tempfile::tempdir().unwrap();
+        let damaged_sum = plain_file(damaged.path(), REL, b"photo");
+        fs::write(damaged.path().join(REL), b"changed").unwrap();
+        let got = read_back(
+            damaged.path(),
+            REL,
+            &damaged_sum,
+            &missing,
+            0,
+            false,
+            &|| false,
+        );
+        assert_ne!(got, Err(Problem::NoCopy));
+
+        let gone = tempfile::tempdir().unwrap();
+        let gone_sum = plain_file(gone.path(), REL, b"photo");
+        fs::remove_file(gone.path().join(REL)).unwrap();
+        let got = read_back(gone.path(), REL, &gone_sum, &missing, 0, false, &|| false);
+        assert_ne!(got, Err(Problem::NoCopy));
+    }
+
+    #[test]
+    fn a_changed_copy_is_no_problem_of_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        let stop = || {
+            if copy.exists() {
+                fs::write(&copy, b"changed").unwrap();
+            }
+            false
+        };
+        let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::NoCopy));
+        assert!(!copy.exists());
+
+        let (root, rel, sum) = sealed_file(b"photo");
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        let stop = || {
+            if copy.exists() {
+                fs::write(&copy, b"changed").unwrap();
+            }
+            false
+        };
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::NoCopy));
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn an_app_copy_changed_before_it_opens_is_no_problem_of_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let rel = "apps/com.a/base.apk";
+        let at = root.path().join(rel);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
+        zip.start_file(
+            "AndroidManifest.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        io::Write::write_all(&mut zip, b"manifest").unwrap();
+        zip.finish().unwrap();
+        let sum = crate::backup::sha256(&at).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-base.apk");
+        let asks = Cell::new(0);
+        let overwritten = Cell::new(false);
+        // Overwrite the copy at the second ask while it is hashed: the read gets the data once
+        // and asks once more at its end, so the hash still matches.
+        let stop = || {
+            if !copy.exists() {
+                return false;
+            }
+            asks.set(asks.get() + 1);
+            if asks.get() == 2 {
+                fs::write(&copy, b"short").unwrap();
+                overwritten.set(true);
+            }
+            false
+        };
+        let got = read_back(root.path(), rel, &sum, into.path(), 0, true, &stop);
+        assert_eq!(got, Err(Problem::NoCopy));
+        assert!(overwritten.get());
+        assert!(!copy.exists());
+    }
+
+    #[test]
+    fn a_backup_file_removed_while_a_sealed_copy_is_made_is_missing() {
+        let (root, rel, sum) = sealed_file(b"photo");
+        let backup = root.path().join(&rel);
+        let into = tempfile::tempdir().unwrap();
+        let deleted = Cell::new(false);
+        let stop = || {
+            if !deleted.get() {
+                fs::remove_file(&backup).unwrap();
+                deleted.set(true);
+            }
+            false
+        };
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::Missing));
+        assert!(deleted.get());
+        assert!(!backup.exists());
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn after_stop_ends_the_second_read_the_backup_file_is_not_opened_again() {
+        let (root, rel, sum) = sealed_file(b"photo");
+        let backup = root.path().join(&rel);
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        // The copy is there from the second read on. The backup's file is deleted as that read
+        // is stopped, so opening it once more would say Missing.
+        let stop = || {
+            if copy.exists() {
+                let _ = fs::remove_file(&backup);
+                return true;
+            }
+            false
+        };
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::Unread));
+        assert!(!backup.exists());
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn an_app_file_whole_in_the_backup_but_not_an_installer_is_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let rel = "apps/com.a/base.apk";
+        let sum = plain_file(root.path(), rel, b"not an installer");
+        let into = tempfile::tempdir().unwrap();
+
+        let got = read_back(root.path(), rel, &sum, into.path(), 0, true, &|| false);
+
+        assert_eq!(got, Err(Problem::Changed));
+    }
+
+    #[test]
+    fn a_damaged_file_in_the_backup_is_still_changed() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(root.path().join(REL), b"damaged").unwrap();
+        let into = tempfile::tempdir().unwrap();
+
+        let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &|| false);
+
+        assert_eq!(got, Err(Problem::Changed));
     }
 
     fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
@@ -851,8 +1284,9 @@ mod tests {
         let got = drill_until(root.path(), 1, &quiet, &stop);
 
         assert_eq!(got, Err(STOPPED_TEST.into()));
-        // Once before the file, twice in it, and once after it.
-        assert_eq!(asked.get(), 4);
+        // Once before the file, twice in it, once more to see whether to check the backup is
+        // whole, and once after it.
+        assert_eq!(asked.get(), 5);
         assert_eq!(contents(root.path()), before);
     }
 }
