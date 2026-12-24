@@ -136,10 +136,14 @@ impl Scratch {
         };
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
-            fs::File::options()
-                .write(true)
-                .open(&copy)?
-                .set_modified(when)?;
+            // The copy already has the time of `local`; it is opened again only when that differs.
+            if fs::metadata(&copy).and_then(|m| m.modified()).ok() != Some(when) {
+                crate::disk::count_open(&copy);
+                fs::File::options()
+                    .write(true)
+                    .open(&copy)?
+                    .set_modified(when)?;
+            }
         }
         Ok((copy, sum))
     }
@@ -352,6 +356,41 @@ mod tests {
             with.as_deref(),
             Some("2d711642b726b04401627ca9fbac32f5c8530fb1903cc4db02258717921a4881")
         );
+    }
+
+    /// Windows only: a long path needs a copy there, and its time is set only when it does not
+    /// already have the wanted one. On Linux there is no copy.
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn a_copy_is_given_its_time_only_when_it_does_not_already_have_it() {
+        let temp = tempfile::tempdir().unwrap();
+        let deep = temp.path().join("d".repeat(240));
+        fs::create_dir(&deep).unwrap();
+        let same = deep.join("same.jpg");
+        let other = deep.join("other.jpg");
+        fs::write(&same, "same").unwrap();
+        fs::write(&other, "other").unwrap();
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(&same)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let into = scratch.batch().unwrap();
+
+        let before = crate::disk::opened_under(&into);
+        let (copy, _) =
+            Scratch::pushable(&same, "same.jpg", 1_700_000_000, Some(&into), false).unwrap();
+        assert_eq!(crate::disk::opened_under(&into), before);
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), when);
+
+        let before = crate::disk::opened_under(&into);
+        let (copy, _) =
+            Scratch::pushable(&other, "other.jpg", 1_700_000_000, Some(&into), false).unwrap();
+        assert_eq!(crate::disk::opened_under(&into), before + 1);
+        assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), when);
     }
 
     /// The copies go where the XDG rules put a user's cache; a relative setting is not used.
