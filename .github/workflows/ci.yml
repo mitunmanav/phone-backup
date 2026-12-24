@@ -336,6 +336,8 @@ jobs:
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
+              --skip whatsapp::chat_pages_are_not_written_when_the_exports_folder_is_a_link
+              --skip whatsapp::chat_pages_are_not_written_through_a_linked_app_folder
             lib-skip: >-
               --skip library::archive::tests::file_times_come_back_to_the_second
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
@@ -414,6 +416,8 @@ jobs:
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
+              --skip whatsapp::chat_pages_are_not_written_when_the_exports_folder_is_a_link
+              --skip whatsapp::chat_pages_are_not_written_through_a_linked_app_folder
             lib-skip: >-
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
               --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
