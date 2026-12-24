@@ -689,3 +689,8 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Android 14 the helper is not installed again and stays on the phone, and revoking
      WRITE_CONTACTS makes it go on fresh at the next restore; on Android 6 the restore installs
      it and removes it again.
+156. [auto: `the_helper_leaves_only_when_it_is_not_the_messages_app`] On Android 10 or newer, make
+     Phone Backup Helper the phone's messages app, then remove its notice. Look for: the helper
+     stays and the result says it is still the messages app; after giving the role back to the
+     app that held it, removing a notice removes the helper without a note. On Android 9 or older
+     only the second part runs.

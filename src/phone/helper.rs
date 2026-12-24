@@ -90,12 +90,15 @@ struct Installed {
     /// This copy was on the phone before the job, at the user's wish: leave it there if it is
     /// not the messages app.
     stays: bool,
+    /// The command that closes the notice on the phone, None unless a notice is open.
+    close: Option<String>,
 }
 
 impl Installed {
-    /// Removes the helper from the phone now, unless it stays as the phone's messages app or was
-    /// there at the user's wish. The note says so when the phone still has it afterwards, or did
-    /// not say. Done once: dropping it after does nothing more.
+    /// Removes the helper from the phone now in one shell line with the messages-app question,
+    /// unless it stays as the phone's messages app or was there at the user's wish. The note
+    /// says so when the phone may still have it afterwards, or keeps it as the messages app.
+    /// Done once: dropping it after does nothing more.
     fn remove(&mut self) -> Option<String> {
         let serial = self.serial.as_str();
         if self.port != 0 {
@@ -109,17 +112,13 @@ impl Installed {
         // Also when the user made it the messages app after this job stopped waiting for that,
         // or an earlier restore cut short left it so.
         self.keep = true;
-        match leave(self.stays, sms_app(serial)) {
-            Leave::Stay(note) => return Some(note.to_string()),
-            Leave::StayQuietly => return None,
-            Leave::Uninstall => {}
+        let line = removal_line(self.close.as_deref(), self.stays);
+        let out = logged(adb().args(["-s", serial, "shell", &line])).ok();
+        let said = out.as_ref().map(|o| String::from_utf8_lossy(&o.stdout));
+        match read_removal(said.as_deref(), self.stays) {
+            Removal::Removed => None,
+            Removal::Stay(note) => note.map(str::to_string),
         }
-        let _ = logged(adb().args(["-s", serial, "uninstall", PACKAGE]));
-        let listed = logged(adb().args(["-s", serial, "shell", "pm", "list", "packages", PACKAGE]))
-            .ok()
-            .filter(|out| out.status.success())
-            .map(|out| String::from_utf8_lossy(&out.stdout).into_owned());
-        still_installed(listed.as_deref()).then(|| NOT_REMOVED.to_string())
     }
 }
 
@@ -129,29 +128,67 @@ impl Drop for Installed {
     }
 }
 
-/// What happens to the helper at the end of a job.
+/// What happened to the helper at the end of a job.
 #[derive(Debug, PartialEq)]
-enum Leave {
-    Uninstall,
-    /// It stays on the phone, with what the user is told.
-    Stay(&'static str),
-    /// It was there at the user's wish and is not the messages app: it stays without a word.
-    StayQuietly,
+enum Removal {
+    /// The helper was removed from the phone.
+    Removed,
+    /// It stays on the phone, with what the user is told, if anything.
+    Stay(Option<&'static str>),
 }
 
-/// What happens to the helper at the end of a job, from whether it was there at the user's wish
-/// and whether it is the phone's messages app (None: the phone did not say). One still the
-/// messages app stays, as removing it leaves some phones with none, and the user is told to
-/// choose theirs again: a restore cut short by an unplug left it so, and Android hands it the
-/// picture messages it cannot keep. A kept copy stays without a word, or the user is told it may
-/// still be there when it was not kept.
-fn leave(stays: bool, holder: Option<bool>) -> Leave {
-    match (stays, holder) {
-        (_, Some(true)) => Leave::Stay(STILL_MESSAGES_APP),
-        (true, _) => Leave::StayQuietly,
-        (false, Some(false)) => Leave::Uninstall,
-        (false, None) => Leave::Stay(NOT_REMOVED),
+/// The one shell line that asks whether the helper is the phone's messages app and removes it
+/// only after a whole answer that does not name it, in the same shell. `close` is the notice's
+/// closing command, when one is open. Its three cases are the answers of `read_sms_app`
+/// (Some(true), Some(false), None): it must never remove where that one gives another answer than
+/// Some(false). Only standard output is asked about here, also on an old phone whose adb mixes the
+/// errors in, and an answer with no small letter keeps the helper.
+fn removal_line(close: Option<&str>, stays: bool) -> String {
+    let close = close.map(|c| format!("{c}; ")).unwrap_or_default();
+    let removal = match stays {
+        true => format!("{close}echo __pb_kept=wish"),
+        false => format!(
+            "pm uninstall {PACKAGE}; echo __pb_list; pm list packages {PACKAGE}; echo __pb_listed=$?"
+        ),
+    };
+    format!(
+        "o=$({SMS_APP}); case $o in *{PACKAGE}*) {close}echo __pb_kept=messages;; *[a-z]*'\n'__pb_end=0) {removal};; *) {close}echo __pb_kept=unsure;; esac"
+    )
+}
+
+/// What `removal_line` did on the phone, from what it printed (None: adb did not run or gave
+/// up): whether the helper stays or was removed, and what the user is told when it stays. The
+/// line's own words are read here, not the phone's answer about its messages app.
+fn read_removal(out: Option<&str>, stays: bool) -> Removal {
+    let lines: Vec<&str> = out
+        .into_iter()
+        .flat_map(str::lines)
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect();
+    let last = lines.last().copied();
+    if last == Some("__pb_kept=messages") {
+        return Removal::Stay(Some(STILL_MESSAGES_APP));
     }
+    if last == Some("__pb_kept=wish") {
+        return Removal::Stay(None);
+    }
+    if last == Some("__pb_listed=0") {
+        let own = format!("package:{PACKAGE}");
+        let mut after_list = false;
+        let mut listed = false;
+        for &line in &lines {
+            if line == "__pb_list" {
+                after_list = true;
+            } else if after_list && line == own {
+                listed = true;
+            }
+        }
+        if after_list && !listed {
+            return Removal::Removed;
+        }
+    }
+    Removal::Stay((!stays).then_some(NOT_REMOVED))
 }
 
 /// What the user hears when the helper stays because it is still the phone's messages app.
@@ -159,14 +196,6 @@ pub const STILL_MESSAGES_APP: &str = "Phone Backup Helper is still the messages 
 
 /// What the user hears when the helper should have left the phone but may still be on it.
 pub const NOT_REMOVED: &str = "Phone Backup Helper could not be removed from the phone. The next backup or restore with this phone removes it, or remove it yourself in the phone's Settings, under Apps.";
-
-/// Whether the helper may still be on the phone, from its answer to `pm list packages` with the
-/// helper's name (None: the phone did not answer). That command also lists apps whose name only
-/// starts with the helper's, so only the helper's own line counts.
-fn still_installed(listed: Option<&str>) -> bool {
-    let own = format!("package:{PACKAGE}");
-    listed.is_none_or(|out| out.lines().any(|line| line.trim() == own))
-}
 
 /// What the user sees while the helper installs: the phone may show a screen that waits for
 /// them. A first line, then a second one under it (see `running_words` in the app).
@@ -200,6 +229,7 @@ fn start_with(
         port: 0,
         keep: key.is_some(),
         stays: false,
+        close: None,
     };
     if install {
         put_on(serial, put, say)?;
@@ -620,6 +650,7 @@ pub fn notice(
         port: 0,
         keep: false,
         stays: put == Put::Ready,
+        close: None,
     };
     put_on(serial, put, say)?;
     let key = token();
@@ -665,8 +696,8 @@ impl Notice {
         self.installed.remove()
     }
 
-    /// Takes the phone off the list of those showing a notice. A helper that stays is told to
-    /// close it; removing the helper closes it otherwise. Done once.
+    /// Takes the phone off the list of those showing a notice, sets whether the copy stays at
+    /// the user's wish and gives `installed` the command that closes it. Sends nothing itself.
     fn close(&mut self) {
         if self.installed.keep {
             return;
@@ -675,12 +706,10 @@ impl Notice {
         if let Some(kept) = take_showing(&serial) {
             self.installed.stays = kept;
         }
-        // Removing the helper closes the notice. One that stays is told to close it; removing
-        // it afterwards asks again, and says why it stays.
-        if self.installed.stays || !removable(sms_app(&serial)) {
-            let close = notice_line(&self.key, Shown::Restore, true);
-            let _ = logged(adb().args(["-s", &serial, "shell", &close]));
-        }
+        self.installed.close = Some(format!(
+            "{} >/dev/null 2>&1",
+            notice_line(&self.key, Shown::Restore, true)
+        ));
     }
 }
 
@@ -992,7 +1021,9 @@ fn sms_app(serial: &str) -> Option<bool> {
 /// The answer to `sms_app`'s question, from what the phone printed (None: adb did not run).
 /// Naming the helper anywhere keeps it, the safe side. Otherwise the settings command must
 /// have ended well (`__pb_end=0` last) and printed something, "null" when no app holds the
-/// role; an error, a cut-off answer or an empty one means the phone did not answer.
+/// role; an error, a cut-off answer or an empty one means the phone did not answer. Its three
+/// answers (Some(true), Some(false), None) are the three cases of `removal_line`, which must never
+/// remove the helper where this gives another answer than Some(false).
 fn read_sms_app(out: Option<&str>) -> Option<bool> {
     let out = out?;
     if out.contains(PACKAGE) {
@@ -1812,34 +1843,416 @@ mod tests {
     }
 
     #[test]
-    fn a_helper_still_listed_or_not_asked_about_after_its_removal_is_told() {
-        assert!(still_installed(Some(&format!("package:{PACKAGE}\n"))));
-        assert!(still_installed(Some(&format!(
-            "package:{PACKAGE}.test\r\npackage:{PACKAGE}\r\n"
-        ))));
-        // The phone did not answer, as when it was unplugged at the end.
-        assert!(still_installed(None));
-
-        assert!(!still_installed(Some("")));
-        assert!(!still_installed(Some(&format!("package:{PACKAGE}.test\n"))));
+    fn what_the_removal_line_printed_says_whether_the_helper_stays_and_what_is_said() {
+        let helper = format!("package:{PACKAGE}\n");
+        let other = format!("package:{PACKAGE}.test\n");
+        let cases: Vec<(&str, Option<String>, Removal, Removal)> = vec![
+            (
+                "messages app",
+                Some("__pb_kept=messages\n".into()),
+                Removal::Stay(Some(STILL_MESSAGES_APP)),
+                Removal::Stay(Some(STILL_MESSAGES_APP)),
+            ),
+            (
+                "messages app after other lines, CRLF",
+                Some("something\n\r\n__pb_kept=messages\r\n\r\n".into()),
+                Removal::Stay(Some(STILL_MESSAGES_APP)),
+                Removal::Stay(Some(STILL_MESSAGES_APP)),
+            ),
+            (
+                "wish",
+                Some("__pb_kept=wish\n".into()),
+                Removal::Stay(None),
+                Removal::Stay(None),
+            ),
+            (
+                "wish after closed notice, CRLF",
+                Some("closed\r\n__pb_kept=wish\r\n".into()),
+                Removal::Stay(None),
+                Removal::Stay(None),
+            ),
+            (
+                "removed",
+                Some("__pb_list\n__pb_listed=0\n".into()),
+                Removal::Removed,
+                Removal::Removed,
+            ),
+            (
+                "removed after uninstall output",
+                Some("Success\n__pb_list\n__pb_listed=0\n".into()),
+                Removal::Removed,
+                Removal::Removed,
+            ),
+            (
+                "removed, CRLF",
+                Some("__pb_list\r\n__pb_listed=0\r\n".into()),
+                Removal::Removed,
+                Removal::Removed,
+            ),
+            (
+                "another package only starting the same is not the helper",
+                Some(format!("__pb_list\n{other}__pb_listed=0\n")),
+                Removal::Removed,
+                Removal::Removed,
+            ),
+            (
+                "the helper before the list marker is not listed after it",
+                Some(format!("{helper}__pb_list\n__pb_listed=0\n")),
+                Removal::Removed,
+                Removal::Removed,
+            ),
+            (
+                "still listed",
+                Some(format!("__pb_list\n{helper}__pb_listed=0\n")),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "still listed, CRLF",
+                Some(format!("__pb_list\r\n{helper}__pb_listed=0\r\n")),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "list failed",
+                Some("__pb_list\n__pb_listed=1\n".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "listed without the list marker",
+                Some("__pb_listed=0\n".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "cut off before it listed",
+                Some("__pb_list\n__pb_listed=".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "unsure",
+                Some("__pb_kept=unsure\n".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "empty",
+                Some(String::new()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "blank lines",
+                Some("\r\n\n".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "no answer",
+                None,
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "the last line is the one that counts",
+                Some("__pb_kept=messages\n__pb_kept=unsure\n".into()),
+                Removal::Stay(Some(NOT_REMOVED)),
+                Removal::Stay(None),
+            ),
+            (
+                "wish after a listed line",
+                Some("__pb_listed=0\n__pb_kept=wish\n".into()),
+                Removal::Stay(None),
+                Removal::Stay(None),
+            ),
+        ];
+        for (name, out, stays_false, stays_true) in cases {
+            assert_eq!(
+                read_removal(out.as_deref(), false),
+                stays_false,
+                "{name}, stays=false"
+            );
+            assert_eq!(
+                read_removal(out.as_deref(), true),
+                stays_true,
+                "{name}, stays=true"
+            );
+        }
     }
 
+    /// The one shell line `removal_line` makes, run on this computer's shell with made-up
+    /// `cmd`, `settings`, `pm` and `am` functions for the phone's answers.
+    #[cfg(unix)]
     #[test]
-    fn the_helper_stays_for_the_messages_app_or_when_it_was_kept_and_otherwise_goes() {
-        let table = [
-            (false, Some(false), Leave::Uninstall),
-            (false, Some(true), Leave::Stay(STILL_MESSAGES_APP)),
-            (false, None, Leave::Stay(NOT_REMOVED)),
-            (true, Some(false), Leave::StayQuietly),
-            (true, Some(true), Leave::Stay(STILL_MESSAGES_APP)),
-            (true, None, Leave::StayQuietly),
+    fn the_removal_line_asks_and_removes_as_read_sms_app_decides() {
+        use std::fs;
+        use std::process::Command;
+
+        struct Case {
+            name: &'static str,
+            cmd_out: String,
+            cmd_err: &'static str,
+            cmd_code: &'static str,
+            settings_out: String,
+            settings_code: &'static str,
+            list_out: String,
+            uninstall_code: &'static str,
+            stays: bool,
+            holder: Option<bool>,
+            removal: Removal,
+            uninstall: bool,
+            closes: bool,
+        }
+        let helper = format!("{PACKAGE}\n");
+        let other = "com.android.messaging\n";
+        let cases = [
+            Case {
+                name: "another app holds it",
+                cmd_out: other.into(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: other.into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: Some(false),
+                removal: Removal::Removed,
+                uninstall: true,
+                closes: false,
+            },
+            Case {
+                name: "the helper holds the role only",
+                cmd_out: helper.clone(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: other.into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: Some(true),
+                removal: Removal::Stay(Some(STILL_MESSAGES_APP)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "the helper is named in the settings only",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: helper.clone(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: Some(true),
+                removal: Removal::Stay(Some(STILL_MESSAGES_APP)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "no app holds it",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: "null\n".into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: Some(false),
+                removal: Removal::Removed,
+                uninstall: true,
+                closes: false,
+            },
+            Case {
+                name: "no cmd role on an old phone",
+                cmd_out: String::new(),
+                cmd_err: "Error: unknown command 'role'\n",
+                cmd_code: "1",
+                settings_out: other.into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: Some(false),
+                removal: Removal::Removed,
+                uninstall: true,
+                closes: false,
+            },
+            Case {
+                name: "nothing printed",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: String::new(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: None,
+                removal: Removal::Stay(Some(NOT_REMOVED)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "a name with no line break after it",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: "com.android.messaging".into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: None,
+                removal: Removal::Stay(Some(NOT_REMOVED)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "only blank lines",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: "\n\n".into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: None,
+                removal: Removal::Stay(Some(NOT_REMOVED)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "settings printed a name but failed",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: other.into(),
+                settings_code: "1",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: false,
+                holder: None,
+                removal: Removal::Stay(Some(NOT_REMOVED)),
+                uninstall: false,
+                closes: true,
+            },
+            Case {
+                name: "uninstall refused and still listed",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: other.into(),
+                settings_code: "0",
+                list_out: format!("package:{PACKAGE}\n"),
+                uninstall_code: "1",
+                stays: false,
+                holder: Some(false),
+                removal: Removal::Stay(Some(NOT_REMOVED)),
+                uninstall: true,
+                closes: false,
+            },
+            Case {
+                name: "stays with another app as messages app",
+                cmd_out: String::new(),
+                cmd_err: "",
+                cmd_code: "0",
+                settings_out: other.into(),
+                settings_code: "0",
+                list_out: String::new(),
+                uninstall_code: "0",
+                stays: true,
+                holder: Some(false),
+                removal: Removal::Stay(None),
+                uninstall: false,
+                closes: true,
+            },
         ];
-        for (stays, holder, want) in table {
-            assert_eq!(
-                leave(stays, holder),
-                want,
-                "stays={stays} holder={holder:?}"
-            );
+        let funcs = r#"cmd() { printf '%s' "$PB_CMD_OUT"; printf '%s' "$PB_CMD_ERR" >&2; return "$PB_CMD_CODE"; }
+settings() { printf '%s' "$PB_SET_OUT"; return "$PB_SET_CODE"; }
+pm() {
+    case "$1" in
+        uninstall) echo uninstall >> "$PB_LOG"; return "$PB_UNINSTALL_CODE" ;;
+        list) printf '%s' "$PB_LIST_OUT"; return 0 ;;
+        *) return 1 ;;
+    esac
+}
+am() { echo am >> "$PB_LOG"; }
+"#;
+        for case in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let log = dir.path().join("log");
+            for close in [Some("am start closed >/dev/null 2>&1"), None] {
+                fs::write(&log, "").unwrap();
+                let line = removal_line(close, case.stays);
+                let out = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{funcs}{line}\n"))
+                    .env("PB_LOG", &log)
+                    .env("PB_CMD_OUT", &case.cmd_out)
+                    .env("PB_CMD_ERR", case.cmd_err)
+                    .env("PB_CMD_CODE", case.cmd_code)
+                    .env("PB_SET_OUT", &case.settings_out)
+                    .env("PB_SET_CODE", case.settings_code)
+                    .env("PB_UNINSTALL_CODE", case.uninstall_code)
+                    .env("PB_LIST_OUT", &case.list_out)
+                    .output()
+                    .unwrap();
+                let what = format!("{} with close={close:?}", case.name);
+                assert!(out.status.success(), "{what}: {out:?}");
+                let said = String::from_utf8_lossy(&out.stdout).into_owned();
+                let events = fs::read_to_string(&log).unwrap_or_default();
+                let uninstalls = events.lines().filter(|l| *l == "uninstall").count();
+                let closes = events.lines().filter(|l| *l == "am").count();
+                assert_eq!(
+                    uninstalls,
+                    usize::from(case.uninstall),
+                    "{what}: pm uninstall"
+                );
+                assert_eq!(
+                    closes,
+                    usize::from(close.is_some() && case.closes),
+                    "{what}: notice closed"
+                );
+                assert_eq!(
+                    read_removal(Some(&said), case.stays),
+                    case.removal,
+                    "{what}: reading {said:?}"
+                );
+
+                let sms = Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("{funcs}{SMS_APP}\n"))
+                    .env("PB_LOG", &log)
+                    .env("PB_CMD_OUT", &case.cmd_out)
+                    .env("PB_CMD_ERR", case.cmd_err)
+                    .env("PB_CMD_CODE", case.cmd_code)
+                    .env("PB_SET_OUT", &case.settings_out)
+                    .env("PB_SET_CODE", case.settings_code)
+                    .env("PB_UNINSTALL_CODE", case.uninstall_code)
+                    .env("PB_LIST_OUT", &case.list_out)
+                    .output()
+                    .unwrap();
+                let sms_out = String::from_utf8_lossy(&sms.stdout).into_owned();
+                assert_eq!(
+                    read_sms_app(Some(&sms_out)),
+                    case.holder,
+                    "{what}: read_sms_app {sms_out:?}"
+                );
+                let wished =
+                    said.trim().lines().next_back().map(str::trim) == Some("__pb_kept=wish");
+                assert_eq!(
+                    read_sms_app(Some(&sms_out)) == Some(false),
+                    uninstalls > 0 || wished,
+                    "{what}: removal allowed agrees with read_sms_app"
+                );
+            }
         }
     }
 
@@ -2685,6 +3098,56 @@ mod tests {
                 assert_eq!(device.restore_put(), Put::Fresh);
             }
             shell(&serial, &format!("pm uninstall {PACKAGE}"));
+        }
+
+        /// Checklist step 156: on Android 10 or newer, a helper that is the phone's messages app
+        /// stays when its notice is removed; once the role is given back, the next one goes.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_helper_leaves_only_when_it_is_not_the_messages_app() {
+            let serial = serial();
+            let role = "android.app.role.SMS";
+            let sdk = shell(&serial, "getprop ro.build.version.sdk")
+                .trim()
+                .parse::<u32>()
+                .unwrap_or(0);
+            let mut kept = None;
+            let mut kept_path = String::new();
+            if sdk >= 29 {
+                let before = shell(&serial, &format!("cmd role get-role-holders {role}"));
+                let before: Vec<String> = before
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(String::from)
+                    .collect();
+                let first = notice(&serial, Put::Fresh, false, &|_| {}).unwrap();
+                let _ = shell(
+                    &serial,
+                    &format!("cmd role add-role-holder {role} {PACKAGE}"),
+                );
+                kept = first.remove();
+                kept_path = shell(&serial, &format!("pm path {PACKAGE}"));
+                let _ = shell(
+                    &serial,
+                    &format!("cmd role remove-role-holder {role} {PACKAGE}"),
+                );
+                for holder in before.iter().filter(|h| !h.contains(' ')) {
+                    let _ = shell(
+                        &serial,
+                        &format!("cmd role add-role-holder {role} {holder}"),
+                    );
+                }
+            }
+            let second = notice(&serial, Put::Fresh, false, &|_| {}).unwrap();
+            let removed = second.remove();
+            let path = shell(&serial, &format!("pm path {PACKAGE}"));
+            if sdk >= 29 {
+                assert_eq!(kept.as_deref(), Some(STILL_MESSAGES_APP));
+                assert!(kept_path.contains(PACKAGE), "{kept_path}");
+            }
+            assert_eq!(removed, None);
+            assert!(path.trim().is_empty(), "{path}");
         }
 
         /// Turns the phone's calendar off for a moment, then on again.
