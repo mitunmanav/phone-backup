@@ -62,6 +62,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 9 | F25, F27, F28 and F29 built and reviewed on 23 December 2026; F32 left out, see below. F28 with Google's own zip and F29 on **Linux** still have to pass in the checks on GitHub | Not measured in bytes; nothing here writes to the backup drive. Shown by tests: the tools folder is tried once in place of at every look; a folder that is there already is refused before the download of about 8 MB; only the three files that are kept are unpacked |
 | 10 | F43, F26, F14, F59 and F20 built and reviewed on 24 December 2026; nothing run on a **phone** yet, see "Where group 10 stands" | Not measured in bytes. Shown by tests: a locked installer is sent with no open copy on the computer; the helper is sent from memory; a helper the user keeps is not installed again by a restore; its end takes one command in place of up to five; two jobs of one connected phone test its `tar` once in place of twice |
 | 11 | F45 and F16 with F46 built and reviewed on 24 December 2026; F42 left out, see below. Checklist step 158 has not run on a **phone** yet, and the lines of F45 for **Linux** still have to pass in the checks on GitHub | Not measured in bytes. Shown by tests: an app that needs no plain copy makes no folder in the temp folder; a locked picture message goes to the phone with no open copy on the computer; two batches of picture messages make the inbox once in place of twice |
+| 12 | N6 and F35 built and reviewed on 24 December 2026; F49 and F15 left out, see below. The longer **phone** test of N6 and its tests for **Linux** still have to pass in the checks on GitHub | Not measured in bytes. Shown by tests: a new file that appears just before the move back stays whole; a file that could not go back is named; a copy whose connection broke once comes the direct way, with no adb.exe |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -73,6 +74,9 @@ would likely notice that and check the signature again. Holding would also stop 
 
 **F42 is left out** (the owner, 24 December 2026): it spares only reading, and little of it. The second walk comes right after the first, when the computer usually still has the folder lists in memory: listing 37,842 files took 0.35 to 0.42 seconds on the SSD each time. A full USB stick was not measured.
 For that, the cleaning would have to be split over the places the listing skips, and each is a chance to miss a leftover. A restore walks the backup twice, as before.
+
+**F49 and F15 are left out** (the owner, 24 December 2026): neither spares any writing on the computer, and what they gain was never measured. With F49 the user would confirm a delete with "up to" a number of files in place of the exact one, and more changed files would be moved aside and back on the phone.
+With F15 a restore would no longer see that the phone cannot list its whole storage, which today stops it before anything is copied. If a restore or "Free up space" feels slow, it is measured on a real phone first.
 
 **Limits of group 5:** F5 is for files that are not kept locked, and for the first 200 files of a folder. F18: the old signature of the last list saved counts until the job ends, not only until the list is flushed. A first signing cut off while a password is set is not finished by the next job, so that loop still saves once for each version.
 
@@ -248,9 +252,9 @@ Tests: the fake phone for every answer and every error, then the phone tests on 
 
 | Fix | Change | What still protects | Test |
 |---|---|---|---|
-| F15 | `src/restore/files.rs`: the same `find`, only of the folders the restore touches, after asking whether the storage answers at all | No answer or an error stops the restore as today. A folder that is not there counts as empty only when the phone says so. Names compared without capitals. Each batch still asks again | Broken storage, missing folder, unreadable folder, capitals |
+| F15 **(left out)** | `src/restore/files.rs`: the same `find`, only of the folders the restore touches, after asking whether the storage answers at all | No answer or an error stops the restore as today. A folder that is not there counts as empty only when the phone says so. Names compared without capitals. Each batch still asks again | Broken storage, missing folder, unreadable folder, capitals |
 | N6 **(built)** | `src/tools/free.rs`: put a changed file back with `mv -n`, then look. The test before it stays, as Android 6 and 7 take `-n` and ignore it. A file that could not go back is named to the user | A new file is not written over, but for the moment between the look and the rename inside `mv -n` itself, which Android's shell cannot close | A file that appears in between; a move back that fails |
-| F49 | `free.rs` `match_on_phone`: the first look uses size and time from the phone; the hash right before each delete stays. The number shown before is then "up to" | Nothing is deleted without today's full proof. Needs N6 | Same size and time, other contents: stays on the phone |
+| F49 **(left out)** | `free.rs` `match_on_phone`: the first look uses size and time from the phone; the hash right before each delete stays. The number shown before is then "up to" | Nothing is deleted without today's full proof. Needs N6 | Same size and time, other contents: stays on the phone |
 | F35 **(built)** | `link.rs`: a direct copy from the phone whose connection broke is tried once more, whole, on a new connection before adb.exe; not when the phone answered with an error, this computer could not write the file (a full drive), or Stop was pressed | adb.exe's copies are still read for their sum | One break: direct; two: adb.exe; a refusal, a failed write, Stop: no second try |
 
 ## Group 13: reading less
@@ -293,4 +297,3 @@ This group can be tested only on Linux: by the checks on GitHub after a push, wh
 - Backups that changed nothing are no longer in the list of versions (N1).
 - Scroll places and open sections start fresh at each start (F57).
 - A backup takes up to about a minute longer (group 16).
-- "Free up space" says "up to" before it checks each file (F49).
