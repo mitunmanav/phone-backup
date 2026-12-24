@@ -5,9 +5,9 @@ use super::scratch::{Scratch, needs_copy};
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
 use crate::job::{JobError, Msg, hold, par_map, stopped};
-use crate::phone::Device;
 use crate::phone::helper::{is_helper, refused_why};
-use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
+use crate::phone::{Device, Piece, StreamedInstall};
+use crate::store::{StoredFile, first_locked, plain_path, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -116,6 +116,141 @@ fn apps_root(folder: &Path) -> PathBuf {
 fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<crate::disk::BackupRel, String>) -> bool {
     sums.get(rel(root, apk).as_str())
         .is_some_and(|sum| sha256(apk).is_ok_and(|now| now.eq_ignore_ascii_case(sum)))
+}
+
+/// What became of one app's install.
+enum Outcome {
+    /// The phone installed it.
+    Done,
+    /// It was left out as damaged.
+    Damaged,
+    /// The phone did not install it, for this reason.
+    Failed(&'static str),
+    /// Stop ended the restore.
+    Stopped,
+    /// An unplug ended the restore.
+    Unplugged,
+}
+
+/// Installs an app the plain way: sealed installers and those whose path is too long for
+/// adb.exe become copies in a scratch batch folder, the rest go as they are, and all go to
+/// [`Device::install`]. The folder is deleted after.
+fn install_by_copy(
+    device: &dyn Device,
+    root: &Path,
+    apks: &[PathBuf],
+    sums: Option<&BTreeMap<BackupRel, String>>,
+    scratch: Option<&mut Scratch>,
+) -> Outcome {
+    let into = scratch.and_then(|s| s.batch().ok());
+    let mut opened = Vec::new();
+    let mut whole = true;
+    for apk in apks {
+        let name = plain_path(apk);
+        let name = name.file_name().unwrap_or_default().to_string_lossy();
+        let got = match needs_copy(apk) {
+            true => match sums.and_then(|s| s.get(rel(root, apk).as_str())) {
+                Some(sum) => Scratch::opened_if_whole(apk, &name, into.as_deref(), sum),
+                None => Ok(None),
+            },
+            false => Ok(Some(apk.to_path_buf())),
+        };
+        match got {
+            Ok(Some(copy)) => opened.push(copy),
+            Ok(None) => {
+                whole = false;
+                break;
+            }
+            Err(_) => {
+                // A sealed file changed in any way no longer opens: its checksum tells
+                // damage from a file this computer could not read.
+                whole = !needs_copy(apk) || sums.is_none_or(|s| saved_whole(root, apk, s));
+                opened.clear();
+                break;
+            }
+        }
+    }
+    let installed = match (whole, opened.is_empty()) {
+        (false, _) => None,
+        (true, true) => Some(Err(
+            "its installer files could not be opened on this computer",
+        )),
+        (true, false) => Some(device.install(&opened).map_err(|said| refused_why(&said))),
+    };
+    if let Some(dir) = into {
+        let _ = fs::remove_dir_all(dir);
+    }
+    match installed {
+        None => Outcome::Damaged,
+        Some(Ok(())) => Outcome::Done,
+        // An install cut short by Stop is not the phone refusing the app.
+        Some(Err(_)) if device.interrupted() == Some(JobError::Stopped) => Outcome::Stopped,
+        Some(Err(_)) if !device.connected() => Outcome::Unplugged,
+        Some(Err(why)) => Outcome::Failed(why),
+    }
+}
+
+/// Installs an app with at least one installer that [`needs_copy`] by
+/// [`Device::install_streamed`], each installer read and checked as it goes. A phone that
+/// cannot stream, or an installer whose size cannot be learned, falls back to
+/// [`install_by_copy`].
+fn install_by_stream(
+    device: &dyn Device,
+    root: &Path,
+    apks: &[PathBuf],
+    sums: Option<&BTreeMap<BackupRel, String>>,
+    scratch: Option<&mut Scratch>,
+) -> Outcome {
+    let Some(sums) = sums else {
+        return Outcome::Damaged;
+    };
+    let sizes: Option<Vec<u64>> = apks
+        .iter()
+        .map(|apk| {
+            fs::metadata(apk)
+                .ok()
+                .and_then(|m| plain_size(apk, m.len()))
+        })
+        .collect();
+    let Some(sizes) = sizes else {
+        return install_by_copy(device, root, apks, Some(sums), scratch);
+    };
+    let listed: Option<Vec<&str>> = apks
+        .iter()
+        .map(|apk| sums.get(rel(root, apk).as_str()).map(String::as_str))
+        .collect();
+    let Some(listed) = listed else {
+        return Outcome::Damaged;
+    };
+    let mut pieces: Vec<Piece<'_>> = apks
+        .iter()
+        .zip(sizes)
+        .zip(listed)
+        .map(|((apk, size), sum)| Piece {
+            size,
+            sum,
+            open: Box::new({
+                let apk = apk.clone();
+                move || StoredFile::at(&apk).open_listed()
+            }),
+        })
+        .collect();
+    match device.install_streamed(&mut pieces) {
+        StreamedInstall::Without => install_by_copy(device, root, apks, Some(sums), scratch),
+        StreamedInstall::Done => Outcome::Done,
+        StreamedInstall::Refused(said) => Outcome::Failed(refused_why(&said)),
+        StreamedInstall::Damaged => Outcome::Damaged,
+        StreamedInstall::Unreadable(at) => {
+            match apks.get(at).is_some_and(|apk| saved_whole(root, apk, sums)) {
+                true => Outcome::Failed("its installer files could not be opened on this computer"),
+                false => Outcome::Damaged,
+            }
+        }
+        StreamedInstall::Halted => match device.interrupted() == Some(JobError::Stopped) {
+            true => Outcome::Stopped,
+            false => Outcome::Unplugged,
+        },
+    }
 }
 
 /// The line for apps left out because an installer does not match its checksum, or None.
@@ -233,9 +368,9 @@ pub fn restore_apps(
         }
     }
     // Every installer is hashed once, a few at a time; Pause waits before each and Stop ends
-    // the check. One that goes through a plain copy (sealed, or a path too long for adb.exe) is
-    // checked as that copy is made, just before its app is installed, so it is read once; a
-    // check alone makes no copies, so it hashes it here.
+    // the check. One that needs a copy of its plain bytes (sealed, or a path too long for
+    // adb.exe) is checked as it is sent or copied, just before its app is installed, so it is
+    // read once; a check alone sends nothing and makes no copy, so it hashes it here.
     let apks: Vec<&Path> = sets
         .iter()
         .flat_map(|(_, set)| set)
@@ -306,7 +441,7 @@ pub fn restore_apps(
         return Ok((said, 0));
     }
     let (mut done, mut failed) = (0, Vec::new());
-    // Plain copies of sealed installers and of those whose path is too long for adb.exe.
+    // Plain copies for installers that need one and do not go by stream.
     let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
         if hold() {
@@ -317,59 +452,16 @@ pub fn restore_apps(
             n + 1,
             packages.len()
         )));
-        // One folder per app, deleted after; an installer that cannot be opened fails the app,
-        // and one copied that does not match its checksum leaves it out as damaged.
-        let into = scratch.as_mut().and_then(|s| s.batch().ok());
-        let mut opened = Vec::new();
-        let mut whole = true;
-        for apk in apks {
-            let name = plain_path(apk);
-            let name = name.file_name().unwrap_or_default().to_string_lossy();
-            let got = match needs_copy(apk) {
-                true => match sums.as_ref().and_then(|s| s.get(rel(&root, apk).as_str())) {
-                    Some(sum) => Scratch::opened_if_whole(apk, &name, into.as_deref(), sum),
-                    None => Ok(None),
-                },
-                false => Ok(Some(apk.to_path_buf())),
-            };
-            match got {
-                Ok(Some(copy)) => opened.push(copy),
-                Ok(None) => {
-                    whole = false;
-                    break;
-                }
-                Err(_) => {
-                    // A sealed file changed in any way no longer opens: its checksum tells
-                    // damage from a file this computer could not read.
-                    whole = !needs_copy(apk)
-                        || sums.as_ref().is_none_or(|s| saved_whole(&root, apk, s));
-                    opened.clear();
-                    break;
-                }
-            }
-        }
-        let installed = match (whole, opened.is_empty()) {
-            (false, _) => None,
-            (true, true) => Some(Err(
-                "its installer files could not be opened on this computer",
-            )),
-            (true, false) => Some(device.install(&opened).map_err(|said| refused_why(&said))),
+        let ended = match apks.iter().any(|apk| needs_copy(apk)) {
+            true => install_by_stream(device, &root, apks, sums.as_ref(), scratch.as_mut()),
+            false => install_by_copy(device, &root, apks, sums.as_ref(), scratch.as_mut()),
         };
-        if let Some(dir) = into {
-            let _ = fs::remove_dir_all(dir);
-        }
-        let Some(installed) = installed else {
-            damaged.push(pkg.clone());
-            continue;
-        };
-        match installed {
-            Ok(()) => done += 1,
-            // An install cut short by Stop is not the phone refusing the app.
-            Err(_) if device.interrupted() == Some(JobError::Stopped) => {
-                return Err(STOPPED_APPS.into());
-            }
-            Err(_) if !device.connected() => return Err(DISCONNECTED_APPS.into()),
-            Err(why) => failed.push(format!("{pkg} ({why})")),
+        match ended {
+            Outcome::Done => done += 1,
+            Outcome::Damaged => damaged.push(pkg.clone()),
+            Outcome::Failed(why) => failed.push(format!("{pkg} ({why})")),
+            Outcome::Stopped => return Err(STOPPED_APPS.into()),
+            Outcome::Unplugged => return Err(DISCONNECTED_APPS.into()),
         }
     }
     let already = total - packages.len() - left_out;
@@ -611,5 +703,83 @@ mod tests {
             damaged_line(&["com.example".into()]).unwrap(),
             "Left out 1 app whose installer is damaged or was not saved whole: com.example. Run Verify, then back up the phone again."
         );
+    }
+
+    /// A phone that is there and takes no app; with `streams`, it reads what it is sent.
+    struct TakesNone {
+        streams: bool,
+    }
+
+    impl Device for TakesNone {
+        fn install_streamed(&self, pieces: &mut [Piece<'_>]) -> StreamedInstall {
+            if !self.streams {
+                return StreamedInstall::Without;
+            }
+            let read = (pieces[0].open)()
+                .and_then(|(mut from, _)| std::io::copy(&mut from, &mut std::io::sink()));
+            assert!(read.is_err());
+            StreamedInstall::Unreadable(0)
+        }
+
+        fn serial(&self) -> &str {
+            "made-up"
+        }
+
+        fn id(&self) -> String {
+            "made-up".into()
+        }
+
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("Failure".into())
+        }
+
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_sealed_installer_that_matches_its_sum_but_does_not_open_is_not_blamed_on_the_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let apk = dir.path().join("apps/com.example/base.apk.pbenc");
+        fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        fs::write(&apk, "x".repeat(500)).unwrap();
+        let sums = BTreeMap::from([(
+            BackupRel::fixed("apps/com.example/base.apk.pbenc"),
+            sha256(&apk).unwrap(),
+        )]);
+        let mut scratch = Scratch::new().unwrap();
+
+        for streams in [true, false] {
+            let ended = install_by_stream(
+                &TakesNone { streams },
+                dir.path(),
+                std::slice::from_ref(&apk),
+                Some(&sums),
+                Some(&mut scratch),
+            );
+
+            let Outcome::Failed(why) = ended else {
+                panic!("streams {streams}: it counted as damaged, installed or ended");
+            };
+            assert_eq!(
+                why, "its installer files could not be opened on this computer",
+                "streams {streams}"
+            );
+        }
     }
 }

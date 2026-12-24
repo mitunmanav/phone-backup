@@ -530,6 +530,157 @@ fn a_protected_app_backup_installs_each_app_whole() {
 }
 
 #[test]
+fn a_protected_app_of_two_pieces_is_installed_streamed_byte_for_byte() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert!(said.starts_with("Installed 1 of 1 app."), "{said}");
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.install_streamed_calls(), 1);
+    assert_eq!(new.streamed(), vec![vec![b"lost".to_vec(), b"en".to_vec()]]);
+    assert!(new.installed().is_empty(), "{:?}", new.installed());
+    forget(&root);
+}
+
+#[test]
+fn a_changed_sealed_installer_is_left_out_damaged_when_streamed() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let sealed = root.join("apps/com.lost/split_en.apk.pbenc");
+    let mut bytes = fs::read(&sealed).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&sealed, bytes).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert!(
+        said.contains(
+            "Left out 1 app whose installer is damaged or was not saved whole: com.lost."
+        ),
+        "{said}"
+    );
+    assert_eq!(failed, 1);
+    assert_eq!(new.install_streamed_calls(), 1);
+    assert!(new.streamed().is_empty());
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
+fn a_streamed_install_the_phone_refuses_is_not_tried_by_plain_copy() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+    new.refuse_streamed_install("Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]");
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert!(
+        said.contains("Could not install: com.lost (the phone is too full)."),
+        "{said}"
+    );
+    assert_eq!(failed, 1);
+    assert_eq!(new.install_streamed_calls(), 1);
+    assert!(new.streamed().is_empty());
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
+fn stop_during_a_streamed_install_says_stopped() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+    new.stop_during_streamed_install();
+
+    let said = restore_apps(&new, &root, None, false, &quiet).unwrap_err();
+
+    assert_eq!(
+        said,
+        "You stopped the restore. Apps installed so far stay on the phone."
+    );
+    assert_eq!(new.install_streamed_calls(), 1);
+    assert!(new.streamed().is_empty());
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
+fn an_unplug_during_a_streamed_install_says_disconnected() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+    new.unplug_during_streamed_install();
+
+    let said = restore_apps(&new, &root, None, false, &quiet).unwrap_err();
+
+    assert_eq!(
+        said,
+        "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue."
+    );
+    assert_eq!(new.install_streamed_calls(), 1);
+    assert!(new.streamed().is_empty());
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
+fn an_app_that_is_not_protected_is_sent_as_it_is_on_a_phone_that_takes_streams() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let new = FakePhone::new();
+    new.takes_streams();
+
+    let (said, failed) = restore_apps(&new, &root, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.install_streamed_calls(), 0);
+    assert!(new.streamed().is_empty());
+    assert_eq!(new.installed(), [["base.apk", "split_en.apk"]], "{said}");
+}
+
+#[test]
+fn checking_a_protected_app_sends_no_stream() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    new.takes_streams();
+
+    let (check, _) = restore_apps(&new, &root, None, true, &quiet).unwrap();
+
+    assert!(
+        check.starts_with("Apps: will install 1 of 1, for example com.lost."),
+        "{check}"
+    );
+    assert_eq!(new.install_streamed_calls(), 0);
+    assert!(new.streamed().is_empty());
+    assert!(new.installed().is_empty());
+    forget(&root);
+}
+
+#[test]
 fn a_changed_sealed_installer_is_left_out_of_an_app_restore() {
     let dest = folder();
     let root = apps_backed_up(dest.path());

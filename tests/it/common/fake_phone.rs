@@ -8,8 +8,8 @@ use super::fake_helper::{Asked, Mms, Part, Personal, serve};
 
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
-    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Seal,
-    Sent, helper_version, pull_alone, pull_listed_by_streams,
+    Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Piece, Put,
+    Seal, Sent, StreamedInstall, helper_version, pull_alone, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -121,6 +121,18 @@ struct State {
     installed: Vec<Vec<String>>,
     /// The next install fails because Stop is pressed while it runs.
     stop_in_install: bool,
+    /// Whether the phone takes an app's installers as a stream.
+    takes_streams: bool,
+    /// Times `Device::install_streamed` was called.
+    stream_calls: usize,
+    /// The bytes of each app installed as a stream, in installer order.
+    streamed: Vec<Vec<Vec<u8>>>,
+    /// The next streamed install is refused with these words.
+    stream_refusal: Option<String>,
+    /// Stop is pressed while the next streamed install runs.
+    stop_in_stream: bool,
+    /// The phone is unplugged while the next streamed install runs.
+    unplug_in_stream: bool,
     /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
     /// whose shell cannot.
     airplane: Option<bool>,
@@ -530,6 +542,26 @@ impl FakePhone {
         self.state().stop_in_install = true;
     }
 
+    /// The phone takes an app's installers as a stream.
+    pub fn takes_streams(&self) {
+        self.state().takes_streams = true;
+    }
+
+    /// The next streamed install is refused, saying `said`.
+    pub fn refuse_streamed_install(&self, said: &str) {
+        self.state().stream_refusal = Some(said.into());
+    }
+
+    /// Stop is pressed while the next app streams to the phone.
+    pub fn stop_during_streamed_install(&self) {
+        self.state().stop_in_stream = true;
+    }
+
+    /// The phone is unplugged while the next app streams to it.
+    pub fn unplug_during_streamed_install(&self) {
+        self.state().unplug_in_stream = true;
+    }
+
     /// The helper adds the next batch, then hangs up without answering.
     pub fn hang_up_after_insert(&self) {
         self.personal().hang_up_after_insert = true;
@@ -937,6 +969,16 @@ impl FakePhone {
         self.state().installed.clone()
     }
 
+    /// Times `Device::install_streamed` was called.
+    pub fn install_streamed_calls(&self) -> usize {
+        self.state().stream_calls
+    }
+
+    /// The plain bytes of each app installed as a stream, in installer order.
+    pub fn streamed(&self) -> Vec<Vec<Vec<u8>>> {
+        self.state().streamed.clone()
+    }
+
     fn run(&self, line: &str) -> Result<String, String> {
         let look = self.state().look.clone();
         if let Some(look) = look {
@@ -1257,6 +1299,53 @@ impl Device for FakePhone {
             .collect();
         s.installed.push(names);
         Ok(())
+    }
+
+    /// Reads every piece to its end and checks its length and listed sum, as `Link::install`
+    /// does; off by default, as on a phone without `cmd`.
+    fn install_streamed(&self, pieces: &mut [Piece<'_>]) -> StreamedInstall {
+        let mut s = self.state();
+        s.stream_calls += 1;
+        if !s.takes_streams {
+            return StreamedInstall::Without;
+        }
+        if std::mem::take(&mut s.stop_in_stream) {
+            s.stopped = true;
+            return StreamedInstall::Halted;
+        }
+        if std::mem::take(&mut s.unplug_in_stream) {
+            s.gone = true;
+            return StreamedInstall::Halted;
+        }
+        let mut files = Vec::new();
+        for (at, piece) in pieces.iter_mut().enumerate() {
+            let Ok((mut from, listed)) = (piece.open)() else {
+                return StreamedInstall::Unreadable(at);
+            };
+            let mut bytes = Vec::new();
+            if from.read_to_end(&mut bytes).is_err() {
+                return StreamedInstall::Unreadable(at);
+            }
+            let size = bytes.len() as u64;
+            if size < piece.size {
+                return StreamedInstall::Unreadable(at);
+            }
+            if size > piece.size {
+                return StreamedInstall::Damaged;
+            }
+            if !listed
+                .of(&sha256_hex(&bytes))
+                .eq_ignore_ascii_case(piece.sum)
+            {
+                return StreamedInstall::Damaged;
+            }
+            files.push(bytes);
+        }
+        if let Some(said) = s.stream_refusal.take() {
+            return StreamedInstall::Refused(said);
+        }
+        s.streamed.push(files);
+        StreamedInstall::Done
     }
 
     fn connected(&self) -> bool {
