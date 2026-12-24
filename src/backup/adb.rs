@@ -3008,8 +3008,11 @@ mod tests {
         finished(&format!(
             "not cut off, password: {password}, locked before: {locked}"
         ));
-        // An open copy moves into history just before its locked one takes its place.
-        let between = usize::from(password && !locked);
+        // An open copy moves into history just before its locked one takes its place; and when
+        // the drive ignores capitals and is not Windows, an older picture under other capitals
+        // moves into history before the new one takes its place.
+        let between = usize::from(password && !locked)
+            + usize::from(!cfg!(windows) && crate::disk::ignores_case(dir.path()));
         for n in 0.. {
             put_folder(kept.path(), &root);
             let step =

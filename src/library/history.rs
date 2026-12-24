@@ -919,23 +919,27 @@ impl Recorder {
         aside: Option<&Path>,
         commit: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        self.replace_named(path, aside, &[], commit)
+        self.replace_named(path, aside, &[], false, commit)
     }
 
     /// [`Recorder::replace`], when the drive finds the copy at `path` or `aside` under a name in
     /// other capitals: `named` are those names, as the folder lists them. The copies are kept in
-    /// history under these, the names the older versions and the checksums know them by.
+    /// history under these, the names the older versions and the checksums know them by. With
+    /// `named_stay` (Windows) they stay in place until the new copy is renamed over them, which
+    /// gives the file its new name. FAT and exFAT drives under Linux keep the old name then, so
+    /// elsewhere the copies move into history first, as `aside` does.
     pub(crate) fn replace_named(
         &self,
         path: &Path,
         aside: Option<&Path>,
         named: &[&Path],
+        named_stay: bool,
         commit: impl FnOnce() -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         let mut moved = Vec::new();
         let done = (|| {
             // First, so history has these copies already when `path` and `aside` are looked at.
-            let named = named.iter().map(|old| (*old, true));
+            let named = named.iter().map(|old| (*old, named_stay));
             let aside = aside.map(|old| (old, false));
             for (old, stays) in named.chain([(path, true)]).chain(aside) {
                 // A copy this run kept earlier stays in history whatever happens now.
@@ -3224,6 +3228,96 @@ mod tests {
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"
         );
+    }
+
+    /// A new picture takes an older one's name in other capitals. With `named_stay` false the
+    /// older copy moves into history before the rename, so the folder holds only the new name;
+    /// with it true (Windows) it stays until the rename, and the folder still holds only the new
+    /// name. Staying is tried on Windows alone: elsewhere the new copy would get the older name on a
+    /// drive that ignores capitals, and be a second file on one that does not.
+    #[test]
+    fn a_new_name_takes_the_place_of_an_older_one_in_other_capitals() {
+        for named_stay in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            if named_stay && !cfg!(windows) {
+                continue;
+            }
+            let folder = root.join("files");
+            fs::create_dir_all(&folder).unwrap();
+            let old = folder.join("IMG.JPG");
+            fs::write(&old, "old").unwrap();
+            let new = folder.join("img.jpg");
+            let rec = Recorder::named(root, "r2", 2);
+            let mut staged = Staged::new(&new).unwrap();
+            std::io::Write::write_all(staged.file().unwrap(), b"new").unwrap();
+
+            let done = rec.replace_named(&new, None, &[&old], named_stay, || {
+                let there = fs::read_dir(&folder)
+                    .unwrap()
+                    .any(|e| e.unwrap().file_name().to_string_lossy() == "IMG.JPG");
+                assert_eq!(
+                    there, named_stay,
+                    "the older name in the folder before the rename"
+                );
+                staged.commit()
+            });
+            assert!(done.is_ok(), "{done:?}");
+            rec.finish();
+
+            let mut names: Vec<String> = fs::read_dir(&folder)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            assert_eq!(names, ["img.jpg"], "named_stay: {named_stay}");
+            assert_eq!(fs::read_to_string(folder.join("img.jpg")).unwrap(), "new");
+            let history = root.join("history/r2/files");
+            let mut kept: Vec<String> = fs::read_dir(&history)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            kept.sort();
+            assert_eq!(kept, ["IMG.JPG"], "named_stay: {named_stay}");
+            assert_eq!(fs::read_to_string(history.join("IMG.JPG")).unwrap(), "old");
+            let runs = runs(root);
+            assert_eq!(runs.len(), 1, "named_stay: {named_stay}");
+            let listed: Vec<&str> = runs[0].replaced.iter().map(|r| r.path.as_str()).collect();
+            assert_eq!(listed, ["files/IMG.JPG"], "named_stay: {named_stay}");
+        }
+    }
+
+    /// A new copy that cannot take its older one's place after the older one moved into history
+    /// leaves the older copy back under its old name, with nothing in history and nothing listed.
+    #[test]
+    fn an_older_name_moved_for_a_new_copy_comes_back_when_the_new_one_cannot_take_its_place() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let folder = root.join("files");
+        fs::create_dir_all(&folder).unwrap();
+        let old = folder.join("IMG.JPG");
+        fs::write(&old, "old").unwrap();
+        let new = folder.join("img.jpg");
+        let rec = Recorder::named(root, "r2", 2);
+
+        let done = rec.replace_named(&new, None, &[&old], false, || {
+            Err(std::io::Error::other(
+                "the new copy could not take its place",
+            ))
+        });
+        assert!(done.is_err());
+        rec.finish();
+
+        let names: Vec<String> = fs::read_dir(&folder)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["IMG.JPG"]);
+        assert_eq!(fs::read_to_string(&old).unwrap(), "old");
+        assert!(!root.join("history/r2/files/IMG.JPG").exists());
+        assert!(!root.join("history/r2/files/img.jpg").exists());
+        let runs = runs(root);
+        assert!(runs.iter().all(|r| r.replaced.is_empty()), "{runs:?}");
     }
 
     #[test]

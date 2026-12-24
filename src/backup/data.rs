@@ -44,8 +44,9 @@ pub(crate) struct DataFile {
 }
 
 /// [`keep_data`] for any bytes. `others` are files the folder lists that `path` may be another
-/// name of, in other capitals (see [`one_file`]). The older copy of such a file is kept under the
-/// name it has, and the new one is saved under `path`, also when it holds the same.
+/// name of, in other capitals (see [`one_file`]). The older copy of such a file is kept in
+/// history under the name it has, and the new one is saved under `path`, also when it holds the
+/// same (see [`Recorder::replace_named`]).
 fn keep_bytes(
     rec: &Recorder,
     path: &Path,
@@ -87,7 +88,7 @@ fn keep_bytes(
     let mut staged = Staged::new(&target)?;
     staged.file()?.write_all(&bytes)?;
     before(&target)?;
-    rec.replace_named(&target, aside, &older, || staged.commit())?;
+    rec.replace_named(&target, aside, &older, cfg!(windows), || staged.commit())?;
     if !existed {
         rec.added(&target, bytes.len() as u64);
     }
