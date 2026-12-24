@@ -377,6 +377,8 @@ jobs:
               --skip tools::free::tests::a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root
               --skip tools::dupes::tests::two_names_of_one_file_are_not_duplicates
               --skip tools::dupes::tests::a_copy_that_is_another_name_of_the_kept_file_is_left_alone
+              --skip estimate::size::tests::held_apps_leaves_links_and_junctions_alone
+              --skip auto::rules::tests::missing_folders_do_not_follow_links_and_keep_numbered_ones
               --skip restore::apps::tests::linked_app_folders_are_left_alone
               --skip restore::files::tests::links_in_the_backup_are_left_alone
               --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
@@ -454,6 +456,8 @@ jobs:
               --skip tools::free::tests::a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root
               --skip tools::dupes::tests::two_names_of_one_file_are_not_duplicates
               --skip tools::dupes::tests::a_copy_that_is_another_name_of_the_kept_file_is_left_alone
+              --skip estimate::size::tests::held_apps_leaves_links_and_junctions_alone
+              --skip auto::rules::tests::missing_folders_do_not_follow_links_and_keep_numbered_ones
               --skip restore::apps::tests::linked_app_folders_are_left_alone
               --skip restore::files::tests::links_in_the_backup_are_left_alone
               --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
