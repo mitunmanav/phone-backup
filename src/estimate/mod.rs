@@ -6,18 +6,27 @@ mod size;
 mod time;
 
 pub use room::{LOW_SHARE, Room, room};
-pub use size::{Held, New, held_files, new_since};
+pub use size::{Held, New, held_apps, held_files, new_apps, new_since};
 pub use time::{Way, learned, mixed, speed_or_guess, took};
 
 use crate::words::size as in_words;
 
 /// The line shown before a backup: what is new, how long it may take (`time`, from [`took`])
-/// and the room left after it. `first` is true when the phone has no backup there yet.
-pub fn line(new: &New, first: bool, time: &str, room: &Room) -> String {
+/// and the room left after it. `first` is true when the phone has no backup there yet; `files`
+/// and `apps` say which of those are ticked.
+pub fn line(new: &New, first: bool, files: bool, apps: bool, time: &str, room: &Room) -> String {
     let what = if first {
         format!("About {} to copy", in_words(new.bytes))
     } else if new.bytes == 0 {
-        return "Nothing new since the last backup.".into();
+        if !apps {
+            return "Nothing new since the last backup.".into();
+        }
+        let said = if files {
+            "No new photos or files since the last backup. Any new or updated apps will be copied."
+        } else {
+            "Any apps new or updated since the last backup will be copied."
+        };
+        return said.into();
     } else {
         format!("About {} new since the last backup", in_words(new.bytes))
     };
@@ -45,6 +54,8 @@ mod tests {
             line(
                 &new,
                 false,
+                true,
+                false,
                 "about 12 minutes over this cable",
                 &Room::Fits { left: 41 * GB }
             ),
@@ -63,6 +74,8 @@ mod tests {
             line(
                 &new,
                 true,
+                true,
+                true,
                 "about 3 minutes over this cable",
                 &Room::Unknown
             ),
@@ -76,10 +89,39 @@ mod tests {
             line(
                 &New::default(),
                 false,
+                true,
+                false,
                 "under a minute over this cable",
                 &Room::Unknown
             ),
             "Nothing new since the last backup."
+        );
+    }
+
+    #[test]
+    fn no_new_files_with_apps_ticked_says_new_or_updated_apps_are_copied() {
+        let new = New::default();
+        assert_eq!(
+            line(
+                &new,
+                false,
+                true,
+                true,
+                "under a minute over this cable",
+                &Room::Unknown
+            ),
+            "No new photos or files since the last backup. Any new or updated apps will be copied."
+        );
+        assert_eq!(
+            line(
+                &new,
+                false,
+                false,
+                true,
+                "under a minute over this cable",
+                &Room::Unknown
+            ),
+            "Any apps new or updated since the last backup will be copied."
         );
     }
 }

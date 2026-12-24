@@ -927,7 +927,11 @@ mod tests {
             before,
             "R58M",
             &dest,
-            Ok(Some((dir.path().join("Trip"), estimate::Held::new()))),
+            Ok(Some((
+                dir.path().join("Trip"),
+                estimate::Held::new(),
+                Some(0),
+            ))),
         );
         assert!(matches!(
             &app.held,

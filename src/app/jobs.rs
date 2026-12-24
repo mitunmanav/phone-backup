@@ -231,12 +231,8 @@ impl App {
                         let _reading = cancel.enter();
                         backup::read_sizes(&phone)
                     };
-                    let list = answer
-                        .as_ref()
-                        .map(|(list, _)| list.clone())
-                        .map_err(Clone::clone);
-                    sizes = Some(answer);
-                    list
+                    sizes = Some(answer.clone());
+                    answer
                 });
                 let missing = match &look {
                     Ok(None) => auto::missing_folders(&named, picks.keys()),
@@ -1602,7 +1598,7 @@ mod tests {
         app.held = Some((
             "R58M".into(),
             app.dest.clone(),
-            Some(Ok(Some((root.clone(), estimate::Held::new())))),
+            Some(Ok(Some((root.clone(), estimate::Held::new(), Some(0))))),
         ));
         assert_eq!(app.auto_folder(), Some(root.clone()));
 

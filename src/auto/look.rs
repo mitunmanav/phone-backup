@@ -4,7 +4,7 @@
 
 use crate::backup::{Pick, next_folder};
 use crate::disk::space_on;
-use crate::estimate::{Room, held_files, new_since, room};
+use crate::estimate::{Room, held_apps, held_files, new_apps, new_since, room};
 use crate::phone::Device;
 use std::path::{Path, PathBuf};
 
@@ -26,15 +26,15 @@ impl Look {
 /// Looks at `phone` (of model `model`) before a backup on plug-in. Its backup folder is looked
 /// for in each of `dests` in turn, and the first one that `pick_for` gives choices for wins:
 /// only a phone chosen to back itself up, so backed up once already, has them. None when no
-/// folder is chosen. `sizes` reads the phone's files (path in its storage, size); when they
-/// cannot be read the room is not known, and the backup itself still checks the room for each
-/// file. Nothing is written.
+/// folder is chosen. `sizes` reads the phone's files (path in its storage, size) and apps size,
+/// as `backup::read_sizes` gives them; when they cannot be read the room is not known, and the
+/// backup itself still checks the room for each file. Nothing is written.
 pub fn look(
     phone: &dyn Device,
     model: &str,
     dests: &[PathBuf],
     pick_for: impl Fn(&Path) -> Option<Pick>,
-    sizes: impl FnOnce() -> Result<Vec<(String, u64)>, String>,
+    sizes: impl FnOnce() -> Result<(Vec<(String, u64)>, u64), String>,
 ) -> Result<Option<Look>, String> {
     let mut chosen = None;
     for dest in dests {
@@ -48,11 +48,21 @@ pub fn look(
     let Some((dest, root, pick)) = chosen else {
         return Ok(None);
     };
-    let room = match (sizes(), held_files(&root)) {
-        (Ok(list), Ok(held)) if pick.files => {
-            room(new_since(&list, &held, &pick).bytes, space_on(dest))
+    let apps_held = if pick.apps { held_apps(&root) } else { Ok(0) };
+    let room = match (sizes(), held_files(&root), apps_held) {
+        (Ok((list, apps)), Ok(held), Ok(apps_held)) => {
+            let files = if pick.files {
+                new_since(&list, &held, &pick).bytes
+            } else {
+                0
+            };
+            let apps = if pick.apps {
+                new_apps(apps, apps_held)
+            } else {
+                0
+            };
+            room(files.saturating_add(apps), space_on(dest))
         }
-        (Ok(_), Ok(_)) => room(0, space_on(dest)),
         _ => Room::Unknown,
     };
     Ok(Some(Look { root, pick, room }))

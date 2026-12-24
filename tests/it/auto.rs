@@ -19,7 +19,7 @@ fn a_phone_never_backed_up_here_cannot_back_itself_up() {
     phone.put("/sdcard/DCIM/a.jpg", "photo");
 
     let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
-        Ok(vec![("DCIM/a.jpg".into(), 5)])
+        Ok((vec![("DCIM/a.jpg".into(), 5)], 0))
     })
     .unwrap();
 
@@ -35,7 +35,7 @@ fn a_phone_backed_up_before_finds_its_folder() {
     let root = back_up(&phone, dest.path());
 
     let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
-        Ok(vec![("DCIM/a.jpg".into(), "photo".len() as u64)])
+        Ok((vec![("DCIM/a.jpg".into(), "photo".len() as u64)], 0))
     })
     .unwrap()
     .unwrap();
@@ -64,7 +64,7 @@ fn a_folder_not_chosen_to_back_itself_up_is_passed_over() {
         "Pixel",
         &[dest.path().into()],
         |_| None,
-        || Ok(Vec::new()),
+        || Ok((Vec::new(), 0)),
     )
     .unwrap();
 
@@ -91,7 +91,7 @@ fn the_phone_backs_up_into_the_drive_and_with_the_choices_it_was_chosen_with() {
         "Pixel",
         &dests,
         |folder| (folder == chosen).then(|| photos_only.clone()),
-        || Ok(Vec::new()),
+        || Ok((Vec::new(), 0)),
     )
     .unwrap()
     .unwrap();
@@ -116,7 +116,7 @@ fn more_new_files_than_the_drive_holds_is_short_of_room() {
     back_up(&phone, dest.path());
 
     let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
-        Ok(vec![("DCIM/huge.mp4".into(), u64::MAX / 2)])
+        Ok((vec![("DCIM/huge.mp4".into(), u64::MAX / 2)], 0))
     })
     .unwrap()
     .unwrap();
@@ -142,4 +142,93 @@ fn sizes_the_phone_does_not_give_leave_the_room_unknown() {
     .unwrap();
 
     assert_eq!(found.room, Room::Unknown);
+}
+
+#[test]
+fn apps_picked_and_too_big_for_the_drive_are_short_of_room() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let root = back_up(&phone, dest.path());
+    let apps_only = Pick {
+        files: false,
+        apps: true,
+        data: false,
+        ..Pick::default()
+    };
+
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == root).then(|| apps_only.clone()),
+        || Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
+    )
+    .unwrap()
+    .unwrap();
+
+    assert!(found.pick == apps_only);
+    let known = phone_backup::disk::space_on(dest.path()).is_some();
+    assert!(
+        matches!(found.room, Room::Short { .. }) || (!known && found.room == Room::Unknown),
+        "{:?}",
+        found.room
+    );
+}
+
+#[test]
+fn apps_are_not_counted_when_not_picked() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let root = back_up(&phone, dest.path());
+    let files_only = Pick {
+        apps: false,
+        data: false,
+        ..Pick::default()
+    };
+
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == root).then(|| files_only.clone()),
+        || Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
+    )
+    .unwrap()
+    .unwrap();
+
+    let known = phone_backup::disk::space_on(dest.path()).is_some();
+    assert!(
+        matches!(found.room, Room::Fits { .. } | Room::Tight { .. })
+            || (!known && found.room == Room::Unknown),
+        "{:?}",
+        found.room
+    );
+}
+
+#[test]
+fn a_backup_that_holds_only_apps_still_gives_a_room_when_the_drive_says() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let root = back_up(&phone, dest.path());
+    std::fs::remove_dir_all(root.join("files")).unwrap();
+
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == root).then(Pick::default),
+        || Ok((vec![("DCIM/a.jpg".into(), 5)], 0)),
+    )
+    .unwrap()
+    .unwrap();
+
+    let known = phone_backup::disk::space_on(dest.path()).is_some();
+    assert!(
+        !matches!(found.room, Room::Unknown) || !known,
+        "{:?}",
+        found.room
+    );
 }
