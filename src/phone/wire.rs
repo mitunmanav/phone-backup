@@ -37,6 +37,7 @@
     )
 )]
 
+use std::collections::BTreeMap;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,8 +86,48 @@ const WRITE_WITHIN: Duration = Duration::from_secs(60);
 /// How long the last word on a sync connection (`QUIT`) may wait.
 const QUIT_WITHIN: Duration = Duration::from_secs(2);
 
+/// How long each read of a list of devices may wait once the list's first byte is there.
+const TAR_NEWS_WITHIN: Duration = Duration::from_secs(2);
+
 /// The longest text a host request may answer: the hex length allows no more.
 const MOST_TEXT: usize = 0xFFFF;
+
+/// A phone's `tar` test result and the connection that hears of any list since it was made.
+#[derive(Debug)]
+struct TarTest {
+    passed: bool,
+    news: TcpStream,
+}
+
+impl TarTest {
+    /// True when no list read on `news` has left `serial` out or changed its state.
+    fn still_holds(&mut self, serial: &str) -> bool {
+        let wanted = format!("{serial}\tdevice");
+        loop {
+            if self.news.set_nonblocking(true).is_err() {
+                return false;
+            }
+            let mut byte = [0; 1];
+            match self.news.peek(&mut byte) {
+                Ok(0) => return false,
+                Ok(_) => {}
+                Err(e) if e.kind() == ErrorKind::WouldBlock => return true,
+                Err(_) => return false,
+            }
+            if self.news.set_nonblocking(false).is_err()
+                || self.news.set_read_timeout(Some(TAR_NEWS_WITHIN)).is_err()
+            {
+                return false;
+            }
+            let Ok(list) = next_list(&mut self.news) else {
+                return false;
+            };
+            if !list.lines().any(|line| line == wanted) {
+                return false;
+            }
+        }
+    }
+}
 
 /// The adb server on this computer.
 #[derive(Debug)]
@@ -96,6 +137,9 @@ pub(crate) struct Server {
     addr: Option<SocketAddr>,
     /// Until when it counts as not running, after a connection to it failed.
     down_until: Mutex<Option<Instant>>,
+    /// Whether each phone's `tar` passed its test, with a connection opened before the test
+    /// that hears of each later change to the list of devices.
+    tar: Mutex<BTreeMap<String, TarTest>>,
 }
 
 impl Server {
@@ -113,6 +157,7 @@ impl Server {
                 Arc::new(Server {
                     addr: (!elsewhere).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, port))),
                     down_until: Mutex::new(None),
+                    tar: Mutex::new(BTreeMap::new()),
                 })
             })
             .clone()
@@ -124,7 +169,40 @@ impl Server {
         Server {
             addr: Some(addr),
             down_until: Mutex::new(None),
+            tar: Mutex::new(BTreeMap::new()),
         }
+    }
+
+    /// Whether the phone `serial`'s `tar` passed its test, if the kept answer is still sure:
+    /// no list read since left the phone out or changed its state. Also drops the answers of
+    /// phones that are gone.
+    pub(crate) fn kept_tar(&self, serial: &str) -> Option<bool> {
+        let mut kept = self.tar.lock().unwrap_or_else(|e| e.into_inner());
+        kept.retain(|serial, test| test.still_holds(serial));
+        kept.get(serial).map(|test| test.passed)
+    }
+
+    /// Keeps whether the phone `serial`'s `tar` passed its test, with `news`, a connection
+    /// following the list of devices that was opened before the test.
+    pub(crate) fn keep_tar(&self, serial: &str, passed: bool, news: TcpStream) {
+        self.tar
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(serial.to_string(), TarTest { passed, news });
+    }
+
+    /// Waits until a list, or its end, came on the connection kept for the phone `serial`.
+    #[cfg(test)]
+    pub(crate) fn tar_news_came(&self, serial: &str) {
+        let kept = self.tar.lock().unwrap();
+        let news = &kept[serial].news;
+        news.set_nonblocking(false).unwrap();
+        news.set_read_timeout(Some(ANSWER_WITHIN)).unwrap();
+        let came = news.peek(&mut [0]).map_err(|e| e.kind());
+        assert!(!matches!(
+            came,
+            Err(ErrorKind::WouldBlock | ErrorKind::TimedOut)
+        ));
     }
 
     fn connect(&self) -> Got<TcpStream> {
@@ -588,7 +666,6 @@ pub(crate) mod fake {
     //! made of files in memory, and can be told to misbehave in each way a real one might.
 
     use super::*;
-    use std::collections::BTreeMap;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -618,6 +695,8 @@ pub(crate) mod fake {
         Stalls,
         /// Ends a connection following the list of devices as soon as it has sent the list.
         FollowEnds,
+        /// Refuses to tell of changes to the list of devices.
+        NoFollow,
         /// `STAT` gives mode 0 for a file it has, as an old phone does for one of 4 GB or more.
         NoMode,
     }
@@ -658,6 +737,8 @@ pub(crate) mod fake {
         Twice,
         /// Sends the first file as a link.
         Link,
+        /// Passes its test, but the phone is gone from the list of devices while it runs.
+        LeavesInTest,
     }
 
     /// What the fake phone's package manager does.
@@ -934,8 +1015,14 @@ pub(crate) mod fake {
         /// Sends the list of devices again on every connection following it, as a server does
         /// when a phone comes, goes or changes state.
         pub(crate) fn list_changed(&self) {
+            self.list_is(&format!("{SERIAL}\tdevice\n"));
+        }
+
+        /// Sends `list` on every connection following the list of devices, in hex-length form.
+        pub(crate) fn list_is(&self, list: &str) {
+            let block = format!("{:04x}{list}", list.len());
             for socket in self.followers.lock().unwrap().iter_mut() {
-                let _ = socket.write_all(list_block().as_bytes());
+                let _ = socket.write_all(block.as_bytes());
             }
         }
 
@@ -1043,6 +1130,9 @@ pub(crate) mod fake {
             return okay_with(&mut socket, MDNS);
         }
         if request == "host:track-devices" {
+            if fault == Fault::NoFollow {
+                return fail_with(&mut socket, "unknown host service");
+            }
             if fault == Fault::FollowEnds {
                 return socket.write_all(format!("OKAY{}", list_block()).as_bytes());
             }
@@ -1094,6 +1184,11 @@ pub(crate) mod fake {
         socket.write_all(b"OKAY")?;
         if let Some(rest) = line.strip_prefix("cmd package ") {
             return package(&mut socket, rest, packages);
+        }
+        if tar == Tar::LeavesInTest && line == crate::phone::tar::probe_line() {
+            for follower in followers.lock().unwrap().iter_mut() {
+                follower.write_all(b"0000")?;
+            }
         }
         let mut out = tar_answer(line, phone, tar).unwrap_or_else(|| (phone.shell)(line, phone));
         if fault == Fault::CutShell {
@@ -1540,6 +1635,23 @@ mod tests {
 
         assert!(matches!(again, Err(Miss::Failed(why)) if why.contains("a moment ago")));
         assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_kept_tar_for_a_phone_that_is_gone_is_dropped_when_another_is_asked_for() {
+        let fake = FakeServer::start(&[], true);
+        let server = fake.server();
+        let gone = server.follow().unwrap();
+        let here = server.follow().unwrap();
+        server.keep_tar("gone-phone", true, gone);
+        server.keep_tar(SERIAL, false, here);
+        fake.list_is(&format!("{SERIAL}\tdevice\n"));
+        server.tar_news_came("gone-phone");
+
+        assert_eq!(server.kept_tar(SERIAL), Some(false));
+
+        assert_eq!(server.tar.lock().unwrap().len(), 1);
+        assert!(server.kept_tar("gone-phone").is_none());
     }
 
     #[test]

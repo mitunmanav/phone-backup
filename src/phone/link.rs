@@ -21,7 +21,7 @@ use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
 use crate::phone::{Landed, Listed, Outgoing, Piece, Seal, Sent, StreamedInstall};
 use crate::store::Incoming;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -44,8 +44,9 @@ pub(crate) struct Link {
     /// How many sync connections one pull uses at once: 1 unless `PB_SYNC_LANES` asks for up
     /// to [`MOST_LANES`]. Off by default until a run on a real phone shows more is faster.
     lanes: usize,
-    /// Whether each phone's `tar` passed the test of [`tar::probe_line`]: asked once a job.
-    tar: Mutex<BTreeMap<String, bool>>,
+    /// Phones whose `tar` test ([`tar::probe_line`]) gave no result to keep: each of their files
+    /// is copied alone for the rest of this job. A result to keep is in [`Server::kept_tar`].
+    alone: Mutex<BTreeSet<String>>,
 }
 
 /// How a command adb.exe takes over is run.
@@ -103,6 +104,13 @@ enum End {
     Cut,
 }
 
+/// True when a phone's `tar` test ended by itself with an answer, right or wrong: one that holds
+/// for as long as the phone stays connected. An empty answer does not count, as the phone's
+/// storage may only be full for now.
+fn answered(stream: &[u8], end: End) -> bool {
+    end == End::Done && !stream.is_empty()
+}
+
 /// How long a phone's answer about shell protocol v2 is kept.
 const KEEP_V2: Duration = Duration::from_secs(60);
 
@@ -119,7 +127,7 @@ impl Link {
             took_over: AtomicUsize::new(0),
             kept: Mutex::new(Vec::new()),
             lanes: lanes_from(std::env::var("PB_SYNC_LANES").ok().as_deref()),
-            tar: Mutex::new(BTreeMap::new()),
+            alone: Mutex::new(BTreeSet::new()),
         }
     }
 
@@ -480,16 +488,17 @@ impl Link {
 
     /// True when the phone `serial` has a `tar` that answers its test as one to trust does (see
     /// `phone::tar`): then folders of small files can come in one stream. Asked the direct way
-    /// once a job; a phone that cannot be asked that way does not stream.
+    /// once for as long as the phone stays connected ([`Server::kept_tar`]). A phone that cannot
+    /// be asked that way, that left during the test, or whose leaving would not be heard of does
+    /// not stream for the rest of the job.
     pub(crate) fn streams(&self, serial: &str) -> bool {
-        let known = self
-            .tar
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(serial)
-            .copied();
-        if let Some(known) = known {
+        // Asked at every folder, not once a job: the phone may have been away since the last one.
+        if let Some(known) = self.server.kept_tar(serial) {
             return known;
+        }
+        let alone = || self.alone.lock().unwrap_or_else(|e| e.into_inner());
+        if alone().contains(serial) {
+            return false;
         }
         let started = Instant::now();
         let line = tar::probe_line();
@@ -500,6 +509,8 @@ impl Link {
             most: PROBE_MOST,
             stop: stopped,
         };
+        // Opened before the test, so a list telling of a change during it is read later.
+        let news = self.server.follow().ok();
         let answer = self.direct(
             serial,
             Line::Exec(&line),
@@ -508,18 +519,30 @@ impl Link {
             &|_| {},
         );
         let ok = matches!(&answer, Ok((stream, End::Done, _)) if tar::probe_passed(stream));
+        let kept = match (news, &answer) {
+            (Some(news), Ok((stream, end, _))) if answered(stream, *end) => {
+                self.server.keep_tar(serial, ok, news);
+                // Asked back, so a phone that left during the test counts as gone at once.
+                self.server.kept_tar(serial)
+            }
+            _ => None,
+        };
         let args = Line::Exec(&line).args(serial);
         let note = match &answer {
-            _ if ok => "tar passed its test: folders of small files come in one stream",
+            _ if kept == Some(true) => {
+                "tar passed its test: folders of small files come in one stream"
+            }
+            _ if ok => {
+                "tar passed its test, but the phone may have left: each file is copied alone"
+            }
             Ok(_) => "tar failed its test: each file is copied alone",
             Err(_) => "tar could not be asked: each file is copied alone",
         };
         log_direct(&args, None, note, started);
-        self.tar
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(serial.to_string(), ok);
-        ok
+        if kept.is_none() {
+            alone().insert(serial.to_string());
+        }
+        kept == Some(true)
     }
 
     /// `adb pull -a`: copies each of `remotes` to the path `to` (one file that is not a folder
@@ -2213,6 +2236,219 @@ pub(crate) mod tests {
         }
     }
 
+    /// How often the fake phone ran the `tar` test ([`tar::probe_line`]).
+    fn probes(fake: &FakeServer) -> usize {
+        let line = tar::probe_line();
+        fake.lines
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| **l == line)
+            .count()
+    }
+
+    /// A job using `server` and the fake phone's stand-in adb.exe.
+    fn job(fake: &FakeServer, server: &Arc<Server>) -> Link {
+        Link::with(server.clone(), Exe::Fake(exe_for(fake)))
+    }
+
+    #[test]
+    fn two_jobs_of_one_server_test_a_phones_tar_once() {
+        use crate::phone::wire::fake::Tar;
+        for (tar, trusted) in [(Tar::Good, true), (Tar::Old, false)] {
+            let fake = FakeServer::start(&[], true);
+            fake.tar_is(tar);
+            let server = Arc::new(fake.server());
+
+            assert_eq!(job(&fake, &server).streams(SERIAL), trusted, "{tar:?}");
+            assert_eq!(job(&fake, &server).streams(SERIAL), trusted, "{tar:?}");
+
+            assert_eq!(probes(&fake), 1, "{tar:?}");
+        }
+    }
+
+    #[test]
+    fn a_phones_tar_test_is_kept_when_another_phone_changes() {
+        use crate::phone::wire::fake::Tar;
+        let fake = FakeServer::start(&[], true);
+        fake.tar_is(Tar::Good);
+        let server = Arc::new(fake.server());
+        assert!(job(&fake, &server).streams(SERIAL));
+        assert_eq!(probes(&fake), 1);
+
+        for list in [
+            format!("{SERIAL}\tdevice\nother\tdevice\n"),
+            format!("{SERIAL}\tdevice\n"),
+        ] {
+            fake.list_is(&list);
+            server.tar_news_came(SERIAL);
+            assert!(job(&fake, &server).streams(SERIAL), "{list:?}");
+            assert_eq!(probes(&fake), 1, "{list:?}");
+        }
+    }
+
+    #[test]
+    fn a_phones_tar_is_tested_again_after_a_list_takes_it_away_or_changes_its_state() {
+        use crate::phone::wire::fake::Tar;
+        for (what, lists) in [
+            (
+                "without then with the phone",
+                vec!["other\tdevice\n".to_string(), format!("{SERIAL}\tdevice\n")],
+            ),
+            (
+                "offline then device",
+                vec![
+                    format!("{SERIAL}\toffline\n"),
+                    format!("{SERIAL}\tdevice\n"),
+                ],
+            ),
+        ] {
+            let fake = FakeServer::start(&[], true);
+            fake.tar_is(Tar::Good);
+            let server = Arc::new(fake.server());
+            assert!(job(&fake, &server).streams(SERIAL), "{what}");
+            assert_eq!(probes(&fake), 1, "{what}");
+
+            for list in &lists {
+                fake.list_is(list);
+            }
+            server.tar_news_came(SERIAL);
+            assert!(job(&fake, &server).streams(SERIAL), "{what}");
+            assert_eq!(probes(&fake), 2, "{what}");
+        }
+    }
+
+    #[test]
+    fn a_list_with_a_similar_name_or_another_state_tests_the_phones_tar_again() {
+        use crate::phone::wire::fake::Tar;
+        for bad in [
+            format!("{SERIAL}2\tdevice\n"),
+            format!("{SERIAL}\toffline\n"),
+        ] {
+            let fake = FakeServer::start(&[], true);
+            fake.tar_is(Tar::Good);
+            let server = Arc::new(fake.server());
+            assert!(job(&fake, &server).streams(SERIAL));
+            assert_eq!(probes(&fake), 1);
+
+            fake.list_is(&bad);
+            server.tar_news_came(SERIAL);
+            assert!(job(&fake, &server).streams(SERIAL), "{bad:?}");
+            assert_eq!(probes(&fake), 2, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_phones_tar_is_tested_again_when_its_list_connection_ends() {
+        use crate::phone::wire::fake::Tar;
+        let fake = FakeServer::start(&[], true);
+        fake.tar_is(Tar::Good);
+        let server = Arc::new(fake.server());
+        assert!(job(&fake, &server).streams(SERIAL));
+        assert_eq!(probes(&fake), 1);
+
+        fake.drop_followers();
+        server.tar_news_came(SERIAL);
+        assert!(job(&fake, &server).streams(SERIAL));
+        assert_eq!(probes(&fake), 2);
+    }
+
+    #[test]
+    fn an_empty_tar_answer_is_not_kept_for_the_next_job() {
+        use crate::phone::wire::fake::Tar;
+        let fake = FakeServer::start(&[], true);
+        fake.tar_is(Tar::Missing);
+        let server = Arc::new(fake.server());
+
+        assert!(!job(&fake, &server).streams(SERIAL));
+        assert!(!job(&fake, &server).streams(SERIAL));
+
+        assert_eq!(probes(&fake), 2);
+    }
+
+    #[test]
+    fn a_phone_whose_leaving_would_not_be_heard_of_does_not_stream_and_is_tested_once_a_job() {
+        for fault in [Fault::FollowEnds, Fault::NoFollow] {
+            let fake = FakeServer::start(&[], true);
+            fake.fail_with(fault);
+            let server = Arc::new(fake.server());
+
+            for jobs in 1..=2 {
+                let job = job(&fake, &server);
+                assert!(!job.streams(SERIAL), "{fault:?}");
+                assert!(!job.streams(SERIAL), "{fault:?}");
+                assert_eq!(probes(&fake), jobs, "{fault:?}");
+            }
+
+            fake.fail_with(Fault::None);
+            assert!(job(&fake, &server).streams(SERIAL), "{fault:?}");
+        }
+    }
+
+    #[test]
+    fn a_stopped_tar_test_is_not_kept_for_the_next_job() {
+        use crate::phone::wire::fake::Tar;
+        let fake = FakeServer::start(&[], true);
+        fake.tar_is(Tar::Good);
+        let server = Arc::new(fake.server());
+        let cancel = crate::job::Cancel::new();
+        cancel.stop();
+        let first = {
+            let _entered = cancel.enter();
+            job(&fake, &server).streams(SERIAL)
+        };
+
+        assert!(!first);
+        assert!(job(&fake, &server).streams(SERIAL));
+        assert_eq!(probes(&fake), 2);
+    }
+
+    #[test]
+    fn a_phone_that_left_during_its_tar_test_is_tested_again() {
+        use crate::phone::wire::fake::Tar;
+        let fake = FakeServer::start(&[], true);
+        fake.tar_is(Tar::LeavesInTest);
+        let server = Arc::new(fake.server());
+
+        // Not even the job that tested it streams: the phone may be another one by now.
+        assert!(!job(&fake, &server).streams(SERIAL));
+
+        fake.tar_is(Tar::Good);
+        assert!(job(&fake, &server).streams(SERIAL));
+        assert_eq!(probes(&fake), 2);
+    }
+
+    #[test]
+    fn a_phone_that_left_between_two_folders_of_a_job_is_tested_again() {
+        let fake = FakeServer::start(&[], true);
+        let server = Arc::new(fake.server());
+        let job = job(&fake, &server);
+        assert!(job.streams(SERIAL));
+
+        fake.list_is("");
+        fake.list_changed();
+        server.tar_news_came(SERIAL);
+
+        assert!(job.streams(SERIAL));
+        assert_eq!(probes(&fake), 2);
+    }
+
+    #[test]
+    fn only_a_tar_test_that_ended_by_itself_with_an_answer_is_kept() {
+        assert!(answered(b"any", End::Done));
+        assert!(!answered(b"", End::Done));
+        for end in [
+            End::Stopped,
+            End::Stalled,
+            End::Gone,
+            End::TooLong,
+            End::Late,
+            End::Cut,
+        ] {
+            assert!(!answered(b"any", end), "{end:?}");
+        }
+    }
+
     #[test]
     fn a_phone_whose_tar_cannot_be_asked_the_direct_way_does_not_stream() {
         for fault in [Fault::Nonsense, Fault::Hangs] {
@@ -2664,6 +2900,42 @@ pub(crate) mod tests {
                 assert_eq!(copy.as_ref().map(|l| l.sum.clone()), Some(sum), "{name}");
             }
             exe(&["shell", &format!("rm -rf {on_phone}")]);
+        }
+
+        /// On a real phone or emulator, a phone whose `tar` passed its test in one job is not
+        /// tested again in the next, and the test removes what older tests left in
+        /// /data/local/tmp and its own folder, but no file that only has a similar name.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn two_jobs_test_the_phones_tar_once_and_leave_no_folder() {
+            let serial = serial();
+            let passes = Link::new().streams(&serial);
+            let kept = Server::local().kept_tar(&serial);
+            if passes {
+                assert_eq!(kept, Some(true));
+            }
+            let second = Link::new();
+            assert_eq!(second.streams(&serial), passes);
+
+            let tmp = "/data/local/tmp";
+            let shell = |line: &str| {
+                let said = second.run(&serial, Line::Shell(line), TEXT);
+                String::from_utf8_lossy(&said).into_owned()
+            };
+            shell(&format!(
+                "cd {tmp}; mkdir -p pb-tar-probe pb-tar-probe.999999999; echo x > pb-tar-probe/a; mkdir -p pb-tar-probe.1-notes; echo x > pb-tar-probe.notes"
+            ));
+            second.run(&serial, Line::Exec(&tar::probe_line()), COPY);
+            let left = shell(&format!("ls {tmp}"));
+            shell(&format!(
+                "rm -rf {tmp}/pb-tar-probe.notes {tmp}/pb-tar-probe.1-notes"
+            ));
+            let left: Vec<&str> = left
+                .lines()
+                .map(str::trim)
+                .filter(|l| l.starts_with("pb-tar-probe"))
+                .collect();
+            assert_eq!(left, ["pb-tar-probe.1-notes", "pb-tar-probe.notes"]);
         }
 
         /// On a real phone or emulator, the helper app streamed to the phone installs only

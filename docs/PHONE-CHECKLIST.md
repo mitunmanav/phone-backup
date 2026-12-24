@@ -694,3 +694,8 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      stays and the result says it is still the messages app; after giving the role back to the
      app that held it, removing a notice removes the helper without a note. On Android 9 or older
      only the second part runs.
+157. [auto: `two_jobs_test_the_phones_tar_once_and_leave_no_folder`, `two_jobs_of_one_server_test_a_phones_tar_once`] On Android 6 and on Android
+     14, ask twice in turn, as two backups do, whether the phone's `tar` can be trusted. Look for:
+     the same answer both times, and a `tar` that passed is not tested again while the phone stays
+     connected; folders left by older tests in /data/local/tmp are gone, the test leaves none of
+     its own, and a file there with a similar name stays.

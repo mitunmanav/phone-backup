@@ -48,9 +48,10 @@
 //!   the app sends tar's error output to `/dev/null`, and a stream counts as whole only when it
 //!   ends with the archive's two blocks of zeros.
 //!
-//! So the app never goes by the Android version. Once per job it asks the phone's own `tar` for a
-//! small test archive ([`probe_line`]): a file it can read, one it may not read, a name that is
-//! not ASCII and one longer than 100 bytes, in the form a backup asks for them. Only a `tar`
+//! So the app never goes by the Android version. Each time a phone is connected it asks the
+//! phone's own `tar` once for a small test archive ([`probe_line`]): a file it can read, one it
+//! may not read, a name that is not ASCII and one longer than 100 bytes, in the form a backup
+//! asks for them. Only a `tar`
 //! whose archive is right, and that leaves out the file it cannot read (or reads it, on a phone
 //! where adb runs as root), is used. Even then each file whose data begins with a header or a
 //! block of zeros is copied again alone ([`Reader::read_first`]), and every file is checked
@@ -384,7 +385,8 @@ pub(crate) fn safe_name(name: &[u8]) -> bool {
         && parts.all(|part| !part.is_empty() && part != b"..")
 }
 
-/// Where the test archive is made on the phone: a folder the adb shell may always write to.
+/// Where the test archive's folders are made on the phone: a place the adb shell may always
+/// write to.
 const PROBE_DIR: &str = "/data/local/tmp/pb-tar-probe";
 
 /// The test archive's files, as (name, the word it holds on a line), and the one the shell
@@ -410,8 +412,12 @@ pub(crate) fn probe_line() -> String {
         .map(|(name, held)| format!("echo {} > {}", quote(held), quote(name)))
         .collect();
     let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
+    // Folders left by tests that no longer run go first: the name without a number an older
+    // version used, and each name that is ours and a number only, when no program with that
+    // number runs. A folder left by an old test whose number equals this shell's own stays there,
+    // since /proc/$$ exists: the `rm -rf $d` before `mkdir` removes it.
     format!(
-        "exec 2>/dev/null; d={PROBE_DIR}; rm -rf $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; rm -rf $d",
+        "exec 2>/dev/null; rm -rf {PROBE_DIR}; for o in {PROBE_DIR}.[0-9]*; do n=${{o#{PROBE_DIR}.}}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || rm -rf $o;; esac; done; d={PROBE_DIR}.$$; rm -rf $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; rm -rf $d",
         made.join(" && "),
         names.join(" "),
     )
@@ -999,8 +1005,57 @@ mod tests {
         let line = probe_line();
 
         assert!(line.starts_with("exec 2>/dev/null; "));
+        assert!(line.contains(
+            "exec 2>/dev/null; rm -rf /data/local/tmp/pb-tar-probe; for o in /data/local/tmp/pb-tar-probe.[0-9]*; do n=${o#/data/local/tmp/pb-tar-probe.}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || rm -rf $o;; esac; done; d=/data/local/tmp/pb-tar-probe.$$; rm -rf $d; mkdir $d && cd $d && "
+        ));
         assert!(line.contains("chmod 0 b && tar -cf - -C $d 'a' 'b' 'é' 'pb-long-name-"));
         assert!(line.ends_with("; cd /; rm -rf $d"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_line_removes_old_folders_but_not_one_of_a_running_test() {
+        let dir = tempfile::Builder::new().prefix("pb-").tempdir().unwrap();
+        let old = dir.path().join("pb-tar-probe");
+        fs::create_dir(&old).unwrap();
+        fs::write(old.join("left.txt"), "old").unwrap();
+        let gone = dir.path().join("pb-tar-probe.999999999");
+        fs::create_dir(&gone).unwrap();
+        let running = dir
+            .path()
+            .join(format!("pb-tar-probe.{}", std::process::id()));
+        fs::create_dir(&running).unwrap();
+        let notes = dir.path().join("pb-tar-probe.notes");
+        fs::write(&notes, "not a test's").unwrap();
+        for name in ["pb-tar-probe.1-notes", "pb-tar-probe.1.999999999"] {
+            fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        let line = probe_line().replace("/data/local/tmp", dir.path().to_str().unwrap());
+
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(line)
+            .output()
+            .unwrap();
+
+        assert!(probe_passed(&out.stdout));
+        assert!(!old.exists());
+        assert!(!gone.exists());
+        assert!(running.exists());
+        assert!(notes.exists());
+        let mut left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        left.sort();
+        let mut stay = [
+            format!("pb-tar-probe.{}", std::process::id()),
+            "pb-tar-probe.notes".to_string(),
+            "pb-tar-probe.1-notes".to_string(),
+            "pb-tar-probe.1.999999999".to_string(),
+        ];
+        stay.sort();
+        assert_eq!(left, stay);
     }
 
     #[test]
