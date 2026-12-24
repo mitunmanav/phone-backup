@@ -784,9 +784,21 @@ pub(crate) mod fake {
                 }
             },
             "install" => {
+                if matches!(pm, Pm::BreakMidFile | Pm::Unplugged) {
+                    let mut half = vec![0; size / 2];
+                    socket.read_exact(&mut half)?;
+                    packages.lock().unwrap().gone = pm == Pm::Unplugged;
+                    return Ok(());
+                }
                 let bytes = take(socket)?;
                 match pm {
                     Pm::RefuseCommit => say(socket, "Failure [INSTALL_FAILED_USER_RESTRICTED]"),
+                    Pm::RefuseWrite => say(socket, "Failure [INSTALL_FAILED_INSUFFICIENT_STORAGE]"),
+                    Pm::CommitWaits => {
+                        packages.lock().unwrap().job.stop();
+                        // Nothing to say until someone answers: the app closes the connection.
+                        socket.read(&mut [0]).map(drop)
+                    }
                     _ => {
                         packages.lock().unwrap().installed.push(vec![bytes]);
                         say(socket, "Success")

@@ -2,8 +2,8 @@
 //! protocol on its local port) and to adb.exe when that fails in any way: a refused connection,
 //! an unknown reply, an old server, a sync error. One command at a time: the next one tries the
 //! direct way again, except for a few seconds after the server could not be reached at all.
-//! adb.exe stays the only way to start the server, pair and install apps. Each direct command
-//! and each takeover is in the `PB_LOG=1` log, and nowhere else.
+//! adb.exe still starts the server, pairs, and installs the apps whose installers it can read from
+//! disk. Each direct command and each takeover is in the `PB_LOG=1` log, and nowhere else.
 //!
 //! A shell command goes to adb.exe only when it failed before the phone took it. Once the phone
 //! runs it, it is never sent a second time: what it printed is its answer, cut short or not, as
@@ -830,6 +830,43 @@ impl Link {
         }
     }
 
+    /// Installs one app from memory, as `adb install -r -g` does on a phone with `cmd`: one
+    /// command, then its bytes, then the phone makes, commits or abandons the session itself.
+    /// [`StreamedInstall::Without`] when the phone has no `cmd`, or the command's connection
+    /// cannot be opened: nothing was sent then.
+    pub(crate) fn install_from_memory(
+        &self,
+        serial: &str,
+        options: &str,
+        apk: &[u8],
+    ) -> StreamedInstall {
+        if !self.takes_streams(serial) {
+            return StreamedInstall::Without;
+        }
+        let size = apk.len() as u64;
+        let line = format!("cmd package install {options} -S {size}");
+        let started = Instant::now();
+        let Ok(mut socket) = self.server.open(serial, &format!("exec:{line}")) else {
+            return StreamedInstall::Without;
+        };
+        let mut go_on = self.go_on(serial);
+        let mut from = apk;
+        let fed = feed(&mut socket, &mut from, size, &mut go_on);
+        let said = answer_fed(&mut socket, &fed, &mut go_on);
+        log_install(serial, &line, said.as_deref(), started);
+        match fed {
+            Fed::Halted => StreamedInstall::Halted,
+            // A slice read for its own size cannot fail or run long.
+            Fed::Unreadable | Fed::Longer => StreamedInstall::Damaged,
+            Fed::Broken => self.not_installed(serial, said.unwrap_or_default()),
+            Fed::Whole(_) => match said {
+                Some(said) if said_success(&said) => StreamedInstall::Done,
+                Some(said) => self.not_installed(serial, said),
+                None => StreamedInstall::Halted,
+            },
+        }
+    }
+
     /// True when the phone `serial` takes an installer as a stream, asked the direct way.
     fn takes_streams(&self, serial: &str) -> bool {
         self.server
@@ -882,12 +919,7 @@ impl Link {
         };
         let mut go_on = self.go_on(serial);
         let fed = feed(&mut socket, &mut from, size, &mut go_on);
-        let said = match fed {
-            Fed::Whole(_) => answer(&mut socket, &mut go_on, None),
-            // A phone that stops taking bytes often says why first.
-            Fed::Broken => answer(&mut socket, &mut go_on, Some(AT_ONCE)),
-            _ => None,
-        };
+        let said = answer_fed(&mut socket, &fed, &mut go_on);
         log_install(serial, &line, said.as_deref(), started);
         match fed {
             Fed::Halted => Err(StreamedInstall::Halted),
@@ -1039,6 +1071,20 @@ fn feed(
         left = left.saturating_sub(read as u64);
     }
     Fed::Whole(sum.finalize().iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// The phone's answer after an installer was fed: with no time limit once all bytes went, and
+/// only [`AT_ONCE`] when the phone stopped taking them first (a phone that does often says why).
+fn answer_fed(
+    socket: &mut TcpStream,
+    fed: &Fed,
+    go_on: &mut dyn FnMut() -> bool,
+) -> Option<String> {
+    match fed {
+        Fed::Whole(_) => answer(socket, go_on, None),
+        Fed::Broken => answer(socket, go_on, Some(AT_ONCE)),
+        _ => None,
+    }
 }
 
 /// All the phone prints on `socket` until it closes it: None when `go_on` or `limit` ended the
@@ -1681,6 +1727,71 @@ pub(crate) mod tests {
             assert_eq!(done, StreamedInstall::Without);
             assert!(asked(fake).is_empty());
         }
+    }
+
+    #[test]
+    fn an_install_from_memory_sends_the_bytes_whole_in_one_command() {
+        let fake = with_pm(Pm::Good);
+        let apk = two().0;
+
+        let done = link(&fake).install_from_memory(SERIAL, "-r -g", &apk);
+
+        assert_eq!(done, StreamedInstall::Done);
+        assert_eq!(asked(&fake), [format!("install -r -g -S {}", apk.len())]);
+        assert_eq!(
+            fake.packages.lock().unwrap().installed,
+            vec![vec![apk.clone()]]
+        );
+    }
+
+    #[test]
+    fn a_refusal_of_an_install_from_memory_gives_the_phones_words() {
+        let fake = with_pm(Pm::RefuseCommit);
+
+        let done = link(&fake).install_from_memory(SERIAL, "-r -g", b"base");
+
+        let StreamedInstall::Refused(said) = done else {
+            panic!("{done:?}");
+        };
+        assert_eq!(said.trim(), "Failure [INSTALL_FAILED_USER_RESTRICTED]");
+        assert_eq!(asked(&fake), ["install -r -g -S 4"]);
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn stop_while_an_install_from_memory_waits_for_the_user_gives_halted() {
+        let fake = with_pm(Pm::CommitWaits);
+        let job = crate::job::Cancel::new();
+        fake.packages.lock().unwrap().job = job.clone();
+        let _entered = job.enter();
+
+        let done = link(&fake).install_from_memory(SERIAL, "-r -g", b"base");
+
+        assert_eq!(done, StreamedInstall::Halted);
+        assert_eq!(asked(&fake), ["install -r -g -S 4"]);
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn an_unplug_during_an_install_from_memory_gives_halted() {
+        let fake = with_pm(Pm::Unplugged);
+        let apk = two().0;
+
+        let done = link(&fake).install_from_memory(SERIAL, "-r -g", &apk);
+
+        assert_eq!(done, StreamedInstall::Halted);
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
+    }
+
+    #[test]
+    fn a_phone_without_cmd_is_sent_nothing_for_an_install_from_memory() {
+        let fake = with_pm(Pm::NoCmd);
+
+        let done = link(&fake).install_from_memory(SERIAL, "-r -g", b"base");
+
+        assert_eq!(done, StreamedInstall::Without);
+        assert!(asked(&fake).is_empty());
+        assert!(fake.packages.lock().unwrap().installed.is_empty());
     }
 
     #[test]

@@ -19,10 +19,12 @@
 
 use crate::job::{Clock, JobError, Waited, poll_until, stopped};
 use crate::password::{crypt, hex};
+use crate::phone::StreamedInstall;
 use crate::phone::adb::{
     NO_ADB, adb, interrupted, log_helper, logged, run_said, said_success, shell,
 };
 use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO, Wire};
+use crate::phone::link::Link;
 use serde_json::Value;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -349,11 +351,38 @@ fn put_on(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<(), String> {
             }
         }
     }
+    say(INSTALLING);
+    let ended = install_helper(&Link::local(), serial, APK, || install_from_file(serial));
+    // Whatever came of it, a job that Stop, a stalled phone or an unplug ended says that.
+    match interrupted(serial) {
+        Some(e) => Err(e.into()),
+        None => ended,
+    }
+}
+
+/// Puts `apk` on the phone through `link`, or calls `from_file` when the phone cannot take it
+/// as a stream. A refusal is not tried again through a file.
+fn install_helper(
+    link: &Link,
+    serial: &str,
+    apk: &[u8],
+    from_file: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match link.install_from_memory(serial, "-r -g", apk) {
+        StreamedInstall::Done => Ok(()),
+        StreamedInstall::Refused(said) => Err(install_error(&said)),
+        StreamedInstall::Halted => Err(JobError::Disconnected.into()),
+        StreamedInstall::Without => from_file(),
+        StreamedInstall::Damaged | StreamedInstall::Unreadable(_) => Err(install_error("")),
+    }
+}
+
+/// Installs the helper APK through a temporary file with `adb install -r -g`.
+fn install_from_file(serial: &str) -> Result<(), String> {
     // A name of its own: the job's token must not show up in the temp folder.
     let file = std::env::temp_dir().join(format!("phone-backup-helper-{}.apk", token()));
     crate::disk::write_whole(&file, APK)
         .map_err(|e| format!("Cannot prepare the phone helper: {e}."))?;
-    say(INSTALLING);
     // No time limit: the phone may wait for the user to confirm the install, or run a Play
     // Protect check first. Stop or an unplug still end it.
     let mut install = adb();
@@ -362,9 +391,6 @@ fn put_on(serial: &str, put: Put, say: &dyn Fn(&str)) -> Result<(), String> {
         .arg(&file);
     let said = run_said(install);
     let _ = fs::remove_file(&file);
-    if let Some(e) = interrupted(serial) {
-        return Err(e.into());
-    }
     let said = said.ok_or_else(|| NO_ADB.to_string())?;
     if !said_success(&said) {
         return Err(install_error(&said));
@@ -663,7 +689,7 @@ impl Helper {
     }
 }
 
-/// What to tell the user when the phone refused to install the helper, from adb's words.
+/// What to tell the user when the phone refused to install the helper, from its words.
 fn install_error(said: &str) -> String {
     if said.contains("UPDATE_INCOMPATIBLE") || said.contains("VERSION_DOWNGRADE") {
         "Another copy of Phone Backup Helper is still the messages app on the phone. In the phone's Settings, under Default apps, choose your usual messages app again, then try again.".into()
@@ -1222,6 +1248,7 @@ pub fn fuzz_helper(text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::wire::fake::{FakeServer, Pm, SERIAL};
     use serde_json::json;
     use std::net::TcpListener;
     use std::process::Output;
@@ -1622,6 +1649,61 @@ mod tests {
 
         assert_eq!(answer, Some(true));
         assert!(!removable(answer));
+    }
+
+    /// A link to the fake phone `fake`.
+    fn fake_link(fake: &FakeServer) -> Link {
+        Link::faked(fake.server(), crate::phone::link::tests::exe_for(fake))
+    }
+
+    #[test]
+    fn a_phone_that_takes_streams_gets_the_helper_without_the_old_way() {
+        let fake = FakeServer::start(&[], true);
+        let apk = b"helper bytes";
+        let mut old_ran = false;
+
+        let got = install_helper(&fake_link(&fake), SERIAL, apk, || {
+            old_ran = true;
+            Ok(())
+        });
+
+        assert_eq!(got, Ok(()));
+        assert!(!old_ran);
+        assert_eq!(
+            fake.packages.lock().unwrap().installed,
+            vec![vec![apk.to_vec()]]
+        );
+    }
+
+    #[test]
+    fn a_refused_streamed_install_gives_the_install_error_and_not_the_old_way() {
+        let fake = FakeServer::start(&[], true);
+        fake.packages.lock().unwrap().pm = Pm::RefuseWrite;
+        let mut old_ran = false;
+
+        let got = install_helper(&fake_link(&fake), SERIAL, b"helper", || {
+            old_ran = true;
+            Ok(())
+        });
+
+        assert!(got.unwrap_err().starts_with("The phone is too full"));
+        assert!(!old_ran);
+    }
+
+    #[test]
+    fn a_phone_without_streams_installs_the_helper_the_old_way() {
+        let fake = FakeServer::start(&[], true);
+        fake.packages.lock().unwrap().pm = Pm::NoCmd;
+        let mut old_ran = false;
+
+        let got = install_helper(&fake_link(&fake), SERIAL, b"helper", || {
+            old_ran = true;
+            Ok(())
+        });
+
+        assert_eq!(got, Ok(()));
+        assert!(old_ran);
+        assert!(fake.packages.lock().unwrap().asked.is_empty());
     }
 
     #[test]
