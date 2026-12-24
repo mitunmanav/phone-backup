@@ -1487,7 +1487,7 @@ impl App {
             self.tool_msg = None;
             self.export_msg = None;
             self.restore_msg = None;
-            self.wa_key = Default::default();
+            self.clear_wa_key();
         }
     }
 

@@ -71,6 +71,7 @@ impl App {
         self.held = None;
         // WhatsApp may have made a fresh chat backup meanwhile.
         self.wa_phone = None;
+        self.wa_found = None;
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
         self.finished(clean);
@@ -369,6 +370,11 @@ impl App {
         }
         if let Some(ok) = tool_ended(&done) {
             self.finished(ok);
+        }
+        if which == "whatsapp"
+            && matches!(&done, tools::Done::Book(Ok(_)) | tools::Done::Text(Ok(_)))
+        {
+            self.clear_wa_key();
         }
         match done {
             tools::Done::Status(s) => self.tool_status = s,
@@ -888,6 +894,82 @@ mod tests {
         assert!(reading.chats_only);
         assert_eq!(reading.name, "WhatsApp chats in Pixel 8");
         assert!(app.tab == Tab::Read);
+    }
+
+    #[test]
+    fn the_whatsapp_key_is_kept_after_a_wrong_key() {
+        for wrong in [
+            tools::Done::Book(Err("wrong key".into())),
+            tools::Done::Text(Err("wrong key".into())),
+        ] {
+            let mut app = app();
+            app.tool_busy = Some("whatsapp");
+            app.wa_key.push_str("0123 4567");
+            app.wa_show = true;
+
+            app.on_tool(wrong);
+
+            assert_eq!(app.wa_key.as_str(), "0123 4567");
+            assert!(app.wa_show);
+        }
+    }
+
+    #[test]
+    fn the_whatsapp_key_is_emptied_and_hidden_after_the_chats_open() {
+        let mut app = app();
+        app.tool_busy = Some("whatsapp");
+        app.wa_key.push_str("0123 4567");
+        app.wa_show = true;
+        let book = export::Book {
+            threads: Vec::new(),
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+
+        app.on_tool(tools::Done::Book(Ok(book)));
+
+        assert!(app.wa_key.is_empty());
+        assert!(!app.wa_show);
+    }
+
+    #[test]
+    fn the_whatsapp_key_is_emptied_and_hidden_after_the_chats_are_saved() {
+        let mut app = app();
+        app.tool_busy = Some("whatsapp");
+        app.wa_key.push_str("0123 4567");
+        app.wa_show = true;
+
+        app.on_tool(tools::Done::Text(Ok("Saved".into())));
+
+        assert!(app.wa_key.is_empty());
+        assert!(!app.wa_show);
+    }
+
+    #[test]
+    fn another_tool_ending_well_does_not_empty_the_whatsapp_key() {
+        let book = || export::Book {
+            threads: Vec::new(),
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+        for done in [
+            tools::Done::Book(Ok(book())),
+            tools::Done::Text(Ok("Done".into())),
+        ] {
+            let mut app = app();
+            app.tool_busy = Some("contacts");
+            app.wa_key.push_str("0123 4567");
+            app.wa_show = true;
+
+            app.on_tool(done);
+
+            assert_eq!(app.wa_key.as_str(), "0123 4567");
+            assert!(app.wa_show);
+        }
     }
 
     #[test]

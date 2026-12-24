@@ -866,9 +866,6 @@ impl App {
         );
     }
 
-    /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
-    /// once after the tool ended, off the window's thread, not on every frame: the drive may be
-    /// slow. None while it is looked for.
     /// The WhatsApp chat backups in `folder`, looked for once, off the window's thread. None
     /// while they are looked for.
     fn wa_found(&mut self, folder: &Path) -> Option<Vec<whatsapp::Chats>> {
@@ -941,10 +938,11 @@ impl App {
         ui.add_enabled(
             !running,
             egui::TextEdit::singleline(&mut *self.wa_key)
-                .password(true)
+                .password(!self.wa_show)
                 .hint_text("Spaces between groups are fine")
                 .desired_width(ui.available_width().min(520.0)),
         );
+        ui.add_enabled(!running, egui::Checkbox::new(&mut self.wa_show, "Show key"));
     }
 
     /// Save chats as web pages, and once saved, open them.
@@ -981,23 +979,41 @@ impl App {
             && let Some(f) = folder
             && !self.ask_password(&f, true)
         {
-            match whatsapp::Key::parse(&self.wa_key) {
-                Err(e) => self.tool_msg = Some(("whatsapp", Err(e))),
-                Ok(key) => {
-                    self.wa_key = Default::default();
-                    self.run_tool("whatsapp", move |say| {
-                        say("Opening the chat backup…".into());
-                        if read {
-                            tools::Done::Book(whatsapp::chats_book(&f, app, &key))
-                        } else {
-                            tools::Done::Text(whatsapp::save_chats(&f, app, &key))
-                        }
-                    });
-                }
-            }
+            self.open_whatsapp(f, read);
         }
     }
 
+    /// Opens the chats in the backup `f` with the key typed, to read here or else to save as web
+    /// pages. The key stays in its field until the chats opened, so a typo can be corrected.
+    fn open_whatsapp(&mut self, f: PathBuf, read: bool) {
+        let app = self.wa_app;
+        match whatsapp::Key::parse(&self.wa_key) {
+            Err(e) => self.tool_msg = Some(("whatsapp", Err(e))),
+            Ok(key) => self.run_tool("whatsapp", move |say| {
+                say("Opening the chat backup…".into());
+                if read {
+                    tools::Done::Book(whatsapp::chats_book(&f, app, &key))
+                } else {
+                    tools::Done::Text(whatsapp::save_chats(&f, app, &key))
+                }
+            }),
+        }
+    }
+
+    /// Empties the WhatsApp key after the chats opened or another backup was chosen, hides it
+    /// again, and drops egui's undo steps when the key was not empty already.
+    pub(crate) fn clear_wa_key(&mut self) {
+        let had_key = !self.wa_key.is_empty();
+        self.wa_key = Default::default();
+        self.wa_show = false;
+        if had_key {
+            super::restore_tab::forget_typing(&self.ctx);
+        }
+    }
+
+    /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
+    /// once after the tool ended, off the window's thread, not on every frame: the drive may be
+    /// slow. None while it is looked for.
     fn jpg_folder(&mut self, folder: &Path) -> Option<PathBuf> {
         let jpg = folder.join("jpg");
         match &self.jpg_seen {
@@ -1166,13 +1182,13 @@ impl DupesTicked {
     }
 }
 
-/// Goes through the groups once for all three answers.
 /// What the WhatsApp tool says about a backup without WhatsApp's chat backup.
 const WA_NONE: &str = "No WhatsApp chat backup in this backup";
 const WA_HOW: &str = "In WhatsApp on the phone, open Settings, Chats, Chat backup and tap Back up. Then back up the phone here again.";
 /// For a chat backup whose key stays inside WhatsApp.
 const WA_TURN_ON: &str = "This chat backup is not end-to-end encrypted, so its key stays inside WhatsApp on the phone. In WhatsApp, open Settings, Chats, Chat backup and turn on End-to-end encrypted backup with a 64-digit key. Back up, then back up the phone here again.";
 
+/// Goes through the groups once for all three answers.
 fn dupes_ticked(groups: &tools::Groups, ticked: &HashSet<PathBuf>) -> DupesTicked {
     let mut sum = DupesTicked::default();
     for group in groups {
@@ -1431,6 +1447,68 @@ mod tests {
     }
 
     #[test]
+    fn a_chat_backup_added_by_a_backup_is_found_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let backup = dir.path().join("Pixel_1");
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.job_id = 1;
+        assert!(app.wa_found(&backup).is_none(), "still looking");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+        assert_eq!(app.wa_found(&backup).map(|f| f.len()), Some(0));
+
+        let db = backup.join("files/Android/media/com.whatsapp/WhatsApp/Databases");
+        fs::create_dir_all(&db).unwrap();
+        fs::write(db.join("msgstore.db.crypt15"), "sealed").unwrap();
+        app.on_event(crate::jobs::Event::End(
+            1,
+            crate::jobs::End::Backup(Vec::new(), Vec::new()),
+        ));
+
+        assert!(app.wa_found(&backup).is_none(), "looked for again");
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+        assert_eq!(app.wa_found(&backup).map(|f| f.len()), Some(1));
+    }
+
+    #[test]
+    fn a_whatsapp_key_that_does_not_open_the_chats_stays_in_its_field() {
+        let dir = tempfile::tempdir().unwrap();
+        let databases = dir
+            .path()
+            .join("files/Android/media/com.whatsapp/WhatsApp/Databases");
+        fs::create_dir_all(&databases).unwrap();
+        let right = whatsapp::Key::parse(&"1".repeat(64)).unwrap();
+        fs::write(
+            databases.join("msgstore.db.crypt15"),
+            whatsapp::lock_for_test(b"chats", &right, [3; 16], true).unwrap(),
+        )
+        .unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let typed = "2".repeat(64);
+        app.wa_key.push_str(&typed);
+
+        for read in [true, false] {
+            app.open_whatsapp(dir.path().to_path_buf(), read);
+            assert_eq!(app.tool_busy, Some("whatsapp"));
+            while app.tool_busy.is_some() {
+                let done = app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                app.on_tool(done);
+            }
+
+            let said = app.tool_msg.take().unwrap().1.unwrap_err();
+            assert!(said.contains("Check the 64 digits"), "{said}");
+            assert_eq!(app.wa_key.as_str(), typed);
+        }
+    }
+
+    #[test]
     fn the_whatsapp_key_is_forgotten_when_another_backup_is_chosen() {
         let mut app = crate::App::with(
             egui::Context::default(),
@@ -1438,12 +1516,15 @@ mod tests {
         );
         app.choose(Some(PathBuf::from("Pixel_1")));
         app.wa_key.push_str("0123 4567");
+        app.wa_show = true;
 
         app.choose(Some(PathBuf::from("Pixel_1")));
         assert_eq!(app.wa_key.as_str(), "0123 4567", "same backup, key kept");
+        assert!(app.wa_show);
 
         app.choose(Some(PathBuf::from("Pixel_2")));
         assert!(app.wa_key.is_empty());
+        assert!(!app.wa_show);
     }
 
     #[test]

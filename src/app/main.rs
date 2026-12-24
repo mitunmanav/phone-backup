@@ -602,9 +602,11 @@ struct App {
     /// The WhatsApp chat backups in the chosen backup (None while they are looked for): looked
     /// for once for each backup, off the window's thread.
     wa_found: Option<(PathBuf, Option<Vec<whatsapp::Chats>>)>,
-    /// The 64-digit WhatsApp key as typed. Emptied when a save starts or the backup changes;
-    /// never saved.
+    /// The 64-digit WhatsApp key as typed. Kept only in memory, until the chats opened or
+    /// another backup is chosen; never saved.
     wa_key: zeroize::Zeroizing<String>,
+    /// Whether the WhatsApp key field shows the key as typed.
+    wa_show: bool,
     /// Whose chats to save when a backup has both WhatsApp and WhatsApp Business.
     wa_app: whatsapp::App,
     /// WhatsApp's chat backups on the connected phone, by its serial (None while they are
@@ -1005,6 +1007,7 @@ impl App {
             jpg_seen: None,
             wa_found: None,
             wa_key: Default::default(),
+            wa_show: false,
             wa_app: whatsapp::App::WhatsApp,
             wa_phone: None,
             dupes: None,
