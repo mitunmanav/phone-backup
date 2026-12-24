@@ -295,3 +295,313 @@ fn a_restore_without_a_chat_backup_says_nothing_about_whatsapp() {
 
     assert!(!said.contains("chat backup"), "{said}");
 }
+
+const OLD_WHATSAPP: &str = "/sdcard/WhatsApp";
+const OLD_BUSINESS: &str = "/sdcard/WhatsApp Business";
+
+/// A phone with a chat backup in the folder WhatsApp used before Android 11, and a photo in
+/// that old folder when `media_in_new` is false, or in the Android 11 folder when it is true.
+fn phone_with_old_folder_chat(media_in_new: bool) -> FakePhone {
+    let db = make_for_test(&[(
+        "919800000001@s.whatsapp.net",
+        None,
+        &[(
+            1_765_000_000_000,
+            false,
+            None,
+            "",
+            Some("Media/WhatsApp Images/IMG-1.jpg"),
+            Some("image/jpeg"),
+        )],
+    )])
+    .unwrap();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        lock_for_test(&db, &Key::parse(KEY).unwrap(), [3; 16], true).unwrap(),
+    );
+    let photo = if media_in_new {
+        "/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/IMG-1.jpg"
+    } else {
+        "/sdcard/WhatsApp/Media/WhatsApp Images/IMG-1.jpg"
+    };
+    phone.put(photo, "jpeg");
+    phone
+}
+
+#[test]
+fn the_old_whatsapp_folder_of_android_10_and_older_is_found_on_the_phone() {
+    let phone = FakePhone::new();
+    phone.put_at(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "old chats",
+        1_765_900_000,
+    );
+    phone.put_at(
+        &format!("{OLD_BUSINESS}/Databases/msgstore.db.crypt14"),
+        "old shop",
+        1_765_700_000,
+    );
+
+    let found = on_phone(&phone).unwrap();
+
+    assert_eq!(found.len(), 2);
+    assert_eq!(found[0].app, App::WhatsApp);
+    assert_eq!(found[0].size, "old chats".len() as u64);
+    assert_eq!(found[1].app, App::Business);
+    assert_eq!(found[1].lock, Lock::Crypt14);
+}
+
+#[test]
+fn the_newest_current_chat_backup_on_the_phone_wins_across_the_two_places() {
+    let phone = FakePhone::new();
+    phone.put_at(
+        &format!("{CHATS}/msgstore.db.crypt15"),
+        "new chats",
+        1_765_700_000,
+    );
+    phone.put_at(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "old and newer",
+        1_765_900_000,
+    );
+
+    let found = on_phone(&phone).unwrap();
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].when, Some(1_765_900_000));
+    assert_eq!(found[0].size, "old and newer".len() as u64);
+}
+
+#[test]
+fn a_chat_backup_in_the_old_place_is_found_in_a_backup() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "old chats",
+    );
+
+    let root = back_up(&phone, dest.path());
+
+    let found = in_backup(&root);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.app, App::WhatsApp);
+    assert_eq!(found[0].0.name, "msgstore.db.crypt15");
+    assert!(found[0].1.starts_with(root.join("files").join("WhatsApp")));
+}
+
+#[test]
+fn the_android_11_folder_wins_when_a_backup_holds_both_places() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "old chats",
+    );
+    phone.put(&format!("{CHATS}/msgstore.db.crypt14"), "new chats");
+
+    let root = back_up(&phone, dest.path());
+
+    let found = in_backup(&root);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.lock, Lock::Crypt14);
+    assert!(
+        found[0].1.starts_with(
+            root.join("files")
+                .join("Android/media/com.whatsapp/WhatsApp")
+        )
+    );
+}
+
+#[test]
+fn a_sent_file_in_the_other_whatsapp_folder_is_found_on_the_read_page() {
+    for media_in_new in [false, true] {
+        let dest = folder();
+        let root = back_up(&phone_with_old_folder_chat(media_in_new), dest.path());
+
+        let book = chats_book(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap();
+
+        let (name, at) = &book.threads[0].messages[0].files[0];
+        assert_eq!(name, "IMG-1.jpg");
+        assert_eq!(std::fs::read(at.as_ref().unwrap()).unwrap(), b"jpeg");
+    }
+}
+
+#[test]
+fn a_sent_file_in_the_other_whatsapp_folder_is_linked_where_it_is_in_web_pages() {
+    for media_in_new in [false, true] {
+        let dest = folder();
+        let root = back_up(&phone_with_old_folder_chat(media_in_new), dest.path());
+
+        save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap();
+
+        let page = std::fs::read_to_string(root.join("exports/whatsapp/chat-0001.html")).unwrap();
+        let folder = if media_in_new {
+            "Android/media/com.whatsapp/WhatsApp"
+        } else {
+            "WhatsApp"
+        };
+        let href = format!("../../files/{folder}/Media/WhatsApp%20Images/IMG-1.jpg");
+        assert!(page.contains(&format!("href=\"{href}\"")), "{page}");
+        assert!(page.contains(&format!("src=\"{href}\"")), "{page}");
+    }
+}
+
+#[test]
+fn restoring_a_chat_backup_from_the_old_place_says_which_folder_to_move() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "chats",
+    );
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    for words in [&check, &said] {
+        assert!(words.contains("Android 11 or newer"), "{words}");
+        assert!(
+            words.contains(
+                "before installing WhatsApp, move the WhatsApp folder into Android/media/com.whatsapp, making that folder if it is not there"
+            ),
+            "{words}"
+        );
+    }
+}
+
+#[test]
+fn restoring_both_places_does_not_say_to_move_the_old_folder() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put(
+        &format!("{OLD_WHATSAPP}/Databases/msgstore.db.crypt15"),
+        "old chats",
+    );
+    old.put(&format!("{CHATS}/msgstore.db.crypt15"), "new chats");
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(!check.contains("move the"), "{check}");
+    assert!(!said.contains("move the"), "{said}");
+}
+
+#[test]
+fn restoring_from_the_android_11_place_does_not_say_to_move_a_folder() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put(&format!("{CHATS}/msgstore.db.crypt15"), "chats");
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+
+    let (check, _) = restore_files(&new, &root, None, None, true, &quiet).unwrap();
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(!check.contains("move the"), "{check}");
+    assert!(!said.contains("move the"), "{said}");
+}
+
+/// Makes `link` a link to the folder `to`: a junction on Windows, which needs no special right.
+fn link_folder(to: &std::path::Path, link: &std::path::Path) {
+    #[cfg(windows)]
+    {
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(to)
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(to, link).unwrap();
+}
+
+#[test]
+fn chat_pages_are_not_written_when_the_exports_folder_is_a_link() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+    let outside = folder();
+    link_folder(outside.path(), &root.join("exports"));
+
+    let err = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap_err();
+
+    let said = String::from(err);
+    assert!(
+        said.contains("in its way in the backup folder, so nothing was written"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn chat_pages_are_not_written_through_a_linked_app_folder() {
+    let dest = folder();
+    let root = back_up(&phone_with_chats(), dest.path());
+    let outside = folder();
+    std::fs::create_dir_all(root.join("exports")).unwrap();
+    link_folder(outside.path(), &root.join("exports").join("whatsapp"));
+
+    let err = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap_err();
+
+    let said = String::from(err);
+    assert!(
+        said.contains("in its way in the backup folder, so nothing was written"),
+        "{said}"
+    );
+    assert_eq!(std::fs::read_dir(outside.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn an_increment_file_is_never_chosen_as_the_chat_backup() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put(
+        &format!("{CHATS}/msgstore-increment-1.db.crypt15"),
+        "changes",
+    );
+
+    assert_eq!(on_phone(&phone).unwrap(), Vec::new());
+    let root = back_up(&phone, dest.path());
+    assert_eq!(in_backup(&root), Vec::new());
+    let err = save_chats(&root, App::WhatsApp, &Key::parse(KEY).unwrap()).unwrap_err();
+    assert!(
+        String::from(err).contains("has no WhatsApp chat backup"),
+        "not the increment file"
+    );
+}
+
+#[test]
+fn a_backup_with_increment_files_says_the_newest_messages_may_be_missing() {
+    let dest = folder();
+    let phone = phone_with_chats();
+    phone.put(
+        &format!("{CHATS}/msgstore-increment-1.db.crypt15"),
+        "changes",
+    );
+
+    let on_phone_found = on_phone(&phone).unwrap();
+    assert!(on_phone_found[0].increments);
+    let root = back_up(&phone, dest.path());
+    let found = in_backup(&root);
+
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].0.name, "msgstore.db.crypt15");
+    assert!(found[0].0.increments);
+    assert!(
+        found[0].0.words().ends_with(
+            "The newest messages may be missing here, because WhatsApp keeps them in extra files this app cannot read yet."
+        ),
+        "{}",
+        found[0].0.words()
+    );
+}

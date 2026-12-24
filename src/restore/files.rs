@@ -1035,9 +1035,17 @@ fn restore_files_as(
             size(needed),
             files(same)
         );
-        let whatsapp = crate::whatsapp::before_restore(&crate::whatsapp::apps_among(
-            jobs.iter().chain(&already).map(|j| j.remote.as_str()),
-        ));
+        let whatsapp = {
+            let remotes: Vec<&str> = jobs
+                .iter()
+                .chain(&already)
+                .map(|j| j.remote.as_str())
+                .collect();
+            crate::whatsapp::before_restore(
+                &crate::whatsapp::apps_among(remotes.iter().copied()),
+                &crate::whatsapp::old_place_among(remotes.iter().copied()),
+            )
+        };
         return Ok((
             std::iter::once(msg)
                 .chain(other_size_line(&other, false))
@@ -1350,9 +1358,17 @@ fn restore_files_as(
     } else if reached.iter().any(|r| r != "/sdcard") {
         msg += " If the photos on the SD card do not show in the Gallery, restart the phone.";
     }
-    let whatsapp = crate::whatsapp::after_restore(&crate::whatsapp::apps_among(
-        moved.iter().chain(&skipped).map(|j| j.remote.as_str()),
-    ));
+    let whatsapp = {
+        let remotes: Vec<&str> = moved
+            .iter()
+            .chain(&skipped)
+            .map(|j| j.remote.as_str())
+            .collect();
+        crate::whatsapp::after_restore(
+            &crate::whatsapp::apps_among(remotes.iter().copied()),
+            &crate::whatsapp::old_place_among(remotes.iter().copied()),
+        )
+    };
     for line in space_said.into_iter().chain(left_out_said).chain(whatsapp) {
         msg += " ";
         msg += &line;

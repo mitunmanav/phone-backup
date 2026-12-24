@@ -1984,6 +1984,7 @@ mod tests {
             size: 3_000_000,
             when: None,
             lock: whatsapp::Lock::Crypt15,
+            increments: false,
         };
         app.wa_phone = Some(("R58M".into(), Some(vec![chats])));
 

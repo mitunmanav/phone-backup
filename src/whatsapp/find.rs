@@ -44,6 +44,19 @@ impl App {
         }
     }
 
+    /// The folder WhatsApp used before Android 11, at the top of shared storage.
+    pub fn old_folder(self) -> &'static str {
+        match self {
+            App::WhatsApp => "WhatsApp",
+            App::Business => "WhatsApp Business",
+        }
+    }
+
+    /// Both folders the app has used, the Android 11 one first.
+    pub fn folders(self) -> [&'static str; 2] {
+        [self.folder(), self.old_folder()]
+    }
+
     /// A short name for folders the app makes: `whatsapp` or `whatsapp-business`.
     pub fn slug(self) -> &'static str {
         match self {
@@ -69,7 +82,7 @@ pub enum Lock {
 impl Lock {
     /// The lock of a chat backup named `name`, or None when `name` is not one.
     pub fn of(name: &str) -> Option<Lock> {
-        if !name.starts_with("msgstore") {
+        if !name.starts_with("msgstore") || name.starts_with("msgstore-increment") {
             return None;
         }
         let (_, number) = name.rsplit_once(".crypt")?;
@@ -105,6 +118,8 @@ pub struct Chats {
     /// When WhatsApp wrote it, in seconds since 1970, when the phone said.
     pub when: Option<i64>,
     pub lock: Lock,
+    /// True when the app's folder also holds `msgstore-increment` files this app cannot read.
+    pub increments: bool,
 }
 
 impl Chats {
@@ -117,13 +132,26 @@ impl Chats {
             ),
             None => "chat backup found".to_string(),
         };
-        format!(
+        let mut line = format!(
             "{}: {made}, {}, {}.",
             self.app.name(),
             crate::words::size(self.size),
             self.lock.words()
-        )
+        );
+        if self.increments {
+            line += " The newest messages may be missing here, because WhatsApp keeps them in \
+                extra files this app cannot read yet.";
+        }
+        line
     }
+}
+
+/// True when `name` is one of WhatsApp's extra files of changes since the last backup.
+fn is_increment(name: &str) -> bool {
+    name.starts_with("msgstore-increment")
+        && name
+            .rsplit_once(".crypt")
+            .is_some_and(|(_, number)| number.parse::<u16>().is_ok())
 }
 
 /// The date in a dated copy's name (`msgstore-2026-12-01.1.db.crypt15`), as written.
@@ -149,6 +177,7 @@ pub fn newest(
                 size,
                 when,
                 lock,
+                increments: false,
             })
         })
         .max_by(|a, b| {
@@ -167,38 +196,58 @@ pub fn newest(
 pub fn on_phone(phone: &dyn Device) -> Result<Vec<Chats>, String> {
     let mut found = Vec::new();
     for app in App::ALL {
-        let dir = format!("/sdcard/{}/Databases", app.folder());
-        let listed = phone.shell(&format!("find {}", sh_quote(&dir)))?;
-        let paths: Vec<&str> = listed
-            .lines()
-            .filter(|p| {
-                p.strip_prefix(dir.as_str())
-                    .and_then(|rest| rest.strip_prefix('/'))
-                    .is_some_and(|name| !name.contains('/') && Lock::of(name).is_some())
-            })
-            .collect();
-        if paths.is_empty() {
-            continue;
+        let mut files = Vec::new();
+        let mut increments = false;
+        for folder in [app.old_folder(), app.folder()] {
+            let dir = format!("/sdcard/{folder}/Databases");
+            let listed = phone.shell(&format!("find {}", sh_quote(&dir)))?;
+            let names: Vec<(&str, &str)> = listed
+                .lines()
+                .filter_map(|p| {
+                    let name = p
+                        .strip_prefix(dir.as_str())?
+                        .strip_prefix('/')
+                        .filter(|name| !name.contains('/'))?;
+                    Some((p, name))
+                })
+                .collect();
+            increments |= names.iter().any(|(_, name)| is_increment(name));
+            let paths: Vec<&str> = names
+                .iter()
+                .filter(|(_, name)| Lock::of(name).is_some())
+                .map(|(path, _)| *path)
+                .collect();
+            if paths.is_empty() {
+                continue;
+            }
+            let quoted: Vec<String> = paths.iter().map(|p| sh_quote(p)).collect();
+            let stats = phone.shell(&format!("stat -c '%s %Y %n' {}", quoted.join(" ")))?;
+            files.extend(stats.lines().filter_map(|line| {
+                let mut parts = line.splitn(3, ' ');
+                let size = parts.next()?.parse().ok()?;
+                let when = parts.next()?.parse().ok();
+                let (_, name) = parts.next()?.rsplit_once('/')?;
+                Some((name.to_string(), size, when))
+            }));
         }
-        let quoted: Vec<String> = paths.iter().map(|p| sh_quote(p)).collect();
-        let stats = phone.shell(&format!("stat -c '%s %Y %n' {}", quoted.join(" ")))?;
-        let files = stats.lines().filter_map(|line| {
-            let mut parts = line.splitn(3, ' ');
-            let size = parts.next()?.parse().ok()?;
-            let when = parts.next()?.parse().ok();
-            let (_, name) = parts.next()?.rsplit_once('/')?;
-            Some((name.to_string(), size, when))
-        });
-        found.extend(newest(app, files));
+        if let Some(mut chats) = newest(app, files) {
+            chats.increments = increments;
+            found.push(chats);
+        }
     }
     Ok(found)
 }
 
-/// The app's folder inside the backup at `root`.
-pub fn folder_in(root: &Path, app: App) -> PathBuf {
-    app.folder()
+/// A folder of the app inside the backup at `root`, by its name in shared storage.
+pub(super) fn folder_path(root: &Path, folder: &str) -> PathBuf {
+    folder
         .split('/')
         .fold(root.join("files"), |at, part| at.join(part))
+}
+
+/// The app's folder inside the backup at `root`.
+pub fn folder_in(root: &Path, app: App) -> PathBuf {
+    folder_path(root, app.folder())
 }
 
 /// The newest chat backup of each WhatsApp app in the backup at `root`, with the file that
@@ -207,33 +256,46 @@ pub fn folder_in(root: &Path, app: App) -> PathBuf {
 pub fn in_backup(root: &Path) -> Vec<(Chats, PathBuf)> {
     let mut found = Vec::new();
     for app in App::ALL {
-        let dir = folder_in(root, app).join("Databases");
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let files: Vec<(String, u64, PathBuf)> = entries
-            .flatten()
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-            .filter_map(|e| {
-                let path = e.path();
-                let name = store::plain_path(&path).file_name()?.to_str()?.to_string();
-                let stored = e.metadata().ok()?.len();
-                let size = store::plain_size(&path, stored).unwrap_or(stored);
-                Some((name, size, path))
-            })
-            .collect();
-        let best = newest(
-            app,
-            files
-                .iter()
-                .map(|(name, size, _)| (name.clone(), *size, None)),
-        );
-        if let Some(best) = best {
-            let path = files
-                .iter()
-                .find(|(name, ..)| *name == best.name)
-                .map(|(.., path)| path.clone());
-            found.extend(path.map(|path| (best, path)));
+        let mut best = None;
+        let mut increments = false;
+        for folder in app.folders() {
+            let dir = folder_path(root, folder).join("Databases");
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            let files: Vec<(String, u64, PathBuf)> = entries
+                .flatten()
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+                .filter_map(|e| {
+                    let path = e.path();
+                    let name = store::plain_path(&path).file_name()?.to_str()?.to_string();
+                    let stored = e.metadata().ok()?.len();
+                    let size = store::plain_size(&path, stored).unwrap_or(stored);
+                    Some((name, size, path))
+                })
+                .collect();
+            increments |= files.iter().any(|(name, ..)| is_increment(name));
+            if best.is_some() {
+                continue;
+            }
+            let chats = newest(
+                app,
+                files
+                    .iter()
+                    .map(|(name, size, _)| (name.clone(), *size, None)),
+            );
+            if let Some(chats) = chats
+                && let Some(path) = files
+                    .iter()
+                    .find(|(name, ..)| *name == chats.name)
+                    .map(|(.., path)| path.clone())
+            {
+                best = Some((chats, path));
+            }
+        }
+        if let Some((mut chats, path)) = best {
+            chats.increments = increments;
+            found.push((chats, path));
         }
     }
     found
@@ -306,6 +368,18 @@ mod tests {
     }
 
     #[test]
+    fn increment_files_are_not_chat_backups() {
+        assert_eq!(Lock::of("msgstore-increment-1.db.crypt15"), None);
+        assert_eq!(
+            newest(
+                App::WhatsApp,
+                [file("msgstore-increment-1.db.crypt15", Some(100))]
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn other_files_in_the_databases_folder_are_not_chat_backups() {
         assert_eq!(
             newest(
@@ -324,6 +398,7 @@ mod tests {
             size: 2 * 1024 * 1024,
             when: None,
             lock: Lock::Crypt14,
+            increments: false,
         };
         let line = chats.words();
         assert!(
