@@ -276,6 +276,28 @@ fn split_trailer(said: &[u8]) -> Option<&[u8]> {
     said.strip_suffix(READ_END)
 }
 
+/// Files of an earlier message that had this part id leave the latest folder, after `before`
+/// takes their sums out, but never the file kept now, which can have an older one's name in
+/// other capitals. A move that fails is left for the next run.
+fn move_older_parts(
+    rec: &Recorder,
+    others: &[PathBuf],
+    plain: &Path,
+    sealed: &Path,
+    at: &Path,
+    before: &mut BeforeChange,
+) {
+    for other in others {
+        if other.as_path() != plain
+            && other.as_path() != sealed
+            && !one_file(other, at)
+            && before(other).is_ok()
+        {
+            let _ = rec.move_old(other);
+        }
+    }
+}
+
 /// Words `content read` prints instead of the file when it fails. `exec-out` passes them on as
 /// if they were the file.
 const READ_FAILED: [&[u8]; 3] = [
@@ -357,6 +379,7 @@ fn save_attachments(
         };
         let plain = dir.at(&part);
         let sealed = crypt::sealed_path(&plain);
+        let others = by_id.get(&id).map_or(&[][..], Vec::as_slice);
         let file = plain.file_name().unwrap_or_default().to_string_lossy();
         let date = dates.get(mid).map_or("", String::as_str);
         // A saved part is read again unless the list says it is this message's, and its file is
@@ -372,6 +395,8 @@ fn save_attachments(
             .filter(|p| fs::metadata(form).is_ok_and(|m| plain_size(form, m.len()) == Some(p.size)))
             .map(|_| form);
         if let Some(there) = held {
+            // Any that an earlier run could not move.
+            move_older_parts(rec, others, &plain, &sealed, there, before);
             out.held.push(there.clone());
             continue;
         }
@@ -390,19 +415,11 @@ fn save_attachments(
         };
         // An empty part is saved too: picture messages can hold an empty file. An older copy
         // goes into the run's history first.
-        let others = by_id.get(&id).map_or(&[][..], Vec::as_slice);
         let Ok(DataFile { at, unchanged }) = keep_bytes(rec, &plain, bytes, others, before) else {
             out.all_saved = false;
             continue;
         };
-        // Files of an earlier message that had this part id leave the latest folder, but never
-        // the new one, which can have an older one's name in other capitals.
-        for other in others {
-            if *other != plain && *other != sealed && !one_file(other, &at) && before(other).is_ok()
-            {
-                let _ = rec.move_old(other);
-            }
-        }
+        move_older_parts(rec, others, &plain, &sealed, &at, before);
         if unchanged.is_none() {
             out.written.push(at.clone());
         }
@@ -1053,6 +1070,67 @@ mod tests {
         assert!(dir.join("1_a.jpg").exists());
     }
 
+    /// A new picture takes an older one's part id under quite another name. The older one's move
+    /// fails once; after the next run, with the new picture held, only the new one is left and
+    /// the older one is in that run's history.
+    #[test]
+    fn an_older_picture_left_behind_moves_on_the_next_run() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data").join("mms");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("1_old.jpg"), "old photo").unwrap();
+        fs::write(dir.join(PARTS), "1\t4\t100\t9\t1_old.jpg\n").unwrap();
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        let rec = Recorder::named(root.path(), "r1", 1);
+        let got = super::save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &mut |path| match path.ends_with("1_old.jpg") {
+                true => Err(std::io::Error::other("the move failed once")),
+                false => Ok(()),
+            },
+            &|_, _| {},
+        );
+        assert!(got.all_saved);
+        assert_eq!(
+            fs::read_to_string(dir.join("1_old.jpg")).unwrap(),
+            "old photo"
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("1_a.jpg")).unwrap(),
+            "new photo"
+        );
+        rec.finish();
+
+        let rec = Recorder::named(root.path(), "r2", 2);
+        let got = super::save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("the new picture is held"),
+            &mut |_| Ok(()),
+            &|_, _| {},
+        );
+        rec.finish();
+        assert!(got.all_saved);
+        assert!(!dir.join("1_old.jpg").exists());
+        assert_eq!(
+            fs::read_to_string(dir.join("1_a.jpg")).unwrap(),
+            "new photo"
+        );
+        assert_eq!(
+            fs::read(root.path().join("history/r2/data/mms/1_old.jpg")).unwrap(),
+            b"old photo"
+        );
+        let old = crate::library::as_of(root.path(), "r1").unwrap();
+        let kept = old.file(root.path(), "data/mms/1_old.jpg").unwrap();
+        assert_eq!(fs::read(kept).unwrap(), b"old photo");
+    }
+
     /// Also when the two pictures hold the same: the list names the new one as it is in the folder.
     #[test]
     fn the_same_picture_named_in_other_capitals_is_saved_under_its_new_name() {
@@ -1079,6 +1157,61 @@ mod tests {
         let run = crate::library::runs(root.path()).remove(0);
         let kept: Vec<&str> = run.replaced.iter().map(|r| r.path.as_str()).collect();
         assert_eq!(kept, ["data/mms/1_A.JPG"]);
+        // A second backup with nothing left over asks nothing and moves nothing.
+        let rec = Recorder::start(root.path(), "test").unwrap();
+        let mut asked = Vec::new();
+        let got = super::save_attachments(
+            LISTING,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("a held picture is read again"),
+            &mut |path| {
+                asked.push(path.to_path_buf());
+                Ok(())
+            },
+            &|_, _| {},
+        );
+        rec.finish();
+        assert!(got.all_saved);
+        assert!(got.written.is_empty(), "{:?}", got.written);
+        assert!(asked.is_empty(), "{asked:?}");
+        assert_eq!(crate::library::runs(root.path()).len(), 1);
+    }
+
+    /// On a drive that ignores capitals, the held picture is the one the folder lists under other
+    /// capitals. On a drive that tells them apart, the held picture is missing, so the part is read
+    /// again: the new one takes its name and the older one leaves.
+    #[test]
+    fn a_held_picture_is_not_moved_when_the_folder_lists_it_in_other_capitals() {
+        let (root, dir, rec) = backup();
+        fs::write(dir.join("1_A.JPG"), "old").unwrap();
+        fs::write(dir.join(PARTS), "1\t4\t100\t3\t1_a.jpg\n").unwrap();
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        let ignores = crate::disk::ignores_case(&dir);
+        let read = |_: u64| {
+            assert!(!ignores, "the held picture is read again");
+            Ok(whole(b"new"))
+        };
+        let mut before = |_: &Path| {
+            assert!(!ignores, "the held picture is touched");
+            Ok(())
+        };
+        let got = super::save_attachments(parts, MMS, &dir, &rec, &read, &mut before, &|_, _| {});
+        rec.finish();
+
+        assert!(got.all_saved);
+        if ignores {
+            assert_eq!(fs::read_to_string(dir.join("1_A.JPG")).unwrap(), "old");
+            assert!(got.written.is_empty(), "{:?}", got.written);
+            assert!(crate::library::runs(root.path()).is_empty());
+        } else {
+            assert_eq!(fs::read_to_string(dir.join("1_a.jpg")).unwrap(), "new");
+            assert!(!dir.join("1_A.JPG").exists());
+            let run = crate::library::runs(root.path()).remove(0);
+            let kept: Vec<&str> = run.replaced.iter().map(|r| r.path.as_str()).collect();
+            assert_eq!(kept, ["data/mms/1_A.JPG"]);
+        }
     }
 
     #[test]
