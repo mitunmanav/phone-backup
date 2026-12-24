@@ -2,9 +2,10 @@
 //! opened sealed files, and files whose path is too long for it. Restored files go this way
 //! only when the direct way (`Device::send`, which sends them as they are read) is missing or
 //! fails; app installers only when the phone does not take them as a stream
-//! (`Device::install_streamed`) or an installer's size cannot be learned. Each is deleted when
-//! dropped; folders left by a crash or a killed app are deleted by a later restore once that
-//! app is gone, or once they are a day old.
+//! (`Device::install_streamed`) or an installer's size cannot be learned. A folder for a batch
+//! is made only when a file of it needs a plain copy, and is deleted when dropped; folders left
+//! by a crash or a killed app are deleted by a later restore once that app is gone, or once they
+//! are a day old.
 //!
 //! They are made in the system's temp folder, except on Linux, where that folder is often kept
 //! in memory and only half as big as it (Fedora, Debian 13): a big video or app would not fit.
@@ -32,31 +33,65 @@ const PREFIX: &str = "phone-backup-push-";
 /// day between two batches.
 const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// A temporary folder, deleted with everything in it when dropped.
+/// A temporary folder for plain copies, made when first needed and deleted with everything
+/// in it when dropped.
 #[derive(Debug)]
 pub(super) struct Scratch {
-    dir: PathBuf,
+    dir: Option<PathBuf>,
     next: usize,
+    /// In tests, the folder the scratch folder goes in, instead of the usual places.
+    base: Option<PathBuf>,
 }
 
 impl Scratch {
-    /// A new, empty folder in the system's temp folder, or on Linux in the user's cache folder
-    /// (see the module notes; the temp folder when that cannot be used). Old ones left behind
-    /// are removed first.
-    pub(super) fn new() -> std::io::Result<Self> {
+    /// A scratch folder not yet made: old ones left behind are removed first, in the system's
+    /// temp folder and on Linux in the user's cache folder as well. The folder itself is made
+    /// by [`Scratch::batch`] when a plain copy first needs one: in the system's temp folder, or
+    /// on Linux in the user's cache folder (see the module notes; the temp folder when that
+    /// cannot be used).
+    pub(super) fn new() -> Self {
+        let now = SystemTime::now();
+        for home in homes() {
+            sweep(&home, now);
+        }
+        Self {
+            dir: None,
+            next: 0,
+            base: None,
+        }
+    }
+
+    /// A scratch folder in `base` not yet made, after removing old ones left there first.
+    #[cfg(test)]
+    pub(super) fn new_in(base: &Path) -> Self {
+        sweep(base, SystemTime::now());
+        Self {
+            dir: None,
+            next: 0,
+            base: Some(base.to_path_buf()),
+        }
+    }
+
+    /// A new scratch folder in the test's base folder when there is one, or else in the
+    /// system's temp folder, or on Linux in the user's cache folder (see the module notes; the
+    /// temp folder when that cannot be used).
+    fn make_folder(&self) -> std::io::Result<PathBuf> {
+        if let Some(base) = &self.base {
+            return Self::new_folder_in(base);
+        }
         #[cfg(target_os = "linux")]
         if let Some(cache) = cache_home(|key| std::env::var_os(key))
             && let Ok(made) = Self::new_private(&cache)
         {
             return Ok(made);
         }
-        Self::new_in(&std::env::temp_dir())
+        Self::new_folder_in(&std::env::temp_dir())
     }
 
-    /// [`Scratch::new_in`] the folder `base`, made for the user alone when it is not there.
+    /// A new scratch folder in `base`, making `base` for the user alone when it is not there.
     /// Err when `base` is a link, not a folder, or another user's.
     #[cfg(target_os = "linux")]
-    fn new_private(base: &Path) -> std::io::Result<Self> {
+    fn new_private(base: &Path) -> std::io::Result<PathBuf> {
         use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
         if let Some(parent) = base.parent() {
             fs::create_dir_all(parent)?;
@@ -71,38 +106,49 @@ impl Scratch {
                 "the folder for plain copies is not a folder",
             ));
         }
-        let made = Self::new_in(base)?;
-        // A new folder of a random name, made here: it is this user's.
-        if fs::metadata(&made.dir)?.uid() != there.uid() {
-            return Err(std::io::Error::other(
-                "the folder for plain copies is not this user's",
-            ));
-        }
-        if there.mode() & 0o077 != 0 {
-            fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+        let made = Self::new_folder_in(base)?;
+        let checked = fs::metadata(&made).and_then(|m| {
+            // A new folder of a random name, made here: it is this user's.
+            if m.uid() != there.uid() {
+                return Err(std::io::Error::other(
+                    "the folder for plain copies is not this user's",
+                ));
+            }
+            if there.mode() & 0o077 != 0 {
+                fs::set_permissions(base, fs::Permissions::from_mode(0o700))?;
+            }
+            Ok(())
+        });
+        if let Err(e) = checked {
+            let _ = fs::remove_dir_all(&made);
+            return Err(e);
         }
         Ok(made)
     }
 
-    /// The folder's name holds this app's process number, so a later sweep knows when its
-    /// owner is gone, and a random part, so no other program can guess it and make it first.
-    fn new_in(temp: &Path) -> std::io::Result<Self> {
-        sweep(temp, SystemTime::now());
+    /// A new scratch folder in `temp`. Its name holds this app's process number, so a later
+    /// sweep knows when its owner is gone, and a random part, so no other program can guess it
+    /// and make it first.
+    fn new_folder_in(temp: &Path) -> std::io::Result<PathBuf> {
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| std::io::Error::other(e.to_string()))?;
         let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
         let name = format!("{PREFIX}{}-{random}", std::process::id());
         let dir = temp.at(&BackupRel::new(&name).ok_or(std::io::ErrorKind::InvalidInput)?);
         make_new_folder(&dir)?;
-        Ok(Self { dir, next: 0 })
+        Ok(dir)
     }
 
-    /// A new empty sub-folder, for one batch of files that must keep their own names.
+    /// A new empty sub-folder, for one batch of files that must keep their own names. Makes
+    /// the scratch folder first, when there is none yet.
     pub(super) fn batch(&mut self) -> std::io::Result<PathBuf> {
         self.next += 1;
-        let dir = self
-            .dir
-            .at(&BackupRel::fixed("batch").numbered('-', self.next));
+        let root = match self.dir.take() {
+            Some(dir) => dir,
+            None => self.make_folder()?,
+        };
+        let dir = root.at(&BackupRel::fixed("batch").numbered('-', self.next));
+        self.dir = Some(root);
         fs::create_dir_all(&dir)?;
         Ok(dir)
     }
@@ -172,7 +218,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if let Some(dir) = &self.dir {
+            let _ = fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -254,10 +302,37 @@ mod tests {
     #[test]
     fn a_scratch_folder_is_deleted_when_dropped() {
         let temp = tempfile::tempdir().unwrap();
-        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
         fs::write(scratch.batch().unwrap().join("a"), "x").unwrap();
         drop(scratch);
         assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn a_scratch_makes_its_folder_only_when_a_batch_is_asked_for() {
+        let temp = tempfile::tempdir().unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
+        assert_eq!(names(temp.path()), Vec::<String>::new());
+
+        let first = scratch.batch().unwrap();
+        let second = scratch.batch().unwrap();
+
+        assert_eq!(names(temp.path()).len(), 1);
+        assert_eq!(first.parent(), second.parent());
+        assert_ne!(first, second);
+        drop(scratch);
+        assert_eq!(names(temp.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn making_a_scratch_sweeps_old_folders_without_a_batch() {
+        let temp = tempfile::tempdir().unwrap();
+        let gone = format!("phone-backup-push-{}-1", u32::MAX - 2);
+        fs::create_dir(temp.path().join(gone)).unwrap();
+        let scratch = Scratch::new_in(temp.path());
+        assert_eq!(names(temp.path()), Vec::<String>::new());
+        drop(scratch);
+        assert_eq!(names(temp.path()), Vec::<String>::new());
     }
 
     fn names(temp: &Path) -> Vec<String> {
@@ -301,19 +376,19 @@ mod tests {
     #[test]
     fn each_scratch_folder_is_new_and_hard_to_guess() {
         let temp = tempfile::tempdir().unwrap();
-        let (a, b) = (
-            Scratch::new_in(temp.path()).unwrap(),
-            Scratch::new_in(temp.path()).unwrap(),
-        );
-        assert_ne!(a.dir, b.dir);
-        let name = a.dir.file_name().unwrap().to_string_lossy().into_owned();
+        let (mut a, mut b) = (Scratch::new_in(temp.path()), Scratch::new_in(temp.path()));
+        a.batch().unwrap();
+        b.batch().unwrap();
+        let (a_dir, b_dir) = (a.dir.as_ref().unwrap(), b.dir.as_ref().unwrap());
+        assert_ne!(a_dir, b_dir);
+        let name = a_dir.file_name().unwrap().to_string_lossy().into_owned();
         let random = name.rsplit('-').next().unwrap();
         assert!(
             random.len() >= 32 && random.chars().all(|c| c.is_ascii_hexdigit()),
             "{name}"
         );
         // A folder already there under a name is never taken over.
-        assert!(make_new_folder(&a.dir).is_err());
+        assert!(make_new_folder(a_dir).is_err());
     }
 
     #[cfg(unix)]
@@ -321,8 +396,12 @@ mod tests {
     fn a_scratch_folder_is_the_owners_alone() {
         use std::os::unix::fs::PermissionsExt;
         let temp = tempfile::tempdir().unwrap();
-        let s = Scratch::new_in(temp.path()).unwrap();
-        let mode = fs::metadata(&s.dir).unwrap().permissions().mode();
+        let mut s = Scratch::new_in(temp.path());
+        s.batch().unwrap();
+        let mode = fs::metadata(s.dir.as_ref().unwrap())
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o700);
     }
 
@@ -344,7 +423,7 @@ mod tests {
         fs::create_dir(&deep).unwrap();
         let file = deep.join("a.jpg");
         fs::write(&file, "x").unwrap();
-        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
         let (first, second) = (scratch.batch().unwrap(), scratch.batch().unwrap());
 
         let (_, without) = Scratch::pushable(&file, "a.jpg", 0, Some(&first), false).unwrap();
@@ -377,7 +456,7 @@ mod tests {
             .unwrap()
             .set_modified(when)
             .unwrap();
-        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
         let into = scratch.batch().unwrap();
 
         let before = crate::disk::opened_under(&into);
@@ -427,11 +506,11 @@ mod tests {
         let base = temp.path().join("cache/Phone Backup");
 
         let made = Scratch::new_private(&base).unwrap();
-        assert_eq!((mode(&base), mode(&made.dir)), (0o700, 0o700));
-        assert_eq!(made.dir.parent(), Some(base.as_path()));
+        assert_eq!((mode(&base), mode(&made)), (0o700, 0o700));
+        assert_eq!(made.parent(), Some(base.as_path()));
 
         fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
-        drop(Scratch::new_private(&base).unwrap());
+        let _ = Scratch::new_private(&base).unwrap();
         assert_eq!(mode(&base), 0o700);
     }
 
@@ -462,7 +541,7 @@ mod tests {
             .unwrap()
             .set_len(free + 1)
             .unwrap();
-        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
         let into = scratch.batch().unwrap();
 
         let pushed = Scratch::pushable(&sealed, "film.mp4", 0, Some(&into), false).unwrap_err();
@@ -500,7 +579,7 @@ mod tests {
         let mut perms = fs::metadata(&file).unwrap().permissions();
         perms.set_readonly(true);
         fs::set_permissions(&file, perms).unwrap();
-        let mut scratch = Scratch::new_in(temp.path()).unwrap();
+        let mut scratch = Scratch::new_in(temp.path());
         let into = scratch.batch().unwrap();
 
         let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into), true);

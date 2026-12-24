@@ -1059,7 +1059,7 @@ fn restore_files_as(
     let mut not_made: BTreeMap<&str, usize> = BTreeMap::new();
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
-    let mut scratch = Scratch::new().ok();
+    let mut scratch = Scratch::new();
     // Each file is opened never through a link or junction, even one swapped in after the
     // backup was listed.
     let inside = Inside::new(backup_root(folder));
@@ -1128,7 +1128,15 @@ fn restore_files_as(
         let direct = send_direct(device, &inside, &batch, temp, check_after, &want);
         let (mut sending, mut sent_sums) = (direct.sent, direct.sums);
         if !direct.left.is_empty() {
-            let into = scratch.as_mut().and_then(|s| s.batch().ok());
+            let into = if direct
+                .left
+                .iter()
+                .any(|job| super::scratch::needs_copy(&job.local))
+            {
+                scratch.batch().ok()
+            } else {
+                None
+            };
             let (mut sources, mut pushing) = (Vec::new(), Vec::new());
             for job in direct.left {
                 // adb.exe opens what it pushes by path, so the folders on its way are looked

@@ -134,15 +134,20 @@ enum Outcome {
 
 /// Installs an app the plain way: sealed installers and those whose path is too long for
 /// adb.exe become copies in a scratch batch folder, the rest go as they are, and all go to
-/// [`Device::install`]. The folder is deleted after.
+/// [`Device::install`]. A folder is made only when an installer needs a copy, and is deleted
+/// after.
 fn install_by_copy(
     device: &dyn Device,
     root: &Path,
     apks: &[PathBuf],
     sums: Option<&BTreeMap<BackupRel, String>>,
-    scratch: Option<&mut Scratch>,
+    scratch: &mut Scratch,
 ) -> Outcome {
-    let into = scratch.and_then(|s| s.batch().ok());
+    let into = if apks.iter().any(|apk| needs_copy(apk)) {
+        scratch.batch().ok()
+    } else {
+        None
+    };
     let mut opened = Vec::new();
     let mut whole = true;
     for apk in apks {
@@ -199,7 +204,7 @@ fn install_by_stream(
     root: &Path,
     apks: &[PathBuf],
     sums: Option<&BTreeMap<BackupRel, String>>,
-    scratch: Option<&mut Scratch>,
+    scratch: &mut Scratch,
 ) -> Outcome {
     let Some(sums) = sums else {
         return Outcome::Damaged;
@@ -442,7 +447,7 @@ pub fn restore_apps(
     }
     let (mut done, mut failed) = (0, Vec::new());
     // Plain copies for installers that need one and do not go by stream.
-    let mut scratch = Scratch::new().ok();
+    let mut scratch = Scratch::new();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
         if hold() {
             return Err(STOPPED_APPS.into());
@@ -453,8 +458,8 @@ pub fn restore_apps(
             packages.len()
         )));
         let ended = match apks.iter().any(|apk| needs_copy(apk)) {
-            true => install_by_stream(device, &root, apks, sums.as_ref(), scratch.as_mut()),
-            false => install_by_copy(device, &root, apks, sums.as_ref(), scratch.as_mut()),
+            true => install_by_stream(device, &root, apks, sums.as_ref(), &mut scratch),
+            false => install_by_copy(device, &root, apks, sums.as_ref(), &mut scratch),
         };
         match ended {
             Outcome::Done => done += 1,
@@ -806,6 +811,32 @@ mod tests {
     }
 
     #[test]
+    fn an_app_that_needs_no_copy_makes_no_scratch_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let apk = dir.path().join("apps/com.example/base.apk");
+        fs::create_dir_all(apk.parent().unwrap()).unwrap();
+        fs::write(&apk, "base").unwrap();
+        let scratch_base = dir.path().join("scratch");
+        fs::create_dir(&scratch_base).unwrap();
+        let mut scratch = Scratch::new_in(&scratch_base);
+        let phone = MadeUpPhone {
+            streams: true,
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let ended = install_by_copy(
+            &phone,
+            dir.path(),
+            std::slice::from_ref(&apk),
+            None,
+            &mut scratch,
+        );
+
+        assert!(matches!(ended, Outcome::Failed(_)));
+        assert_eq!(fs::read_dir(&scratch_base).unwrap().count(), 0);
+    }
+
+    #[test]
     fn a_sealed_installer_that_matches_its_sum_but_does_not_open_is_not_blamed_on_the_phone() {
         let dir = tempfile::tempdir().unwrap();
         let apk = dir.path().join("apps/com.example/base.apk.pbenc");
@@ -815,7 +846,7 @@ mod tests {
             BackupRel::fixed("apps/com.example/base.apk.pbenc"),
             sha256(&apk).unwrap(),
         )]);
-        let mut scratch = Scratch::new().unwrap();
+        let mut scratch = Scratch::new();
 
         for streams in [true, false] {
             let ended = install_by_stream(
@@ -826,7 +857,7 @@ mod tests {
                 dir.path(),
                 std::slice::from_ref(&apk),
                 Some(&sums),
-                Some(&mut scratch),
+                &mut scratch,
             );
 
             let Outcome::Failed(why) = ended else {

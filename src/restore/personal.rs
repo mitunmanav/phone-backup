@@ -12,7 +12,7 @@ use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
     unsendable,
 };
-use crate::restore::scratch::Scratch;
+use crate::restore::scratch::{Scratch, needs_copy};
 use crate::store::{first_locked, plain_path};
 use crate::words::{count, were};
 use serde_json::Value;
@@ -536,8 +536,8 @@ fn shown_added(before: usize, still: usize, added: usize) -> usize {
 struct Attachments {
     /// Each attachment's copy in the backup, sealed or not, by its own name.
     by_name: HashMap<String, PathBuf>,
-    /// Plain copies of sealed attachments; None when no temporary folder could be made.
-    scratch: Option<Scratch>,
+    /// Plain copies of sealed attachments, in a temporary folder made when one is needed.
+    scratch: Scratch,
     /// How many attachments could not be opened or did not reach the phone whole.
     unsent: usize,
     /// Attachments that reached the phone cut short and could not be removed from it.
@@ -558,7 +558,7 @@ impl Attachments {
             .collect();
         Self {
             by_name,
-            scratch: Scratch::new().ok(),
+            scratch: Scratch::new(),
             unsent: 0,
             cut_short: HashSet::new(),
         }
@@ -596,7 +596,15 @@ impl Attachments {
         if names.is_empty() {
             return Vec::new();
         }
-        let into = self.scratch.as_mut().and_then(|s| s.batch().ok());
+        let into = if names
+            .iter()
+            .filter_map(|name| self.by_name.get(*name))
+            .any(|local| needs_copy(local))
+        {
+            self.scratch.batch().ok()
+        } else {
+            None
+        };
         let mut sending: Vec<(&str, PathBuf)> = Vec::new();
         for name in &names {
             let Some(local) = self.by_name.get(*name) else {
