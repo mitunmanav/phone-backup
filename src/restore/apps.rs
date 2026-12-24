@@ -491,6 +491,8 @@ const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so f
 mod tests {
     use super::*;
     use crate::backup::CHECKSUMS;
+    use crate::password::{Scope, forget, protect, set_password};
+    use std::io::Read;
 
     #[test]
     fn finds_saved_apps() {
@@ -705,20 +707,71 @@ mod tests {
         );
     }
 
-    /// A phone that is there and takes no app; with `streams`, it reads what it is sent.
-    struct TakesNone {
-        streams: bool,
+    /// A backup folder with a password for everything, holding one made-up app whose only
+    /// installer is `apk` and is sealed by `protect`.
+    fn locked_app_backup(apk: &[u8]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_path_buf();
+        let app = root.join("apps").join("org.example.locked");
+        fs::create_dir_all(&app).unwrap();
+        let apk_at = app.join("base.apk");
+        fs::write(&apk_at, apk).unwrap();
+        fs::write(app.join(PIECES), format!("base.apk\t{}\n", apk.len())).unwrap();
+        let sum = sha256(&apk_at).unwrap();
+        fs::write(
+            root.join(CHECKSUMS),
+            format!("{sum}  apps/org.example.locked/base.apk\n"),
+        )
+        .unwrap();
+        set_password(&root, "pw", Scope::All).unwrap();
+        protect(&root, &|_| {}).unwrap();
+        (dir, root)
     }
 
-    impl Device for TakesNone {
+    #[test]
+    fn a_locked_app_backup_opens_to_the_same_bytes() {
+        let bytes: &[u8] = b"a made-up installer for the phone";
+        let (_dir, root) = locked_app_backup(bytes);
+        let phone = MadeUpPhone {
+            streams: true,
+            reads: std::sync::Mutex::new(Vec::new()),
+        };
+
+        let (said, failed) = restore_apps(&phone, &root, None, false, &|_| {}).unwrap();
+
+        assert_eq!(failed, 0, "{said}");
+        assert!(said.starts_with("Installed 1 of 1 app."), "{said}");
+        let reads = phone.reads.lock().unwrap();
+        assert_eq!(reads.len(), 1, "{reads:?}");
+        assert_eq!(reads.first().map(Vec::as_slice), Some(bytes));
+        forget(&root);
+    }
+
+    /// A phone with no apps that refuses adb's install; with `streams`, it takes an app sent as a
+    /// stream and keeps its bytes in `reads`.
+    struct MadeUpPhone {
+        streams: bool,
+        reads: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    impl Device for MadeUpPhone {
         fn install_streamed(&self, pieces: &mut [Piece<'_>]) -> StreamedInstall {
             if !self.streams {
                 return StreamedInstall::Without;
             }
-            let read = (pieces[0].open)()
-                .and_then(|(mut from, _)| std::io::copy(&mut from, &mut std::io::sink()));
-            assert!(read.is_err());
-            StreamedInstall::Unreadable(0)
+            let read = pieces.first_mut().and_then(|piece| {
+                (piece.open)().ok().and_then(|(mut from, _)| {
+                    let mut bytes = Vec::new();
+                    from.read_to_end(&mut bytes).ok().map(|_| bytes)
+                })
+            });
+            match read {
+                Some(bytes) => {
+                    self.reads.lock().unwrap().push(bytes);
+                    StreamedInstall::Done
+                }
+                None => StreamedInstall::Unreadable(0),
+            }
         }
 
         fn serial(&self) -> &str {
@@ -734,7 +787,7 @@ mod tests {
         }
 
         fn shell(&self, _: &str) -> Result<String, String> {
-            Ok(String::new())
+            Ok("package:android\n__pb_end=0\n".into())
         }
 
         fn pull(&self, _: &[&str], _: &Path) {}
@@ -766,7 +819,10 @@ mod tests {
 
         for streams in [true, false] {
             let ended = install_by_stream(
-                &TakesNone { streams },
+                &MadeUpPhone {
+                    streams,
+                    reads: std::sync::Mutex::new(Vec::new()),
+                },
                 dir.path(),
                 std::slice::from_ref(&apk),
                 Some(&sums),
@@ -780,6 +836,72 @@ mod tests {
                 why, "its installer files could not be opened on this computer",
                 "streams {streams}"
             );
+        }
+    }
+
+    mod on_phone {
+        use super::*;
+        use crate::phone::{AdbDevice, adb, run, shell};
+
+        fn serial() -> String {
+            std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL")
+        }
+
+        /// A locked backup's app is left out as damaged when its sealed installer is damaged,
+        /// and restored to the phone when it is whole, on Android 14 and Android 6.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_locked_app_is_restored_to_the_phone_and_a_damaged_one_is_not() {
+            let serial = serial();
+            let package = crate::phone::helper::PACKAGE;
+            let apk = crate::phone::helper::APK;
+            assert!(
+                !apk.is_empty(),
+                "Build the helper app first (step 3 of docs/PHONE-CHECKLIST.md): this build has no helper APK."
+            );
+            let uninstall = || {
+                let mut c = adb();
+                c.args(["-s", serial.as_str(), "uninstall", package]);
+                let _ = run(c);
+            };
+            let package_path = || shell(&serial, &format!("pm path {package}"));
+
+            uninstall();
+            let (_dir, root) = locked_app_backup(apk);
+            let sealed = root.join("apps/org.example.locked/base.apk.pbenc");
+            let whole = fs::read(&sealed).unwrap();
+            let mut damaged = whole.clone();
+            let last = damaged.len() - 1;
+            damaged[last] ^= 1;
+            fs::write(&sealed, &damaged).unwrap();
+            let device = AdbDevice::new(serial.clone());
+
+            let (said, failed) = restore_apps(&device, &root, None, false, &|_| {}).unwrap();
+
+            assert!(said.contains("whose installer is damaged"), "{said}");
+            assert_eq!(failed, 1, "{said}");
+            let listed = package_path();
+            assert!(
+                !listed
+                    .lines()
+                    .any(|line| line.trim().starts_with("package:")),
+                "damaged restore installed {package}: {listed}"
+            );
+
+            fs::write(&sealed, &whole).unwrap();
+            let (said, failed) = restore_apps(&device, &root, None, false, &|_| {}).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.contains("Installed 1 of 1 app."), "{said}");
+            let listed = package_path();
+            assert!(
+                listed
+                    .lines()
+                    .any(|line| line.trim().starts_with("package:")),
+                "restored app is not on the phone: {listed}"
+            );
+            uninstall();
+            forget(&root);
         }
     }
 }

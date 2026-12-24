@@ -133,7 +133,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
     and unplug the phone while its pieces are being copied. Back up again with the phone
     plugged in, then restore that app to a phone without it. Look for: after the unplugged run
     the app's folder still holds only its older pieces; after the second run it holds the new
-    pieces and `pieces.txt`; the restore installs the app.
+    pieces and `pieces.txt`; the restore installs the app. With a backup password on, the split
+    app must install too (a hand check, as no app of several pieces is at hand for the tests).
 21. [manual] Back up over Wi-Fi, and turn the phone's Wi-Fi off halfway through the file list or the
     copy. Look for: the job ends on its own (within about six minutes at most) saying the
     phone stopped answering or was disconnected, files copied so far are kept, and the next
@@ -679,3 +680,7 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      Look for: the laptop stays awake until the backup ends and suspends about a minute after.
      `the_desktop_is_asked_when_the_first_job_starts_and_let_go_when_the_last_ends` checks the
      request with a stand-in desktop.
+154. [auto: `an_app_streamed_to_the_phone_is_installed_only_when_it_matches_its_sum`, `a_locked_app_is_restored_to_the_phone_and_a_damaged_one_is_not`] On Android 6 and on
+     Android 7 or newer, restore an app from a backup with a password, once
+     with its installer damaged and once whole. Look for: the damaged one is named as damaged, is
+     not on the phone and leaves no open install session; the whole one is installed.

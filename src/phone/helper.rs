@@ -34,9 +34,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Empty in a build made without the Android tools; see build.rs.
-const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
+pub(crate) const APK: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/helper.apk"));
 
-const PACKAGE: &str = "org.phonebackup.companion";
+pub(crate) const PACKAGE: &str = "org.phonebackup.companion";
 
 /// True for the helper app's package, which is never saved as one of the phone's apps.
 pub(crate) fn is_helper(package: &str) -> bool {

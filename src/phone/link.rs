@@ -1084,6 +1084,29 @@ fn session_in(said: &str) -> Option<u32> {
         .then(|| number.parse().ok())?
 }
 
+/// The number of open install sessions in what `dumpsys package installs` printed: its lines
+/// that start with `Session ` between `Active install sessions:` and the next line ending in
+/// `install sessions:`. Android 6 ends shell lines with `\r\n`, so every line is trimmed.
+#[cfg(test)]
+fn active_sessions(said: &str) -> usize {
+    let mut active = false;
+    let mut count = 0;
+    for line in said.lines() {
+        let line = line.trim();
+        if active {
+            if line.ends_with("install sessions:") {
+                break;
+            }
+            if line.starts_with("Session ") {
+                count += 1;
+            }
+        } else if line == "Active install sessions:" {
+            active = true;
+        }
+    }
+    count
+}
+
 /// True when `install-write` said it took all `size` bytes.
 fn wrote_whole(said: &str, size: u64) -> bool {
     said.lines()
@@ -1658,6 +1681,15 @@ pub(crate) mod tests {
             assert_eq!(done, StreamedInstall::Without);
             assert!(asked(fake).is_empty());
         }
+    }
+
+    #[test]
+    fn only_the_sessions_of_the_active_install_list_are_counted() {
+        let said = "Active install sessions:\r\n  Session 1234: base.apk\r\n\
+                    Historical install sessions:\r\n  Session 5678: old.apk\r\n\
+                    \x20 Session 9012: older.apk\r\n";
+
+        assert_eq!(active_sessions(said), 1);
     }
 
     #[test]
@@ -2521,6 +2553,89 @@ pub(crate) mod tests {
                 assert_eq!(copy.as_ref().map(|l| l.sum.clone()), Some(sum), "{name}");
             }
             exe(&["shell", &format!("rm -rf {on_phone}")]);
+        }
+
+        /// On a real phone or emulator, the helper app streamed to the phone installs only
+        /// when its bytes match the sum listed: a wrong sum is damaged and leaves no package
+        /// or open install session, and the right sum installs it. Android 6 cannot take a
+        /// stream: it is sent nothing.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn an_app_streamed_to_the_phone_is_installed_only_when_it_matches_its_sum() {
+            let serial = serial();
+            let link = Link::new();
+            let package = crate::phone::helper::PACKAGE;
+            let apk = crate::phone::helper::APK;
+            assert!(
+                !apk.is_empty(),
+                "Build the helper app first (step 3 of docs/PHONE-CHECKLIST.md): this build has no helper APK."
+            );
+            let sdk: u32 = crate::phone::shell(&serial, "getprop ro.build.version.sdk")
+                .trim()
+                .parse()
+                .expect("the phone's SDK version");
+            let streaming = sdk >= 24;
+            let uninstall = || {
+                let mut c = adb();
+                c.args(["-s", serial.as_str(), "uninstall", package]);
+                let _ = run(c);
+            };
+            let package_path = || crate::phone::shell(&serial, &format!("pm path {package}"));
+            let sessions = || {
+                let said = crate::phone::shell(&serial, "dumpsys package installs");
+                (active_sessions(&said), said)
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("base.apk");
+            fs::write(&file, apk).unwrap();
+            let right = crate::backup::sha256(&file).unwrap();
+            let wrong = "00".repeat(32);
+            let install = |sum: &str| {
+                let mut pieces = [Piece {
+                    size: apk.len() as u64,
+                    sum,
+                    open: Box::new(|| crate::store::StoredFile::at(&file).open_listed()),
+                }];
+                link.install(&serial, &mut pieces)
+            };
+
+            uninstall();
+            let before = if streaming { Some(sessions()) } else { None };
+            let damaged = install(&wrong);
+            let wanted = match streaming {
+                true => StreamedInstall::Damaged,
+                false => StreamedInstall::Without,
+            };
+            assert_eq!(damaged, wanted, "wrong sum on API {sdk}: {damaged:?}");
+            let listed = package_path();
+            assert!(
+                !listed
+                    .lines()
+                    .any(|line| line.trim().starts_with("package:")),
+                "wrong sum left {package} on the phone (API {sdk}): {listed}"
+            );
+            let done = install(&right);
+            let wanted = match streaming {
+                true => StreamedInstall::Done,
+                false => StreamedInstall::Without,
+            };
+            assert_eq!(done, wanted, "right sum on API {sdk}: {done:?}");
+            let listed = package_path();
+            let has = listed
+                .lines()
+                .any(|line| line.trim().starts_with("package:"));
+            assert_eq!(
+                has, streaming,
+                "right sum on API {sdk} and pm path said: {listed}"
+            );
+            if let Some((before, before_said)) = before {
+                let (after, after_said) = sessions();
+                assert_eq!(
+                    after, before,
+                    "open install sessions on API {sdk}\nbefore:\n{before_said}\nafter:\n{after_said}"
+                );
+            }
+            uninstall();
         }
     }
 }
