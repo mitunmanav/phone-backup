@@ -61,7 +61,7 @@ which test shows it, and how to undo it. A fix is built when its row says so. Tw
 | 8 | built and reviewed on 23 December 2026 | Not measured on a drive; what is spared is one plain copy, as large as the file, for each repeated click. Shown by tests: two clicks on one locked file and one on another make 2 copies in place of 3; a locked file opened again makes no second copy; a second click on a phone file no longer starts its copy again. An open that uses the old copy reads that copy and the locked file whole, so it is not faster |
 | 9 | F25, F27, F28 and F29 built and reviewed on 23 December 2026; F32 left out, see below. F28 with Google's own zip and F29 on **Linux** still have to pass in the checks on GitHub | Not measured in bytes; nothing here writes to the backup drive. Shown by tests: the tools folder is tried once in place of at every look; a folder that is there already is refused before the download of about 8 MB; only the three files that are kept are unpacked |
 | 10 | F43, F26, F14, F59 and F20 built and reviewed on 24 December 2026; nothing run on a **phone** yet, see "Where group 10 stands" | Not measured in bytes. Shown by tests: a locked installer is sent with no open copy on the computer; the helper is sent from memory; a helper the user keeps is not installed again by a restore; its end takes one command in place of up to five; two jobs of one connected phone test its `tar` once in place of twice |
-| 11 | F45 and F16 with F46 built and reviewed on 24 December 2026; F42 waits for the owner. Checklist step 158 has not run on a **phone** yet, and the lines of F45 for **Linux** still have to pass in the checks on GitHub | Not measured in bytes. Shown by tests: an app that needs no plain copy makes no folder in the temp folder; a locked picture message goes to the phone with no open copy on the computer; two batches of picture messages make the inbox once in place of twice |
+| 11 | F45 and F16 with F46 built and reviewed on 24 December 2026; F42 left out, see below. Checklist step 158 has not run on a **phone** yet, and the lines of F45 for **Linux** still have to pass in the checks on GitHub | Not measured in bytes. Shown by tests: an app that needs no plain copy makes no folder in the temp folder; a locked picture message goes to the phone with no open copy on the computer; two batches of picture messages make the inbox once in place of twice |
 
 **Settled in group 4:** F31 first gathered 1 MB, and open photos on the stick went from 60.88 to 61.55 MB. It was not only the test, whose made-up phone hands over a whole photo at once: measured again on the stick with pieces of 64 KB, two rounds
 that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 60.88 with 4 MB (locked: 61.65, 61.71 and 61.03), in 1,250, 520 and 280 writes. So it gathers 4 MB now. Photos larger than 4 MB and videos were not measured this way.
@@ -70,6 +70,9 @@ that agree to 0.02 MB, it wrote 61.00 MB without gathering, 61.55 with 1 MB and 
 
 **F32 is left out:** it could not be made as safe as today. A held file cannot be written, and its folder cannot be renamed, but a junction higher up could be pointed elsewhere while the file was held, and the same path then gave another file. Today's look at the times
 would likely notice that and check the signature again. Holding would also stop the user from replacing adb while the app runs. It spares no writing, only four small looks for each command.
+
+**F42 is left out** (the owner, 24 December 2026): it spares only reading, and little of it. The second walk comes right after the first, when the computer usually still has the folder lists in memory: listing 37,842 files took 0.35 to 0.42 seconds on the SSD each time. A full USB stick was not measured.
+For that, the cleaning would have to be split over the places the listing skips, and each is a chance to miss a leftover. A restore walks the backup twice, as before.
 
 **Limits of group 5:** F5 is for files that are not kept locked, and for the first 200 files of a folder. F18: the old signature of the last list saved counts until the job ends, not only until the list is flushed. A first signing cut off while a password is set is not finished by the next job, so that loop still saves once for each version.
 
@@ -239,7 +242,7 @@ Tests: the fake phone for every answer and every error, then the phone tests on 
 |---|---|---|---|
 | F16, F46 | `src/restore/personal.rs`: attachments go as a stream with `Device::send`; the inbox is made once, and again after a failed batch. **Phone** | What did not end well is removed from the phone and its message left out. The size check on the phone stays | A send that breaks in the middle |
 | F45 | `src/restore/scratch.rs`: sweep at the start as today, make folders at the first copy | The sweep stays at every restore | No copy needed: no folder |
-| F42 | `src/restore/files.rs`: the one walk also cleans; then the places it skips are cleaned (top level, `history`, `apps`, `data`, missing cards) | Every place is still cleaned once | A leftover in each place is gone |
+| F42 **(left out)** | `src/restore/files.rs`: the one walk also cleans; then the places it skips are cleaned (top level, `history`, `apps`, `data`, missing cards) | Every place is still cleaned once | A leftover in each place is gone |
 
 ## Group 12: asking the phone less (phone)
 
