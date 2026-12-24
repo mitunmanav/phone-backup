@@ -6,7 +6,7 @@ use crate::disk::{BackupRel, BackupRoot};
 use crate::drill::sample::{Sample, pick};
 use crate::job::{Msg, stopped};
 use crate::restore::{Scratch, saved_counts};
-use crate::store::{needs_password, own_sum, plain_path, plain_sha256};
+use crate::store::{needs_password, own_sum_until, plain_path, plain_sha256_until};
 use crate::words::{count, files, or_list};
 use std::fs;
 use std::io;
@@ -41,6 +41,9 @@ struct Found {
     no_room: Vec<(String, bool)>,
 }
 
+/// What a test restore says when Stop ends it.
+const STOPPED: &str = "You stopped the test restore. The backup was not changed.";
+
 /// Restores a sample of the backup at `root` to a temporary folder on this computer, never to
 /// a phone: about 50 files from all its folders and its biggest one, every personal-data file
 /// and some app installers. Each copy is checked against the backup's checksums, the personal
@@ -48,6 +51,16 @@ struct Found {
 /// Ok says it passed, Err why it did not, both in words for the user. Nothing in the backup
 /// changes.
 pub fn drill(root: &Path, seed: u64, report: &dyn Fn(Msg)) -> Result<String, String> {
+    drill_until(root, seed, report, &stopped)
+}
+
+/// [`drill`], ending early when `stop` answers true.
+fn drill_until(
+    root: &Path,
+    seed: u64,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
     if needs_password(root, true) {
         return Err("This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".into());
     }
@@ -80,8 +93,8 @@ pub fn drill(root: &Path, seed: u64, report: &dyn Fn(Msg)) -> Result<String, Str
         .chain(apps.iter().map(|a| (a, true)))
         .collect();
     for (n, (rel, app)) in all.iter().enumerate() {
-        if stopped() {
-            return Err("You stopped the test restore. The backup was not changed.".into());
+        if stop() {
+            return Err(STOPPED.into());
         }
         report(Msg::Progress {
             done: n,
@@ -90,9 +103,12 @@ pub fn drill(root: &Path, seed: u64, report: &dyn Fn(Msg)) -> Result<String, Str
         });
         let sum = BackupRel::new(rel).and_then(|r| sums.get(r.as_str()));
         let checked = match sum {
-            Some(sum) => read_back(root, rel, sum, &into, n, *app),
+            Some(sum) => read_back(root, rel, sum, &into, n, *app, stop),
             None => Err(Problem::Unread),
         };
+        if stop() {
+            return Err(STOPPED.into());
+        }
         if let Err(problem) = checked {
             match problem {
                 Problem::NoRoom => found.no_room.push((rel.to_string(), *app)),
@@ -129,21 +145,22 @@ fn read_back(
     into: &Path,
     n: usize,
     app: bool,
+    stop: &dyn Fn() -> bool,
 ) -> Result<(), Problem> {
     let path = root.at(&BackupRel::new(rel).ok_or(Problem::Unread)?);
     let name = plain_path(&path)
         .file_name()
         .map(|f| format!("{n}-{}", f.to_string_lossy()))
         .ok_or(Problem::Unread)?;
-    let copy = match Scratch::opened_if_whole(&path, &name, Some(into), sum) {
+    let copy = match Scratch::opened_if_whole_until(&path, &name, Some(into), sum, stop) {
         Ok(Some(copy)) => copy,
         Ok(None) => return Err(Problem::Changed),
         Err(e) => return Err(problem(&e)),
     };
-    let whole = plain_sha256(&copy)
+    let whole = plain_sha256_until(&copy, stop)
         .ok()
         .map(|own| own.iter().map(|b| format!("{b:02x}")).collect::<String>())
-        .zip(own_sum(&path, Some(sum)))
+        .zip(own_sum_until(&path, Some(sum), stop))
         .is_some_and(|(read, want)| read.eq_ignore_ascii_case(&want));
     let opens = !app || opens_as_installer(&copy);
     let _ = fs::remove_file(&copy);
@@ -319,6 +336,8 @@ fn no_room_words(found: &Found, no_room_files: usize, no_room_apps: usize) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
+    use std::path::PathBuf;
 
     #[test]
     fn a_pass_names_what_came_back() {
@@ -499,5 +518,214 @@ mod tests {
             words(&alone).unwrap_err(),
             "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4. Personal data read back fine: 812 contacts, 1 call. Free some space on the system drive, then try again. The backup was not changed."
         );
+    }
+
+    const BIG: usize = (4 << 18) + 17;
+    const REL: &str = "files/DCIM/big.bin";
+
+    fn content(n: usize) -> Vec<u8> {
+        (0..n).map(|i| (i % 251) as u8).collect()
+    }
+
+    fn plain_file(root: &Path, rel: &str, bytes: &[u8]) -> String {
+        let at = root.join(rel);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(&at, bytes).unwrap();
+        crate::backup::sha256(&at).unwrap()
+    }
+
+    struct SealedTemp(tempfile::TempDir);
+
+    impl SealedTemp {
+        fn path(&self) -> &Path {
+            self.0.path()
+        }
+    }
+
+    impl Drop for SealedTemp {
+        fn drop(&mut self) {
+            crate::password::forget(self.0.path());
+        }
+    }
+
+    fn sealed_file(bytes: &[u8]) -> (SealedTemp, String, String) {
+        let dir = tempfile::tempdir().unwrap();
+        crate::password::set_password(dir.path(), "pw", crate::password::Scope::All).unwrap();
+        let root = SealedTemp(dir);
+        let at = root.path().join(REL);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        let sealed = crate::store::write_file(root.path(), &at, bytes).unwrap();
+        let rel = crate::backup::rel(root.path(), &sealed);
+        let sum = crate::backup::sha256(&sealed).unwrap();
+        (root, rel, sum)
+    }
+
+    struct Stops {
+        copy: PathBuf,
+        count: Cell<usize>,
+        after: usize,
+    }
+
+    impl Stops {
+        fn new(copy: PathBuf, after: usize) -> Self {
+            Self {
+                copy,
+                count: Cell::new(0),
+                after,
+            }
+        }
+
+        fn stop(&self) -> bool {
+            if !self.copy.exists() {
+                return false;
+            }
+            if self.count.get() >= self.after {
+                return true;
+            }
+            self.count.set(self.count.get() + 1);
+            self.count.get() >= self.after
+        }
+    }
+
+    #[test]
+    fn stopping_in_the_first_read_ends_read_back_early_plain_and_sealed() {
+        let bytes = content(BIG);
+
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, &bytes);
+        let into = tempfile::tempdir().unwrap();
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 2
+        };
+        let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::Unread));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+        assert_eq!(fs::read(root.path().join(REL)).unwrap(), bytes);
+
+        let (root, rel, sum) = sealed_file(&bytes);
+        let before = fs::read(root.path().join(&rel)).unwrap();
+        let into = tempfile::tempdir().unwrap();
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 2
+        };
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &stop);
+        assert_eq!(got, Err(Problem::Unread));
+        assert_eq!(asked.get(), 2);
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+        assert_eq!(fs::read(root.path().join(&rel)).unwrap(), before);
+    }
+
+    #[test]
+    fn stopping_in_the_second_read_ends_read_back_early_plain_and_sealed() {
+        let bytes = content(BIG);
+
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, &bytes);
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        let stops = Stops::new(copy.clone(), 2);
+        let got = read_back(root.path(), REL, &sum, into.path(), 0, false, &|| {
+            stops.stop()
+        });
+        assert_eq!(got, Err(Problem::Changed));
+        assert_eq!(stops.count.get(), 2);
+        assert!(!copy.exists());
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+
+        let (root, rel, sum) = sealed_file(&bytes);
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        let stops = Stops::new(copy.clone(), 2);
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
+            stops.stop()
+        });
+        assert_eq!(got, Err(Problem::Changed));
+        assert_eq!(stops.count.get(), 2);
+        assert!(!copy.exists());
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stopping_in_the_third_read_ends_read_back_early_for_a_sealed_file() {
+        let bytes = content(BIG);
+        let (root, rel, sum) = sealed_file(&bytes);
+        let into = tempfile::tempdir().unwrap();
+        let copy = into.path().join("0-big.bin");
+        // How often the second and third read ask when nothing stops them.
+        let never = Stops::new(copy.clone(), usize::MAX);
+        let whole = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
+            never.stop()
+        });
+        assert_eq!(whole, Ok(()));
+        // The second read asks once per 256 KB block and once at the end, so this is early in the
+        // third.
+        let after_second = BIG.div_ceil(1 << 18) + 1 + 3;
+        assert!(
+            after_second + 3 < never.count.get(),
+            "{}",
+            never.count.get()
+        );
+        let stops = Stops::new(copy.clone(), after_second);
+        let got = read_back(root.path(), &rel, &sum, into.path(), 0, false, &|| {
+            stops.stop()
+        });
+        assert_eq!(got, Err(Problem::Changed));
+        assert_eq!(stops.count.get(), after_second);
+        assert!(!copy.exists());
+        assert_eq!(fs::read_dir(into.path()).unwrap().count(), 0);
+    }
+
+    fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+        let mut all = Vec::new();
+        let mut dirs = vec![root.to_path_buf()];
+        while let Some(dir) = dirs.pop() {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    dirs.push(path);
+                } else {
+                    all.push((path.clone(), fs::read(&path).unwrap()));
+                }
+            }
+        }
+        all.sort();
+        all
+    }
+
+    #[test]
+    fn a_whole_test_restore_stopped_mid_file_gives_the_stop_words() {
+        let root = tempfile::tempdir().unwrap();
+        let big = content(BIG);
+        let big_sum = plain_file(root.path(), "files/DCIM/film.mp4", &big);
+        let small_sum = plain_file(root.path(), "files/Movies/note.txt", b"small");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{big_sum}  files/DCIM/film.mp4\n{small_sum}  files/Movies/note.txt\n"),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+        assert!(
+            drill_until(root.path(), 1, &quiet, &|| false)
+                .unwrap()
+                .starts_with("Test restore passed.")
+        );
+        let before = contents(root.path());
+
+        let asked = Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() >= 3
+        };
+        let got = drill_until(root.path(), 1, &quiet, &stop);
+
+        assert_eq!(got, Err(STOPPED.into()));
+        // Once before the file, twice in it, and once after it.
+        assert_eq!(asked.get(), 4);
+        assert_eq!(contents(root.path()), before);
     }
 }

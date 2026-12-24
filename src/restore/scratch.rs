@@ -152,10 +152,21 @@ impl Scratch {
         into: Option<&Path>,
         sum: &str,
     ) -> std::io::Result<Option<PathBuf>> {
+        Self::opened_if_whole_until(local, name, into, sum, &|| false)
+    }
+
+    /// [`Scratch::opened_if_whole`], ending early once `stop` says to.
+    pub(crate) fn opened_if_whole_until(
+        local: &Path,
+        name: &str,
+        into: Option<&Path>,
+        sum: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<PathBuf>> {
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
         room_for(local, into)?;
-        let read = copy_read_hashed(local, &copy)?;
+        let read = copy_read_hashed(local, &copy, stop)?;
         if read.eq_ignore_ascii_case(sum) {
             return Ok(Some(copy));
         }
