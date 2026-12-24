@@ -739,6 +739,14 @@ pub(crate) mod fake {
         Link,
         /// Passes its test, but the phone is gone from the list of devices while it runs.
         LeavesInTest,
+        /// Passes its test, but sends the list without the phone and then with it before
+        /// each real `tar` line's answer, as a phone that left and came back.
+        LeavesEachLine,
+        /// Like `LeavesEachLine`, but its test fails once a real `tar` line ran.
+        LeavesThenUntrusted,
+        /// Passes its test, but closes every connection following the list of devices while
+        /// it runs.
+        EndsFollowInTest,
     }
 
     /// What the fake phone's package manager does.
@@ -1185,12 +1193,37 @@ pub(crate) mod fake {
         if let Some(rest) = line.strip_prefix("cmd package ") {
             return package(&mut socket, rest, packages);
         }
-        if tar == Tar::LeavesInTest && line == crate::phone::tar::probe_line() {
+        let probe = line == crate::phone::tar::probe_line();
+        if tar == Tar::LeavesInTest && probe {
             for follower in followers.lock().unwrap().iter_mut() {
                 follower.write_all(b"0000")?;
             }
         }
-        let mut out = tar_answer(line, phone, tar).unwrap_or_else(|| (phone.shell)(line, phone));
+        if tar == Tar::EndsFollowInTest && probe {
+            for follower in followers.lock().unwrap().drain(..) {
+                let _ = follower.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        let real_tar = !probe && line.starts_with("tar -cf - -C ");
+        if matches!(tar, Tar::LeavesEachLine | Tar::LeavesThenUntrusted) && real_tar {
+            let block = list_block();
+            for follower in followers.lock().unwrap().iter_mut() {
+                let _ = follower.write_all(b"0000");
+                let _ = follower.write_all(block.as_bytes());
+            }
+        }
+        let failed_before = tar == Tar::LeavesThenUntrusted
+            && probe
+            && lines
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.starts_with("tar -cf - -C "));
+        let mut out = if failed_before {
+            crate::phone::tar::write::probe_answer(crate::phone::tar::write::Unreadable::HeaderOnly)
+        } else {
+            tar_answer(line, phone, tar).unwrap_or_else(|| (phone.shell)(line, phone))
+        };
         if fault == Fault::CutShell {
             out.truncate(out.len() / 2);
             if !v2 {

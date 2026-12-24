@@ -492,7 +492,8 @@ impl Link {
     /// be asked that way, that left during the test, or whose leaving would not be heard of does
     /// not stream for the rest of the job.
     pub(crate) fn streams(&self, serial: &str) -> bool {
-        // Asked at every folder, not once a job: the phone may have been away since the last one.
+        // Asked before each `tar` line, not once a job: the phone may have been away since
+        // the last one.
         if let Some(known) = self.server.kept_tar(serial) {
             return known;
         }
@@ -615,12 +616,13 @@ impl Link {
     }
 
     /// [`Link::pull`] for files whose size and time the phone's listing gave. On a phone whose
-    /// `tar` passed its test ([`Link::streams`]), the small files of each phone folder come in
-    /// one `tar` stream (or a few, as long command lines need) instead of one request each, and
-    /// are split into their files as they arrive: each written, hashed and timed as a copy is.
-    /// A file the stream did not bring as listed (missing, cut short, another size or time, a
-    /// link) is then copied alone, as [`Link::pull`] copies it. Big files, and every file on a
-    /// phone whose `tar` is not to be trusted, are copied alone too.
+    /// `tar` passes its test ([`Link::streams`]), asked before each `tar` line, the small files
+    /// of each phone folder come in one `tar` stream (or a few, as long command lines need)
+    /// instead of one request each, and are split into their files as they arrive: each written,
+    /// hashed and timed as a copy is. A file the stream did not bring as listed (missing, cut
+    /// short, another size or time, a link) is then copied alone, as [`Link::pull`] copies it.
+    /// Big files, and every file on a phone whose `tar` is not to be trusted, are copied alone
+    /// too; once a test says no, the rest of the pull is copied alone too.
     pub(crate) fn pull_listed(
         &self,
         serial: &str,
@@ -631,10 +633,13 @@ impl Link {
         let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
         landed.resize_with(count, || None);
         let folders = stream_folders(files, to);
-        if !folders.is_empty() && self.streams(serial) {
+        if !folders.is_empty() {
             let mut go_on = self.go_on(serial);
-            for (dir, all) in &folders {
+            'folders: for (dir, all) in &folders {
                 for part in stream_parts(dir, all, files) {
+                    if !self.streams(serial) {
+                        break 'folders;
+                    }
                     let streamed = self.stream(serial, dir, part, files, count, to, &mut go_on);
                     for (i, copy) in streamed.copies {
                         if let Some(slot) = landed.get_mut(i) {
@@ -2368,20 +2373,26 @@ pub(crate) mod tests {
 
     #[test]
     fn a_phone_whose_leaving_would_not_be_heard_of_does_not_stream_and_is_tested_once_a_job() {
-        for fault in [Fault::FollowEnds, Fault::NoFollow] {
+        use crate::phone::wire::fake::Tar;
+        for (fault, tar) in [
+            (Fault::NoFollow, Tar::Good),
+            (Fault::None, Tar::EndsFollowInTest),
+        ] {
             let fake = FakeServer::start(&[], true);
             fake.fail_with(fault);
+            fake.tar_is(tar);
             let server = Arc::new(fake.server());
 
             for jobs in 1..=2 {
                 let job = job(&fake, &server);
-                assert!(!job.streams(SERIAL), "{fault:?}");
-                assert!(!job.streams(SERIAL), "{fault:?}");
-                assert_eq!(probes(&fake), jobs, "{fault:?}");
+                assert!(!job.streams(SERIAL), "{fault:?} {tar:?}");
+                assert!(!job.streams(SERIAL), "{fault:?} {tar:?}");
+                assert_eq!(probes(&fake), jobs, "{fault:?} {tar:?}");
             }
 
             fake.fail_with(Fault::None);
-            assert!(job(&fake, &server).streams(SERIAL), "{fault:?}");
+            fake.tar_is(Tar::Good);
+            assert!(job(&fake, &server).streams(SERIAL), "{fault:?} {tar:?}");
         }
     }
 
@@ -2459,6 +2470,21 @@ pub(crate) mod tests {
             assert!(!link.streams(SERIAL), "{fault:?}");
             assert_eq!(link.took_over(), 0, "{fault:?}");
         }
+    }
+
+    /// Two phone folders worth a stream, one long enough to need more than one `tar` line.
+    fn two_stream_folders() -> Vec<(String, Vec<u8>)> {
+        let long: Vec<(String, Vec<u8>)> = (0..30)
+            .map(|i| {
+                (
+                    format!("/sdcard/A/IMG_{i:02}_{}.jpg", "n".repeat(100)),
+                    vec![i as u8 + 1; 100 + i],
+                )
+            })
+            .collect();
+        long.into_iter()
+            .chain((0..4).map(|i| (format!("/sdcard/B/{i}.jpg"), vec![b'a' + i as u8; 50 + i])))
+            .collect()
     }
 
     /// A phone folder of small files with names a stream must keep (a space, an accent, a
@@ -2549,6 +2575,56 @@ pub(crate) mod tests {
         assert_eq!(streams_run(&fake), 1);
         // Only the big file came by its own request.
         assert_eq!(fake.recvs.load(Ordering::Relaxed), 1);
+        assert_eq!(link.took_over(), 0);
+    }
+
+    #[test]
+    fn a_phone_that_leaves_between_lines_of_a_job_is_tested_before_each_line() {
+        use crate::phone::wire::fake::Tar;
+        let files = two_stream_folders();
+        let fake = fake_with(&files, Tar::LeavesEachLine);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        let landed = link.pull_listed(SERIAL, &listed(&files), dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            assert_eq!(
+                copy.as_ref().unwrap().sum,
+                crate::backup::sha256(&at).unwrap(),
+                "{remote}"
+            );
+        }
+        let lines = streams_run(&fake);
+        assert!(lines >= 3, "{lines}");
+        assert_eq!(probes(&fake), lines);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_phone_that_leaves_between_lines_and_comes_back_with_a_bad_tar_copies_the_rest_alone() {
+        use crate::phone::wire::fake::Tar;
+        let files = two_stream_folders();
+        let fake = fake_with(&files, Tar::LeavesThenUntrusted);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+
+        let landed = link.pull_listed(SERIAL, &listed(&files), dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            assert_eq!(
+                copy.as_ref().unwrap().sum,
+                crate::backup::sha256(&at).unwrap(),
+                "{remote}"
+            );
+        }
+        assert_eq!(streams_run(&fake), 1);
+        assert_eq!(probes(&fake), 2);
+        assert!(fake.recvs.load(Ordering::Relaxed) > 0);
         assert_eq!(link.took_over(), 0);
     }
 
@@ -2923,19 +2999,26 @@ pub(crate) mod tests {
                 String::from_utf8_lossy(&said).into_owned()
             };
             shell(&format!(
-                "cd {tmp}; mkdir -p pb-tar-probe pb-tar-probe.999999999; echo x > pb-tar-probe/a; mkdir -p pb-tar-probe.1-notes; echo x > pb-tar-probe.notes"
+                "cd {tmp}; mkdir -p pb-tar-probe pb-tar-probe.999999999; echo x > pb-tar-probe/a; echo x > pb-tar-probe.999999998; mkdir -p pb-tar-probe.1-notes; echo x > pb-tar-probe.notes"
             ));
             second.run(&serial, Line::Exec(&tar::probe_line()), COPY);
             let left = shell(&format!("ls {tmp}"));
             shell(&format!(
-                "rm -rf {tmp}/pb-tar-probe.notes {tmp}/pb-tar-probe.1-notes"
+                "rm -rf {tmp}/pb-tar-probe.notes {tmp}/pb-tar-probe.1-notes {tmp}/pb-tar-probe.999999998"
             ));
             let left: Vec<&str> = left
                 .lines()
                 .map(str::trim)
                 .filter(|l| l.starts_with("pb-tar-probe"))
                 .collect();
-            assert_eq!(left, ["pb-tar-probe.1-notes", "pb-tar-probe.notes"]);
+            assert_eq!(
+                left,
+                [
+                    "pb-tar-probe.1-notes",
+                    "pb-tar-probe.999999998",
+                    "pb-tar-probe.notes"
+                ]
+            );
         }
 
         /// On a real phone or emulator, the helper app streamed to the phone installs only

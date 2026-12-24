@@ -414,10 +414,11 @@ pub(crate) fn probe_line() -> String {
     let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
     // Folders left by tests that no longer run go first: the name without a number an older
     // version used, and each name that is ours and a number only, when no program with that
-    // number runs. A folder left by an old test whose number equals this shell's own stays there,
-    // since /proc/$$ exists: the `rm -rf $d` before `mkdir` removes it.
+    // number runs. Only folders are removed, so a plain file with one of these names stays.
+    // A folder left by an old test whose number equals this shell's own stays there, since
+    // /proc/$$ exists: `gone $d` before `mkdir` removes it.
     format!(
-        "exec 2>/dev/null; rm -rf {PROBE_DIR}; for o in {PROBE_DIR}.[0-9]*; do n=${{o#{PROBE_DIR}.}}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || rm -rf $o;; esac; done; d={PROBE_DIR}.$$; rm -rf $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; rm -rf $d",
+        "exec 2>/dev/null; gone() {{ [ ! -d \"$1\" ] || rm -rf \"$1\"; }}; gone {PROBE_DIR}; for o in {PROBE_DIR}.[0-9]*; do n=${{o#{PROBE_DIR}.}}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || gone $o;; esac; done; d={PROBE_DIR}.$$; gone $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; gone $d",
         made.join(" && "),
         names.join(" "),
     )
@@ -1006,10 +1007,10 @@ mod tests {
 
         assert!(line.starts_with("exec 2>/dev/null; "));
         assert!(line.contains(
-            "exec 2>/dev/null; rm -rf /data/local/tmp/pb-tar-probe; for o in /data/local/tmp/pb-tar-probe.[0-9]*; do n=${o#/data/local/tmp/pb-tar-probe.}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || rm -rf $o;; esac; done; d=/data/local/tmp/pb-tar-probe.$$; rm -rf $d; mkdir $d && cd $d && "
+            "exec 2>/dev/null; gone() { [ ! -d \"$1\" ] || rm -rf \"$1\"; }; gone /data/local/tmp/pb-tar-probe; for o in /data/local/tmp/pb-tar-probe.[0-9]*; do n=${o#/data/local/tmp/pb-tar-probe.}; case $n in *[!0-9]*) ;; *) [ -d /proc/$n ] || gone $o;; esac; done; d=/data/local/tmp/pb-tar-probe.$$; gone $d; mkdir $d && cd $d && "
         ));
         assert!(line.contains("chmod 0 b && tar -cf - -C $d 'a' 'b' 'é' 'pb-long-name-"));
-        assert!(line.ends_with("; cd /; rm -rf $d"));
+        assert!(line.ends_with("; cd /; gone $d"));
     }
 
     #[cfg(unix)]
@@ -1021,6 +1022,8 @@ mod tests {
         fs::write(old.join("left.txt"), "old").unwrap();
         let gone = dir.path().join("pb-tar-probe.999999999");
         fs::create_dir(&gone).unwrap();
+        let plain = dir.path().join("pb-tar-probe.999999998");
+        fs::write(&plain, "a file with a test's name").unwrap();
         let running = dir
             .path()
             .join(format!("pb-tar-probe.{}", std::process::id()));
@@ -1041,6 +1044,7 @@ mod tests {
         assert!(probe_passed(&out.stdout));
         assert!(!old.exists());
         assert!(!gone.exists());
+        assert!(plain.exists());
         assert!(running.exists());
         assert!(notes.exists());
         let mut left: Vec<String> = fs::read_dir(dir.path())
@@ -1053,9 +1057,33 @@ mod tests {
             "pb-tar-probe.notes".to_string(),
             "pb-tar-probe.1-notes".to_string(),
             "pb-tar-probe.1.999999999".to_string(),
+            "pb-tar-probe.999999998".to_string(),
         ];
         stay.sort();
         assert_eq!(left, stay);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_probe_line_leaves_a_plain_file_with_the_old_folder_name() {
+        let dir = tempfile::Builder::new().prefix("pb-").tempdir().unwrap();
+        let file = dir.path().join("pb-tar-probe");
+        fs::write(&file, "not a folder").unwrap();
+        let line = probe_line().replace("/data/local/tmp", dir.path().to_str().unwrap());
+
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(line)
+            .output()
+            .unwrap();
+
+        assert!(probe_passed(&out.stdout));
+        assert_eq!(fs::read(&file).unwrap(), b"not a folder");
+        let left: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(left, ["pb-tar-probe".to_string()]);
     }
 
     #[test]
