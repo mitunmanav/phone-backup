@@ -8,6 +8,7 @@ use crate::job::{Msg, stopped};
 use crate::restore::{Scratch, saved_counts};
 use crate::store::{needs_password, own_sum_until, plain_path, plain_sha256_until};
 use crate::words::{count, files, or_list};
+use std::collections::BTreeSet;
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -29,7 +30,10 @@ enum Problem {
 #[derive(Debug, Default)]
 struct Found {
     files: usize,
+    /// The number of apps read back.
     apps: usize,
+    /// The number of app installer files read back: an app may have several.
+    installers: usize,
     /// Each kind of personal data read back, with how many items it holds.
     kinds: Vec<(&'static str, usize)>,
     /// Kinds of personal data that could not be read back.
@@ -117,7 +121,8 @@ fn drill_until(
         }
     }
     found.files = files.len() + data.len();
-    found.apps = apps.len();
+    found.apps = app_count(apps.iter().map(String::as_str));
+    found.installers = apps.len();
     for (name, items) in saved_counts(root) {
         match items {
             Some(n) => found.kinds.push((name, n)),
@@ -205,8 +210,7 @@ fn items(kind: &str, n: usize) -> String {
 /// The result in words: Ok when everything came back whole, Err with what did not.
 fn words(found: &Found) -> Result<String, String> {
     let (no_room_files, no_room_apps) = no_room_counts(found);
-    let tested_files = found.files.saturating_sub(no_room_files);
-    let tested_apps = found.apps.saturating_sub(no_room_apps);
+    let tested = (found.files + found.installers).saturating_sub(found.no_room.len());
     if found.bad.is_empty() && found.unread_kinds.is_empty() {
         if !found.no_room.is_empty() {
             return Err(no_room_words(found, no_room_files, no_room_apps));
@@ -243,7 +247,7 @@ fn words(found: &Found) -> Result<String, String> {
             said += &format!(
                 " {} of the {} read back {words}, for example {}.",
                 count(paths.len()),
-                count(tested_files + tested_apps),
+                count(tested),
                 shown.join(", ")
             );
         }
@@ -279,20 +283,28 @@ fn read_fine(found: &Found) -> String {
     }
 }
 
-/// How many of the files with no room for a test copy are files and app installers.
+/// How many files and apps have no room for a test copy: an app may have several installers.
 fn no_room_counts(found: &Found) -> (usize, usize) {
-    let (mut files, mut apps) = (0, 0);
-    for (_, app) in &found.no_room {
-        if *app {
-            apps += 1;
-        } else {
-            files += 1;
-        }
-    }
+    let files = found.no_room.iter().filter(|(_, app)| !*app).count();
+    let apps = app_count(
+        found
+            .no_room
+            .iter()
+            .filter(|(_, app)| *app)
+            .map(|(path, _)| path.as_str()),
+    );
     (files, apps)
 }
 
-/// "3 files", "2 apps" or "3 files and 2 apps": how many files and app installers.
+/// How many apps the installer files at `paths` belong to: an app may come in several.
+fn app_count<'a>(paths: impl Iterator<Item = &'a str>) -> usize {
+    paths
+        .filter_map(|path| path.split('/').nth(1))
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// "3 files", "2 apps" or "3 files and 2 apps": how many files and apps.
 fn copies(file_count: usize, app_count: usize) -> String {
     let apps = match app_count {
         0 => String::new(),
@@ -344,6 +356,7 @@ mod tests {
         let found = Found {
             files: 51,
             apps: 2,
+            installers: 2,
             kinds: vec![("Contacts", 812), ("Call history", 1)],
             ..Found::default()
         };
@@ -351,6 +364,117 @@ mod tests {
         assert_eq!(
             words(&found).unwrap(),
             "Test restore passed. 51 files and 2 apps came back exactly as they were backed up. Personal data read back fine: 812 contacts, 1 call. The test copies were deleted."
+        );
+    }
+
+    #[test]
+    fn app_count_counts_apps_not_installer_files() {
+        let one = [
+            "apps/com.a/base.apk",
+            "apps/com.a/split_config.en.apk",
+            "apps/com.a/split_config.he.apk",
+            "apps/com.a/split_config.xx.apk",
+            "apps/com.a/split_config.zh.apk",
+        ];
+        let two = [
+            "apps/com.a/base.apk",
+            "apps/com.a/split_config.en.apk",
+            "apps/com.b/base.apk",
+        ];
+        let none: [&str; 0] = [];
+
+        assert_eq!(app_count(one.into_iter()), 1);
+        assert_eq!(app_count(two.into_iter()), 2);
+        assert_eq!(app_count(none.into_iter()), 0);
+    }
+
+    #[test]
+    fn a_pass_counts_apps_not_their_installer_files() {
+        let found = Found {
+            files: 3,
+            apps: 1,
+            installers: 5,
+            ..Found::default()
+        };
+
+        assert_eq!(
+            words(&found).unwrap(),
+            "Test restore passed. 3 files and 1 app came back exactly as they were backed up. The test copies were deleted."
+        );
+    }
+
+    #[test]
+    fn a_failure_counts_installer_files_not_apps() {
+        let found = Found {
+            files: 3,
+            apps: 1,
+            installers: 5,
+            bad: vec![("apps/com.a/split_config.en.apk".into(), Problem::Changed)],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert!(
+            said.contains(
+                "1 of the 8 read back came back different from what was backed up, for example apps/com.a/split_config.en.apk."
+            ),
+            "{said}"
+        );
+    }
+
+    #[test]
+    fn no_room_for_parts_of_one_app_counts_it_once() {
+        let found = Found {
+            files: 3,
+            apps: 2,
+            installers: 6,
+            no_room: vec![
+                ("apps/com.a/base.apk".into(), true),
+                ("apps/com.a/split_config.en.apk".into(), true),
+            ],
+            ..Found::default()
+        };
+
+        let said = words(&found).unwrap_err();
+
+        assert_eq!(
+            said,
+            "The test restore could not finish: this computer has no room for test copies of 1 app, for example apps/com.a/base.apk, apps/com.a/split_config.en.apk. The other 3 files and 1 app came back exactly as they were backed up. Free some space on the system drive, then try again. The backup was not changed."
+        );
+    }
+
+    #[test]
+    fn a_drill_counts_an_app_with_several_parts_once() {
+        let root = tempfile::tempdir().unwrap();
+        let file_sum = plain_file(root.path(), "files/DCIM/photo.jpg", b"photo");
+        let parts = [
+            "apps/com.a/base.apk",
+            "apps/com.a/split_config.en.apk",
+            "apps/com.a/split_config.he.apk",
+        ];
+        let mut checksums = format!("{file_sum}  files/DCIM/photo.jpg\n");
+        for part in parts {
+            let at = root.path().join(part);
+            fs::create_dir_all(at.parent().unwrap()).unwrap();
+            let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
+            zip.start_file(
+                "AndroidManifest.xml",
+                zip::write::SimpleFileOptions::default(),
+            )
+            .unwrap();
+            io::Write::write_all(&mut zip, b"manifest").unwrap();
+            zip.finish().unwrap();
+            checksums += &format!("{}  {part}\n", crate::backup::sha256(&at).unwrap());
+        }
+        fs::write(root.path().join(crate::backup::CHECKSUMS), checksums).unwrap();
+        let quiet = |_: Msg| {};
+
+        let said = drill(root.path(), 1, &quiet).unwrap();
+
+        assert_eq!(
+            said,
+            "Test restore passed. 1 file and 1 app came back exactly as they were backed up. The test copies were deleted."
         );
     }
 
@@ -409,6 +533,7 @@ mod tests {
         let found = Found {
             files: 52,
             apps: 2,
+            installers: 2,
             no_room: vec![("files/DCIM/film.mp4".into(), false)],
             ..Found::default()
         };
@@ -431,6 +556,7 @@ mod tests {
         let found = Found {
             files: 52,
             apps: 2,
+            installers: 2,
             no_room: vec![
                 ("files/DCIM/a.mp4".into(), false),
                 ("files/DCIM/b.mp4".into(), false),
@@ -497,6 +623,7 @@ mod tests {
         let with_others = Found {
             files: 52,
             apps: 2,
+            installers: 2,
             kinds: vec![("Contacts", 812), ("Call history", 1)],
             no_room: vec![("files/DCIM/film.mp4".into(), false)],
             ..Found::default()
