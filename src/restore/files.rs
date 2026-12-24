@@ -72,7 +72,7 @@ fn app_folder(rel: &str) -> bool {
 }
 
 /// Unix seconds of the file's last change, or 0 when unknown.
-fn mtime_of(path: &Path) -> i64 {
+pub(super) fn mtime_of(path: &Path) -> i64 {
     fs::metadata(path)
         .and_then(|m| m.modified())
         .ok()

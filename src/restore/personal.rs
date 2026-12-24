@@ -3,17 +3,19 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
+use crate::disk::{Inside, no_link_below};
 use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
 use crate::library::AsOf;
-use crate::phone::Device;
 use crate::phone::conn::Failure;
 use crate::phone::helper::{self, Helper, Put};
+use crate::phone::{Device, Outgoing, Sent};
+use crate::restore::files::{backup_root, mtime_of};
 use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
     unsendable,
 };
 use crate::restore::scratch::{Scratch, needs_copy};
-use crate::store::{first_locked, plain_path};
+use crate::store::{first_locked, locate, plain_path, plain_size};
 use crate::words::{count, were};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -532,20 +534,37 @@ fn shown_added(before: usize, still: usize, added: usize) -> usize {
     before.saturating_sub(still).min(added)
 }
 
+/// One attachment of a batch on its way to the phone.
+struct Tried {
+    /// Its own name in the backup and in the inbox.
+    name: String,
+    /// Its copy in the backup, sealed or not.
+    local: PathBuf,
+    /// The size of its own bytes, from the backup file; None when it cannot be known.
+    expected: Option<u64>,
+    /// True when its send ended `Sent::Done`, or the push fallback had a file to push for it.
+    sent: bool,
+}
+
 /// The picture message attachments of a backup, pushed to the phone a batch at a time.
-struct Attachments {
+struct Attachments<'a> {
     /// Each attachment's copy in the backup, sealed or not, by its own name.
     by_name: HashMap<String, PathBuf>,
-    /// Plain copies of sealed attachments, in a temporary folder made when one is needed.
+    /// Opens the attachments for the direct way, never through a link.
+    inside: Inside<'a>,
+    /// Plain copies of attachments the direct way did not take, in a temporary folder made
+    /// when one is needed.
     scratch: Scratch,
+    /// True while the inbox was made and the last batch had no attachment missing.
+    inbox_ready: bool,
     /// How many attachments could not be opened or did not reach the phone whole.
     unsent: usize,
     /// Attachments that reached the phone cut short and could not be removed from it.
     cut_short: HashSet<String>,
 }
 
-impl Attachments {
-    fn new(folder: &Path, version: Option<&AsOf>) -> Self {
+impl<'a> Attachments<'a> {
+    fn new(folder: &'a Path, version: Option<&AsOf>) -> Self {
         let by_name = attachments(folder, version)
             .into_values()
             .filter_map(|a| {
@@ -558,7 +577,9 @@ impl Attachments {
             .collect();
         Self {
             by_name,
+            inside: Inside::new(backup_root(folder)),
             scratch: Scratch::new(),
+            inbox_ready: false,
             unsent: 0,
             cut_short: HashSet::new(),
         }
@@ -585,8 +606,12 @@ impl Attachments {
     }
 
     /// Pushes the attachments of `batch` (picture messages) to `inbox`, where the helper reads
-    /// them, opening sealed ones first. Returns the phone paths sent, to remove once added. A
-    /// file that does not arrive whole is removed, so the helper counts its message failed.
+    /// them: sealed ones are opened as they are read straight from the backup, and only what the
+    /// direct way does not take goes by push through plain copies. Every attachment tried is
+    /// checked on the phone; one that did not arrive whole is removed and counted once, and one
+    /// still there keeps its message from the helper. Returns the phone paths to remove once the
+    /// messages were added. `mkdir -p` is sent before the first batch and again only after a
+    /// batch in which an attachment did not arrive.
     fn push(&mut self, device: &dyn Device, inbox: &str, batch: &[&Value]) -> Vec<String> {
         let names: Vec<&str> = batch
             .iter()
@@ -596,66 +621,141 @@ impl Attachments {
         if names.is_empty() {
             return Vec::new();
         }
-        let into = if names
+        if !self.inbox_ready {
+            device.shell_each("mkdir -p", &[inbox]);
+        }
+        let mut tried: Vec<Tried> = names
             .iter()
-            .filter_map(|name| self.by_name.get(*name))
-            .any(|local| needs_copy(local))
-        {
-            self.scratch.batch().ok()
-        } else {
-            None
+            .filter_map(|name| {
+                let local = self.by_name.get(*name)?.clone();
+                let expected = std::fs::metadata(&local)
+                    .ok()
+                    .and_then(|m| plain_size(&local, m.len()));
+                Some(Tried {
+                    name: (*name).to_string(),
+                    local,
+                    expected,
+                    sent: false,
+                })
+            })
+            .collect();
+        let how = match tried.is_empty() {
+            true => Vec::new(),
+            false => send_direct(device, &self.inside, &tried, inbox).unwrap_or_default(),
         };
-        let mut sending: Vec<(&str, PathBuf)> = Vec::new();
-        for name in &names {
-            let Some(local) = self.by_name.get(*name) else {
-                continue;
-            };
-            match Scratch::pushable(local, name, 0, into.as_deref(), false) {
-                Ok((file, _)) => sending.push((name, file)),
-                Err(_) => self.unsent += 1,
+        let mut fallback = Vec::new();
+        for (i, t) in tried.iter_mut().enumerate() {
+            match how.get(i) {
+                Some(Sent::Done) => t.sent = true,
+                Some(Sent::Halted) => {}
+                Some(Sent::Push) | None => fallback.push(i),
             }
         }
-        let files: Vec<PathBuf> = sending.iter().map(|(_, f)| f.clone()).collect();
-        device.shell_each("mkdir -p", &[inbox]);
-        for chunk in files.chunks(100) {
-            let _ = device.push(chunk, &format!("{inbox}/"));
-        }
-        // adb says nothing when a push fails (a full phone): what is in the inbox whole counts.
-        let at: Vec<String> = sending
+        push_fallback(
+            device,
+            &self.inside,
+            &mut self.scratch,
+            inbox,
+            &mut tried,
+            &fallback,
+        );
+        // adb says nothing when a push fails (a full phone), and a direct send can fail after
+        // part went: what is in the inbox at its own size counts.
+        let at: Vec<String> = tried
             .iter()
-            .map(|(n, _)| format!("{inbox}/{n}"))
+            .map(|t| format!("{inbox}/{}", t.name))
             .collect();
         let paths: Vec<&str> = at.iter().map(String::as_str).collect();
         let said = device.shell_each("stat -c '%s %n'", &paths).out;
         let arrived = sizes(&said);
-        let short: Vec<(&str, &str)> = sending
+        let missing: Vec<usize> = tried
             .iter()
-            .zip(&paths)
-            .filter(|((_, file), at)| {
-                arrived.get(**at).copied() != std::fs::metadata(file).ok().map(|m| m.len())
+            .enumerate()
+            .filter(|(i, t)| {
+                let size = arrived.get(paths[*i]).copied();
+                !(t.sent && t.expected.is_some_and(|n| size == Some(n)))
             })
-            .map(|((name, _), at)| (*name, *at))
+            .map(|(i, _)| i)
             .collect();
-        self.unsent += short.len();
-        // A part that arrived cut short goes before the helper reads it: the helper then counts
-        // its message failed instead of adding it with half a picture.
-        let short_at: Vec<&str> = short.iter().map(|(_, at)| *at).collect();
-        device.shell_each("rm -f", &short_at);
+        self.unsent += missing.len();
+        self.inbox_ready = missing.is_empty();
+        // Anything that did not arrive whole goes before the helper reads it: the helper then
+        // counts its message failed instead of adding it with half a picture.
+        let missing_at: Vec<&str> = missing.iter().map(|&i| paths[i]).collect();
+        device.shell_each("rm -f", &missing_at);
         // Any still there, or not known to be gone, keep their message from the helper.
-        let left = device.shell_each("stat -c '%s %n'", &short_at);
+        let left = device.shell_each("stat -c '%s %n'", &missing_at);
         let still = sizes(&left.out);
-        self.cut_short.extend(
-            short
-                .iter()
-                .filter(|(_, at)| still.contains_key(at) || left.unanswered.iter().any(|u| u == at))
-                .map(|(name, _)| name.to_string()),
-        );
-        // The plain copies are on the phone now: gone before the next batch's are made.
-        if let Some(dir) = into {
-            let _ = std::fs::remove_dir_all(dir);
+        for &i in &missing {
+            let at = paths[i];
+            if still.contains_key(at) || left.unanswered.iter().any(|u| u == at) {
+                self.cut_short.insert(tried[i].name.clone());
+            }
         }
         names.iter().map(|n| format!("{inbox}/{n}")).collect()
     }
+}
+
+/// Pushes the `fallback` attachments by `device.push`, through plain copies in `scratch`
+/// where a file needs one. A file reached through a link is skipped and stays unsent. The batch
+/// folder is removed right after the push.
+fn push_fallback(
+    device: &dyn Device,
+    inside: &Inside,
+    scratch: &mut Scratch,
+    inbox: &str,
+    tried: &mut [Tried],
+    fallback: &[usize],
+) {
+    let fallback: Vec<usize> = fallback
+        .iter()
+        .copied()
+        .filter(|&i| no_link_below(inside.root(), &tried[i].local))
+        .collect();
+    let into = if fallback.iter().any(|&i| needs_copy(&tried[i].local)) {
+        scratch.batch().ok()
+    } else {
+        None
+    };
+    let mut files: Vec<PathBuf> = Vec::new();
+    for &i in &fallback {
+        let t = &mut tried[i];
+        if let Ok((file, _)) = Scratch::pushable(&t.local, &t.name, 0, into.as_deref(), false) {
+            t.sent = true;
+            files.push(file);
+        }
+    }
+    for chunk in files.chunks(100) {
+        let _ = device.push(chunk, &format!("{inbox}/"));
+    }
+    if let Some(dir) = into {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Sends `tried` into `inbox` the direct way, each read from the backup through `inside` and
+/// opened as it is read if sealed. None when this phone has no direct way.
+fn send_direct(
+    device: &dyn Device,
+    inside: &Inside,
+    tried: &[Tried],
+    inbox: &str,
+) -> Option<Vec<Sent>> {
+    let mut files: Vec<Outgoing> = tried
+        .iter()
+        .map(|t| {
+            let local = t.local.clone();
+            Outgoing {
+                name: &t.name,
+                mtime: mtime_of(&t.local),
+                open: Box::new(move || {
+                    let stored = locate(&local).ok_or(std::io::ErrorKind::NotFound)?;
+                    stored.open_inside(inside)
+                }),
+            }
+        })
+        .collect();
+    device.send(&mut files, &format!("{inbox}/"))
 }
 
 /// The sizes `stat -c '%s %n'` printed, by path.
@@ -1247,6 +1347,63 @@ mod tests {
             assert!(first.contains("added 1 of 1"), "{first}");
             assert!(second.contains("added 0 of 1"), "{second}");
             assert_eq!(events_titled(&device, &title), 1);
+        }
+
+        /// Checklist step 158: a plain and a sealed picture attachment go straight from the
+        /// backup to a folder of the test's own and arrive as their own bytes on the phone.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn picture_attachments_are_sent_straight_from_the_backup() {
+            use crate::password::{Scope, protect, set_password};
+            struct Gone(String);
+            impl Drop for Gone {
+                fn drop(&mut self) {
+                    let device =
+                        AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+                    let _ = device.shell(&format!("rm -rf {}", crate::phone::sh_quote(&self.0)));
+                }
+            }
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            let phone_dir = "/sdcard/E2E-pictures";
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let _gone = Gone(phone_dir.to_string());
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let data = root.join("data/mms");
+            fs::create_dir_all(&data).unwrap();
+            let plain: &[u8] = b"plain picture bytes";
+            let sealed: &[u8] = b"sealed picture bytes";
+            fs::write(data.join("2_sealed.jpg"), sealed).unwrap();
+            set_password(root, "e2e password", Scope::All).unwrap();
+            protect(root, &|_| {}).unwrap();
+            assert!(data.join("2_sealed.jpg.pbenc").is_file());
+            assert!(!data.join("2_sealed.jpg").exists());
+            fs::write(data.join("1_plain.jpg"), plain).unwrap();
+            let messages = [
+                serde_json::json!({"parts": [{"file": "1_plain.jpg"}]}),
+                serde_json::json!({"parts": [{"file": "2_sealed.jpg"}]}),
+            ];
+            let batch: Vec<&Value> = messages.iter().collect();
+            let mut attachments = Attachments::new(root, None);
+            assert_eq!(
+                attachments.by_name.len(),
+                2,
+                "{:?}",
+                attachments.by_name.keys()
+            );
+            assert!(attachments.by_name.contains_key("1_plain.jpg"));
+            assert!(attachments.by_name.contains_key("2_sealed.jpg"));
+            let _ = attachments.push(&device, phone_dir, &batch);
+            let plain_on_phone = device.exec_out(&format!(
+                "cat {}",
+                crate::phone::sh_quote(&format!("{phone_dir}/1_plain.jpg"))
+            ));
+            let sealed_on_phone = device.exec_out(&format!(
+                "cat {}",
+                crate::phone::sh_quote(&format!("{phone_dir}/2_sealed.jpg"))
+            ));
+            assert_eq!(plain_on_phone, plain);
+            assert_eq!(sealed_on_phone, sealed);
         }
     }
 }

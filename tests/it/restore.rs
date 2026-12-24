@@ -1520,6 +1520,242 @@ fn a_picture_cut_short_that_the_phone_will_not_remove_keeps_its_message_off_the_
     assert!(new.picture_messages().is_empty(), "{said}");
 }
 
+/// A backup in `dest` of `messages` as picture messages, each with its own bytes, made
+/// with a password. Returns the phone it came from and the backup folder.
+fn protected_picture_messages(
+    dest: &std::path::Path,
+    messages: &[(String, Vec<u8>)],
+) -> (FakePhone, std::path::PathBuf) {
+    let old = FakePhone::with_helper();
+    for (i, (name, bytes)) in messages.iter().enumerate() {
+        old.add_picture_message("+919900054321", TIME + i as i64, name, name, bytes);
+    }
+    let s = adb_backup(&old, "Pixel", dest, personal_only(), &quiet).unwrap();
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    set_password(&s.root, "pw", Scope::All).unwrap();
+    protect(&s.root, &quiet).unwrap();
+    (old, s.root)
+}
+
+/// Damages the sealed picture attachment whose name holds `name` in `root`, so what comes
+/// after its first sealed chunk cannot be opened.
+fn damage_sealed_attachment(root: &std::path::Path, name: &str) {
+    let dir = root.join("data/mms");
+    let at = fs::read_dir(&dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| {
+            let file = p
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            file.contains(name) && file.ends_with(".pbenc")
+        })
+        .unwrap_or_else(|| panic!("sealed attachment {name} in {}", dir.display()));
+    let mut bytes = fs::read(&at).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    fs::write(&at, bytes).unwrap();
+}
+
+/// How many times `mkdir -p` was sent for the helper's inbox.
+fn inbox_mkdirs(phone: &FakePhone) -> usize {
+    phone
+        .shell_lines()
+        .iter()
+        .filter(|l| l.starts_with("mkdir -p") && l.contains("/files/in"))
+        .count()
+}
+
+#[test]
+fn a_protected_picture_message_comes_back_straight_from_the_backup() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(new.files_pushed_from_disk(), 0);
+    assert_eq!(new.picture_messages(), old.picture_messages());
+    assert!(
+        !new.paths()
+            .iter()
+            .any(|p| p.contains("companion/files/in/")),
+        "{:?}",
+        new.paths()
+    );
+}
+
+#[test]
+fn a_damaged_sealed_picture_that_left_a_part_in_the_inbox_is_removed() {
+    let dest = folder();
+    let messages = vec![
+        ("BAD.jpg".to_string(), vec![7u8; 1_100_000]),
+        ("GOOD.jpg".to_string(), b"good jpeg".to_vec()),
+    ];
+    let (_old, root) = protected_picture_messages(dest.path(), &messages);
+    damage_sealed_attachment(&root, "BAD.jpg");
+    let new = FakePhone::with_helper();
+    new.leave_partial_sends();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("Picture messages: added 1 of 2."), "{said}");
+    assert_eq!(
+        said.matches("1 picture message attachment could not be copied to the phone")
+            .count(),
+        1,
+        "{said}"
+    );
+    assert!(
+        !new.paths()
+            .iter()
+            .any(|p| p.contains("companion/files/in/")),
+        "{:?}",
+        new.paths()
+    );
+    let pictures = new.picture_messages();
+    assert_eq!(pictures.len(), 1, "{pictures:?}");
+    assert!(pictures[0].0.contains("GOOD.jpg"), "{pictures:?}");
+    let lines = new.shell_lines();
+    let removed = lines
+        .iter()
+        .position(|l| l.starts_with("rm -f") && l.contains("BAD.jpg"));
+    let checked = lines
+        .iter()
+        .rposition(|l| l.starts_with("stat -c") && l.contains("BAD.jpg"));
+    assert!(
+        removed.is_some_and(|r| checked.is_some_and(|c| r < c)),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn a_damaged_sealed_picture_kept_in_the_inbox_keeps_its_message_off_the_phone() {
+    let dest = folder();
+    let messages = vec![
+        ("BAD.jpg".to_string(), vec![7u8; 1_100_000]),
+        ("GOOD.jpg".to_string(), b"good jpeg".to_vec()),
+    ];
+    let (_old, root) = protected_picture_messages(dest.path(), &messages);
+    damage_sealed_attachment(&root, "BAD.jpg");
+    let new = FakePhone::with_helper();
+    new.leave_partial_sends();
+    new.stick("/sdcard/Android/data/org.phonebackup.companion/files/in");
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+    forget(&root);
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("Picture messages: added 1 of 2."), "{said}");
+    assert_eq!(
+        said.matches("1 picture message attachment could not be copied to the phone")
+            .count(),
+        1,
+        "{said}"
+    );
+    let pictures = new.picture_messages();
+    assert_eq!(pictures.len(), 1, "{pictures:?}");
+    assert!(pictures[0].0.contains("GOOD.jpg"), "{pictures:?}");
+}
+
+#[test]
+fn a_protected_picture_message_comes_back_whole_through_copies_too() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+
+    for push_only in [false, true] {
+        let new = FakePhone::with_helper();
+        if push_only {
+            new.push_only();
+        } else {
+            new.fail_direct_sends();
+        }
+        let (said, failed) = restore_version(
+            &new,
+            "Pixel",
+            &root,
+            pick.clone(),
+            None,
+            None,
+            false,
+            &quiet,
+        )
+        .unwrap();
+
+        assert_eq!(failed, 0, "push only {push_only}: {said}");
+        assert_eq!(new.picture_messages(), old.picture_messages());
+    }
+    forget(&root);
+}
+
+#[test]
+fn the_inbox_is_made_again_only_after_a_batch_with_an_attachment_that_did_not_arrive() {
+    let pick = Pick {
+        personal: [false, false, false, true],
+        ..personal_only()
+    };
+    let messages: Vec<(String, Vec<u8>)> = (0..21)
+        .map(|i| (format!("IMG_{i:04}.jpg"), format!("jpeg {i}").into_bytes()))
+        .collect();
+
+    let good_dest = folder();
+    let (_old, good_root) = protected_picture_messages(good_dest.path(), &messages);
+    let good = FakePhone::with_helper();
+    let (said, failed) = restore_version(
+        &good,
+        "Pixel",
+        &good_root,
+        pick.clone(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+    forget(&good_root);
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(inbox_mkdirs(&good), 1, "{:?}", good.shell_lines());
+
+    let bad_dest = folder();
+    let (_old, bad_root) = protected_picture_messages(bad_dest.path(), &messages);
+    damage_sealed_attachment(&bad_root, "IMG_0000.jpg");
+    let bad = FakePhone::with_helper();
+    let (said, failed) =
+        restore_version(&bad, "Pixel", &bad_root, pick, None, None, false, &quiet).unwrap();
+    forget(&bad_root);
+    assert_eq!(failed, 1, "{said}");
+    assert_eq!(inbox_mkdirs(&bad), 2, "{:?}", bad.shell_lines());
+}
+
 #[test]
 fn a_damaged_full_copy_of_contacts_is_named_when_the_plain_one_is_used() {
     let dest = folder();
@@ -2803,6 +3039,66 @@ fn a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere() {
                 "push only: {push_only}"
             );
         }
+    }
+}
+
+/// A plain picture attachment whose backup folder is swapped for a junction before it goes:
+/// the push fallback must not send what the junction leads to.
+#[test]
+fn a_picture_attachment_reached_through_a_link_is_never_sent() {
+    for push_only in [false, true] {
+        let dest = folder();
+        let outside = folder();
+        let old = FakePhone::with_helper();
+        old.add_picture_message("+919900054321", TIME, "The view", "IMG.jpg", b"jpeg bytes");
+        let s = adb_backup(&old, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        let root = s.root;
+        let mms = root.join("data").join("mms");
+        let name = fs::read_dir(&mms)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .find(|e| e.path().extension().is_some_and(|ext| ext == "jpg"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .expect("the saved picture");
+        assert_eq!(b"jpeg bytes".len(), b"SECRETBYTE".len());
+        put(outside.path(), &[(&name, "SECRETBYTE")]);
+        let new = FakePhone::with_helper();
+        if push_only {
+            new.push_only();
+        } else {
+            new.fail_direct_sends();
+        }
+        let elsewhere = outside.path().to_path_buf();
+        new.before_sending(move || {
+            fs::rename(&mms, mms.with_file_name("mms-moved")).unwrap();
+            link_folder(&elsewhere, &mms);
+        });
+        let pick = Pick {
+            personal: [false, false, false, true],
+            ..personal_only()
+        };
+
+        let (said, failed) =
+            restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
+
+        assert_eq!(failed, 1, "push only: {push_only}: {said}");
+        assert!(
+            said.contains("1 picture message attachment could not be copied to the phone"),
+            "push only: {push_only}: {said}"
+        );
+        assert!(
+            new.picture_messages().is_empty(),
+            "push only: {push_only}: {:?}",
+            new.picture_messages()
+        );
+        assert!(
+            !new.paths()
+                .iter()
+                .any(|p| new.file(p).as_deref() == Some(&b"SECRETBYTE"[..])),
+            "push only: {push_only}: {:?}",
+            new.paths()
+        );
     }
 }
 

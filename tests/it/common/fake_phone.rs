@@ -102,6 +102,8 @@ struct State {
     push_only: bool,
     /// The direct way fails for every file, so each goes by push.
     direct_fails: bool,
+    /// A file the direct way fails to read leaves the bytes read so far on the phone.
+    leave_partial_sends: bool,
     /// Runs once, as the first file is sent or pushed to the phone.
     before_sending: Option<Box<dyn FnOnce() + Send>>,
     /// Pushes copy only half of each file, as when the cable is pulled mid-copy.
@@ -821,6 +823,12 @@ impl FakePhone {
         self.state().direct_fails = true;
     }
 
+    /// From now on, a file the direct way fails to read leaves the bytes read so far on the
+    /// phone, as a real phone may.
+    pub fn leave_partial_sends(&self) {
+        self.state().leave_partial_sends = true;
+    }
+
     /// `then` runs once, after the restore has listed the backup and just before the first
     /// file is sent or pushed: someone changing the backup folder mid-restore.
     pub fn before_sending(&self, then: impl FnOnce() + Send + 'static) {
@@ -1326,15 +1334,36 @@ impl Device for FakePhone {
                 return Some(vec![Sent::Push; files.len()]);
             }
         }
+        let leave_partial = self.state().leave_partial_sends;
         let (mut how, mut arriving) = (Vec::new(), Vec::new());
         for file in files.iter_mut() {
             let mut bytes = Vec::new();
-            match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
-                Ok(_) => {
-                    arriving.push((format!("{dir}{}", file.name), bytes, file.mtime));
+            let whole = match (file.open)() {
+                Ok(mut r) => {
+                    let mut buf = [0u8; 64 * 1024];
+                    loop {
+                        match r.read(&mut buf) {
+                            Ok(0) => break Some(true),
+                            Ok(n) => bytes.extend_from_slice(&buf[..n]),
+                            Err(_) => break Some(false),
+                        }
+                    }
+                }
+                Err(_) => None,
+            };
+            let at = format!("{dir}{}", file.name);
+            match whole {
+                Some(true) => {
+                    arriving.push((at, bytes, file.mtime));
                     how.push(Sent::Done);
                 }
-                Err(_) => how.push(Sent::Push),
+                Some(false) => {
+                    if leave_partial {
+                        arriving.push((at, bytes, file.mtime));
+                    }
+                    how.push(Sent::Push);
+                }
+                None => how.push(Sent::Push),
             }
         }
         if !arriving.is_empty() && self.arrive(&[], arriving).is_err() {

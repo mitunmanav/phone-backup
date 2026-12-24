@@ -699,3 +699,7 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
      the same answer both times, and a `tar` that passed is not tested again while the phone stays
      connected; folders left by older tests in /data/local/tmp are gone, the test leaves none of
      its own, and a file there with a similar name stays.
+158. [auto: `picture_attachments_are_sent_straight_from_the_backup`] On Android 6 and on Android
+     14, send picture attachments, one plain and one sealed, from a backup with a password. Look
+     for: both arrive with exactly their own bytes, and the test leaves no folder of its own in
+     /sdcard.

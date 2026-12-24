@@ -1,11 +1,11 @@
 //! Temporary folders for plain copies of files on their way to the phone through adb.exe:
-//! opened sealed files, and files whose path is too long for it. Restored files go this way
-//! only when the direct way (`Device::send`, which sends them as they are read) is missing or
-//! fails; app installers only when the phone does not take them as a stream
-//! (`Device::install_streamed`) or an installer's size cannot be learned. A folder for a batch
-//! is made only when a file of it needs a plain copy, and is deleted when dropped; folders left
-//! by a crash or a killed app are deleted by a later restore once that app is gone, or once they
-//! are a day old.
+//! opened sealed files, and files whose path is too long for it. Restored files and picture
+//! message attachments go this way only when the direct way (`Device::send`, which sends them
+//! as they are read) is missing or fails; app installers only when the phone does not take them
+//! as a stream (`Device::install_streamed`) or an installer's size cannot be learned. A folder
+//! for a batch is made only when a file of it needs a plain copy, and is deleted when dropped;
+//! folders left by a crash or a killed app are deleted by a later restore once that app is
+//! gone, or once they are a day old.
 //!
 //! They are made in the system's temp folder, except on Linux, where that folder is often kept
 //! in memory and only half as big as it (Fedora, Debian 13): a big video or app would not fit.
