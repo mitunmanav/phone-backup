@@ -1402,6 +1402,13 @@ fn same_bytes(mut a: impl Read, mut b: impl Read) -> bool {
     }
 }
 
+/// A time long ago, given to a file to see whether it is saved again. For the tests: not 1970, as
+/// FAT and exFAT drives keep no time before 1980.
+#[cfg(test)]
+pub(crate) fn long_ago() -> std::time::SystemTime {
+    std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)
+}
+
 /// Makes `link` a link to the folder `to`: a junction on Windows. For the tests.
 #[cfg(test)]
 pub(crate) fn link_folder(to: &Path, link: &Path) {

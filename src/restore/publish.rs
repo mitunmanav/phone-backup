@@ -1115,7 +1115,7 @@ mod tests {
         let list = pending_list(&dir.path().join("backup"));
         let held = fs::read(&list).unwrap();
         let file = fs::File::options().write(true).open(&list).unwrap();
-        file.set_modified(UNIX_EPOCH).unwrap();
+        file.set_modified(crate::disk::long_ago()).unwrap();
         drop(file);
 
         // Every file is on the phone by now.
@@ -1123,7 +1123,7 @@ mod tests {
 
         assert_eq!(fs::read(&list).unwrap(), held);
         let when = fs::metadata(&list).unwrap().modified().unwrap();
-        assert_eq!(when, UNIX_EPOCH, "saved again");
+        assert_eq!(when, crate::disk::long_ago(), "saved again");
     }
 
     #[test]

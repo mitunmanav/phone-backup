@@ -336,6 +336,8 @@ jobs:
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
+              --skip restore::a_picture_attachment_reached_through_a_link_is_never_sent
+              --skip export::an_export_file_that_is_a_link_is_replaced_by_a_file
             lib-skip: >-
               --skip library::archive::tests::file_times_come_back_to_the_second
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
@@ -391,6 +393,8 @@ jobs:
               --skip backup::local::tests::a_folder_or_link_in_a_files_place_is_not_its_copy
               --skip backup::local::tests::reads_times_before_1970
               --skip backup::pull::tests::a_junction_swapped_in_mid_batch_refuses_the_later_files
+              --skip backup::pull::tests::a_link_in_the_way_of_a_new_folder_is_not_followed
+              --skip backup::mtp::tests::a_link_swapped_in_while_a_batch_takes_its_places_refuses_the_later_files
               --skip phone::adb::tests::the_adb_that_runs_the_server_is_used
               --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
               --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one
@@ -414,6 +418,8 @@ jobs:
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
+              --skip restore::a_picture_attachment_reached_through_a_link_is_never_sent
+              --skip export::an_export_file_that_is_a_link_is_replaced_by_a_file
             lib-skip: >-
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
               --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
@@ -468,6 +474,8 @@ jobs:
               --skip backup::local::tests::a_folder_or_link_in_a_files_place_is_not_its_copy
               --skip backup::local::tests::reads_times_before_1970
               --skip backup::pull::tests::a_junction_swapped_in_mid_batch_refuses_the_later_files
+              --skip backup::pull::tests::a_link_in_the_way_of_a_new_folder_is_not_followed
+              --skip backup::mtp::tests::a_link_swapped_in_while_a_batch_takes_its_places_refuses_the_later_files
               --skip phone::adb::tests::the_adb_that_runs_the_server_is_used
               --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
               --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one

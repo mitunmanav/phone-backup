@@ -573,12 +573,11 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
 mod tests {
     use super::*;
     use crate::backup::update_sums;
-    use crate::disk::folder_size;
+    use crate::disk::{folder_size, long_ago};
     #[cfg(any(windows, target_os = "linux"))]
     use crate::password::lock_of;
     use crate::password::{forget, set_password};
     use crate::store::{read_file, write_file};
-    use std::time::UNIX_EPOCH;
 
     fn put(root: &Path, files: &[(&str, &str)]) {
         fs::create_dir_all(root).unwrap();
@@ -793,13 +792,13 @@ mod tests {
         let list = "files/a_b.jpg\t/sdcard/a:b.jpg\n";
         put(&b, &[("files/a_b.jpg", "renamed"), (RENAMED, list)]);
         let file = fs::File::options().write(true).open(b.join(RENAMED));
-        file.unwrap().set_modified(UNIX_EPOCH).unwrap();
+        file.unwrap().set_modified(long_ago()).unwrap();
 
         merge_backups(&a, &b, &|_| {}).unwrap();
 
         assert_eq!(fs::read_to_string(b.join(RENAMED)).unwrap(), list);
         let when = fs::metadata(b.join(RENAMED)).unwrap().modified().unwrap();
-        assert_eq!(when, UNIX_EPOCH, "saved again");
+        assert_eq!(when, long_ago(), "saved again");
     }
 
     /// The changes a backup that was cut short left beside the list go into it, as before, and

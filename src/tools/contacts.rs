@@ -367,7 +367,6 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::UNIX_EPOCH;
 
     fn card(lines: &str) -> String {
         format!(
@@ -454,11 +453,11 @@ mod tests {
     /// Dates the file at `path` long ago, so that saving it again shows.
     fn date_long_ago(path: &Path) {
         let file = fs::File::options().write(true).open(path).unwrap();
-        file.set_modified(UNIX_EPOCH).unwrap();
+        file.set_modified(crate::disk::long_ago()).unwrap();
     }
 
     fn saved_again(path: &Path) -> bool {
-        fs::metadata(path).unwrap().modified().unwrap() != UNIX_EPOCH
+        fs::metadata(path).unwrap().modified().unwrap() != crate::disk::long_ago()
     }
 
     #[test]

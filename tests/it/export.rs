@@ -7,7 +7,7 @@ use phone_backup::{password, store};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::time::{Duration, UNIX_EPOCH};
 
 const NASTY: &str = "Hi, \"you\"\nline two 😀 <script>alert(1)</script> & done";
 
@@ -176,9 +176,11 @@ fn an_export_with_nothing_new_leaves_its_files_as_they_are() {
         .map(|e| e.unwrap().path())
         .collect();
     assert_eq!(files.len(), 8, "{files:?}");
+    // Not 1970: FAT and exFAT drives keep no time before 1980.
+    let long_ago = UNIX_EPOCH + Duration::from_secs(1_000_000_000);
     for file in &files {
         let file = fs::File::options().write(true).open(file).unwrap();
-        file.set_modified(UNIX_EPOCH).unwrap();
+        file.set_modified(long_ago).unwrap();
     }
 
     let again = export(root.path(), &|_| {}).unwrap();
@@ -186,7 +188,7 @@ fn an_export_with_nothing_new_leaves_its_files_as_they_are() {
     assert_eq!(again, first);
     for file in &files {
         let when = fs::metadata(file).unwrap().modified().unwrap();
-        assert_eq!(when, UNIX_EPOCH, "saved again: {}", file.display());
+        assert_eq!(when, long_ago, "saved again: {}", file.display());
     }
 }
 
