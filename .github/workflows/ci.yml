@@ -13,6 +13,11 @@ on:
 permissions:
   contents: read
 
+# Built dependencies are kept between runs (rust-cache). Only main's runs save them: a branch can
+# read the caches of main and its own, never another branch's, and every branch saving its own
+# went over GitHub's 10 GB, which threw main's away. So a new branch found none and its Windows
+# checks took up to 44 minutes, not 15. When main has none (a new Rust version, or a week without a run),
+# start CI by hand on main once.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -61,6 +66,8 @@ jobs:
           components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -201,6 +208,8 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The window program and the library, with every test, as the Windows job checks them.
       - name: Run Clippy
@@ -291,6 +300,8 @@ jobs:
           toolchain: 1.100.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -524,6 +535,8 @@ jobs:
           toolchain: 1.100.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Make the drive
         id: drive
@@ -570,6 +583,8 @@ jobs:
           toolchain: 1.100.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the program
         run: |
@@ -652,6 +667,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: fuzz
 
       - name: Build every fuzz target
