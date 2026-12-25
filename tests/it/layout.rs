@@ -531,24 +531,25 @@ fn a_push_trigger_is_read_up_to_the_next_trigger() {
     );
 }
 
-/// The modules around line `n`, innermost first: every less-indented line above it that opens
-/// a `mod`.
-fn mods_around<'a>(lines: &[&'a str], n: usize) -> Vec<&'a str> {
-    let mut depth = indent(lines[n]);
-    let mut out = Vec::new();
-    for line in lines[..n].iter().rev() {
-        if line.trim().is_empty() || indent(line) >= depth {
-            continue;
-        }
-        depth = indent(line);
-        if let Some(name) = enclosing_mod(&[line], depth + 1) {
-            out.push(name);
-        }
-        if depth == 0 {
-            break;
-        }
-    }
-    out
+/// The modules around each line, innermost first: every less-indented line above it that opens
+/// a `mod`. Read in one pass from the top, as looking back from each line in turn took most of
+/// the scenario tests' time.
+fn mods_around_each<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // The lines the next one may sit in, outermost first: each is indented more than the last.
+    let mut open: Vec<(usize, Option<&'a str>)> = Vec::new();
+    lines
+        .iter()
+        .map(|line| {
+            let depth = indent(line);
+            let around = open.iter().rev().filter(|(d, _)| *d < depth);
+            let mods = around.filter_map(|(_, name)| *name).collect();
+            if !line.trim().is_empty() {
+                open.retain(|(d, _)| *d < depth);
+                open.push((depth, enclosing_mod(&[line], depth + 1)));
+            }
+            mods
+        })
+        .collect()
 }
 
 /// The name of the function line `n` sits in, the innermost one.
@@ -569,9 +570,10 @@ fn fn_around<'a>(lines: &[&'a str], n: usize) -> &'a str {
 /// each line's number, its text and the modules around it.
 fn test_lines<'a>(rel: &str, text: &'a str) -> Vec<(usize, &'a str, Vec<&'a str>)> {
     let lines: Vec<&str> = text.lines().collect();
-    (0..lines.len())
-        .filter_map(|n| {
-            let mods = mods_around(&lines, n);
+    mods_around_each(&lines)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, mods)| {
             let test = rel.starts_with("tests/")
                 || mods.iter().any(|m| ["tests", "speed", "big"].contains(m));
             test.then(|| (n, lines[n], mods))
@@ -744,9 +746,10 @@ fn a_static_stop_or_pause_button_is_found() {
 /// Each `on_phone` test in `text`, with whether it is ignored until a phone is set.
 fn phone_tests(text: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = text.lines().collect();
+    let mods = mods_around_each(&lines);
     let mut out = Vec::new();
     for (n, line) in lines.iter().enumerate() {
-        if line.trim() != "#[test]" || !mods_around(&lines, n).contains(&"on_phone") {
+        if line.trim() != "#[test]" || !mods[n].contains(&"on_phone") {
             continue;
         }
         let rest = &lines[n + 1..];
