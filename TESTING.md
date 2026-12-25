@@ -45,6 +45,16 @@ One timing run (`cargo speed` itself runs them all):
 cargo test --release --lib -- --ignored --nocapture disk::staging::tests::speed::
 ```
 
+While trying ideas out, `cargo try-speed` runs one of the library's timing runs in a build that
+takes about 20 seconds after a change, not 4 minutes:
+
+```sh
+cargo try-speed checksums::tests::speed::sums
+```
+
+It leaves out whole-program optimization, so the app's own code can take up to 1.5 times as long:
+compare its numbers only with each other. Numbers to keep come from `cargo speed`.
+
 ## Timing runs
 
 `cargo speed` runs every `mod speed` test. Each prints a line that starts with its short name,
