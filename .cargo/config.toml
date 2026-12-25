@@ -4,6 +4,7 @@
 #   cargo full     medium + the slow and internet tests, all failures listed (no phone)
 #   cargo phone    the tests that change a real phone or emulator; set PB_E2E_SERIAL first
 #   cargo speed    timing runs, in a release build, one test at a time
+#   cargo try-speed <name>   one of the library's timing runs, in a build that takes seconds
 [alias]
 quick = "test --lib --bins"
 medium = "test --lib --bins --tests"
@@ -11,6 +12,7 @@ full = "test --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:
 phone = "test --no-fail-fast -- --ignored --test-threads=1 on_phone::"
 # --release is in the alias itself: cargo puts words typed after an alias at its end, past `--`.
 speed = "test --release --no-fail-fast -- --ignored --nocapture --test-threads=1 speed::"
+try-speed = "test --profile timing --lib -- --ignored --nocapture --test-threads=1"
 
 # The C runtime is built into the exe, so no PC needs the Visual C++ runtime installed.
 [target.x86_64-pc-windows-msvc]
