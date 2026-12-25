@@ -2359,6 +2359,39 @@ fn the_site_check_runs_only_packages_from_its_lock_file() {
     }
 }
 
+/// The jobs of a workflow that set no time limit of their own.
+fn jobs_without_a_time_limit(workflow: &str) -> Vec<&str> {
+    let names = workflow
+        .lines()
+        .skip_while(|l| *l != "jobs:")
+        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|name| !name.starts_with([' ', '#']));
+    names
+        .filter(|name| {
+            let lines = job(workflow, name);
+            !lines.iter().any(|l| l.starts_with("    timeout-minutes: "))
+        })
+        .collect()
+}
+
+#[test]
+fn every_ci_job_has_a_time_limit() {
+    let ci = read(".github/workflows/ci.yml");
+
+    assert_eq!(
+        jobs_without_a_time_limit(&ci),
+        Vec::<&str>::new(),
+        "ci.yml: give the job a `timeout-minutes`, or a hung test holds the run for six hours."
+    );
+}
+
+#[test]
+fn a_job_without_a_time_limit_is_found() {
+    let ci = "on: push\njobs:\n  a:\n    timeout-minutes: 5\n  b:\n    steps:\n      - run: x\n        timeout-minutes: 5\n";
+
+    assert_eq!(jobs_without_a_time_limit(ci), ["b"]);
+}
+
 #[test]
 fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
     let ci = read(".github/workflows/ci.yml");
