@@ -24,19 +24,11 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  phone:
-    name: Emulator API ${{ matrix.api-level }}
+  # The phone helper and the tests, built once for the emulators below.
+  build:
+    name: Build phone tests
     runs-on: ubuntu-latest
-    timeout-minutes: 90
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - api-level: 34
-            arch: x86_64
-          # The 64-bit Android 6 image crashes apps on these runners ("Unexpected CPU variant").
-          - api-level: 23
-            arch: x86
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,11 +50,63 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      # Built before the emulator starts, so its time is spent testing. Every phone test is in
-      # the library, so the window and its crates, most of the build, stay out. The run below
-      # must leave them out too, or cargo builds it all again.
+      # Every phone test is in the library, so the window and its crates, most of the build,
+      # stay out.
       - name: Build tests
-        run: cargo test --locked --no-default-features --lib --no-run
+        run: |
+          mkdir test-programs
+          cargo test --locked --no-default-features --lib --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .executable' |
+            while read -r program; do cp "$program" test-programs/phone_backup; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: phone-tests-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
+
+  phone:
+    name: Emulator API ${{ matrix.api-level }} (${{ matrix.part }} of 2)
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        api-level: [34, 23]
+        # Half of the tests each, every other one, on an emulator of its own.
+        part: [1, 2]
+        include:
+          - api-level: 34
+            arch: x86_64
+          # The 64-bit Android 6 image crashes apps on these runners ("Unexpected CPU variant").
+          - api-level: 23
+            arch: x86
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: phone-tests-${{ github.sha }}
+          path: test-programs
+
+      # Skipped: the MTP test (an emulator has no USB file transfer) and the pending picture
+      # message test, which needs a tap to make the helper the messages app
+      # (docs/PHONE-CHECKLIST.md, step 27), and one that fails on these emulators for a reason
+      # not yet fixed: a name with a line break (step 19).
+      - name: Pick this emulator's half of the tests
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          chmod +x test-programs/phone_backup
+          ./test-programs/phone_backup --list --format terse --ignored on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved | sed -n 's/: test$//p' > all.txt
+          awk -v part="$PART" 'NR % 2 == part % 2' all.txt > half.txt
+          echo "$(wc -l < half.txt) of $(wc -l < all.txt) tests:"
+          cat half.txt
+          test -s half.txt
 
       - name: Enable KVM
         run: |
@@ -94,11 +138,8 @@ jobs:
       # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
       # again if the phone's shell was cut off before the seed's last line (it can be, early on),
       # adds the emulator over TCP too, prints what its shell tools can do (they differ by
-      # Android version), then runs `cargo phone` for the library, with the phone's warnings when
-      # a test fails. Skipped: the MTP test (an emulator has no USB file transfer) and the
-      # pending picture message test, which needs a tap to make the helper the messages app
-      # (docs/PHONE-CHECKLIST.md, step 27), and one that fails on these emulators for a reason
-      # not yet fixed: a name with a line break (step 19).
+      # Android version), then runs its half of the `cargo phone` tests, with the phone's
+      # warnings when a test fails.
       - name: Run phone tests
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
@@ -117,4 +158,4 @@ jobs:
             sleep 15
             adb connect 127.0.0.1:5555
             adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; grep /storage /proc/mounts; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
-            cargo test --locked --no-default-features --lib --no-fail-fast -- --ignored --test-threads=1 on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }
+            ./test-programs/phone_backup --ignored --exact --test-threads=1 $(cat half.txt) || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }
