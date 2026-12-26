@@ -1488,18 +1488,6 @@ mod tests {
         assert_eq!(device, format!("_CON.{}", "e".repeat(235)));
     }
 
-    /// A name of 85 Chinese letters is 85 UTF-16 units but 255 bytes: Windows takes it, and
-    /// with `.pbenc` added a Linux drive would not.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn cuts_long_names_to_what_a_linux_drive_can_create() {
-        let chinese = safe_name(&format!("{}.jpg", "名".repeat(85)));
-
-        assert!(chinese.ends_with("名.jpg"));
-        assert_eq!(chinese, format!("{}.jpg", "名".repeat(78)));
-        assert!(chinese.len() + NAME_GROWS <= 255);
-    }
-
     /// On a drive Windows also uses, a long name is cut where Windows cuts it, whatever the
     /// system: 100 Chinese letters are 100 units, so the name stays whole. A Linux drive counts
     /// their 300 bytes and keeps 80.

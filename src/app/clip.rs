@@ -457,6 +457,12 @@ mod tests {
         use windows_sys::Win32::System::DataExchange::{
             CloseClipboard, EmptyClipboard, IsClipboardFormatAvailable, OpenClipboard,
         };
+        // The computer's one real clipboard: another program or a locked screen can hold it, and
+        // this test wipes what the user copied. GitHub's computers set CI and always run it.
+        if std::env::var_os("CI").is_none() {
+            eprintln!("CI is not set: the real clipboard was left alone");
+            return;
+        }
 
         let copied = windows::copy_unkept("ABCD-EFGH");
 

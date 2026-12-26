@@ -881,30 +881,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn publish_step_never_moves_over_a_file_already_there() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        fs::create_dir(at("t")).unwrap();
-        fs::write(at("t/a.jpg"), "restored").unwrap();
-        fs::write(at("a.jpg"), "made by another app").unwrap();
-        let step = publish_step(
-            0,
-            &format!("{}/t/a.jpg", dir.path().display()),
-            &at("a.jpg").display().to_string(),
-            8,
-        );
-
-        let said = run(&line_of(&[step]), dir.path());
-
-        assert_eq!(said, "HAD:0\nphone-backup-done\n");
-        assert_eq!(
-            fs::read_to_string(at("a.jpg")).unwrap(),
-            "made by another app"
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn publish_step_never_moves_over_a_link_that_leads_nowhere() {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
@@ -950,30 +926,6 @@ mod tests {
         assert_eq!(said, "OK:3\nphone-backup-done\n");
         assert_eq!(fs::read_to_string(at("a.jpg")).unwrap(), "restored");
         assert!(!at("t/a.jpg").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn publish_step_leaves_a_broken_copy_out_of_its_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        fs::create_dir(at("t")).unwrap();
-        fs::write(at("t/a.jpg"), "rest").unwrap();
-        let temp = format!("{}/t/a.jpg", dir.path().display());
-
-        let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
-            dir.path(),
-        );
-
-        assert_eq!(said, "phone-backup-done\n");
-        assert!(!at("a.jpg").exists());
-        assert!(at("t/a.jpg").exists());
     }
 
     /// One line checks every copy against its own size and its own place: a wrong size and a

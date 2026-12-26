@@ -526,6 +526,9 @@ mod tests {
 
     #[test]
     fn esc_that_closes_a_dialog_leaves_the_page_where_it_is() {
+        let _alone = crate::jobs::FILE_DIALOG_TESTS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let mut app = app();
         app.tab = Tab::Privacy;
         esc_frame(&mut app, true);

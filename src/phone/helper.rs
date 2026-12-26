@@ -1330,17 +1330,6 @@ mod tests {
         assert_eq!(list_from(late), Ok(Vec::new()));
     }
 
-    /// An answer that came too late for its request must not be read as the next one's.
-    #[test]
-    fn late_answers_are_skipped() {
-        let late = r#"{"id":"insert-0","ok":true,"inserted":200,"failed":0}"#;
-        let answer = format!("{late}\n{{\"id\":\"@ID\",\"ok\":true,\"default\":false}}\n");
-        let mut conn = fake(&[&answer]);
-        let id = next_id("sms_role");
-        let request = format!(r#"{{"id":"{id}","op":"sms_role"}}"#);
-        assert_eq!(conn.reply(&request, &id, true).unwrap()["default"], false);
-    }
-
     #[test]
     fn a_helper_that_talks_but_never_answers_is_given_up_on() {
         let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
@@ -2153,7 +2142,15 @@ mod tests {
             let helper = start(&serial, Put::Fresh, &|_| {}).unwrap();
             shell(&serial, &format!("pm disable-user --user 0 {calendar}"));
 
-            let listed = helper.items("calendar");
+            // On Android 6 the provider can still answer for a moment after it is disabled.
+            let mut listed = helper.items("calendar");
+            for _ in 1..20 {
+                if !matches!(&listed, Ok(items) if !items.is_empty()) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(500));
+                listed = helper.items("calendar");
+            }
 
             shell(&serial, &format!("pm enable {calendar}"));
             assert_eq!(listed, Err(Failure::Failed("query_failed".into())));

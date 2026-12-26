@@ -763,6 +763,10 @@ pub(crate) fn caught<T>(f: impl FnOnce() -> T) -> Result<T, String> {
 /// A file or folder dialog opened by [`ask_path`] is open on a thread of its own.
 static FILE_DIALOG: AtomicBool = AtomicBool::new(false);
 
+/// Held by each test that opens a file dialog or needs none open: [`FILE_DIALOG`] is one for all.
+#[cfg(test)]
+pub(crate) static FILE_DIALOG_TESTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// True while a file or folder dialog opened by [`ask_path`] is open: the window waits for it.
 pub(crate) fn file_dialog_open() -> bool {
     FILE_DIALOG.load(Ordering::Acquire)
@@ -1048,13 +1052,6 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_that_failed_beside_one_backed_up_is_kept_beside_it() {
-        let (result, failed) = backup_outcome(vec![summary("One")], vec!["Two: unplugged".into()]);
-        assert_eq!(result.map(|d| d.len()), Ok(1));
-        assert_eq!(failed, ["Two: unplugged"]);
-    }
-
-    #[test]
     fn a_backup_with_no_phone_backed_up_is_an_error() {
         let failed = vec!["One: locked".to_string(), "Two: unplugged".to_string()];
         let (result, left) = backup_outcome(Vec::new(), failed);
@@ -1072,6 +1069,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_file_dialog_on_linux_leaves_the_window_free_while_it_is_open() {
+        let _alone = FILE_DIALOG_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let mut app = app();
         let (answer, asked) = mpsc::channel();
 

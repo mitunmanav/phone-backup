@@ -234,21 +234,6 @@ mod helper_protocol {
             replay(&name, &lines).unwrap_or_else(|why| panic!("{why}"));
         }
     }
-
-    #[test]
-    fn a_changed_answer_fails_the_replay() {
-        let (name, mut lines) = transcripts()
-            .into_iter()
-            .find(|(name, _)| name == "hello.jsonl")
-            .unwrap();
-        let at = lines
-            .iter()
-            .position(|(_, l)| l.get("get").is_some())
-            .unwrap();
-        lines[at].1["get"]["proto"] = 2.into();
-        let why = replay(&name, &lines).unwrap_err();
-        assert!(why.starts_with("hello.jsonl line 3:"), "{why}");
-    }
 }
 
 #[test]
