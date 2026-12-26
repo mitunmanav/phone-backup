@@ -44,7 +44,17 @@ jobs:
             exit 1
           fi
 
+      # The phone helper is built again only when something it is made from has changed. It is kept
+      # only after a run that passed, so its own tests have passed on the same files.
+      - name: Fetch the companion app built before
+        id: helper
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: companion/build/outputs/apk/release/companion-release.apk
+          key: helper-tested-java21-${{ runner.os }}-${{ hashFiles('companion/**', 'tests/it/data/helper-protocol/**') }}
+
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.helper.outputs.cache-hit != 'true'
         with:
           distribution: temurin
           java-version: 21
@@ -53,6 +63,7 @@ jobs:
 
       # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
       - name: Build companion app
+        if: steps.helper.outputs.cache-hit != 'true'
         run: companion\gradlew.bat -p companion test assembleRelease
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
