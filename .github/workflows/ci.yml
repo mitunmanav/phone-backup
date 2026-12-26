@@ -704,6 +704,9 @@ jobs:
     # The drive's file system, for the tests that check the app tells which kind it is on.
     env:
       PB_DRIVE_FS: ${{ matrix.fs }}
+      # One test at a time on the kernel's NTFS driver. With four, it now and then stopped for good
+      # (Linux 7.0, a warning in ntfs_writepages, then every write waits), and the job with it.
+      RUST_TEST_THREADS: ${{ matrix.fs == 'ntfs' && 1 || 4 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
