@@ -91,6 +91,23 @@ jobs:
           path: ${{ runner.temp }}/across/
           retention-days: 1
 
+      # The scenario tests as built above, for "Backups across systems" below to run: building
+      # them again there took minutes, for one test that takes less than a second.
+      - name: Keep the scenario tests
+        shell: bash
+        run: |
+          mkdir test-programs
+          cargo test --locked --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "it") | .executable' | tr -d '\r' |
+            while read -r program; do cp "$program" test-programs/it.exe; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-tests-windows-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
+
       # Downloads Google's adb the way the app does, so the signature check is tried on the
       # real file.
       - name: Check the adb download
@@ -226,6 +243,21 @@ jobs:
           path: ${{ runner.temp }}/across/
           retention-days: 1
 
+      # As on Windows: the built scenario tests, for "Backups across systems" below.
+      - name: Keep the scenario tests
+        run: |
+          mkdir test-programs
+          cargo test --locked --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "it") | .executable' |
+            while read -r program; do cp "$program" test-programs/it; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-tests-linux-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
+
       # The window opens and draws on Linux: under X11 (Xvfb), with Mesa's software drawing, on
       # made-up test data (PB_FIXTURE, see src/app/fixture.rs). It saves a picture of itself and
       # closes; the picture is kept on the run's page.
@@ -277,31 +309,37 @@ jobs:
           - reads: Windows backup on Linux
             os: ubuntu-latest
             from: windows
+            tests: linux
           - reads: Linux backup on Windows
             os: windows-latest
             from: linux
+            tests: windows
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
-        with:
-          toolchain: 1.100.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: backup-from-${{ matrix.from }}-${{ github.sha }}
           path: ${{ runner.temp }}/across
 
+      # The scenario tests this system's own test job built.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scenario-tests-${{ matrix.tests }}-${{ github.sha }}
+          path: test-programs
+
       - name: Check and restore the other system's backup
         shell: bash
         env:
           PB_ACROSS_IN: ${{ runner.temp }}/across
-        run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was
+        # A name that matches no test passes with "0 passed", so the count is checked.
+        run: |
+          chmod +x test-programs/*
+          ./test-programs/it --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was | tee result.txt
+          grep -q "1 passed" result.txt
 
   # USB drives on Linux are FAT32, exFAT or NTFS, and home folders often btrfs: each behaves
   # differently from the runner's own disk (names, case, links, times). The scenario tests and the
