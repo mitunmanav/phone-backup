@@ -2396,18 +2396,18 @@ fn a_job_without_a_time_limit_is_found() {
 }
 
 #[test]
-fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
+fn ci_packages_the_exe_the_test_build_made_and_still_checks_it() {
     let ci = read(".github/workflows/ci.yml");
     let store = job(&ci, "store-package");
     let has = |want: &str| store.iter().any(|l| l.contains(want));
-    // The release exe takes the longest step of a run to build; the checks job has built it.
+    // The release exe takes the longest step of a run to build; the test-build job has built it.
     assert!(
         !has("cargo build"),
-        "ci.yml: store-package builds the app again. Package the exe the checks job uploaded."
+        "ci.yml: store-package builds the app again. Package the exe the test-build job uploaded."
     );
     assert!(
-        has("needs: checks") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
-        "ci.yml: store-package must take the exe from the checks job's test build."
+        has("needs: test-build") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
+        "ci.yml: store-package must take the exe from the test-build job."
     );
     for step in [
         "PB_FIXTURE: unknown word",

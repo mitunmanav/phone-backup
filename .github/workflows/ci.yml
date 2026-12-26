@@ -106,6 +106,40 @@ jobs:
       - name: Check the adb download
         run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
 
+  # The release exe, with its phone helper, beside the tests above and not after them: the build
+  # is the longest step after the tests.
+  test-build:
+    name: Windows test build
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # The helper is built first here: build.rs fails rather than build without it.
+      PB_REQUIRE_HELPER: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so the token is not left on disk for build scripts to read.
+          persist-credentials: false
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 21
+          # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
+          cache: gradle
+
+      - name: Build companion app
+        run: companion\gradlew.bat -p companion assembleRelease
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main's runs save it: branches read main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Build release binary
         run: cargo build --locked --release
 
@@ -136,7 +170,7 @@ jobs:
   # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
   store-package:
     name: Store package
-    needs: checks
+    needs: test-build
     runs-on: windows-latest
     timeout-minutes: 30
     steps:
@@ -144,7 +178,7 @@ jobs:
         with:
           persist-credentials: false
 
-      # The release exe the checks job built, with its phone helper, as Release packages it:
+      # The release exe the test-build job built, with its phone helper, as Release packages it:
       # building it again here took the longest step of the run.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
