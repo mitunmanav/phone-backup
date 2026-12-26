@@ -30,7 +30,7 @@ jobs:
   # its results show on the pull request too. They run on the pull requests that have no such run,
   # from forks and from Dependabot, and on every pull request into main, whose merge is a release.
   checks:
-    name: Windows checks
+    name: Windows tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
     timeout-minutes: 90
@@ -82,25 +82,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
           toolchain: 1.100.0
-          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
-      # and src/library turn the ban into an error for themselves: a path inside a backup is
-      # made only from a checked BackupRel. Elsewhere the ban is switched off.
-      - name: Check paths inside backups
-        env:
-          CLIPPY_CONF_DIR: clippy/backup-paths
-        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -198,6 +183,59 @@ jobs:
           name: PhoneBackup-test-build-${{ github.sha }}
           path: test-build/
           retention-days: 14
+
+  # Formatting and Clippy, beside the tests and not before them. build.rs builds without the
+  # helper APK here.
+  windows-lint:
+    name: Windows lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
+      # and src/library turn the ban into an error for themselves: a path inside a backup is
+      # made only from a checked BackupRel. Elsewhere the ban is switched off.
+      - name: Check paths inside backups
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+
+  # The check `main` asks for before a merge, by this name: it passes only when both jobs above
+  # have. A job that is skipped would count as passed, so this one runs whenever they are meant to.
+  windows:
+    name: Windows checks
+    needs: [checks, windows-lint]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The Windows tests and lint passed
+        env:
+          TESTS: ${{ needs.checks.result }}
+          LINT: ${{ needs.windows-lint.result }}
+        run: |
+          echo "Windows tests: $TESTS. Windows lint: $LINT."
+          test "$TESTS" = success
+          test "$LINT" = success
 
   # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
   # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
