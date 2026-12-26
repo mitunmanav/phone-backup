@@ -1,730 +1,160 @@
 name: CI
 
-# Every push to any branch (Dependabot's own branches aside: their pull requests run it), pull
-# requests, and by hand. Release runs the Linux tests and the
-# security check again before it publishes, and Microsoft's app checks on the very package it
-# publishes.
+# A throwaway trial on a branch of its own: it measures ideas for a faster CI. Never merged.
 on:
   push:
     branches-ignore: ["dependabot/**"]
-  pull_request:
-  workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  CARGO_INCREMENTAL: 0
 
 jobs:
-  checks:
-    name: Windows checks
-    runs-on: windows-latest
-    env:
-      # The helper is built first here: build.rs fails rather than build without it.
-      PB_REQUIRE_HELPER: 1
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          # Nothing here pushes, so the token is not left on disk for build scripts to read.
-          persist-credentials: false
-
-      # A tag can be moved to other code; a full commit SHA cannot. Dependabot proposes its bumps
-      # in this form too.
-      - name: Check that every action is pinned to a commit
-        shell: bash
-        run: |
-          # Workflows and any actions of this repo's own, in either spelling of the extension.
-          # An action of this repo (./path) is pinned by the commit that runs it.
-          dirs=$(ls -d .github/workflows .github/actions 2>/dev/null || true)
-          if grep -rnE --include='*.yml' --include='*.yaml' '^\s*-?\s*uses:' $dirs |
-            grep -vE 'uses:\s*([^@[:space:]]+@[0-9a-f]{40}|\./[^[:space:]]+)(\s|$)'; then
-            echo "::error::Pin the actions above to a full 40-character commit SHA, with the version in a comment."
-            exit 1
-          fi
-
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        with:
-          distribution: temurin
-          java-version: 21
-          # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
-          cache: gradle
-
-      # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
-      - name: Build companion app
-        run: companion\gradlew.bat -p companion test assembleRelease
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
-        with:
-          toolchain: 1.100.0
-          components: clippy, rustfmt
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
-      # and src/library turn the ban into an error for themselves: a path inside a backup is
-      # made only from a checked BackupRel. Elsewhere the ban is switched off.
-      - name: Check paths inside backups
-        env:
-          CLIPPY_CONF_DIR: clippy/backup-paths
-        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
-
-      - name: Run tests
-        run: cargo test --locked --no-fail-fast
-
-      # For the Linux side of "Backups across systems" below to read.
-      - name: Make a backup for Linux to read
-        env:
-          PB_ACROSS_OUT: ${{ runner.temp }}/across
-        run: cargo test --locked --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: backup-from-windows-${{ github.sha }}
-          path: ${{ runner.temp }}/across/
-          retention-days: 1
-
-      # Downloads Google's adb the way the app does, so the signature check is tried on the
-      # real file.
-      - name: Check the adb download
-        run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
-
-      - name: Build release binary
-        run: cargo build --locked --release
-
-      # The made-up phones and backups for layout checks are built into test builds only.
-      - name: Check the release has no test data
-        shell: pwsh
-        run: |
-          $exe = [IO.File]::ReadAllText("target/release/phone-backup.exe", [Text.Encoding]::Latin1)
-          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
-
-      # A test build to download from this run's page. Not a release: nobody gets it as an update.
-      # Its phone helper is signed with the debug key, so the app swaps out a released helper.
-      - name: Package test build
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory test-build | Out-Null
-          Copy-Item "target/release/phone-backup.exe" "test-build/PhoneBackup-test-windows-x64.exe"
-          Copy-Item "companion/build/outputs/apk/release/companion-release.apk" "test-build/PhoneBackupHelper-test.apk"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          # Names its commit, so a downloaded test build says which code it is.
-          name: PhoneBackup-test-build-${{ github.sha }}
-          path: test-build/
-          retention-days: 14
-
-  # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
-  # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
-  store-package:
-    name: Store package
-    needs: checks
-    runs-on: windows-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      # The release exe the checks job built, with its phone helper, as Release packages it:
-      # building it again here took the longest step of the run.
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: PhoneBackup-test-build-${{ github.sha }}
-          path: test-build
-
-      # The made-up phones and backups for layout checks are built into test builds only.
-      - name: Check the release has no test data
-        shell: pwsh
-        run: |
-          $exe = [IO.File]::ReadAllText("test-build/PhoneBackup-test-windows-x64.exe", [Text.Encoding]::Latin1)
-          if ($exe.Contains("PB_FIXTURE: unknown word")) { throw "The release build holds test data." }
-
-      - name: Build Store package
-        shell: powershell
-        run: packaging\msix\build.ps1 -Exe test-build\PhoneBackup-test-windows-x64.exe
-
-      - name: Check the package has its taskbar icons
-        shell: powershell
-        run: |
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $msix = (Get-ChildItem dist -Filter 'PhoneBackup-*-x64.msix' | Select-Object -First 1).FullName
-          $zip = [IO.Compression.ZipFile]::OpenRead($msix)
-          try { $names = $zip.Entries | ForEach-Object { $_.FullName } } finally { $zip.Dispose() }
-          $want = @('resources.pri') + (16, 24, 32, 48, 256 | ForEach-Object { "Assets/Square44x44Logo.targetsize-${_}_altform-unplated.png" })
-          $missing = $want | Where-Object { $names -notcontains $_ }
-          if ($missing) { throw "The package is missing: $($missing -join ', ')" }
-
-      # Runners are administrators, which the script needs.
-      - name: Install and start the package
-        shell: powershell
-        run: packaging\msix\test-install.ps1
-
-      - name: Run Windows App Certification Kit
-        shell: powershell
-        run: |
-          $msix = (Get-ChildItem dist -Filter 'PhoneBackup-*-x64.msix' | Select-Object -First 1).FullName
-          packaging\msix\wack.ps1 -Msix $msix
-
-      # Unsigned, so it does not install by double-click: it is here to look at, not to use.
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        if: always()
-        with:
-          name: PhoneBackup-store-package-${{ github.sha }}
-          path: |
-            dist/PhoneBackup-*-x64.msix
-            dist/wack-report.xml
-          retention-days: 14
-
-  # The delete-safety race tests (a file changed after the check stays, links are never followed)
-  # are #[cfg(unix)], so only this job runs them. The Linux version is still being built, so its
-  # window program is checked here with the same rules as on Windows. build.rs builds without the
-  # helper APK.
-  linux-tests:
-    name: Linux tests
+  ntfs-build:
+    name: Build the scenario tests
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
           toolchain: 1.100.0
-          components: clippy
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      # The window program and the library, with every test, as the Windows job checks them.
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      - name: Run tests
-        run: cargo test --locked --no-fail-fast
-
-      # Downloads Google's adb the way the app does on Linux, so the download and its unpacking
-      # are tried on the real file, as on Windows.
-      - name: Check the adb download
-        run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
-
-      # For the Windows side of "Backups across systems" below to read.
-      - name: Make a backup for Windows to read
-        env:
-          PB_ACROSS_OUT: ${{ runner.temp }}/across
-        run: cargo test --locked --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
-
+      - name: Build
+        run: |
+          mkdir programs
+          cargo test --locked --no-default-features --test it --no-run --message-format=json |
+            jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' |
+            while read -r exe; do cp "$exe" programs/it; done
+          ls -l programs
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: backup-from-linux-${{ github.sha }}
-          path: ${{ runner.temp }}/across/
+          name: programs
+          path: programs/
           retention-days: 1
 
-      # The window opens and draws on Linux: under X11 (Xvfb), with Mesa's software drawing, on
-      # made-up test data (PB_FIXTURE, see src/app/fixture.rs). It saves a picture of itself and
-      # closes; the picture is kept on the run's page.
-      - name: Start the window
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends xvfb libegl1 libegl-mesa0 libgl1-mesa-dri libxkbcommon-x11-0
-          cargo build --locked
-          PB_FIXTURE="one shot=$RUNNER_TEMP/window.png" timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/phone-backup
-          test -s "$RUNNER_TEMP/window.png"
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-window-${{ github.sha }}
-          path: ${{ runner.temp }}/window.png
-          retention-days: 7
-
-      # How many of the library's lines the tests reach, on this run's page. A report, never a
-      # gate: the tests above decide, so a problem here leaves the job green. A run of its own,
-      # as it needs a build that counts lines. Without the gui feature the window program is not
-      # built, and src/app/ is left out by name in case it ever is; src/disk/odd.rs only makes
-      # names for tests.
-      - uses: taiki-e/install-action@b5eb9569a29786d1a546d194cfecdb4cb75a3814 # v2.90.14
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        with:
-          tool: cargo-llvm-cov
-
-      - name: Report line coverage
-        if: ${{ !cancelled() }}
-        continue-on-error: true
-        timeout-minutes: 15
-        shell: bash
-        run: |
-          rustup component add llvm-tools
-          cargo llvm-cov --locked --ignore-run-fail --no-default-features --lib --test it --lcov --output-path lcov.info --ignore-filename-regex '/src/(app/|disk/odd\.rs$)'
-          awk -f .github/coverage.awk lcov.info | tee -a "$GITHUB_STEP_SUMMARY"
-
-  # A backup made on Windows is checked and restored to a fake phone on Linux, and the other way
-  # round, so a backup drive moved between the two works. Each side reads the backup the other
-  # system's job made (tests/it/restore.rs, across_systems).
-  across-systems:
-    name: Backups across systems (${{ matrix.reads }})
-    needs: [checks, linux-tests]
+  # Does the kernel's NTFS driver freeze, how often, and only with tests side by side?
+  ntfs:
+    name: NTFS ${{ matrix.threads }} at once, try ${{ matrix.try }}
+    needs: ntfs-build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - reads: Windows backup on Linux
-            os: ubuntu-latest
-            from: windows
-          - reads: Linux backup on Windows
-            os: windows-latest
-            from: linux
+        threads: [4, 1]
+        try: [1, 2, 3, 4, 5, 6]
+    env:
+      THREADS: ${{ matrix.threads }}
+      PB_DRIVE_FS: ntfs
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: programs
+          path: programs
+      - name: Run the backup tests on fresh NTFS drives until one freezes
+        run: |
+          uname -r
+          chmod +x programs/it
+          for round in $(seq 1 10); do
+            at="/mnt/drive$round"
+            RUNNER_TEMP="$RUNNER_TEMP/r$round"; mkdir -p "$RUNNER_TEMP"
+            bash .github/make-drive.sh ntfs "$at"
+            start=$SECONDS
+            TMPDIR="$at/tmp" ./programs/it --test-threads="$THREADS" backup:: > "log$round" 2>&1 &
+            pid=$!
+            limit=$((THREADS == 1 ? 400 : 180))
+            while kill -0 "$pid" 2>/dev/null && [ $((SECONDS - start)) -lt "$limit" ]; do sleep 1; done
+            if kill -0 "$pid" 2>/dev/null; then
+              echo "RESULT threads=$THREADS round=$round FROZE after $((SECONDS - start)) s"
+              tail -5 "log$round"
+              for task in /proc/"$pid"/task/*; do
+                echo "--- $(cat "$task/comm") $(grep State "$task/status")"
+                sudo cat "$task/stack" || true
+              done
+              sudo dmesg | tail -150
+              exit 0
+            fi
+            wait "$pid" && code=0 || code=$?
+            echo "RESULT threads=$THREADS round=$round ok code=$code in $((SECONDS - start)) s: $(grep 'test result' "log$round")"
+          done
+
+  # Where do the Windows tests spend their time: the drive their files go to, and the linker.
+  windows-temp:
+    name: Windows tests, C against D
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+      - name: About this computer
+        shell: pwsh
+        run: |
+          "TEMP is $env:TEMP, RUNNER_TEMP is $env:RUNNER_TEMP, $env:NUMBER_OF_PROCESSORS processors"
+          Get-Volume | Format-Table DriveLetter, FileSystemType, Size, SizeRemaining
+          Get-PhysicalDisk | Format-Table FriendlyName, MediaType, Size
+          Get-MpComputerStatus | Format-List RealTimeProtectionEnabled, AntivirusEnabled
+      - name: Build the tests
+        shell: pwsh
+        run: cargo test --locked --no-run
+      - name: Run the tests with their files on C, D, C, D
+        shell: pwsh
+        run: |
+          $c = $env:TEMP
+          $d = "$env:RUNNER_TEMP\tests"; New-Item -ItemType Directory $d | Out-Null
+          foreach ($round in 1, 2) { foreach ($at in $c, $d) {
+            $env:TEMP = $at; $env:TMP = $at
+            $took = Measure-Command { cargo test --locked --no-fail-fast 2>&1 | Tee-Object "log.txt" | Out-Null }
+            "RESULT temp=$at round=$round code=$LASTEXITCODE took $([int]$took.TotalSeconds) s"
+            Select-String "test result|FAILED|failed" log.txt | ForEach-Object Line
+          } }
+      - name: Build after a change, with each linker
+        shell: pwsh
+        run: |
+          foreach ($linker in "link", "rust-lld", "link", "rust-lld") {
+            if ($linker -eq "rust-lld") { $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER = "rust-lld.exe" }
+            else { Remove-Item Env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER -ErrorAction SilentlyContinue }
+            (Get-Item src/lib.rs).LastWriteTime = Get-Date
+            $took = Measure-Command { cargo test --locked --no-run 2>&1 | Tee-Object "log.txt" | Out-Null }
+            "RESULT linker=$linker code=$LASTEXITCODE took $([int]$took.TotalSeconds) s"
+            Select-String "Compiling|Finished|error" log.txt | Select-Object -Last 3 | ForEach-Object Line
+          }
+
+  # What the released exe's settings cost a check that only needs a working exe.
+  release-settings:
+    name: Release build ${{ matrix.lto }} on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
-        with:
-          toolchain: 1.100.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: backup-from-${{ matrix.from }}-${{ github.sha }}
-          path: ${{ runner.temp }}/across
-
-      - name: Check and restore the other system's backup
-        shell: bash
-        env:
-          PB_ACROSS_IN: ${{ runner.temp }}/across
-        run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was
-
-  # USB drives on Linux are FAT32, exFAT or NTFS, and home folders often btrfs: each behaves
-  # differently from the runner's own disk (names, case, links, times). The scenario tests and the
-  # library's own tests run with their temporary folders on a drive of each kind, made from a file.
-  real-drives:
-    name: Linux drive (${{ matrix.drive }})
-    runs-on: ubuntu-latest
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        # NTFS twice: through the kernel's own driver and through ntfs-3g, the helper program
-        # older systems use. btrfs twice: on the drive's top folder and inside a subvolume of its
-        # own, as home folders often are. fs is the drive's file system.
-        drive: [vfat, exfat, ntfs, ntfs-3g, btrfs, btrfs-subvolume]
-        # FAT32 and exFAT drives hold no links of either kind, keep no record of who may read a
-        # file, keep a file's time in local time, two seconds apart on FAT32 and never before
-        # 1980, and take no : or line break in a name. The tests that need those test what such
-        # a drive cannot do; the app's own FAT rules are tested by the rest. ntfs-3g lets every
-        # account read and change every file and quietly ignores a change of who may: the tests
-        # of who may read a file are left out there. FAT32, exFAT and the kernel's NTFS driver
-        # cannot hold a sparse file, which the test of a drive with no room uses: it would fill the
-        # drive for the tests beside it.
-        include:
-          - drive: vfat
-            fs: vfat
-            skip: >-
-              --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
-              --skip backup::a_backup_never_writes_through_a_linked_folder
-              --skip backup::a_backup_with_an_unhashable_file_says_so
-              --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
-              --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
-              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
-              --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
-              --skip restore::nothing_outside_the_backup_is_offered_through_a_link
-            lib-skip: >-
-              --skip library::archive::tests::file_times_come_back_to_the_second
-              --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
-              --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
-              --skip library::history::tests::a_history_copy_reached_through_a_link_is_not_read
-              --skip library::history::tests::a_link_inside_history_is_not_followed
-              --skip library::history::tests::an_unreadable_history_folder_is_an_error_for_versions
-              --skip library::history_check::tests::a_history_folder_swapped_for_a_link_mid_verify_is_refused
-              --skip library::manage::tests::merge_refuses_one_backup_named_two_ways_or_one_inside_the_other
-              --skip library::tests::a_link_dressed_as_a_backup_is_not_ours
-              --skip export::photos::tests::a_photo_without_a_file_time_has_an_unknown_date
-              --skip export::photos::tests::a_photo_without_a_file_time_is_exported_once
-              --skip export::photos::tests::a_photo_reached_through_a_link_is_not_copied_out
-              --skip export::tests::a_data_folder_that_is_a_link_is_not_read
-              --skip export::tests::an_exports_folder_that_is_a_link_is_refused_and_nothing_is_written_outside
-              --skip export::tests::a_photos_folder_that_is_a_link_is_refused_and_nothing_is_written_outside
-              --skip disk::lock::tests::a_backup_folder_is_made_for_this_user_alone
-              --skip disk::lock::tests::a_backup_folder_that_is_a_link_leaves_its_target_as_it_was
-              --skip disk::tests::a_log_is_made_for_this_user_alone
-              --skip disk::tests::a_link_planted_where_the_log_goes_is_not_written_through
-              --skip disk::tests::a_backup_under_a_linked_folder_still_verifies
-              --skip disk::tests::a_link_below_the_root_is_found
-              --skip disk::tests::open_inside_reads_a_file_but_never_through_a_link
-              --skip disk::tests::inside_reads_a_backup_kept_through_a_link_and_names_in_another_case
-              --skip disk::tests::a_folder_swapped_for_a_link_after_it_was_looked_at_is_refused
-              --skip disk::tests::linux_gives_the_path_a_file_was_reached_by_with_links_followed
-              --skip disk::tests::a_folder_swapped_for_a_link_to_its_own_name_in_capitals_is_refused
-              --skip disk::tests::the_build_drive_is_not_fat
-              --skip disk::tests::an_internal_ssd_is_found_through_its_partition
-              --skip disk::tests::spinning_removable_usb_and_card_drives_are_one_at_a_time
-              --skip disk::tests::a_drive_made_of_others_is_as_quick_as_the_slowest
-              --skip disk::tests::a_drive_the_system_does_not_describe_does_not_say
-              --skip disk::staging::tests::a_link_to_a_folder_is_never_followed
-              --skip disk::trash::tests::the_trash_folders_are_for_this_user_alone
-              --skip disk::trash::tests::a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks
-              --skip disk::walk::tests::does_not_follow_links
-              --skip tools::free::tests::refuses_a_local_copy_reached_through_a_link
-              --skip tools::free::tests::refuses_a_local_copy_in_a_linked_folder
-              --skip tools::free::tests::a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root
-              --skip tools::dupes::tests::two_names_of_one_file_are_not_duplicates
-              --skip tools::dupes::tests::a_copy_that_is_another_name_of_the_kept_file_is_left_alone
-              --skip restore::apps::tests::linked_app_folders_are_left_alone
-              --skip restore::files::tests::links_in_the_backup_are_left_alone
-              --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
-              --skip restore::publish::tests::publish_step_never_moves_over_a_link_that_leads_nowhere
-              --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
-              --skip backup::checksums::tests::a_link_inside_the_backup_is_not_followed_by_verify
-              --skip backup::checksums::tests::verify_does_not_say_all_match_when_a_folder_cannot_be_read
-              --skip backup::checksums::tests::verify_mentions_a_link_in_a_phone_folder
-              --skip backup::checksums::tests::a_file_reached_through_a_link_in_the_backup_gets_no_sum
-              --skip backup::data::tests::a_copy_that_could_not_be_read_is_replaced_not_added
-              --skip backup::listing::tests::a_file_in_a_folder_with_a_line_break_is_named_as_not_backed_up
-              --skip backup::local::tests::a_folder_or_link_in_a_files_place_is_not_its_copy
-              --skip backup::local::tests::reads_times_before_1970
-              --skip backup::pull::tests::a_junction_swapped_in_mid_batch_refuses_the_later_files
-              --skip phone::adb::tests::the_adb_that_runs_the_server_is_used
-              --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
-              --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one
-              --skip password::protect::tests::two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails
-              --skip password::protect::tests::two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step
-              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
-              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
-              --skip disk::trash::tests::a_shared_trash_that_cannot_be_used_gives_way_to_the_users_own
-              --skip library::manage::tests::a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken
-              --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
-              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
-              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
-          - drive: exfat
-            fs: exfat
-            skip: >-
-              --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
-              --skip backup::a_backup_never_writes_through_a_linked_folder
-              --skip backup::a_backup_with_an_unhashable_file_says_so
-              --skip backup::a_same_size_edit_one_hour_later_is_copied_on_a_drive_that_keeps_exact_times
-              --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
-              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
-              --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
-              --skip restore::nothing_outside_the_backup_is_offered_through_a_link
-            lib-skip: >-
-              --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
-              --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
-              --skip library::history::tests::a_history_copy_reached_through_a_link_is_not_read
-              --skip library::history::tests::a_link_inside_history_is_not_followed
-              --skip library::history::tests::an_unreadable_history_folder_is_an_error_for_versions
-              --skip library::history_check::tests::a_history_folder_swapped_for_a_link_mid_verify_is_refused
-              --skip library::manage::tests::merge_refuses_one_backup_named_two_ways_or_one_inside_the_other
-              --skip library::tests::a_link_dressed_as_a_backup_is_not_ours
-              --skip export::photos::tests::a_photo_without_a_file_time_has_an_unknown_date
-              --skip export::photos::tests::a_photo_without_a_file_time_is_exported_once
-              --skip export::photos::tests::a_photo_reached_through_a_link_is_not_copied_out
-              --skip export::tests::a_data_folder_that_is_a_link_is_not_read
-              --skip export::tests::an_exports_folder_that_is_a_link_is_refused_and_nothing_is_written_outside
-              --skip export::tests::a_photos_folder_that_is_a_link_is_refused_and_nothing_is_written_outside
-              --skip disk::lock::tests::a_backup_folder_is_made_for_this_user_alone
-              --skip disk::lock::tests::a_backup_folder_that_is_a_link_leaves_its_target_as_it_was
-              --skip disk::tests::a_log_is_made_for_this_user_alone
-              --skip disk::tests::a_link_planted_where_the_log_goes_is_not_written_through
-              --skip disk::tests::a_backup_under_a_linked_folder_still_verifies
-              --skip disk::tests::a_link_below_the_root_is_found
-              --skip disk::tests::open_inside_reads_a_file_but_never_through_a_link
-              --skip disk::tests::inside_reads_a_backup_kept_through_a_link_and_names_in_another_case
-              --skip disk::tests::a_folder_swapped_for_a_link_after_it_was_looked_at_is_refused
-              --skip disk::tests::linux_gives_the_path_a_file_was_reached_by_with_links_followed
-              --skip disk::tests::a_folder_swapped_for_a_link_to_its_own_name_in_capitals_is_refused
-              --skip disk::tests::the_build_drive_is_not_fat
-              --skip disk::tests::an_internal_ssd_is_found_through_its_partition
-              --skip disk::tests::spinning_removable_usb_and_card_drives_are_one_at_a_time
-              --skip disk::tests::a_drive_made_of_others_is_as_quick_as_the_slowest
-              --skip disk::tests::a_drive_the_system_does_not_describe_does_not_say
-              --skip disk::staging::tests::a_link_to_a_folder_is_never_followed
-              --skip disk::trash::tests::the_trash_folders_are_for_this_user_alone
-              --skip disk::trash::tests::a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks
-              --skip disk::walk::tests::does_not_follow_links
-              --skip tools::free::tests::refuses_a_local_copy_reached_through_a_link
-              --skip tools::free::tests::refuses_a_local_copy_in_a_linked_folder
-              --skip tools::free::tests::a_backup_kept_in_a_linked_folder_is_checked_from_its_own_root
-              --skip tools::dupes::tests::two_names_of_one_file_are_not_duplicates
-              --skip tools::dupes::tests::a_copy_that_is_another_name_of_the_kept_file_is_left_alone
-              --skip restore::apps::tests::linked_app_folders_are_left_alone
-              --skip restore::files::tests::links_in_the_backup_are_left_alone
-              --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
-              --skip restore::publish::tests::publish_step_never_moves_over_a_link_that_leads_nowhere
-              --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
-              --skip backup::checksums::tests::a_link_inside_the_backup_is_not_followed_by_verify
-              --skip backup::checksums::tests::verify_does_not_say_all_match_when_a_folder_cannot_be_read
-              --skip backup::checksums::tests::verify_mentions_a_link_in_a_phone_folder
-              --skip backup::checksums::tests::a_file_reached_through_a_link_in_the_backup_gets_no_sum
-              --skip backup::data::tests::a_copy_that_could_not_be_read_is_replaced_not_added
-              --skip backup::listing::tests::a_file_in_a_folder_with_a_line_break_is_named_as_not_backed_up
-              --skip backup::local::tests::a_folder_or_link_in_a_files_place_is_not_its_copy
-              --skip backup::local::tests::reads_times_before_1970
-              --skip backup::pull::tests::a_junction_swapped_in_mid_batch_refuses_the_later_files
-              --skip phone::adb::tests::the_adb_that_runs_the_server_is_used
-              --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
-              --skip password::protect::tests::a_newer_plain_copy_wins_over_an_older_sealed_one
-              --skip password::protect::tests::two_copies_of_a_file_both_stay_when_any_write_of_finishing_a_password_fails
-              --skip password::protect::tests::two_copies_of_a_file_both_stay_when_finishing_a_password_is_killed_at_any_step
-              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
-              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
-              --skip disk::trash::tests::a_shared_trash_that_cannot_be_used_gives_way_to_the_users_own
-              --skip library::manage::tests::a_rename_in_two_steps_changes_nothing_when_the_name_between_is_taken
-              --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
-              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
-              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
-          - drive: ntfs
-            fs: ntfs
-            lib-skip: >-
-              --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
-          - drive: ntfs-3g
-            fs: ntfs-3g
-            skip: >-
-              --skip backup::a_backup_can_be_opened_by_no_other_account_on_the_computer
-              --skip backup::a_backup_with_an_unhashable_file_says_so
-              --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
-            lib-skip: >-
-              --skip disk::staging::tests::a_private_file_can_be_read_by_its_owner_alone
-              --skip disk::trash::tests::a_drive_whose_top_folder_is_not_ours_has_no_trash_and_keeps_the_backup
-              --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
-              --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
-              --skip library::history::tests::a_prune_that_fails_part_way_leaves_no_half_run
-              --skip library::history::tests::an_unreadable_history_folder_is_an_error_for_versions
-              --skip disk::lock::tests::a_backup_folder_is_made_for_this_user_alone
-              --skip disk::lock::tests::a_backup_folder_that_is_a_link_leaves_its_target_as_it_was
-              --skip disk::tests::a_log_is_made_for_this_user_alone
-              --skip disk::trash::tests::the_trash_folders_are_for_this_user_alone
-              --skip disk::trash::tests::a_drive_uses_its_shared_trash_only_when_it_is_set_up_as_the_specification_asks
-              --skip restore::files::tests::the_listing_counts_folders_it_could_not_read
-              --skip restore::scratch::tests::a_scratch_folder_is_the_owners_alone
-              --skip backup::checksums::tests::verify_does_not_say_all_match_when_a_folder_cannot_be_read
-              --skip backup::data::tests::a_copy_that_could_not_be_read_is_replaced_not_added
-              --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
-          - drive: btrfs
-            fs: btrfs
-          - drive: btrfs-subvolume
-            fs: btrfs
-    # The drive's file system, for the tests that check the app tells which kind it is on.
+        os: [windows-latest, ubuntu-24.04]
+        lto: [fat, thin]
     env:
-      PB_DRIVE_FS: ${{ matrix.fs }}
+      LTO: ${{ matrix.lto }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
           toolchain: 1.100.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Make the drive
-        id: drive
-        env:
-          DRIVE: ${{ matrix.drive }}
-        run: bash .github/make-drive.sh "$DRIVE" /mnt/drive
-
-      - name: Run scenario tests on the drive
-        env:
-          TMPDIR: /mnt/drive/tmp
-          SKIP: ${{ matrix.skip }}
-        # SKIP is left unquoted so that each of its words is passed on by itself.
-        run: cargo test --locked --no-fail-fast --no-default-features --test it -- $SKIP
-
-      # Also when a scenario test failed, so both lists of failures show.
-      - name: Run library tests on the drive
-        if: ${{ !cancelled() && steps.drive.outcome == 'success' }}
-        env:
-          TMPDIR: /mnt/drive/tmp
-          SKIP: ${{ matrix.lib-skip }}
-        run: cargo test --locked --no-fail-fast --no-default-features --lib -- $SKIP
-
-      # Older versions kept on a drive without hard links: the library test that needs such a
-      # drive named.
-      - name: Keep older versions on the drive
-        if: ${{ !cancelled() && steps.drive.outcome == 'success' && (matrix.fs == 'vfat' || matrix.fs == 'exfat') }}
-        env:
-          TMPDIR: /mnt/drive/tmp
-          PB_EXFAT_DIR: /mnt/drive/tmp
-        run: cargo test --locked --no-default-features --lib -- --ignored --exact library::history::tests::big::keep_old_on_exfat_falls_back_to_a_copy
-
-  # The Linux packages, made from a release build on the oldest supported system (Ubuntu 24.04),
-  # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
-  linux-packages:
-    name: Linux packages
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
-        with:
-          toolchain: 1.100.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Build the program
+      - name: Build from nothing, then after a change
+        shell: bash
         run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
-          cargo build --locked --release
-
-      # A pre-release such as 2.2.0-beta.1 is packaged as 2.2.0~beta.1, which both formats put
-      # before 2.2.0. Its files are removed again, so only the real packages are kept below.
-      - name: Check a pre-release version is packaged
-        run: |
-          bash packaging/linux/build.sh --allow-no-helper --version 9.9.9-beta.1
-          test "$(dpkg-deb --field dist/phone-backup_9.9.9-beta.1_amd64.deb Version)" = "9.9.9~beta.1"
-          test "$(rpm --query --package --queryformat '%{VERSION}' dist/phone-backup-9.9.9-beta.1-1.x86_64.rpm)" = "9.9.9~beta.1"
-          dpkg --compare-versions 9.9.9~beta.1 lt 9.9.9
-          test "$(rpm --eval '%{lua:print(rpm.vercmp("9.9.9~beta.1", "9.9.9"))}')" = "-1"
-          rm -r dist
-
-      # With the umask many desktops give, which lets a user's group write new files: the
-      # packages must still hold nothing another account could change.
-      - name: Make the packages
-        run: |
-          umask 002
-          bash packaging/linux/build.sh --allow-no-helper
-
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: linux-packages-${{ github.sha }}
-          path: dist/
-          retention-days: 7
-
-  # Each package installed on a clean system it is made for, checked and removed again.
-  linux-install:
-    name: Install on ${{ matrix.system }}
-    needs: linux-packages
-    runs-on: ubuntu-latest
-    container: ${{ matrix.image }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - system: Ubuntu 24.04
-            image: ubuntu:24.04
-            kind: deb
-          - system: Debian 13
-            image: debian:13
-            kind: deb
-          - system: Fedora
-            image: fedora:latest
-            kind: rpm
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with:
-          name: linux-packages-${{ github.sha }}
-          path: dist
-
-      - name: Install, check and remove the package
-        env:
-          KIND: ${{ matrix.kind }}
-        run: bash packaging/linux/test-install.sh "$KIND"
-
-  # The fuzz targets still build against the parsers. Not --locked: the app's own version in
-  # fuzz/Cargo.lock moves with every release; cargo keeps every other locked version. The Fuzz
-  # workflow runs them.
-  fuzz-build:
-    name: Build fuzz targets
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
-        with:
-          toolchain: 1.100.0
-
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: fuzz
-
-      - name: Build every fuzz target
-        run: cargo check --manifest-path fuzz/Cargo.toml --bins
-
-  # Every commit is the owner's own: authored by them, with no co-author or tool line, or
-  # Dependabot's, changing nothing but dependency versions. Checks the commits this push or pull
-  # request adds; main's older history is left as it is. Branch names follow the branch system
-  # in CONTRIBUTING.md.
-  commits:
-    name: Commit authors
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          # The whole history, so the commits before this push can be found.
-          fetch-depth: 0
-
-      - name: Test the commit and branch checks
-        run: bash .github/check-scripts-test.sh
-
-      # On push only: a pull request from someone else's copy of the repo may use any name.
-      - name: Check the branch name
-        if: github.event_name == 'push'
-        env:
-          BRANCH: ${{ github.ref_name }}
-        run: bash .github/check-branch.sh "$BRANCH"
-
-      - name: Check each new commit's author and message
-        env:
-          OWNER: "Mitun Manav <238927830+mitunmanav@users.noreply.github.com>"
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-          BASE_SHA: ${{ github.event.pull_request.base.sha }}
-          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          BRANCH: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          if [ -n "$HEAD_SHA" ]; then
-            range="$BASE_SHA..$HEAD_SHA"
-          elif [ -n "$BEFORE" ] && [ -n "${BEFORE//0/}" ] && git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
-            range="$BEFORE..$AFTER"
-          else
-            # A new branch, or a push that replaced history: everything not on main.
-            range="origin/main..$AFTER"
-          fi
-          # Commits already on main are main's history. A merge of main into a branch brings
-          # them in again, and the squash GitHub makes on main is signed with the account's own
-          # address, so they are left out. On main itself every new commit is checked.
-          if [ "$BRANCH" = main ]; then
-            bash .github/check-commits.sh "$range"
-          else
-            bash .github/check-commits.sh "$range" ^origin/main
-          fi
-
-  # Fails when a crate in Cargo.lock has a published security advisory (RustSec database). An
-  # exception goes in .cargo/audit.toml, with the reason beside it.
-  audit:
-    name: Security advisories
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
-        with:
-          tool: cargo-audit
-
-      - name: Check dependencies for advisories
-        run: cargo audit
-
-      # The fuzz targets have their own lock file, with versions of their own.
-      - name: Check fuzz dependencies for advisories
-        run: cargo audit --file fuzz/Cargo.lock
+          if [ "$LTO" = thin ]; then export CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16; fi
+          start=$SECONDS; cargo build --locked --release
+          echo "RESULT lto=$LTO first $((SECONDS - start)) s"
+          touch src/lib.rs src/app/main.rs
+          start=$SECONDS; cargo build --locked --release
+          echo "RESULT lto=$LTO after a change $((SECONDS - start)) s, $(ls -l target/release/phone-backup* | tr '\n' ';')"
