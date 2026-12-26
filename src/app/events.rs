@@ -73,8 +73,14 @@ impl App {
             Event::End(_, end) => {
                 self.busy.store(false, Ordering::Relaxed);
                 self.sync_lookout();
-                // Whatever the job wrote, the folder sizes shown may have changed.
-                self.sizes_changed();
+                // A job that wrote, or a failed check, may mean the folder sizes shown changed;
+                // a passing Verify or test restore only read the backup.
+                if !matches!(
+                    &end,
+                    End::Msg(Msg::Verified(_, Ok(_)) | Msg::Drilled(_, Ok(_)))
+                ) {
+                    self.sizes_changed();
+                }
                 match end {
                     End::Msg(msg) => self.on_msg(msg),
                     End::Backup(done, failed) => self.backup_ended(done, failed),
@@ -611,7 +617,13 @@ impl App {
         let which = if matches!(done, tools::Done::Status(_)) {
             self.tool_busy
         } else {
-            self.sizes_changed();
+            // These tools only read the backup: its folder sizes stay as they were.
+            if !matches!(
+                done,
+                tools::Done::Dupes(_) | tools::Done::Matched(..) | tools::Done::Book(_)
+            ) {
+                self.sizes_changed();
+            }
             let which = self.tool_busy.take();
             self.sync_lookout();
             if which == Some("contacts") {
@@ -2258,6 +2270,73 @@ mod tests {
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
 
         assert_eq!(app.version_of(&folder), Some(name.to_string()));
+    }
+
+    #[test]
+    fn jobs_and_tools_that_only_read_keep_the_folder_sizes() {
+        let mut app = app();
+        let folder = PathBuf::from("Pixel_1");
+        app.size_cache.insert(folder.clone(), 123);
+        let generation = app.size_gen;
+
+        running(&mut app, Job::Verify, 1);
+        app.on_event(Event::End(
+            1,
+            End::Msg(Msg::Verified(folder.clone(), Ok("ok".into()))),
+        ));
+        assert_eq!(app.size_cache.get(&folder), Some(&123));
+        assert_eq!(app.size_gen, generation);
+
+        running(&mut app, Job::Drill, 2);
+        app.on_event(Event::End(
+            2,
+            End::Msg(Msg::Drilled(folder.clone(), Ok("ok".into()))),
+        ));
+        assert_eq!(app.size_cache.get(&folder), Some(&123));
+        assert_eq!(app.size_gen, generation);
+
+        for done in [
+            tools::Done::Dupes(Err(job::JobError::Stopped)),
+            tools::Done::Matched("serial".into(), folder.clone(), Err(job::JobError::Stopped)),
+            tools::Done::Book(Err(job::JobError::Stopped)),
+        ] {
+            app.tool_busy = Some("tool");
+            app.on_tool(done);
+            assert_eq!(app.size_cache.get(&folder), Some(&123));
+            assert_eq!(app.size_gen, generation);
+        }
+
+        for (id, job, end) in [
+            (
+                3,
+                Job::Verify,
+                End::Msg(Msg::Verified(folder.clone(), Err("missing file".into()))),
+            ),
+            (
+                4,
+                Job::Drill,
+                End::Msg(Msg::Drilled(folder.clone(), Err("damaged file".into()))),
+            ),
+            (
+                5,
+                Job::Backup,
+                End::Backup(Vec::new(), vec!["stopped".into()]),
+            ),
+        ] {
+            let before = app.size_gen;
+            app.size_cache.insert(folder.clone(), 123);
+            running(&mut app, job, id);
+            app.on_event(Event::End(id, end));
+            assert!(app.size_cache.is_empty());
+            assert!(app.size_gen > before);
+        }
+
+        let generation = app.size_gen;
+        app.size_cache.insert(folder.clone(), 123);
+        app.tool_busy = Some("tool");
+        app.on_tool(tools::Done::Text(Err(job::JobError::Stopped)));
+        assert!(app.size_cache.is_empty());
+        assert!(app.size_gen > generation);
     }
 
     #[test]
