@@ -520,6 +520,39 @@ fn every_branch_push_runs_the_checks() {
     }
 }
 
+/// The jobs of ci.yml that build or test, and wait for no other job.
+const HEAVY_JOBS: [&str; 8] = [
+    "checks",
+    "test-build",
+    "windows-lint",
+    "linux-tests",
+    "drive-tests",
+    "linux-packages",
+    "fuzz-build",
+    "audit",
+];
+
+#[test]
+fn a_commit_is_checked_once_not_again_for_its_pull_request() {
+    // The push of a branch runs these jobs. Its pull request ran them all a second time, on the
+    // same commit. What has no push run, or leads to a release, must still run them here.
+    let ci = read(".github/workflows/ci.yml");
+    let want = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')";
+    for name in HEAVY_JOBS {
+        let (needs, cond) = needs_and_if(&job(&ci, name));
+        assert!(
+            needs.is_empty() && cond == want,
+            "ci.yml: the `{name}` job must run on a pull request only from a fork or Dependabot, or into main: `{want}`."
+        );
+    }
+    // The commit check reads a pull request's own range of commits, so it runs on both.
+    // One of its steps has an `if:` of its own; the job must not.
+    assert!(
+        !job(&ci, "commits").iter().any(|l| l.starts_with("    if:")),
+        "ci.yml: the `commits` job must run on every push and every pull request."
+    );
+}
+
 #[test]
 fn a_push_trigger_is_read_up_to_the_next_trigger() {
     let text =
@@ -531,24 +564,25 @@ fn a_push_trigger_is_read_up_to_the_next_trigger() {
     );
 }
 
-/// The modules around line `n`, innermost first: every less-indented line above it that opens
-/// a `mod`.
-fn mods_around<'a>(lines: &[&'a str], n: usize) -> Vec<&'a str> {
-    let mut depth = indent(lines[n]);
-    let mut out = Vec::new();
-    for line in lines[..n].iter().rev() {
-        if line.trim().is_empty() || indent(line) >= depth {
-            continue;
-        }
-        depth = indent(line);
-        if let Some(name) = enclosing_mod(&[line], depth + 1) {
-            out.push(name);
-        }
-        if depth == 0 {
-            break;
-        }
-    }
-    out
+/// The modules around each line, innermost first: every less-indented line above it that opens
+/// a `mod`. Read in one pass from the top, as looking back from each line in turn took most of
+/// the scenario tests' time.
+fn mods_around_each<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // The lines the next one may sit in, outermost first: each is indented more than the last.
+    let mut open: Vec<(usize, Option<&'a str>)> = Vec::new();
+    lines
+        .iter()
+        .map(|line| {
+            let depth = indent(line);
+            let around = open.iter().rev().filter(|(d, _)| *d < depth);
+            let mods = around.filter_map(|(_, name)| *name).collect();
+            if !line.trim().is_empty() {
+                open.retain(|(d, _)| *d < depth);
+                open.push((depth, enclosing_mod(&[line], depth + 1)));
+            }
+            mods
+        })
+        .collect()
 }
 
 /// The name of the function line `n` sits in, the innermost one.
@@ -569,9 +603,10 @@ fn fn_around<'a>(lines: &[&'a str], n: usize) -> &'a str {
 /// each line's number, its text and the modules around it.
 fn test_lines<'a>(rel: &str, text: &'a str) -> Vec<(usize, &'a str, Vec<&'a str>)> {
     let lines: Vec<&str> = text.lines().collect();
-    (0..lines.len())
-        .filter_map(|n| {
-            let mods = mods_around(&lines, n);
+    mods_around_each(&lines)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, mods)| {
             let test = rel.starts_with("tests/")
                 || mods.iter().any(|m| ["tests", "speed", "big"].contains(m));
             test.then(|| (n, lines[n], mods))
@@ -744,9 +779,10 @@ fn a_static_stop_or_pause_button_is_found() {
 /// Each `on_phone` test in `text`, with whether it is ignored until a phone is set.
 fn phone_tests(text: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = text.lines().collect();
+    let mods = mods_around_each(&lines);
     let mut out = Vec::new();
     for (n, line) in lines.iter().enumerate() {
-        if line.trim() != "#[test]" || !mods_around(&lines, n).contains(&"on_phone") {
+        if line.trim() != "#[test]" || !mods[n].contains(&"on_phone") {
             continue;
         }
         let rest = &lines[n + 1..];
@@ -1154,7 +1190,14 @@ fn needs_and_if(job: &[&str]) -> (Vec<String>, String) {
 }
 
 /// What a release must pass before anything is published. Taking one away needs the owner's yes.
-const RELEASE_GATES: [&str; 5] = ["release", "linux-tests", "audit", "phone", "fuzz-build"];
+const RELEASE_GATES: [&str; 6] = [
+    "release",
+    "windows-tests",
+    "linux-tests",
+    "audit",
+    "phone",
+    "fuzz-build",
+];
 
 #[test]
 fn nothing_is_published_until_every_release_check_passed() {
@@ -1202,7 +1245,7 @@ fn nothing_is_published_until_every_release_check_passed() {
     let build = job(&release, "release");
     let built = build
         .iter()
-        .position(|l| l.trim() == "cargo build --locked --release");
+        .position(|l| l.trim() == "run: cargo build --locked --release");
     let checked = build
         .iter()
         .position(|l| l.contains("PB_FIXTURE: unknown word"));
@@ -1228,8 +1271,10 @@ fn a_release_runs_the_ignored_tests() {
     let release = read(".github/workflows/release.yml");
     let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
     assert!(
-        job(&release, "release").iter().any(|l| l.trim() == want),
-        "release.yml: the release job must run the ignored tests: `{want}`."
+        job(&release, "windows-tests")
+            .iter()
+            .any(|l| l.trim() == format!("run: \"{want}\"")),
+        "release.yml: the windows-tests job must run the ignored tests: `{want}`."
     );
 }
 
@@ -1281,6 +1326,27 @@ fn linux_runs_the_slow_and_download_tests_windows_runs() {
     }
 }
 
+#[test]
+fn main_waits_for_the_windows_tests_and_lint() {
+    // Branch protection on main asks for one check, "Windows checks". Without it, or without one
+    // of the jobs it waits for, a merge would go ahead past a failed test or lint.
+    let ci = read(".github/workflows/ci.yml");
+    let gate = job(&ci, "windows");
+    let (needs, cond) = needs_and_if(&gate);
+    assert!(
+        gate.iter().any(|l| l.trim() == "name: Windows checks")
+            && needs == ["checks", "windows-lint"]
+            && cond.starts_with("if: always() && (github.event_name != 'pull_request' ||"),
+        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks` and `windows-lint` do, also when one failed, and wait for both."
+    );
+    for result in ["test \"$TESTS\" = success", "test \"$LINT\" = success"] {
+        assert!(
+            gate.iter().any(|l| l.trim() == result),
+            "ci.yml: \"Windows checks\" must fail unless both jobs passed: `{result}`."
+        );
+    }
+}
+
 /// What goes into the released files besides `src/`: each change to one must start a release.
 const RELEASE_INPUTS: [&str; 10] = [
     "src/**",
@@ -1310,13 +1376,22 @@ fn a_change_to_anything_the_release_is_built_from_starts_a_release() {
 #[test]
 fn a_release_runs_every_check_ci_runs_on_the_code() {
     let release = read(".github/workflows/release.yml");
-    let build = job(&release, "release");
+    let build = job(&release, "windows-tests");
     assert!(
         build
             .iter()
             .any(|l| l.trim() == "CLIPPY_CONF_DIR: clippy/backup-paths"),
         "release.yml must run the check of paths inside backups (CLIPPY_CONF_DIR: clippy/backup-paths), as ci.yml does."
     );
+    for check in [
+        "run: cargo fmt --all -- --check",
+        "run: cargo clippy --locked --all-targets -- -D warnings",
+    ] {
+        assert!(
+            build.iter().any(|l| l.trim() == check),
+            "release.yml: the windows-tests job must run `{check}`, as ci.yml does."
+        );
+    }
     for rel in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         assert!(
             read(rel)
@@ -2359,19 +2434,52 @@ fn the_site_check_runs_only_packages_from_its_lock_file() {
     }
 }
 
+/// The jobs of a workflow that set no time limit of their own.
+fn jobs_without_a_time_limit(workflow: &str) -> Vec<&str> {
+    let names = workflow
+        .lines()
+        .skip_while(|l| *l != "jobs:")
+        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|name| !name.starts_with([' ', '#']));
+    names
+        .filter(|name| {
+            let lines = job(workflow, name);
+            !lines.iter().any(|l| l.starts_with("    timeout-minutes: "))
+        })
+        .collect()
+}
+
 #[test]
-fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
+fn every_ci_job_has_a_time_limit() {
+    let ci = read(".github/workflows/ci.yml");
+
+    assert_eq!(
+        jobs_without_a_time_limit(&ci),
+        Vec::<&str>::new(),
+        "ci.yml: give the job a `timeout-minutes`, or a hung test holds the run for six hours."
+    );
+}
+
+#[test]
+fn a_job_without_a_time_limit_is_found() {
+    let ci = "on: push\njobs:\n  a:\n    timeout-minutes: 5\n  b:\n    steps:\n      - run: x\n        timeout-minutes: 5\n";
+
+    assert_eq!(jobs_without_a_time_limit(ci), ["b"]);
+}
+
+#[test]
+fn ci_packages_the_exe_the_test_build_made_and_still_checks_it() {
     let ci = read(".github/workflows/ci.yml");
     let store = job(&ci, "store-package");
     let has = |want: &str| store.iter().any(|l| l.contains(want));
-    // The release exe takes the longest step of a run to build; the checks job has built it.
+    // The release exe takes the longest step of a run to build; the test-build job has built it.
     assert!(
         !has("cargo build"),
-        "ci.yml: store-package builds the app again. Package the exe the checks job uploaded."
+        "ci.yml: store-package builds the app again. Package the exe the test-build job uploaded."
     );
     assert!(
-        has("needs: checks") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
-        "ci.yml: store-package must take the exe from the checks job's test build."
+        has("needs: test-build") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
+        "ci.yml: store-package must take the exe from the test-build job."
     );
     for step in [
         "PB_FIXTURE: unknown word",

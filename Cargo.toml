@@ -142,10 +142,18 @@ overflow-checks = true
 # dependencies while the app's own code still builds quickly.
 [profile.dev.package."*"]
 opt-level = 2
+debug = false
 
 # Password keys take a moment even when optimised; unoptimised they take many seconds.
 [profile.dev.package.argon2]
 opt-level = 3
+
+# Debug and test builds carry the file and line of each function, which a failed test's backtrace
+# shows, and no more. With everything a debugger can use, a rebuild took 5 GB of memory, not 3,
+# and the build folder was twice the size. To look at variables in a debugger, set
+# CARGO_PROFILE_DEV_DEBUG=full for that build.
+[profile.dev]
+debug = "line-tables-only"
 
 # zune-heic with a fix the published crate does not have yet; vendor/README.md says what
 # changed and when to go back to the published one.

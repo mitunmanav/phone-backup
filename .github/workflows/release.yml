@@ -75,7 +75,6 @@ jobs:
         if: steps.version.outputs.new == 'true'
         with:
           toolchain: 1.100.0
-          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.version.outputs.new == 'true'
@@ -111,23 +110,12 @@ jobs:
             Remove-Item $env:COMPANION_KEYSTORE -ErrorAction SilentlyContinue
           }
 
-      - name: Check, test and build
+      - name: Build
         if: steps.version.outputs.new == 'true'
         env:
           # build.rs fails rather than ship an exe without its phone helper.
           PB_REQUIRE_HELPER: 1
-        run: |
-          cargo fmt --all -- --check
-          cargo clippy --locked --all-targets -- -D warnings
-          cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::
-          cargo build --locked --release
-
-      # As in ci.yml: Path::join is banned where a path inside a backup is made.
-      - name: Check paths inside backups
-        if: steps.version.outputs.new == 'true'
-        env:
-          CLIPPY_CONF_DIR: clippy/backup-paths
-        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+        run: cargo build --locked --release
 
       # The made-up phones and backups for layout checks are built into test builds only.
       - name: Check the release has no test data
@@ -181,6 +169,40 @@ jobs:
           path: dist/PhoneBackup-${{ steps.version.outputs.version }}-x64.msix
           if-no-files-found: error
           retention-days: 90
+
+  # Every check of the code on Windows, beside the build above and not before it. publish waits for
+  # it. build.rs builds without the helper APK here; the job above tests and builds the helper.
+  windows-tests:
+    name: Windows tests
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run every test
+        run: "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::"
+
+      # As in ci.yml: Path::join is banned where a path inside a backup is made.
+      - name: Check paths inside backups
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
 
   # The Linux packages, built on the oldest supported system (Ubuntu 24.04) so they run on newer
   # ones, with the very phone helper the Windows build signed and embedded.
@@ -346,13 +368,14 @@ jobs:
 
   publish:
     name: Publish release
-    # Nothing is published until the Windows and Linux builds, the Linux tests, the advisory
+    # Nothing is published until the Windows and Linux builds and tests, the advisory
     # check, the emulator tests, the fuzz build and, for a plain version, the Store package checks
     # have all passed.
-    needs: [release, linux-release, linux-tests, audit, phone, fuzz-build, store-check]
+    needs: [release, windows-tests, linux-release, linux-tests, audit, phone, fuzz-build, store-check]
     if: >-
       always() && github.ref == 'refs/heads/main' &&
       needs.release.result == 'success' && needs.release.outputs.new == 'true' &&
+      needs.windows-tests.result == 'success' &&
       needs.linux-release.result == 'success' &&
       needs.linux-tests.result == 'success' && needs.audit.result == 'success' &&
       needs.phone.result == 'success' && needs.fuzz-build.result == 'success' &&

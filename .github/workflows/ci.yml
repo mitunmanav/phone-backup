@@ -13,14 +13,27 @@ on:
 permissions:
   contents: read
 
+# Built dependencies are kept between runs (rust-cache). Only main's runs save them: a branch can
+# read the caches of main and its own, never another branch's, and every branch saving its own
+# went over GitHub's 10 GB, which threw main's away. So a new branch found none and its Windows
+# checks took up to 44 minutes, not 15. When main has none (a new Rust version, or a week without a run),
+# start CI by hand on main once.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Each job has a time limit, well above the longest it has taken: a test that hung on the NTFS
+# drive held a run for GitHub's own limit, six hours.
 jobs:
+  # The `if:` below is on each job that builds or tests. A pull request from a branch of this repo
+  # into a dev branch leaves them out: the push of that branch has run them on the same commit, and
+  # its results show on the pull request too. They run on the pull requests that have no such run,
+  # from forks and from Dependabot, and on every pull request into main, whose merge is a release.
   checks:
-    name: Windows checks
+    name: Windows tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
+    timeout-minutes: 90
     env:
       # The helper is built first here: build.rs fails rather than build without it.
       PB_REQUIRE_HELPER: 1
@@ -44,7 +57,17 @@ jobs:
             exit 1
           fi
 
+      # The phone helper is built again only when something it is made from has changed. It is kept
+      # only after a run that passed, so its own tests have passed on the same files.
+      - name: Fetch the companion app built before
+        id: helper
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: companion/build/outputs/apk/release/companion-release.apk
+          key: helper-tested-java21-${{ runner.os }}-${{ hashFiles('companion/**', 'tests/it/data/helper-protocol/**') }}
+
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.helper.outputs.cache-hit != 'true'
         with:
           distribution: temurin
           java-version: 21
@@ -53,28 +76,16 @@ jobs:
 
       # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
       - name: Build companion app
+        if: steps.helper.outputs.cache-hit != 'true'
         run: companion\gradlew.bat -p companion test assembleRelease
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
           toolchain: 1.100.0
-          components: clippy, rustfmt
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
-
-      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
-      # and src/library turn the ban into an error for themselves: a path inside a backup is
-      # made only from a checked BackupRel. Elsewhere the ban is switched off.
-      - name: Check paths inside backups
-        env:
-          CLIPPY_CONF_DIR: clippy/backup-paths
-        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -91,10 +102,73 @@ jobs:
           path: ${{ runner.temp }}/across/
           retention-days: 1
 
+      # The scenario tests as built above, for "Backups across systems" below to run: building
+      # them again there took minutes, for one test that takes less than a second.
+      - name: Keep the scenario tests
+        shell: bash
+        run: |
+          mkdir test-programs
+          cargo test --locked --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "it") | .executable' | tr -d '\r' |
+            while read -r program; do cp "$program" test-programs/it.exe; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-tests-windows-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
+
       # Downloads Google's adb the way the app does, so the signature check is tried on the
       # real file.
       - name: Check the adb download
         run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
+
+  # The release exe, with its phone helper, beside the tests above and not after them: the build
+  # is the longest step after the tests.
+  test-build:
+    name: Windows test build
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      # The helper is built first here: build.rs fails rather than build without it.
+      PB_REQUIRE_HELPER: 1
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # Nothing here pushes, so the token is not left on disk for build scripts to read.
+          persist-credentials: false
+
+      # The helper the tests job kept, when it has not changed since. That job alone keeps one, as
+      # it runs the helper's own tests first.
+      - name: Fetch the companion app built before
+        id: helper
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: companion/build/outputs/apk/release/companion-release.apk
+          key: helper-tested-java21-${{ runner.os }}-${{ hashFiles('companion/**', 'tests/it/data/helper-protocol/**') }}
+
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: steps.helper.outputs.cache-hit != 'true'
+        with:
+          distribution: temurin
+          java-version: 21
+          # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
+          cache: gradle
+
+      - name: Build companion app
+        if: steps.helper.outputs.cache-hit != 'true'
+        run: companion\gradlew.bat -p companion assembleRelease
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          # Only main's runs save it: branches read main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build release binary
         run: cargo build --locked --release
@@ -122,18 +196,72 @@ jobs:
           path: test-build/
           retention-days: 14
 
-  # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
-  # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
-  store-package:
-    name: Store package
-    needs: checks
+  # Formatting and Clippy, beside the tests and not before them. build.rs builds without the
+  # helper APK here.
+  windows-lint:
+    name: Windows lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      # The release exe the checks job built, with its phone helper, as Release packages it:
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      # A second set of rules (clippy/backup-paths) bans Path::join. src/backup, src/restore
+      # and src/library turn the ban into an error for themselves: a path inside a backup is
+      # made only from a checked BackupRel. Elsewhere the ban is switched off.
+      - name: Check paths inside backups
+        env:
+          CLIPPY_CONF_DIR: clippy/backup-paths
+        run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
+
+  # The check `main` asks for before a merge, by this name: it passes only when both jobs above
+  # have. A job that is skipped would count as passed, so this one runs whenever they are meant to.
+  windows:
+    name: Windows checks
+    needs: [checks, windows-lint]
+    if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: The Windows tests and lint passed
+        env:
+          TESTS: ${{ needs.checks.result }}
+          LINT: ${{ needs.windows-lint.result }}
+        run: |
+          echo "Windows tests: $TESTS. Windows lint: $LINT."
+          test "$TESTS" = success
+          test "$LINT" = success
+
+  # The Microsoft Store package: builds it, installs it, and runs Microsoft's own app checks
+  # (the Windows App Certification Kit) on it, the same checks the Store runs on an upload.
+  store-package:
+    name: Store package
+    needs: test-build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The release exe the test-build job built, with its phone helper, as Release packages it:
       # building it again here took the longest step of the run.
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -189,7 +317,9 @@ jobs:
   # helper APK.
   linux-tests:
     name: Linux tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -201,6 +331,8 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       # The window program and the library, with every test, as the Windows job checks them.
       - name: Run Clippy
@@ -224,6 +356,21 @@ jobs:
         with:
           name: backup-from-linux-${{ github.sha }}
           path: ${{ runner.temp }}/across/
+          retention-days: 1
+
+      # As on Windows: the built scenario tests, for "Backups across systems" below.
+      - name: Keep the scenario tests
+        run: |
+          mkdir test-programs
+          cargo test --locked --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .target.name == "it") | .executable' |
+            while read -r program; do cp "$program" test-programs/it; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: scenario-tests-linux-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
           retention-days: 1
 
       # The window opens and draws on Linux: under X11 (Xvfb), with Mesa's software drawing, on
@@ -277,10 +424,46 @@ jobs:
           - reads: Windows backup on Linux
             os: ubuntu-latest
             from: windows
+            tests: linux
           - reads: Linux backup on Windows
             os: windows-latest
             from: linux
+            tests: windows
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: backup-from-${{ matrix.from }}-${{ github.sha }}
+          path: ${{ runner.temp }}/across
+
+      # The scenario tests this system's own test job built.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: scenario-tests-${{ matrix.tests }}-${{ github.sha }}
+          path: test-programs
+
+      - name: Check and restore the other system's backup
+        shell: bash
+        env:
+          PB_ACROSS_IN: ${{ runner.temp }}/across
+        # A name that matches no test passes with "0 passed", so the count is checked.
+        run: |
+          chmod +x test-programs/*
+          ./test-programs/it --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was | tee result.txt
+          grep -q "1 passed" result.txt
+
+  # The library's tests and the scenario tests, built once for the drive jobs below, which each
+  # built the same two programs.
+  drive-tests:
+    name: Build drive tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -291,24 +474,31 @@ jobs:
           toolchain: 1.100.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: backup-from-${{ matrix.from }}-${{ github.sha }}
-          path: ${{ runner.temp }}/across
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Check and restore the other system's backup
-        shell: bash
-        env:
-          PB_ACROSS_IN: ${{ runner.temp }}/across
-        run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was
+      - name: Build the tests
+        run: |
+          mkdir test-programs
+          cargo test --locked --no-default-features --lib --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .target.name + " " + .executable' |
+            while read -r name program; do cp "$program" "test-programs/$name"; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: drive-tests-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
 
   # USB drives on Linux are FAT32, exFAT or NTFS, and home folders often btrfs: each behaves
   # differently from the runner's own disk (names, case, links, times). The scenario tests and the
   # library's own tests run with their temporary folders on a drive of each kind, made from a file.
   real-drives:
     name: Linux drive (${{ matrix.drive }})
+    needs: drive-tests
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -514,16 +704,25 @@ jobs:
     # The drive's file system, for the tests that check the app tells which kind it is on.
     env:
       PB_DRIVE_FS: ${{ matrix.fs }}
+      # One test at a time on the kernel's NTFS driver. With four, it now and then stopped for good
+      # (Linux 7.0, a warning in ntfs_writepages, then every write waits), and the job with it.
+      RUST_TEST_THREADS: ${{ matrix.fs == 'ntfs' && 1 || 4 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          toolchain: 1.100.0
+          name: drive-tests-${{ github.sha }}
+          path: test-programs
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # An artifact does not keep which files may be run. A test makes a folder in target/tmp,
+      # which cargo makes when it runs the tests itself.
+      - name: Let the tests run
+        run: |
+          chmod +x test-programs/*
+          mkdir -p target/tmp
 
       - name: Make the drive
         id: drive
@@ -536,7 +735,7 @@ jobs:
           TMPDIR: /mnt/drive/tmp
           SKIP: ${{ matrix.skip }}
         # SKIP is left unquoted so that each of its words is passed on by itself.
-        run: cargo test --locked --no-fail-fast --no-default-features --test it -- $SKIP
+        run: ./test-programs/it $SKIP
 
       # Also when a scenario test failed, so both lists of failures show.
       - name: Run library tests on the drive
@@ -544,7 +743,7 @@ jobs:
         env:
           TMPDIR: /mnt/drive/tmp
           SKIP: ${{ matrix.lib-skip }}
-        run: cargo test --locked --no-fail-fast --no-default-features --lib -- $SKIP
+        run: ./test-programs/phone_backup $SKIP
 
       # Older versions kept on a drive without hard links: the library test that needs such a
       # drive named.
@@ -553,13 +752,15 @@ jobs:
         env:
           TMPDIR: /mnt/drive/tmp
           PB_EXFAT_DIR: /mnt/drive/tmp
-        run: cargo test --locked --no-default-features --lib -- --ignored --exact library::history::tests::big::keep_old_on_exfat_falls_back_to_a_copy
+        run: ./test-programs/phone_backup --ignored --exact library::history::tests::big::keep_old_on_exfat_falls_back_to_a_copy
 
   # The Linux packages, made from a release build on the oldest supported system (Ubuntu 24.04),
   # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
   linux-packages:
     name: Linux packages
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -570,6 +771,8 @@ jobs:
           toolchain: 1.100.0
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Build the program
         run: |
@@ -606,6 +809,7 @@ jobs:
     name: Install on ${{ matrix.system }}
     needs: linux-packages
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     container: ${{ matrix.image }}
     strategy:
       fail-fast: false
@@ -640,7 +844,9 @@ jobs:
   # workflow runs them.
   fuzz-build:
     name: Build fuzz targets
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -652,6 +858,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: fuzz
 
       - name: Build every fuzz target
@@ -664,6 +871,7 @@ jobs:
   commits:
     name: Commit authors
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -712,7 +920,9 @@ jobs:
   # exception goes in .cargo/audit.toml, with the reason beside it.
   audit:
     name: Security advisories
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
