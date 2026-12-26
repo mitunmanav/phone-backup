@@ -1188,7 +1188,14 @@ fn needs_and_if(job: &[&str]) -> (Vec<String>, String) {
 }
 
 /// What a release must pass before anything is published. Taking one away needs the owner's yes.
-const RELEASE_GATES: [&str; 5] = ["release", "linux-tests", "audit", "phone", "fuzz-build"];
+const RELEASE_GATES: [&str; 6] = [
+    "release",
+    "windows-tests",
+    "linux-tests",
+    "audit",
+    "phone",
+    "fuzz-build",
+];
 
 #[test]
 fn nothing_is_published_until_every_release_check_passed() {
@@ -1236,7 +1243,7 @@ fn nothing_is_published_until_every_release_check_passed() {
     let build = job(&release, "release");
     let built = build
         .iter()
-        .position(|l| l.trim() == "cargo build --locked --release");
+        .position(|l| l.trim() == "run: cargo build --locked --release");
     let checked = build
         .iter()
         .position(|l| l.contains("PB_FIXTURE: unknown word"));
@@ -1262,8 +1269,10 @@ fn a_release_runs_the_ignored_tests() {
     let release = read(".github/workflows/release.yml");
     let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
     assert!(
-        job(&release, "release").iter().any(|l| l.trim() == want),
-        "release.yml: the release job must run the ignored tests: `{want}`."
+        job(&release, "windows-tests")
+            .iter()
+            .any(|l| l.trim() == format!("run: \"{want}\"")),
+        "release.yml: the windows-tests job must run the ignored tests: `{want}`."
     );
 }
 
@@ -1344,13 +1353,22 @@ fn a_change_to_anything_the_release_is_built_from_starts_a_release() {
 #[test]
 fn a_release_runs_every_check_ci_runs_on_the_code() {
     let release = read(".github/workflows/release.yml");
-    let build = job(&release, "release");
+    let build = job(&release, "windows-tests");
     assert!(
         build
             .iter()
             .any(|l| l.trim() == "CLIPPY_CONF_DIR: clippy/backup-paths"),
         "release.yml must run the check of paths inside backups (CLIPPY_CONF_DIR: clippy/backup-paths), as ci.yml does."
     );
+    for check in [
+        "run: cargo fmt --all -- --check",
+        "run: cargo clippy --locked --all-targets -- -D warnings",
+    ] {
+        assert!(
+            build.iter().any(|l| l.trim() == check),
+            "release.yml: the windows-tests job must run `{check}`, as ci.yml does."
+        );
+    }
     for rel in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         assert!(
             read(rel)
