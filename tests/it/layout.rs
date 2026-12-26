@@ -521,10 +521,12 @@ fn every_branch_push_runs_the_checks() {
 }
 
 /// The jobs of ci.yml that build or test, and wait for no other job.
-const HEAVY_JOBS: [&str; 6] = [
+const HEAVY_JOBS: [&str; 8] = [
     "checks",
+    "test-build",
+    "windows-lint",
     "linux-tests",
-    "real-drives",
+    "drive-tests",
     "linux-packages",
     "fuzz-build",
     "audit",
@@ -1334,8 +1336,8 @@ fn main_waits_for_the_windows_tests_and_lint() {
     assert!(
         gate.iter().any(|l| l.trim() == "name: Windows checks")
             && needs == ["checks", "windows-lint"]
-            && cond == "if: always()",
-        "ci.yml: the `windows` job, \"Windows checks\", must always run and wait for `checks` and `windows-lint`."
+            && cond.starts_with("if: always() && (github.event_name != 'pull_request' ||"),
+        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks` and `windows-lint` do, also when one failed, and wait for both."
     );
     for result in ["test \"$TESTS\" = success", "test \"$LINT\" = success"] {
         assert!(
