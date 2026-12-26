@@ -1,14 +1,22 @@
 name: Phone tests
 
 # The `cargo phone` tests against Android emulators: a new Android (API 34) and the oldest the
-# app supports (API 23, Android 6, where command lines are shorter). On every push to
-# any branch, so nothing reaches main without them, plus once a week and by hand. Release runs
-# them again on the commit it publishes and publishes nothing if one fails. Emulators are
-# slow and now and then flaky: a red run is read before it is believed. USB, MTP and Windows
-# stay on docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
+# app supports (API 23, Android 6, where command lines are shorter). On every push to any branch
+# (except Dependabot's) that changes more than docs/ (except the script that fills the phone),
+# the site check's files or README.md, plus once a week and by hand. A docs-only push does not
+# re-run or clear an earlier failure; Release is the final gate and always runs them on the
+# commit it publishes, publishing nothing if one fails.
+# Emulators are slow and now and then flaky: a red run is read before it is believed. USB, MTP
+# and Windows stay on docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
 on:
   push:
     branches-ignore: ["dependabot/**"]
+    paths:
+      - "**"
+      - "!docs/**"
+      - "docs/e2e-seed.sh"
+      - "!.github/site/**"
+      - "!README.md"
   workflow_call:
   workflow_dispatch:
   schedule:

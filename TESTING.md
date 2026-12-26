@@ -11,11 +11,12 @@ defined in `.cargo/config.toml`.
 | `cargo phone` | only the `on_phone::` tests, one at a time | a phone or emulator you can wipe, `PB_E2E_SERIAL` set | before a release, by hand; Release runs them on emulators too and publishes nothing if one fails |
 | `cargo speed` | only the `speed::` timing runs, in a release build, one at a time so they do not slow each other; each prints its numbers | a quiet computer | when a change may be slow |
 
-GitHub runs `cargo phone` too, on every push to any branch, every Monday and by hand: the
-"Phone tests" workflow (`.github/workflows/phone.yml`) on Android emulators with API 34 and
-API 23 (Android 6), each with a small SD card. It seeds them with `docs/e2e-seed.sh` and skips
-the MTP test, since an emulator has no USB file transfer, and the pending picture message test,
-which needs a tap on the phone.
+GitHub runs `cargo phone` too, on every push to any branch (except Dependabot's) that changes
+more than `docs/`, the site check's files or `README.md` (but `docs/e2e-seed.sh` still counts),
+and every Monday and by hand: the "Phone tests" workflow (`.github/workflows/phone.yml`) on
+Android emulators with API 34 and API 23 (Android 6), each with a small SD card. It seeds them
+with `docs/e2e-seed.sh` and skips the MTP test (no USB file transfer on an emulator), the pending
+picture message test (needs a tap on the phone), and the line-break filename test.
 
 Also before a commit: `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings`. On
 Linux, the Windows code is checked with

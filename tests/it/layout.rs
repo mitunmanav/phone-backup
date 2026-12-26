@@ -592,6 +592,31 @@ const HEAVY_JOBS: [&str; 10] = [
 ];
 
 #[test]
+fn phone_tests_run_on_every_push_that_changes_more_than_docs_the_site_or_readme() {
+    // `**` first keeps a new folder tested unless it is left out by name; `docs/e2e-seed.sh`
+    // stays after `!docs/**` because that script fills the phone before the tests run.
+    let trigger = push_trigger(&read(".github/workflows/phone.yml"));
+    let paths: Vec<&str> = trigger
+        .iter()
+        .skip_while(|l| l.as_str() != "paths:")
+        .skip(1)
+        .take_while(|l| l.starts_with("- "))
+        .map(String::as_str)
+        .collect();
+    assert_eq!(
+        paths,
+        vec![
+            "- \"**\"",
+            "- \"!docs/**\"",
+            "- \"docs/e2e-seed.sh\"",
+            "- \"!.github/site/**\"",
+            "- \"!README.md\"",
+        ],
+        "phone.yml: `push: paths:` must match the exact allowed exclusion list so code changes always run the phone tests."
+    );
+}
+
+#[test]
 fn a_commit_is_checked_once_not_again_for_its_pull_request() {
     // The push of a branch runs these jobs. Its pull request ran them all a second time, on the
     // same commit. What has no push run, or leads to a release, must still run them here.
