@@ -25,8 +25,13 @@ concurrency:
 # Each job has a time limit, well above the longest it has taken: a test that hung on the NTFS
 # drive held a run for GitHub's own limit, six hours.
 jobs:
+  # The `if:` below is on each job that builds or tests. A pull request from a branch of this repo
+  # into a dev branch leaves them out: the push of that branch has run them on the same commit, and
+  # its results show on the pull request too. They run on the pull requests that have no such run,
+  # from forks and from Dependabot, and on every pull request into main, whose merge is a release.
   checks:
     name: Windows checks
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
     timeout-minutes: 90
     env:
@@ -234,6 +239,7 @@ jobs:
   # helper APK.
   linux-tests:
     name: Linux tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
@@ -359,6 +365,7 @@ jobs:
   # library's own tests run with their temporary folders on a drive of each kind, made from a file.
   real-drives:
     name: Linux drive (${{ matrix.drive }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     strategy:
@@ -613,6 +620,7 @@ jobs:
   # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
   linux-packages:
     name: Linux packages
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -698,6 +706,7 @@ jobs:
   # workflow runs them.
   fuzz-build:
     name: Build fuzz targets
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -773,6 +782,7 @@ jobs:
   # exception goes in .cargo/audit.toml, with the reason beside it.
   audit:
     name: Security advisories
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:

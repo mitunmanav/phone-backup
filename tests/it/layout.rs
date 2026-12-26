@@ -520,6 +520,37 @@ fn every_branch_push_runs_the_checks() {
     }
 }
 
+/// The jobs of ci.yml that build or test, and wait for no other job.
+const HEAVY_JOBS: [&str; 6] = [
+    "checks",
+    "linux-tests",
+    "real-drives",
+    "linux-packages",
+    "fuzz-build",
+    "audit",
+];
+
+#[test]
+fn a_commit_is_checked_once_not_again_for_its_pull_request() {
+    // The push of a branch runs these jobs. Its pull request ran them all a second time, on the
+    // same commit. What has no push run, or leads to a release, must still run them here.
+    let ci = read(".github/workflows/ci.yml");
+    let want = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')";
+    for name in HEAVY_JOBS {
+        let (needs, cond) = needs_and_if(&job(&ci, name));
+        assert!(
+            needs.is_empty() && cond == want,
+            "ci.yml: the `{name}` job must run on a pull request only from a fork or Dependabot, or into main: `{want}`."
+        );
+    }
+    // The commit check reads a pull request's own range of commits, so it runs on both.
+    // One of its steps has an `if:` of its own; the job must not.
+    assert!(
+        !job(&ci, "commits").iter().any(|l| l.starts_with("    if:")),
+        "ci.yml: the `commits` job must run on every push and every pull request."
+    );
+}
+
 #[test]
 fn a_push_trigger_is_read_up_to_the_next_trigger() {
     let text =
