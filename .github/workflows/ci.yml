@@ -303,11 +303,43 @@ jobs:
           PB_ACROSS_IN: ${{ runner.temp }}/across
         run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::a_backup_made_on_the_other_system_restores_as_it_was
 
+  # The library's tests and the scenario tests, built once for the drive jobs below, which each
+  # built the same two programs.
+  drive-tests:
+    name: Build drive tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build the tests
+        run: |
+          mkdir test-programs
+          cargo test --locked --no-default-features --lib --test it --no-run --message-format=json |
+            jq -r 'select(.profile.test and .executable != null) | .target.name + " " + .executable' |
+            while read -r name program; do cp "$program" "test-programs/$name"; done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: drive-tests-${{ github.sha }}
+          path: test-programs/
+          if-no-files-found: error
+          retention-days: 1
+
   # USB drives on Linux are FAT32, exFAT or NTFS, and home folders often btrfs: each behaves
   # differently from the runner's own disk (names, case, links, times). The scenario tests and the
   # library's own tests run with their temporary folders on a drive of each kind, made from a file.
   real-drives:
     name: Linux drive (${{ matrix.drive }})
+    needs: drive-tests
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -519,11 +551,17 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          toolchain: 1.100.0
+          name: drive-tests-${{ github.sha }}
+          path: test-programs
 
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # An artifact does not keep which files may be run. A test makes a folder in target/tmp,
+      # which cargo makes when it runs the tests itself.
+      - name: Let the tests run
+        run: |
+          chmod +x test-programs/*
+          mkdir -p target/tmp
 
       - name: Make the drive
         id: drive
@@ -536,7 +574,7 @@ jobs:
           TMPDIR: /mnt/drive/tmp
           SKIP: ${{ matrix.skip }}
         # SKIP is left unquoted so that each of its words is passed on by itself.
-        run: cargo test --locked --no-fail-fast --no-default-features --test it -- $SKIP
+        run: ./test-programs/it $SKIP
 
       # Also when a scenario test failed, so both lists of failures show.
       - name: Run library tests on the drive
@@ -544,7 +582,7 @@ jobs:
         env:
           TMPDIR: /mnt/drive/tmp
           SKIP: ${{ matrix.lib-skip }}
-        run: cargo test --locked --no-fail-fast --no-default-features --lib -- $SKIP
+        run: ./test-programs/phone_backup $SKIP
 
       # Older versions kept on a drive without hard links: the library test that needs such a
       # drive named.
@@ -553,7 +591,7 @@ jobs:
         env:
           TMPDIR: /mnt/drive/tmp
           PB_EXFAT_DIR: /mnt/drive/tmp
-        run: cargo test --locked --no-default-features --lib -- --ignored --exact library::history::tests::big::keep_old_on_exfat_falls_back_to_a_copy
+        run: ./test-programs/phone_backup --ignored --exact library::history::tests::big::keep_old_on_exfat_falls_back_to_a_copy
 
   # The Linux packages, made from a release build on the oldest supported system (Ubuntu 24.04),
   # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
