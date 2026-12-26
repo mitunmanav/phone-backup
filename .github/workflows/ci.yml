@@ -18,8 +18,13 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The `if:` below is on each job that builds or tests. A pull request from a branch of this repo
+  # into a dev branch leaves them out: the push of that branch has run them on the same commit, and
+  # its results show on the pull request too. They run on the pull requests that have no such run,
+  # from forks and from Dependabot, and on every pull request into main, whose merge is a release.
   checks:
     name: Windows checks
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
     env:
       # The helper is built first here: build.rs fails rather than build without it.
@@ -189,6 +194,7 @@ jobs:
   # helper APK.
   linux-tests:
     name: Linux tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -308,6 +314,7 @@ jobs:
   # library's own tests run with their temporary folders on a drive of each kind, made from a file.
   real-drives:
     name: Linux drive (${{ matrix.drive }})
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -559,6 +566,7 @@ jobs:
   # so they run on newer ones. CI has no Android tools, so the program has no phone helper.
   linux-packages:
     name: Linux packages
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -640,6 +648,7 @@ jobs:
   # workflow runs them.
   fuzz-build:
     name: Build fuzz targets
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -712,6 +721,7 @@ jobs:
   # exception goes in .cargo/audit.toml, with the reason beside it.
   audit:
     name: Security advisories
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
