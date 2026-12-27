@@ -1,0 +1,20 @@
+{
+  "added": [
+    {
+      "path": "storage_SD card/CardOnly/_CON.txt",
+      "size": 17
+    },
+    {
+      "path": "storage_SD card/CardOnly/card.txt",
+      "size": 9
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "MTP",
+  "phone_times": false,
+  "replaced": [],
+  "seq": 1,
+  "started": 1798387830,
+  "version": 1
+}

@@ -1,0 +1,2 @@
+# Backups made by older releases must come out of git byte for byte.
+tests/it/data/old-releases/** -text

@@ -1,0 +1,22 @@
+{
+  "added": [
+    {
+      "path": "storage_SD card/CardDocs/added.txt",
+      "size": 17
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "MTP",
+  "phone_times": true,
+  "replaced": [
+    {
+      "path": "storage_SD card/CardDocs/card.txt",
+      "sha256": "6433cc26386b264fdb482f7b41c86a1ed92c144acaa3ec9095ddf91137d967e4",
+      "size": 9
+    }
+  ],
+  "seq": 2,
+  "started": 1798387797,
+  "version": 1
+}

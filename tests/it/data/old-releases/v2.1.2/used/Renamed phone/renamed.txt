@@ -1,0 +1,2 @@
+files/DCIM/case (2).jpg	/sdcard/DCIM/case.jpg
+files/Documents/a_b.txt	/sdcard/Documents/a:b.txt

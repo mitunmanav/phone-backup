@@ -1,0 +1,11 @@
+Phone Backup 2.1.2
+Backup of Pixel MTP, 2026-12-27 21:40
+
+Copied 2 files this time. The backup holds 2 files.
+Phone Backup saved a small hidden file, .phone-backup-id, at the top of this phone's storage. It holds only a random number, which keeps this phone's backups together in one folder and apart from any other phone's.
+Files chosen: Only CardOnly.
+
+Copied (2):
+storage_SD card\CardOnly\_CON.txt
+storage_SD card\CardOnly\card.txt
+

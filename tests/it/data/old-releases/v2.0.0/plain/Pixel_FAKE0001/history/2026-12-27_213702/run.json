@@ -1,0 +1,112 @@
+{
+  "added": [
+    {
+      "path": "apps/com.example.tiny/base.apk",
+      "size": 8
+    },
+    {
+      "path": "apps/com.example.tiny/pieces.txt",
+      "size": 11
+    },
+    {
+      "path": "data/calendar.json",
+      "size": 115
+    },
+    {
+      "path": "data/calendar.txt",
+      "size": 119
+    },
+    {
+      "path": "data/call_log.json",
+      "size": 74
+    },
+    {
+      "path": "data/call_log.txt",
+      "size": 73
+    },
+    {
+      "path": "data/contacts.json",
+      "size": 787
+    },
+    {
+      "path": "data/contacts.txt",
+      "size": 604
+    },
+    {
+      "path": "data/contacts.vcf",
+      "size": 249
+    },
+    {
+      "path": "data/mms.txt",
+      "size": 246
+    },
+    {
+      "path": "data/mms/1_tiny.jpg",
+      "size": 7
+    },
+    {
+      "path": "data/mms/parts.txt",
+      "size": 28
+    },
+    {
+      "path": "data/sms.json",
+      "size": 102
+    },
+    {
+      "path": "data/sms.txt",
+      "size": 68
+    },
+    {
+      "path": "files/DCIM/Case.jpg",
+      "size": 16
+    },
+    {
+      "path": "files/DCIM/case (2).jpg",
+      "size": 16
+    },
+    {
+      "path": "files/DCIM/photo.jpg",
+      "size": 9
+    },
+    {
+      "path": "files/DCIM/tiny.heic",
+      "size": 736
+    },
+    {
+      "path": "files/Documents/a_b.txt",
+      "size": 10
+    },
+    {
+      "path": "files/Documents/note.txt",
+      "size": 6
+    },
+    {
+      "path": "files/Documents/same-two.bin",
+      "size": 15
+    },
+    {
+      "path": "files/Download/data.bin",
+      "size": 13
+    },
+    {
+      "path": "files/Download/remove-me.bin",
+      "size": 13
+    },
+    {
+      "path": "files/Download/same-one.bin",
+      "size": 15
+    },
+    {
+      "path": "sdcard_1234-ABCD/Pictures/card.jpg",
+      "size": 10
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [],
+  "seq": 1,
+  "started": 1798387622,
+  "version": 1
+}

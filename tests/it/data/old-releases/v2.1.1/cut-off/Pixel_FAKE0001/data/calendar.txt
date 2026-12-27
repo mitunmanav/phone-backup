@@ -1,0 +1,1 @@
+Row: 0 title=Meeting, dtstart=1700000000, dtend=1700003600, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL

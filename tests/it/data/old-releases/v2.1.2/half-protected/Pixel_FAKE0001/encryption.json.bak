@@ -1,0 +1,14 @@
+{
+  "id": "acb2298e51aad0a2954bab197435401b",
+  "kdf": "argon2id",
+  "key": "0207f018d96604c508124b63149201e6235e2d48d48120ecb0fb19ffa98049af3bd470d6c8e19437150c8e8ea9b7a800147d807a94a04c74361427fe1a",
+  "m": 8,
+  "p": 1,
+  "recovery": null,
+  "salt": "a53e5cc7a5fa25956733435a5a5f7fd6",
+  "scope": "all",
+  "sig": "36b471759a51062816f9510fbc77b68cc52727881cbe0275bd8b026c4d8b5e80",
+  "t": 1,
+  "unfinished": "protect",
+  "version": 2
+}

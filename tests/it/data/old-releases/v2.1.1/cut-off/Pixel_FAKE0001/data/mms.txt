@@ -1,0 +1,8 @@
+Row: 0 _id=1, date=1700000000, msg_box=1, sub=NULL
+
+Parts:
+Row: 0 _id=1, mid=1, ct=image/jpeg, cl=tiny.jpg, text=NULL
+Row: 1 _id=2, mid=1, ct=text/plain, cl=text_0.txt, text=A tiny picture
+
+Addresses:
+Row: 0 msg_id=1, address=+15550100, type=137

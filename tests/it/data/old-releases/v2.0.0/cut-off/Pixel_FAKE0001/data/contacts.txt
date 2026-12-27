@@ -1,0 +1,6 @@
+Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/name, display_name=Ann Lee, data1=Ann Lee
+Row: 1 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100
+Row: 2 contact_id=2, mimetype=vnd.android.cursor.item/name, display_name=Ann Lee, data1=Ann Lee
+Row: 3 contact_id=2, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100
+Row: 4 contact_id=3, mimetype=vnd.android.cursor.item/name, display_name=Bob Ray, data1=Bob Ray
+Row: 5 contact_id=3, mimetype=vnd.android.cursor.item/email_v2, display_name=Bob Ray, data1=bob@example.com

@@ -1,0 +1,24 @@
+{
+  "added": [
+    {
+      "path": "files/Documents/added.txt",
+      "size": 16
+    }
+  ],
+  "finished": true,
+  "gone": [
+    "files/Download/remove-me.bin"
+  ],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {
+      "path": "files/DCIM/photo.jpg",
+      "sha256": "23f3cc85d36cf7266f1b796aa9cfe6930e0f9458d646f18e31ccdf9d0b843a1f",
+      "size": 9
+    }
+  ],
+  "seq": 2,
+  "started": 1798387622,
+  "version": 1
+}

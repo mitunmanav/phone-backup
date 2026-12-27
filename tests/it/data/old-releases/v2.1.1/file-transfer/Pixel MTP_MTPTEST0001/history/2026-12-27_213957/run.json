@@ -1,0 +1,28 @@
+{
+  "added": [
+    {
+      "path": "files/DCIM/phone.jpg",
+      "size": 11
+    },
+    {
+      "path": "files/Documents/note.txt",
+      "size": 10
+    },
+    {
+      "path": "storage_SD card/CardDocs/_CON.txt",
+      "size": 17
+    },
+    {
+      "path": "storage_SD card/CardDocs/card.txt",
+      "size": 9
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "MTP",
+  "phone_times": true,
+  "replaced": [],
+  "seq": 1,
+  "started": 1798387797,
+  "version": 1
+}

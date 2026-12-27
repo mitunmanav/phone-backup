@@ -1,0 +1,27 @@
+Phone Backup 2.1.1
+Backup of Pixel, 2026-12-27 21:39
+
+Copied 12 files this time. The backup holds 12 files.
+Contacts: saved
+Contact photos are not included in backups.
+Call history: saved
+Messages: saved
+Calendar: saved
+Picture messages: saved
+Phone Backup saved a small hidden file, .phone-backup-id, at the top of this phone's storage. It holds only a random number, which keeps this phone's backups together in one folder and apart from any other phone's.
+Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.
+
+Copied (12):
+files\DCIM\Case.jpg
+files\DCIM\photo.jpg
+files\DCIM\tiny.heic
+files\Documents\note.txt
+files\Documents\same-two.bin
+files\Download\data.bin
+files\Download\remove-me.bin
+files\Download\same-one.bin
+sdcard_1234-ABCD\Pictures\card.jpg
+files\DCIM\case (2).jpg
+files\Documents\a_b.txt
+apps\com.example.tiny\base.apk
+

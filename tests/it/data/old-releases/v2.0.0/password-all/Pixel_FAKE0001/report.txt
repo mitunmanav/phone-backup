@@ -1,0 +1,15 @@
+Phone Backup 2.0.0
+Backup of Pixel, 2026-12-27 21:37
+
+Copied 1 file this time. The backup holds 14 files.
+Contacts: saved
+Contact photos are not included in backups.
+Call history: saved
+Messages: saved
+Calendar: saved
+Picture messages: saved
+Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.
+
+Copied (1):
+files\Documents\after-password.txt.pbenc
+

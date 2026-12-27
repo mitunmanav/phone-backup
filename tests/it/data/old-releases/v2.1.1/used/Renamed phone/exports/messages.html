@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Messages</title>
+<style>
+body { font: 15px/1.45 "Segoe UI", system-ui, sans-serif; margin: 24px auto; max-width: 900px; padding: 0 16px; color: #1b1b1b; background: #fff; }
+h1 { font-size: 24px; } h2 { font-size: 17px; margin: 28px 0 8px; }
+table { border-collapse: collapse; width: 100%; }
+th, td { text-align: left; vertical-align: top; padding: 6px 8px; border-bottom: 1px solid #ddd; overflow-wrap: anywhere; }
+th { background: #f3f3f3; }
+.msg { margin: 6px 0; padding: 8px 12px; border-radius: 8px; background: #f3f3f3; max-width: 75%; white-space: pre-wrap; overflow-wrap: anywhere; }
+.me { margin-left: auto; background: #dbeafe; }
+.when { display: block; font-size: 12px; color: #616161; }
+input { font: inherit; width: 100%; box-sizing: border-box; padding: 8px 10px; margin-bottom: 8px; border: 1px solid #8a8a8a; border-radius: 6px; }
+@media print { input { display: none; } body { margin: 0; max-width: none; } section, tr, .msg { break-inside: avoid; } .msg { border: 1px solid #ccc; } }
+</style></head><body>
+<h1>Messages</h1>
+<input id="q" type="search" placeholder="Search messages" aria-label="Search messages"><section><h2 dir="auto">Ann Lee (+15550100)</h2>
+<div class="msg"><span class="when">1970-01-20 21:43</span><div dir="auto">Hello there</div></div>
+<div class="msg"><span class="when">2023-11-15 03:43</span><div dir="auto">A tiny picture
+[tiny.jpg]</div></div>
+</section>
+<script>
+var sections = Array.prototype.map.call(document.querySelectorAll("section"), function (s) {
+  var name = s.querySelector("h2").textContent.toLowerCase();
+  var msgs = Array.prototype.map.call(s.querySelectorAll(".msg"), function (m) {
+    return { m: m, text: name + " " + m.textContent.toLowerCase() };
+  });
+  return { s: s, msgs: msgs };
+});
+var wait;
+document.getElementById("q").addEventListener("input", function () {
+  var box = this;
+  clearTimeout(wait);
+  wait = setTimeout(function () {
+    var words = box.value.toLowerCase().split(/\s+/).filter(Boolean);
+    sections.forEach(function (sec) {
+      var any = false;
+      sec.msgs.forEach(function (x) {
+        var hit = words.every(function (w) { return x.text.indexOf(w) >= 0; });
+        x.m.hidden = !hit;
+        any = any || hit;
+      });
+      sec.s.hidden = !any;
+    });
+  }, 150);
+});
+</script>
+</body></html>

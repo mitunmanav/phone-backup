@@ -1,0 +1,16 @@
+{
+  "auto_zoom": "on",
+  "check_after_restore": "1",
+  "check_before_restore": "1",
+  "check_contents": "0",
+  "connect_addr": "",
+  "dest": "C:\\PhoneBackupSample\\Backups",
+  "folders": "DCIM\nDocuments\nWork\\Stuff\n",
+  "grey": "0",
+  "keep": "1",
+  "max_size": "4000000000",
+  "pair_addr": "",
+  "pick": "11110101",
+  "sound": "0",
+  "sound_pick": "0"
+}

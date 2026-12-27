@@ -1,0 +1,12 @@
+BEGIN:VCARD
+VERSION:3.0
+FN:Ann Lee
+N:;Ann Lee;;;
+TEL:+1 555 0100
+END:VCARD
+BEGIN:VCARD
+VERSION:3.0
+FN:Bob Ray
+N:;Bob Ray;;;
+EMAIL:bob@example.com
+END:VCARD

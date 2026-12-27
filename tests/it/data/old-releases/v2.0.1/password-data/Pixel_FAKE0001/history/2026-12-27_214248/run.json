@@ -1,0 +1,27 @@
+{
+  "added": [
+    {
+      "path": "files/Documents/after-password.txt",
+      "size": 21
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {
+      "path": "data/sms.json.pbenc",
+      "sha256": "fe8fe946573c516b3fa3c35f55ba666159bd59e193ac559ebdf35f20ca8f04d6",
+      "size": 154
+    },
+    {
+      "path": "data/sms.txt.pbenc",
+      "sha256": "5c92c01897db481a92178d981bb4a73323ef2e72ef95d54c4f1ce7edc0c3d050",
+      "size": 120
+    }
+  ],
+  "seq": 4,
+  "started": 1798387968,
+  "version": 1
+}

@@ -1,0 +1,409 @@
+//! Makes the small sample backups and archives from this release's own code, for the
+//! compatibility tests. Run one ignored test; it writes into the folder in PB_SAMPLE_OUT.
+
+use crate::common::{FakeMtp, FakePhone, TIME, files_only, folder};
+use phone_backup::backup::{Pick, adb_backup, mtp_backup, verify};
+use phone_backup::export::export;
+use phone_backup::job::Msg;
+use phone_backup::library::{merge_backups, open_archive, rename_backup, runs, save_archive};
+use phone_backup::password::{
+    Scope, change_password, forget, make_recovery, protect, protect_until, set_password, unlock,
+    unlock_with_recovery,
+};
+use phone_backup::tools::{delete_copies, duplicates, heic_to_jpg, merge_contacts};
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const TWO_COLORS: &[u8] = include_bytes!("data/two-colors.heic");
+
+fn quiet(_: Msg) {}
+
+fn say(_: String) {}
+
+fn fresh(path: &Path) {
+    if path.exists() {
+        fs::remove_dir_all(path).unwrap();
+    }
+    fs::create_dir_all(path).unwrap();
+}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn only_dir(parent: &Path) -> PathBuf {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one backup folder in {}", parent.display());
+    dirs.pop().unwrap()
+}
+
+fn new_phone() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/photo.jpg", "photo one");
+    phone.put("/sdcard/DCIM/tiny.heic", TWO_COLORS);
+    phone.put("/sdcard/DCIM/Case.jpg", "upper case photo");
+    phone.put("/sdcard/DCIM/case.jpg", "lower case photo");
+    phone.put("/sdcard/Documents/note.txt", "a note");
+    phone.put("/sdcard/Documents/a:b.txt", "colon name");
+    phone.put("/sdcard/Documents/same-two.bin", "duplicate bytes");
+    phone.put("/sdcard/Download/data.bin", "download data");
+    phone.put("/sdcard/Download/remove-me.bin", "removed later");
+    phone.put("/sdcard/Download/same-one.bin", "duplicate bytes");
+    phone.put("/storage/1234-ABCD/Pictures/card.jpg", "card photo");
+    phone.add_app("com.example.tiny", &[("base.apk", "tiny apk")]);
+    phone.add_contact("Ann Lee", &[("phone_v2", "+1 555 0100")]);
+    phone.add_contact("Ann Lee", &[("phone_v2", "+1 555 0100")]);
+    phone.add_contact("Bob Ray", &[("email_v2", "bob@example.com")]);
+    phone.add_call("+15550100", TIME, 60, 1);
+    phone.add_event("Meeting", TIME, TIME + 3600, "");
+    phone.add_text("+15550100", TIME, 1, "Hello there");
+    phone.add_picture_message("+15550100", TIME, "A tiny picture", "tiny.jpg", b"tinyjpg");
+    phone
+}
+
+fn advance_phone(phone: &FakePhone) {
+    phone.put_at("/sdcard/DCIM/photo.jpg", "photo one edited", TIME + 60);
+    phone.put("/sdcard/Documents/added.txt", "added in run two");
+    phone.remove("/sdcard/Download/remove-me.bin");
+}
+
+fn final_phone() -> FakePhone {
+    let phone = new_phone();
+    advance_phone(&phone);
+    phone
+}
+
+fn backup(phone: &FakePhone, dest: &Path, pick: Pick) -> PathBuf {
+    let s = adb_backup(phone, "Pixel", dest, pick, &quiet).unwrap();
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    s.root
+}
+
+fn verified(name: &str, root: &Path) {
+    let said = verify(root, &quiet).unwrap();
+    println!("VERIFY {name}: {said}");
+    assert!(said.starts_with("All "), "{name}: {said}");
+}
+
+fn opened(name: &str, root: &Path, password: &str) {
+    unlock(root, password).unwrap();
+    println!("OPENS {name}: password {password}");
+    verified(name, root);
+    forget(root);
+}
+
+fn make_plain(out: &Path) -> PathBuf {
+    let dest = out.join("plain");
+    fresh(&dest);
+    let phone = new_phone();
+    let root = backup(&phone, &dest, Pick::default());
+    advance_phone(&phone);
+    backup(&phone, &dest, Pick::default());
+    backup(&phone, &dest, Pick::default());
+    assert_eq!(runs(&root).len(), 3);
+    verified("plain", &root);
+    root
+}
+
+fn make_used(out: &Path) {
+    let dest = out.join("used");
+    fresh(&dest);
+    copy_tree(&out.join("plain"), &dest);
+    let root = only_dir(&dest);
+    let said = merge_contacts(&root).unwrap();
+    println!("USED fix contacts: {said}");
+    let said = heic_to_jpg(&root, &say).unwrap();
+    println!("USED heic to jpg: {said}");
+    let (groups, unread) = duplicates(&root, &say).unwrap();
+    if let Some(note) = unread {
+        println!("USED duplicates note: {note}");
+    }
+    let group = groups
+        .into_iter()
+        .find(|group| group.len() >= 2)
+        .expect("a duplicate pair");
+    let keep = group[0].0.clone();
+    let (delete, size) = (group[1].0.clone(), group[1].1);
+    let said = delete_copies(&root, &[(delete.clone(), size, keep)]).unwrap();
+    println!("USED delete one duplicate: {said}");
+    assert!(!delete.exists());
+    let said = match export(&root, &quiet) {
+        Ok(said) => said,
+        Err(e) => {
+            let said = e.to_string();
+            assert!(said.starts_with("Exported "), "{said}");
+            said
+        }
+    };
+    println!("USED export: {said}");
+    let root = rename_backup(&root, "Renamed phone").unwrap();
+    println!("USED rename: {}", root.display());
+    let tmp = folder();
+    let second = FakePhone::new();
+    second.put("/sdcard/Documents/from-second.txt", "from the second backup");
+    let second_root = backup(&second, tmp.path(), files_only());
+    let said = merge_backups(&second_root, &root, &quiet).unwrap();
+    println!("USED merge: {said}");
+    // Left as the release leaves it: Fix contacts gives its file no checksum, and Verify says so.
+    let said = match verify(&root, &quiet) {
+        Ok(said) => said,
+        Err(e) => e.to_string(),
+    };
+    println!("VERIFY used: {said}");
+    assert!(said.contains("contacts-merged.vcf"), "{said}");
+}
+
+fn make_password(out: &Path, name: &str, scope: Scope, recovery: bool) {
+    let dest = out.join(name);
+    fresh(&dest);
+    copy_tree(&out.join("plain"), &dest);
+    let root = only_dir(&dest);
+    set_password(&root, "pw", scope).unwrap();
+    protect(&root, &quiet).unwrap();
+    let phone = final_phone();
+    phone.add_text("+15550100", TIME + 120, 1, "After the password");
+    phone.put("/sdcard/Documents/after-password.txt", "copied after password");
+    let s = adb_backup(&phone, "Pixel", &dest, Pick::default(), &quiet).unwrap();
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!(s.root, root);
+    let mut key = None;
+    if recovery {
+        let made = make_recovery(&root).unwrap();
+        let text = format!("{}\n", &*made);
+        fs::write(out.join("recovery-key.txt"), &text).unwrap();
+        println!("RECOVERY KEY: {}", text.trim());
+        key = Some(text.trim().to_string());
+    }
+    opened(name, &root, "pw");
+    if let Some(key) = key {
+        unlock_with_recovery(&root, &key).unwrap();
+        println!("OPENS {name}: recovery key");
+        forget(&root);
+    }
+}
+
+fn make_changed_password(out: &Path) {
+    let dest = out.join("changed-password");
+    fresh(&dest);
+    copy_tree(&out.join("plain"), &dest);
+    let root = only_dir(&dest);
+    set_password(&root, "old", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    change_password(&root, "pw").unwrap();
+    forget(&root);
+    assert!(unlock(&root, "old").is_err());
+    opened("changed-password", &root, "pw");
+}
+
+fn make_half_protected(out: &Path) {
+    let dest = out.join("half-protected");
+    fresh(&dest);
+    copy_tree(&out.join("plain"), &dest);
+    let root = only_dir(&dest);
+    set_password(&root, "pw", Scope::All).unwrap();
+    let stop = AtomicBool::new(false);
+    let stopped = protect_until(
+        &root,
+        &|msg| {
+            if let Msg::Progress { done, .. } = msg
+                && done >= 2
+            {
+                stop.store(true, Ordering::Relaxed);
+            }
+        },
+        &|| stop.load(Ordering::Relaxed),
+    );
+    let said = stopped.unwrap_err();
+    println!("HALF-PROTECTED half-protected: {said}");
+    assert!(said.contains("You stopped it"), "{said}");
+    unlock(&root, "pw").unwrap();
+    println!("OPENS half-protected: password pw");
+    forget(&root);
+}
+
+fn make_archives(out: &Path) {
+    let root = only_dir(&out.join("plain"));
+    let zip = out.join("archive.zip");
+    let said = save_archive(&root, &zip, None, &say, &|| false).unwrap();
+    println!("ARCHIVE archive.zip: {said}");
+    let tmp = folder();
+    let opened = open_archive(&zip, tmp.path(), None, &say, &|| false).unwrap();
+    verified("archive.zip", &opened.folder);
+    let zip = out.join("archive-password.zip");
+    let said = save_archive(&root, &zip, Some("pw"), &say, &|| false).unwrap();
+    println!("ARCHIVE archive-password.zip: {said}");
+    let tmp = folder();
+    let opened = open_archive(&zip, tmp.path(), Some("pw"), &say, &|| false).unwrap();
+    verified("archive-password.zip", &opened.folder);
+}
+
+fn make_cut_off(out: &Path) {
+    let dest = out.join("cut-off");
+    fresh(&dest);
+    let phone = new_phone();
+    let root = backup(&phone, &dest, Pick::default());
+    advance_phone(&phone);
+    phone.stop_after_pulls(1);
+    let stopped = adb_backup(&phone, "Pixel", &dest, Pick::default(), &quiet);
+    let said = stopped.err().expect("the second run is cut off");
+    println!("CUT-OFF cut-off: {said}");
+    assert!(root.exists());
+}
+
+fn make_file_transfer(out: &Path) {
+    let dest = out.join("file-transfer");
+    fresh(&dest);
+    {
+        let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
+        phone.put(
+            0,
+            &[
+                ("DCIM/phone.jpg", "phone photo"),
+                ("Documents/note.txt", "phone note"),
+            ],
+        );
+        phone.put(
+            1,
+            &[
+                ("CardDocs/CON.txt", "card console file"),
+                ("CardDocs/card.txt", "card note"),
+            ],
+        );
+        let first = mtp_backup(&dest, &files_only(), &quiet).unwrap();
+        assert!(first.errors.is_empty(), "{:?}", first.errors);
+        let root = first.root.clone();
+        phone.put(
+            1,
+            &[
+                ("CardDocs/card.txt", "card note edited"),
+                ("CardDocs/added.txt", "added on the card"),
+            ],
+        );
+        let second = mtp_backup(&dest, &files_only(), &quiet).unwrap();
+        assert!(second.errors.is_empty(), "{:?}", second.errors);
+        assert_eq!(second.root, root);
+        verified("file-transfer", &root);
+    }
+}
+
+fn make_card_only(out: &Path) {
+    let dest = out.join("card-only");
+    fresh(&dest);
+    {
+        let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
+        phone.put(
+            0,
+            &[
+                ("PhoneOnly/note.txt", "phone note"),
+                ("DCIM/phone.jpg", "phone photo"),
+            ],
+        );
+        phone.put(
+            1,
+            &[
+                ("CardOnly/CON.txt", "card console file"),
+                ("CardOnly/card.txt", "card note"),
+            ],
+        );
+        let pick = Pick {
+            folders: BTreeSet::from(["CardOnly".to_string()]),
+            ..files_only()
+        };
+        let s = mtp_backup(&dest, &pick, &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(!s.root.join("files/PhoneOnly").exists());
+        verified("card-only", &s.root);
+    }
+}
+
+fn collect_files(root: &Path, at: &Path, out: &mut Vec<(String, u64)>) {
+    for entry in fs::read_dir(at).unwrap() {
+        let entry = entry.unwrap();
+        let path = entry.path();
+        if entry.file_type().unwrap().is_dir() {
+            collect_files(root, &path, out);
+        } else {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, entry.metadata().unwrap().len()));
+        }
+    }
+}
+
+fn report_files(out: &Path) {
+    let mut files = Vec::new();
+    collect_files(out, out, &mut files);
+    files.sort();
+    let mut total = 0;
+    for (rel, size) in &files {
+        println!("FILE {rel} {size}");
+        total += size;
+    }
+    println!("TOTAL {} files, {total} bytes", files.len());
+}
+
+#[test]
+#[ignore = "makes the sample backups"]
+fn make_samples() {
+    let out = PathBuf::from(
+        std::env::var_os("PB_SAMPLE_OUT").expect("set PB_SAMPLE_OUT to the sample folder"),
+    );
+    fs::create_dir_all(&out).unwrap();
+    make_plain(&out);
+    make_used(&out);
+    make_password(&out, "password-all", Scope::All, true);
+    make_password(&out, "password-data", Scope::Data, false);
+    make_changed_password(&out);
+    make_half_protected(&out);
+    make_archives(&out);
+    make_cut_off(&out);
+    make_file_transfer(&out);
+    make_card_only(&out);
+    report_files(&out);
+}
+
+// The settings.txt sample is made by adding this test to src/app/prefs.rs of this release:
+//
+// #[test]
+// #[ignore = "makes the settings sample"]
+// fn make_settings_sample() {
+//     let Ok(out) = std::env::var("PB_SAMPLE_OUT") else { return; };
+//     let saved = Prefs {
+//         dest: std::path::PathBuf::from(r"C:\PhoneBackupSample\Backups"),
+//         first_run: false,
+//         pick: Pick {
+//             files: true, apps: true, data: true,
+//             folders: std::collections::BTreeSet::from([
+//                 "DCIM".to_string(), "Documents".to_string(), r"Work\Stuff".to_string(),
+//             ]),
+//             kinds: [true, false, true, false, true],
+//             max_size: Some(4_000_000_000),
+//             ..Pick::default()
+//         },
+//         pair_addr: String::new(), connect_addr: String::new(),
+//         sound: false, sound_pick: 0, keep: 1, grey: 0, auto_zoom: true,
+//     };
+//     let map: std::collections::BTreeMap<String, String> = saved
+//         .to_kv().into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+//     let text = serde_json::to_string_pretty(&map).unwrap() + "\n";
+//     std::fs::write(std::path::Path::new(&out).join("settings.txt"), text).unwrap();
+// }

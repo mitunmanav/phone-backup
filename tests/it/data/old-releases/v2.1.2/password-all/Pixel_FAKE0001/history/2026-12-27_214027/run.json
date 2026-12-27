@@ -1,0 +1,112 @@
+{
+  "added": [
+    {
+      "path": "apps/com.example.tiny/base.apk.pbenc",
+      "size": 8
+    },
+    {
+      "path": "apps/com.example.tiny/pieces.txt.pbenc",
+      "size": 11
+    },
+    {
+      "path": "data/calendar.json.pbenc",
+      "size": 115
+    },
+    {
+      "path": "data/calendar.txt.pbenc",
+      "size": 119
+    },
+    {
+      "path": "data/call_log.json.pbenc",
+      "size": 74
+    },
+    {
+      "path": "data/call_log.txt.pbenc",
+      "size": 73
+    },
+    {
+      "path": "data/contacts.json.pbenc",
+      "size": 787
+    },
+    {
+      "path": "data/contacts.txt.pbenc",
+      "size": 604
+    },
+    {
+      "path": "data/contacts.vcf.pbenc",
+      "size": 249
+    },
+    {
+      "path": "data/mms.txt.pbenc",
+      "size": 246
+    },
+    {
+      "path": "data/mms/1_tiny.jpg.pbenc",
+      "size": 7
+    },
+    {
+      "path": "data/mms/parts.txt.pbenc",
+      "size": 28
+    },
+    {
+      "path": "data/sms.json.pbenc",
+      "size": 102
+    },
+    {
+      "path": "data/sms.txt.pbenc",
+      "size": 68
+    },
+    {
+      "path": "files/DCIM/Case.jpg.pbenc",
+      "size": 16
+    },
+    {
+      "path": "files/DCIM/case (2).jpg.pbenc",
+      "size": 16
+    },
+    {
+      "path": "files/DCIM/photo.jpg.pbenc",
+      "size": 9
+    },
+    {
+      "path": "files/DCIM/tiny.heic.pbenc",
+      "size": 736
+    },
+    {
+      "path": "files/Documents/a_b.txt.pbenc",
+      "size": 10
+    },
+    {
+      "path": "files/Documents/note.txt.pbenc",
+      "size": 6
+    },
+    {
+      "path": "files/Documents/same-two.bin.pbenc",
+      "size": 15
+    },
+    {
+      "path": "files/Download/data.bin.pbenc",
+      "size": 13
+    },
+    {
+      "path": "files/Download/remove-me.bin.pbenc",
+      "size": 13
+    },
+    {
+      "path": "files/Download/same-one.bin.pbenc",
+      "size": 15
+    },
+    {
+      "path": "sdcard_1234-ABCD/Pictures/card.jpg.pbenc",
+      "size": 10
+    }
+  ],
+  "finished": true,
+  "gone": [],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [],
+  "seq": 1,
+  "started": 1798387827,
+  "version": 1
+}

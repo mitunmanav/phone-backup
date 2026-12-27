@@ -1,0 +1,8 @@
+[
+{"contact_id":"1","data1":"Ann Lee","display_name":"Ann Lee","mimetype":"vnd.android.cursor.item/name","raw_contact_id":"1"},
+{"contact_id":"1","data1":"+1 555 0100","display_name":"Ann Lee","mimetype":"vnd.android.cursor.item/phone_v2","raw_contact_id":"1"},
+{"contact_id":"2","data1":"Ann Lee","display_name":"Ann Lee","mimetype":"vnd.android.cursor.item/name","raw_contact_id":"2"},
+{"contact_id":"2","data1":"+1 555 0100","display_name":"Ann Lee","mimetype":"vnd.android.cursor.item/phone_v2","raw_contact_id":"2"},
+{"contact_id":"3","data1":"Bob Ray","display_name":"Bob Ray","mimetype":"vnd.android.cursor.item/name","raw_contact_id":"3"},
+{"contact_id":"3","data1":"bob@example.com","display_name":"Bob Ray","mimetype":"vnd.android.cursor.item/email_v2","raw_contact_id":"3"}
+]

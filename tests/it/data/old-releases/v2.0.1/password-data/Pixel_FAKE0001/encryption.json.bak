@@ -1,0 +1,13 @@
+{
+  "id": "5074aae7dff5f3d006b75b01dcd1755e",
+  "kdf": "argon2id",
+  "key": "e26bfd1bbd8410fb2a3ac20e7e2f35d48d4184b1c7f1d06e7d5031681922b1b0a1965e25f9bae466d3b64ee60dcaac643557c4c2ae6062d3521105a1",
+  "m": 65536,
+  "p": 1,
+  "recovery": null,
+  "salt": "53360a0cdb380fcfe755ad6558a155ea",
+  "scope": "data",
+  "t": 3,
+  "unfinished": null,
+  "version": 1
+}

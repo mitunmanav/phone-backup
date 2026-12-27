@@ -1,0 +1,24 @@
+{
+  "added": [
+    {
+      "path": "files/Documents/added.txt.pbenc",
+      "size": 16
+    }
+  ],
+  "finished": true,
+  "gone": [
+    "files/Download/remove-me.bin"
+  ],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {
+      "path": "files/DCIM/photo.jpg.pbenc",
+      "sha256": "b8e24cd56a9bb2dcee15f0a82cecfa28e0ea31a5607c6cab35bd8574407df434",
+      "size": 9
+    }
+  ],
+  "seq": 2,
+  "started": 1798387668,
+  "version": 1
+}
