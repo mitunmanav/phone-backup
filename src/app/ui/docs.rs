@@ -1,4 +1,4 @@
-use super::device::BRANDS;
+use super::device::{BRANDS, checking_adb};
 use crate::*;
 
 impl App {
@@ -307,16 +307,22 @@ impl App {
                 ui.add(egui::Label::new(big("Apps and messages need adb")).wrap());
                 ui.add(egui::Label::new("Photos, videos and files back up without it. For apps, contacts, messages and the calendar, the app uses adb, Google's free tool for Android phones.").wrap());
                 ui.add_space(4.0);
-                if self.adb_ok {
+                if self.adb_ok() {
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label("adb is ready on this computer.");
                     });
                 } else {
+                    if let Some(words) = self.adb_trouble() {
+                        ui.add(egui::Label::new(words).wrap());
+                    }
                     self.adb_missing(ui, t);
-                    if ui.button("Check again").clicked() {
-                        self.adb_ok = phone::adb_installed();
-                        self.lookout.look_again();
+                    if self.adb_err.is_none() {
+                        if self.adb_checking {
+                            checking_adb(ui);
+                        } else if !self.adb_working && ui.button("Check again").clicked() {
+                            self.check_adb_again();
+                        }
                     }
                 }
             }
@@ -361,7 +367,7 @@ impl App {
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 let label = match step {
                     0 => "Get started",
-                    1 if !self.adb_ok => "Set up adb later",
+                    1 if !self.adb_ok() => "Set up adb later",
                     LAST => "Start using Phone Backup",
                     _ => "Next",
                 };

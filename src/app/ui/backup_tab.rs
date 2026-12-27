@@ -154,7 +154,7 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
 const OPEN_DISPLAY_SETTINGS: &str = "Open display settings on the phone";
 
 /// What the page says after the phone opened its display settings.
-const SETTINGS_OPEN: &str = "Settings are open on the phone. Set the screen timeout to its longest, then go back. Phone Backup's notice may be behind it, and it keeps the phone awake.";
+const SETTINGS_OPEN: &str = "Settings are open on the phone. Set the screen timeout to its longest, then go back: Phone Backup's notice keeps the phone awake only while it shows.";
 
 /// What the page says when the phone did not open its display settings.
 const SETTINGS_NOT_OPEN: &str = "Phone Backup could not open the display settings. On the phone, open Settings, Display, Screen timeout and set it to its longest.";
@@ -168,11 +168,13 @@ fn may_lock(phones: &[Phone], mtp_only: bool) -> Option<job::Warning> {
             words: Some(phone::MAY_LOCK.into()),
         });
     }
-    let many = phones
+    let models: Vec<&str> = phones
         .iter()
-        .filter(|p| matches!(p, Phone::Adb { .. }))
-        .count()
-        > 1;
+        .filter_map(|p| match p {
+            Phone::Adb { model, .. } => Some(model.as_str()),
+            _ => None,
+        })
+        .collect();
     let (serial, model) = phones.iter().find_map(|p| match p {
         Phone::Adb {
             serial,
@@ -184,7 +186,12 @@ fn may_lock(phones: &[Phone], mtp_only: bool) -> Option<job::Warning> {
     })?;
     Some(job::Warning {
         serial: Some(serial.clone()),
-        words: Some(crate::jobs::named_warning(phone::MAY_LOCK, model, many)),
+        words: Some(crate::jobs::named_warning(
+            phone::MAY_LOCK,
+            serial,
+            model,
+            &models,
+        )),
     })
 }
 
@@ -969,11 +976,11 @@ impl App {
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
-            + f32::from(u8::from(
-                lock_warning
-                    .as_ref()
-                    .is_some_and(|w| self.settings_said(w).is_some()),
-            ))
+            // Its button and what that said wrap onto lines of their own in a narrow window.
+            + lock_warning.as_ref().map_or(0.0, |w| {
+                f32::from(u8::from(self.settings_target(w).is_some()))
+                    + 2.0 * f32::from(u8::from(self.settings_said(w).is_some()))
+            })
             + f32::from(u8::from(slow_cable.is_some()))
             + 2.0 * f32::from(u8::from(drive_failing))
             + f32::from(u8::from(room_warning.is_some()));
@@ -1091,11 +1098,14 @@ impl App {
                 if refused {
                     no_usb_access(ui, t);
                 } else {
-                    ui.label(muted(if self.adb_ok {
-                        "Turn on USB debugging to include apps, contacts and messages."
+                    let words = if self.adb_ok() {
+                        "Turn on USB debugging to include apps, contacts and messages.".to_string()
+                    } else if let Some(words) = self.adb_trouble() {
+                        words
                     } else {
-                        "USB debugging also needs adb, Google's free tool."
-                    }));
+                        "USB debugging also needs adb, Google's free tool.".to_string()
+                    };
+                    ui.label(muted(&words));
                     if mtp.as_deref().is_some_and(is_samsung) {
                         ui.add(egui::Label::new(muted(AUTO_BLOCKER)).wrap());
                     }
@@ -1156,8 +1166,11 @@ impl App {
                     ],
                 );
                 ui.add(egui::Label::new(muted(NOTHING_SHOWS)).wrap());
-                if !self.adb_ok {
-                    ui.label(muted("USB debugging also needs adb, Google's free tool."));
+                if !self.adb_ok() {
+                    let words = self.adb_trouble().unwrap_or_else(|| {
+                        "USB debugging also needs adb, Google's free tool.".into()
+                    });
+                    ui.add(egui::Label::new(muted(&words)).wrap());
                 }
             }
             ui.add_space(10.0);
@@ -1286,7 +1299,7 @@ impl App {
         // While a job runs, Wi-Fi waits; Settings and Help open, as from the bar.
         let free = !self.running();
         ui.horizontal_wrapped(|ui| {
-            if !self.adb_ok && quiet(ui, t, "Get adb in Settings", true).clicked() {
+            if !self.adb_ok() && quiet(ui, t, "Get adb in Settings", true).clicked() {
                 self.go(Tab::Settings);
             }
             if quiet(ui, t, "How to turn on USB debugging", true).clicked() {
@@ -1645,8 +1658,12 @@ impl App {
     }
 
     /// The serial of the connected USB-debugging phone the warning's button opens display
-    /// settings on. None in File transfer mode or when that phone is gone.
+    /// settings on. None in File transfer mode or when that phone is gone, and while the backup is paused:
+    /// nobody looks for phones then, so another with the same serial could be in its place.
     fn settings_target(&self, w: &job::Warning) -> Option<String> {
+        if self.paused_at.is_some() {
+            return None;
+        }
         let serial = w.serial.as_deref()?;
         self.has_adb_phone(serial).then(|| serial.to_string())
     }
@@ -1688,22 +1705,11 @@ impl App {
     }
 
     fn settings_answered(&mut self, serial: &str, words: &str, ok: bool) {
-        if !self.settings_press.running {
-            return;
-        }
-        let matches = self.settings_press.matches(serial, words);
         self.settings_press.running = false;
-        if !matches {
-            return;
-        }
-        let still = self.current_lock_warning().is_some_and(|w| {
-            w.serial.as_deref() == Some(serial) && w.words.as_deref() == Some(words)
-        }) && self.has_adb_phone(serial);
-        if still {
+        self.keep_settings_with_warning();
+        if self.settings_press.matches(serial, words) {
             self.settings_press.said =
                 Some(if ok { SETTINGS_OPEN } else { SETTINGS_NOT_OPEN }.into());
-        } else {
-            self.settings_press.clear();
         }
     }
 
@@ -3579,6 +3585,141 @@ mod tests {
         })
     }
 
+    /// The Settings page, the Backup page and the first-run adb step for one adb state.
+    fn state_pages(state: phone::AdbState, phones: Vec<Phone>) -> (String, String, String) {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.fixture = Fixture::Pixel;
+        app.phones = Some(phones);
+        app.adb = state;
+        let settings = drawn_text(&mut app, |app, ui, t| app.settings_page(ui, t));
+        let backup = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+        let intro = drawn_text(&mut app, |app, ui, t| app.intro_page(ui, t, 1));
+        (settings, backup, intro)
+    }
+
+    #[test]
+    fn each_adb_state_is_said_in_settings_backup_and_first_run() {
+        let missing = state_pages(phone::AdbState::Missing, Vec::new());
+        assert!(missing.0.contains("Not found."), "{}", missing.0);
+        assert!(
+            missing.0.contains("I agree to Google's terms"),
+            "{}",
+            missing.0
+        );
+        assert!(missing.0.contains("Get adb"), "{}", missing.0);
+        assert!(missing.0.contains("Check again"), "{}", missing.0);
+        assert!(
+            missing
+                .1
+                .contains("USB debugging also needs adb, Google's free tool."),
+            "{}",
+            missing.1
+        );
+        assert!(missing.1.contains("Get adb in Settings"), "{}", missing.1);
+        assert!(missing.2.contains("Set up adb later"), "{}", missing.2);
+        assert!(missing.2.contains("Get adb"), "{}", missing.2);
+        assert!(missing.2.contains("Check again"), "{}", missing.2);
+
+        let reason = "Access is denied. (os error 5)";
+        let blocked = state_pages(phone::AdbState::CannotStart(reason.into()), Vec::new());
+        for text in [&blocked.0, &blocked.1, &blocked.2] {
+            assert!(
+                text.contains("adb is on this computer, but it could not start"),
+                "{text}"
+            );
+            assert!(text.contains(reason), "{text}");
+            assert!(text.contains("antivirus"), "{text}");
+            assert!(text.contains("company rule"), "{text}");
+            assert!(text.contains("Allow it there"), "{text}");
+            assert!(text.contains("new copy"), "{text}");
+        }
+        assert!(
+            blocked.0.contains("I agree to Google's terms"),
+            "{}",
+            blocked.0
+        );
+        assert!(blocked.0.contains("Get adb"), "{}", blocked.0);
+        assert!(blocked.0.contains("Check again"), "{}", blocked.0);
+        assert!(blocked.1.contains("Get adb in Settings"), "{}", blocked.1);
+        assert!(
+            !blocked.1.contains("USB debugging also needs adb"),
+            "{}",
+            blocked.1
+        );
+        assert!(
+            blocked.2.contains("I agree to Google's terms"),
+            "{}",
+            blocked.2
+        );
+        assert!(blocked.2.contains("Get adb"), "{}", blocked.2);
+        assert!(blocked.2.contains("Check again"), "{}", blocked.2);
+        assert!(blocked.2.contains("Set up adb later"), "{}", blocked.2);
+
+        let slow = state_pages(phone::AdbState::TooSlow, Vec::new());
+        for text in [&slow.0, &slow.1, &slow.2] {
+            assert!(
+                text.contains("adb is on this computer, but it did not answer"),
+                "{text}"
+            );
+            assert!(
+                text.contains("Press Check again, or restart the computer."),
+                "{text}"
+            );
+        }
+        assert!(slow.0.contains("Get adb"), "{}", slow.0);
+        assert!(slow.0.contains("Check again"), "{}", slow.0);
+        assert!(slow.1.contains("Get adb in Settings"), "{}", slow.1);
+        assert!(
+            !slow.1.contains("USB debugging also needs adb"),
+            "{}",
+            slow.1
+        );
+        assert!(slow.2.contains("Set up adb later"), "{}", slow.2);
+
+        let ready = state_pages(phone::AdbState::Ready, Vec::new());
+        assert!(
+            ready.0.contains(
+                "Found. Apps, contacts and messages can be backed up over USB debugging."
+            ),
+            "{}",
+            ready.0
+        );
+        assert!(
+            !ready.0.contains("I agree to Google's terms"),
+            "{}",
+            ready.0
+        );
+        assert!(!ready.1.contains("Get adb in Settings"), "{}", ready.1);
+        assert!(!ready.1.contains("adb is on this computer"), "{}", ready.1);
+        assert!(
+            ready.2.contains("adb is ready on this computer."),
+            "{}",
+            ready.2
+        );
+        assert!(!ready.2.contains("Set up adb later"), "{}", ready.2);
+    }
+
+    #[test]
+    fn a_phone_in_file_transfer_mode_says_adb_cannot_start_instead_of_usb_debugging() {
+        let reason = "Access is denied. (os error 5)";
+        let (_, page, _) = state_pages(
+            phone::AdbState::CannotStart(reason.into()),
+            vec![Phone::Mtp { name: "Jo".into() }],
+        );
+
+        assert!(
+            page.contains("adb is on this computer, but it could not start"),
+            "{page}"
+        );
+        assert!(page.contains("Get adb in Settings"), "{page}");
+        assert!(
+            !page.contains("Turn on USB debugging to include apps, contacts and messages."),
+            "{page}"
+        );
+        assert!(!page.contains("USB debugging also needs adb"), "{page}");
+    }
+
     /// Every line of text `draw` puts on the screen.
     fn drawn_text(app: &mut App, mut draw: impl FnMut(&mut App, &mut egui::Ui, &Tokens)) -> String {
         let mut fonts = egui::FontDefinitions::default();
@@ -3815,7 +3956,7 @@ mod tests {
     fn a_phone_without_usb_access_also_in_file_transfer_mode_gets_the_access_help() {
         let mut app = after(backed_up(true));
         app.result = None;
-        app.adb_ok = true;
+        app.adb = phone::AdbState::Ready;
         app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }, Phone::NoPermission]);
 
         let text = drawn_text(&mut app, |app, ui, t| {
@@ -3877,7 +4018,7 @@ mod tests {
         let nothing = page_text("empty");
         let mut samsung = after(backed_up(true));
         samsung.result = None;
-        samsung.adb_ok = true;
+        samsung.adb = phone::AdbState::Ready;
         let mut with_phone = |name: &str| {
             samsung.phones = Some(vec![Phone::Mtp { name: name.into() }]);
             drawn_text(&mut samsung, |app, ui, t| {
@@ -4333,6 +4474,10 @@ mod tests {
 
         assert!(text.contains(phone::MAY_LOCK), "{text}");
         assert!(text.contains(OPEN_DISPLAY_SETTINGS), "{text}");
+
+        // Paused, nobody would notice another phone in its place.
+        app.paused_at = Some(Instant::now());
+        assert!(!shown_page(&mut app).contains(OPEN_DISPLAY_SETTINGS));
         app.busy.store(false, Ordering::Relaxed);
     }
 
@@ -4361,7 +4506,9 @@ mod tests {
 
         assert_eq!(serial, "S1");
         assert!(elsewhere, "the adb command runs off the window's thread");
-        assert_eq!(second.load(Ordering::Relaxed), 0, "one press at a time");
+        // Neither run nor waiting to run: the press was dropped at once.
+        let waiting = Arc::strong_count(&second) - 1;
+        assert_eq!((second.load(Ordering::Relaxed), waiting), (0, 0));
         go.send(()).unwrap();
         let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         app.on_event(ev);
@@ -4423,7 +4570,7 @@ mod tests {
         press_display_settings(&mut gone, true);
         assert!(shown_page(&mut gone).contains(SETTINGS_OPEN));
         gone.fixture = Fixture::Real;
-        gone.on_msg(Msg::Phones(Vec::new()));
+        gone.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
         assert!(gone.settings_press.said.is_none());
         assert!(!shown_page(&mut gone).contains(SETTINGS_OPEN));
     }
@@ -4442,7 +4589,7 @@ mod tests {
         heard.recv_timeout(Duration::from_secs(30)).unwrap();
 
         app.fixture = Fixture::Real;
-        app.on_msg(Msg::Phones(Vec::new()));
+        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
         go.send(()).unwrap();
         let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         app.on_event(ev);
@@ -4971,14 +5118,14 @@ mod tests {
         app.phones = Some(vec![jo()]);
         app.mtp_folders = list();
 
-        app.on_msg(Msg::Phones(vec![jo()]));
+        app.on_msg(Msg::Phones(vec![jo()], phone::AdbState::Ready));
         assert!(app.mtp_folders.is_some(), "the same phone keeps its list");
 
-        app.on_msg(Msg::Phones(vec![jo(), jo()]));
+        app.on_msg(Msg::Phones(vec![jo(), jo()], phone::AdbState::Ready));
         assert!(app.mtp_folders.is_none(), "two phones are not the one read");
 
         app.mtp_folders = list();
-        app.on_msg(Msg::Phones(vec![jo()]));
+        app.on_msg(Msg::Phones(vec![jo()], phone::AdbState::Ready));
         assert!(app.mtp_folders.is_none(), "one of two is not the same set");
     }
 
@@ -4990,11 +5137,14 @@ mod tests {
         app.mtp_folders = Some(("Jo".into(), None));
         app.mtp_reading = true;
 
-        app.on_msg(Msg::Phones(Vec::new()));
+        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
         assert!(app.mtp_folders.is_none(), "gone with its phone");
         assert!(app.mtp_reading, "the old read is still under way");
 
-        app.on_msg(Msg::Phones(vec![Phone::Mtp { name: "Jo".into() }]));
+        app.on_msg(Msg::Phones(
+            vec![Phone::Mtp { name: "Jo".into() }],
+            phone::AdbState::Ready,
+        ));
         assert!(app.mtp_folders.is_none(), "a same-name phone starts clean");
 
         app.take_mtp_folders_answer(
@@ -5025,7 +5175,7 @@ mod tests {
             })),
         ));
 
-        app.on_msg(Msg::Phones(Vec::new()));
+        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
 
         assert!(app.adb_folders.is_none());
     }

@@ -1,7 +1,7 @@
 //! Running a long job off the window thread: progress messages, stop and pause, and parallel work.
 
 use crate::backup::Summary;
-use crate::phone::Phone;
+use crate::phone::{AdbState, Phone};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -330,10 +330,11 @@ pub enum Msg {
     },
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
-    Phones(Vec<Phone>),
+    /// The phones connected, and how adb is.
+    Phones(Vec<Phone>, AdbState),
     Wifi(Result<String, String>),
-    /// The download of adb ended.
-    GotAdb(Result<(), String>),
+    /// The download of adb ended, and how adb is after it.
+    GotAdb(Result<(), String>, AdbState),
     /// What the update check found: a newer version, or None for up to date.
     Update(Result<Option<String>, String>),
     /// The phone report was saved and opened, or why it was not.

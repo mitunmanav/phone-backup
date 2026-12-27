@@ -266,9 +266,9 @@ impl App {
 #[cfg(any(debug_assertions, test))]
 impl App {
     // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
-    // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed]] [badusb] [stuck] [noperm] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
+    // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed|blocked|slow]] [badusb] [stuck] [noperm] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
     // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>] [frames]" opens
-    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose folders and files"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing; badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; noperm shows a phone this user may not open (no udev rule on Linux); pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
+    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose folders and files"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing (working: getting it, failed: the download failed, blocked: it is there but cannot start, slow: it is there but did not answer); badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; noperm shows a phone this user may not open (no udev rule on Linux); pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
     // picture of the window and closes; frames prints a line with the time of each frame drawn.
     // update=working|new|same|failed also shows that result of Check for updates.
     /// Returns the words it does not know.
@@ -417,8 +417,15 @@ impl App {
                 "stuck" => self.phones = Some(vec![Phone::Stuck]),
                 "noperm" => self.phones = Some(vec![Phone::NoPermission]),
                 _ if word.starts_with("noadb") => {
-                    self.adb_ok = false;
                     self.adb_working = word == "noadb=working";
+                    self.adb_err = None;
+                    self.adb = match word {
+                        "noadb=blocked" => {
+                            phone::AdbState::CannotStart("Access is denied. (os error 5)".into())
+                        }
+                        "noadb=slow" => phone::AdbState::TooSlow,
+                        _ => phone::AdbState::Missing,
+                    };
                     if word == "noadb=failed" {
                         self.adb_err = Some(r"Cannot save to C:\Users\Bartholomew Fitzgerald\AppData\Local\Phone Backup\tools: Access is denied. (os error 5). Move this app to a folder you can change, such as your Desktop, then try again.".into());
                     }
@@ -603,6 +610,29 @@ mod tests {
         let ctx = app.ctx.clone();
         app.apply_fixture(&ctx, "tool=99");
         assert_eq!(app.tool, TOOL_COUNT - 1);
+    }
+
+    #[test]
+    fn adb_test_data_shows_each_state() {
+        for (words, state, working, err) in [
+            ("noadb", phone::AdbState::Missing, false, false),
+            ("noadb=working", phone::AdbState::Missing, true, false),
+            ("noadb=failed", phone::AdbState::Missing, false, true),
+            (
+                "noadb=blocked",
+                phone::AdbState::CannotStart("Access is denied. (os error 5)".into()),
+                false,
+                false,
+            ),
+            ("noadb=slow", phone::AdbState::TooSlow, false, false),
+        ] {
+            let mut app = app();
+            let ctx = app.ctx.clone();
+            assert!(app.apply_fixture(&ctx, words).is_empty());
+            assert_eq!(app.adb, state, "{words}");
+            assert_eq!(app.adb_working, working, "{words}");
+            assert_eq!(app.adb_err.is_some(), err, "{words}");
+        }
     }
 
     #[test]

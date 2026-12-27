@@ -138,7 +138,7 @@ impl App {
         self.end_adb_folders_reading();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
-        self.lookout.set_busy(which == "phone");
+        self.sync_lookout();
         self.tool_status = "Working…".into();
         self.tool_msg = None;
         let (tx, ctx) = (self.tool_tx.clone(), self.ctx.clone());

@@ -482,7 +482,14 @@ struct App {
     diag_err: Option<String>,
     /// None until the first check has finished.
     phones: Option<Vec<Phone>>,
-    adb_ok: bool,
+    /// How adb is, as the last look or check found it.
+    adb: phone::AdbState,
+    /// Bumped whenever a look or check sets `adb`, so a late check answer is dropped.
+    adb_gen: u64,
+    /// The number of the latest "Check again"; only its answer is taken.
+    adb_check: u64,
+    /// A "Check again" is running off the window's thread.
+    adb_checking: bool,
     /// The user ticked Google's terms; the download stays locked until then.
     adb_agreed: bool,
     adb_working: bool,
@@ -901,14 +908,18 @@ impl App {
         sound::warm();
         {
             // Looks for phones each time adb or Windows says a device changed, except while a
-            // job is using a phone.
+            // job is using a phone or adb is being downloaded.
             let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
             // The window hears only of changes, so it stays asleep while nothing happens.
             let mut last = None;
             phone::watch_phones(&app.lookout, move |list| {
-                let look = || (phone::detect_in(list()), phone::adb_installed());
-                if let Some((phones, _)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
-                    tx.send(Event::Msg(0, Msg::Phones(phones))).ok()?;
+                let look = || {
+                    let phones = phone::detect_in(list());
+                    let adb = jobs::adb_after_look(&phones, phone::adb_state);
+                    (phones, adb)
+                };
+                if let Some((phones, adb)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
+                    tx.send(Event::Msg(0, Msg::Phones(phones, adb))).ok()?;
                     ctx.request_repaint();
                 }
                 // A phone's battery is read again in a while.
@@ -991,7 +1002,10 @@ impl App {
             diag_working: false,
             diag_err: None,
             phones: None,
-            adb_ok: true,
+            adb: phone::AdbState::Ready,
+            adb_gen: 0,
+            adb_check: 0,
+            adb_checking: false,
             adb_agreed: false,
             adb_working: false,
             adb_err: None,

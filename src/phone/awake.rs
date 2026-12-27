@@ -120,10 +120,12 @@ fn display_settings_command(serial: &str) -> Command {
 }
 
 /// Whether `am start` opened the screen: it exited well (`Some(true)`) and printed no "Error:"
-/// line. Phones can exit 0 and still print one when they could not start the activity; `None`
-/// means adb did not answer.
+/// line, nor "Activity not started because", with which it also exits 0. Brought to the front
+/// ("not started, its current task has been brought to the front") is open. `None` means adb did
+/// not answer.
 fn opened(exit_ok: Option<bool>, said: &str) -> bool {
-    exit_ok == Some(true) && !said.lines().any(|l| l.trim_start().starts_with("Error:"))
+    let refused = |l: &str| l.starts_with("Error:") || l.contains("Activity not started because");
+    exit_ok == Some(true) && !said.lines().any(|l| refused(l.trim_start()))
 }
 
 /// Opens the display settings of the phone `serial` through adb's short command path, with its
@@ -347,6 +349,16 @@ mod tests {
         assert!(!opened(
             Some(true),
             "Starting: Intent { act=android.settings.DISPLAY_SETTINGS }\nError: Activity not started, unable to resolve Intent\n"
+        ));
+        for kept in [
+            "Warning: Activity not started because the current activity is being kept for the user.\n",
+            "Warning: Activity not started because intent should be handled by the caller\n",
+        ] {
+            assert!(!opened(Some(true), kept), "{kept}");
+        }
+        assert!(opened(
+            Some(true),
+            "Warning: Activity not started, its current task has been brought to the front\n"
         ));
         assert!(!opened(Some(false), ""));
         assert!(!opened(None, ""));

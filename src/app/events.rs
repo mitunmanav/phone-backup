@@ -70,7 +70,7 @@ impl App {
             Event::End(job, _) if job != self.job_id => {}
             Event::End(_, end) => {
                 self.busy.store(false, Ordering::Relaxed);
-                self.lookout.set_busy(false);
+                self.sync_lookout();
                 // Whatever the job wrote, the folder sizes shown may have changed.
                 self.sizes_changed();
                 match end {
@@ -125,8 +125,8 @@ impl App {
 
     pub(crate) fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Phones(_) if self.fixture != Fixture::Real => {}
-            Msg::Phones(p) => {
+            Msg::Phones(..) if self.fixture != Fixture::Real => {}
+            Msg::Phones(p, adb) => {
                 let before = self.phones.as_deref().map(adb_serials);
                 let before_mtp = self.phones.as_deref().map(mtp_names);
                 let now = adb_serials(&p);
@@ -157,7 +157,7 @@ impl App {
                 if self.adb_phone().is_none() {
                     self.cable = None;
                 }
-                self.adb_ok = phone::adb_installed();
+                self.set_adb(adb);
                 self.airplane_left_on();
                 self.awake_left_on();
                 self.plugged_in(&plugged);
@@ -230,11 +230,11 @@ impl App {
                 self.wifi_working = false;
                 self.wifi_msg = Some(r);
             }
-            Msg::GotAdb(r) => {
+            Msg::GotAdb(r, adb) => {
                 self.adb_working = false;
-                self.adb_ok = phone::adb_installed();
                 self.adb_err = r.err();
-                self.lookout.look_again();
+                self.set_adb(adb);
+                self.sync_lookout();
             }
             Msg::Update(r) => {
                 self.update_working = false;
@@ -531,8 +531,9 @@ impl App {
             self.tool_busy
         } else {
             self.sizes_changed();
-            self.lookout.set_busy(false);
-            self.tool_busy.take()
+            let which = self.tool_busy.take();
+            self.sync_lookout();
+            which
         }
         .unwrap_or("");
         // A tool that found the backup locked asks for its password, as starting it does.

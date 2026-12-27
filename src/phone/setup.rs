@@ -630,16 +630,20 @@ fn platform_tools_folder(dir: &Path, n: usize) -> PathBuf {
     }
 }
 
-/// Moves the checked `platform-tools` folder `unpacked` into the first free name in `dir`.
-/// Nothing already there is moved, changed or deleted.
+/// Moves the checked `platform-tools` folder `unpacked` into the name after the last one taken in
+/// `dir`, so the highest number is the newest. Nothing already there is moved, changed or deleted.
 fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
     let free = (1..=PLATFORM_TOOLS_MOST)
+        .rev()
         .map(|n| platform_tools_folder(dir, n))
-        .find(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+        .take_while(|p| {
+            fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+        })
+        .last();
     let Some(target) = free else {
         return Err(format!(
-            "Could not install adb: platform-tools to platform-tools-{PLATFORM_TOOLS_MOST} are all in {}. Delete the old platform-tools folders in {}, then try again.",
-            dir.display(),
+            "Could not install adb: {} is there already, and it is the last name for it. Delete the old platform-tools folders in {}, then try again.",
+            platform_tools_folder(dir, PLATFORM_TOOLS_MOST).display(),
             dir.display()
         ));
     };
@@ -978,7 +982,7 @@ mod tests {
     }
 
     #[test]
-    fn a_new_adb_goes_in_the_first_free_platform_tools_folder() {
+    fn a_new_adb_goes_in_a_folder_after_the_last_one() {
         let tmp = tempfile::tempdir().unwrap();
         let dir = tmp.path().join("tools");
         let old = platform_tools_folder(&dir, 1);
@@ -1002,6 +1006,14 @@ mod tests {
         assert_eq!(files_in(&old), before);
         assert_eq!(files_in(&second), before_second);
         assert!(platform_tools_folder(&dir, 3).join(ADB).is_file());
+
+        // The search takes the highest number for the newest: a gap below is not filled.
+        fs::remove_dir_all(&second).unwrap();
+        let newest = tmp.path().join("part-3/platform-tools");
+        fake_adb_folder(&newest, "newest");
+        install_unpacked(&newest, &dir, &starts_with(AdbState::Ready)).unwrap();
+        assert!(!second.exists());
+        assert!(platform_tools_folder(&dir, 4).join(ADB).is_file());
     }
 
     #[cfg(unix)]

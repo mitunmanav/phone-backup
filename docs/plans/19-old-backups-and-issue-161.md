@@ -115,6 +115,9 @@ many phones share and no Android ID settles it, over USB debugging too:
 - No: a new folder, once the phone holds the ID. When it cannot, nothing is copied and the words say
   to use USB debugging.
 - A backup by itself waits for the user. The estimate and the look treat it as no folder yet.
+- Nobody looks for phones while a backup is paused, so another phone with the same serial could be in
+  its place at Resume: before it goes on, the phone must be the one it began with. To be shown by a
+  test first.
 
 **B5. `.part-download`:** the rule that moves such files to history goes. No release from 2.0.0 on
 makes them. Copies already in history stay.
@@ -181,13 +184,12 @@ checklist has a step for it.
 
 ## Where it stands (28 December 2026)
 
-Done, with all tests passing: the samples, the tests that take them through 2.2, A1 and A7. The samples
-and those tests were first reviewed on 28 December, after they were saved; what that found is put right
-in them, and in A2, B10 and B11 above. Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away.
+Done, with all tests passing: the samples, the tests that take them through 2.2, and all of Part A.
+Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away. Not
+tried yet: a real download by "Get adb", the display settings button and the changed command for the
+list of folders on a real phone, and the Linux part of A6, which the checks on GitHub build.
 
-A2 is done too. Next is A3. The rest of Part A comes before Part B (the owner's wish).
-
-Still to write, after Part A: tests of Transfer from an old backup's phone, of a backup by itself that
+Next, before Part B: tests of Transfer from an old backup's phone, of a backup by itself that
 goes on in an old folder, of 2.1.2 opening a 2.2 backup, and File transfer samples of 2.0.0 to 2.1.0.
 
 ## Order

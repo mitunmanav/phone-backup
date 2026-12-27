@@ -45,6 +45,18 @@ fn uses_phone(job: Job) -> bool {
     matches!(job, Job::Backup | Job::Restore)
 }
 
+/// adb is ready when the look saw a phone through it; otherwise ask, which may take seconds.
+pub(crate) fn adb_after_look(
+    phones: &[Phone],
+    ask: impl FnOnce() -> phone::AdbState,
+) -> phone::AdbState {
+    if phones.iter().any(|p| matches!(p, Phone::Adb { .. })) {
+        phone::AdbState::Ready
+    } else {
+        ask()
+    }
+}
+
 impl App {
     /// Pause, or Resume: the job waits between batches while paused.
     pub(crate) fn pause_or_resume(&mut self) {
@@ -134,7 +146,7 @@ impl App {
                 }
             } else {
                 // One phone failing (say, unplugged) must not skip the others.
-                let many = adb.len() > 1;
+                let models: Vec<&str> = adb.iter().map(|(_, model)| model.as_str()).collect();
                 for (serial, model) in &adb {
                     // The next phone's start takes the warning of the phone before away.
                     report(Msg::Warning(job::Warning {
@@ -146,7 +158,7 @@ impl App {
                     if let Some(w) = warning {
                         report(Msg::Warning(job::Warning {
                             serial: Some(serial.to_string()),
-                            words: Some(named_warning(w, model, many)),
+                            words: Some(named_warning(w, serial, model, &models)),
                         }));
                     }
                     // The charger is read again every few minutes while the backup runs; what
@@ -156,7 +168,7 @@ impl App {
                         if let Ok(w) = watched.try_recv() {
                             report(Msg::Warning(job::Warning {
                                 serial: Some(serial.to_string()),
-                                words: Some(named_warning(w, model, many)),
+                                words: Some(named_warning(w, serial, model, &models)),
                             }));
                         }
                         report(m);
@@ -427,13 +439,13 @@ impl App {
         }
         self.job_id += 1;
         self.busy.store(true, Ordering::Relaxed);
-        self.lookout.set_busy(uses_phone(job));
         self.end_sizes_reading();
         self.end_adb_folders_reading();
         self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;
         self.job = job;
+        self.sync_lookout();
         if job == Job::Backup {
             self.ask_drive_again();
         }
@@ -534,6 +546,14 @@ impl App {
                 self.offer_ask(Ask::Note("No file dialog".into(), NO_FILE_DIALOG.into()))
             }
         }
+    }
+
+    /// Tells the phone watcher whether a job, a tool or "Get adb" is using adb now, so it does
+    /// not start another adb in between and looks again once all have let go.
+    pub(crate) fn sync_lookout(&self) {
+        let job = self.busy.load(Ordering::Relaxed) && uses_phone(self.job);
+        let tool = self.tool_busy == Some("phone");
+        self.lookout.set_busy(job || tool || self.adb_working);
     }
 
     /// The model of the ADB phone with this serial, or the serial when it is gone.
@@ -990,14 +1010,19 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
     out
 }
 
-/// A warning about an ADB phone: with more than one phone `model` goes first, so the user
-/// knows which phone it is about.
-pub(crate) fn named_warning(words: &str, model: &str, many: bool) -> String {
-    if many {
-        format!("{model}: {words}")
-    } else {
-        words.to_string()
+/// A warning about the ADB phone `serial` of `model`: with more than one phone its model goes
+/// first, and the end of its serial when another of `models` is the same, so the user knows
+/// which phone it is about.
+pub(crate) fn named_warning(words: &str, serial: &str, model: &str, models: &[&str]) -> String {
+    if models.len() < 2 {
+        return words.to_string();
     }
+    if models.iter().filter(|m| **m == model).count() < 2 {
+        return format!("{model}: {words}");
+    }
+    let skip = serial.chars().count().saturating_sub(4);
+    let end: String = serial.chars().skip(skip).collect();
+    format!("{model} (…{end}): {words}")
 }
 
 /// Adds the note a finished backup keeps when the phone refused to stay awake: as before,
@@ -2242,7 +2267,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.auto_said = Some("Galaxy A14 already backed up by itself today.".into());
 
-        app.on_msg(Msg::Phones(Vec::new()));
+        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
 
         assert_eq!(app.auto_said, None);
     }
@@ -2745,13 +2770,13 @@ mod tests {
         app.auto.clear();
         app.phones = Some(vec![first.clone()]);
         app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
-        app.on_msg(Msg::Phones(vec![second.clone()]));
+        app.on_msg(Msg::Phones(vec![second.clone()], phone::AdbState::Ready));
         assert_eq!(app.auto_said, None, "a swap clears the old phone's words");
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some("Still about R58M.".into());
-        app.on_msg(Msg::Phones(vec![first.clone()]));
+        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
         assert_eq!(
             app.auto_said.as_deref(),
             Some("Still about R58M."),
@@ -2762,7 +2787,7 @@ mod tests {
         app.auto.clear();
         app.phones = Some(Vec::new());
         app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
-        app.on_msg(Msg::Phones(vec![first]));
+        app.on_msg(Msg::Phones(vec![first], phone::AdbState::Ready));
         assert_eq!(app.auto_said, None, "Gone goes once a phone is plugged in");
     }
 
@@ -2775,19 +2800,19 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some(auto::Wait::MorePhones.words(""));
-        app.on_msg(Msg::Phones(vec![first.clone()]));
+        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
         assert_eq!(app.auto_said, None, "the more-phones word goes");
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some("Another word.".into());
-        app.on_msg(Msg::Phones(vec![first.clone()]));
+        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
         assert_eq!(app.auto_said.as_deref(), Some("Another word."));
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some(auto::Wait::MorePhones.words(""));
-        app.on_msg(Msg::Phones(vec![first, second]));
+        app.on_msg(Msg::Phones(vec![first, second], phone::AdbState::Ready));
         assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
     }
 
@@ -2935,6 +2960,44 @@ mod tests {
         assert_eq!(new_look(false, &mut last, || 1), Some(1));
     }
 
+    #[test]
+    fn a_look_that_found_a_phone_over_adb_asks_nothing_about_adb() {
+        let asked = std::cell::Cell::new(false);
+        let state = adb_after_look(&[adb_phone("S1", "Pixel 8")], || {
+            asked.set(true);
+            phone::AdbState::Missing
+        });
+        assert_eq!(state, phone::AdbState::Ready);
+        assert!(!asked.get(), "a phone over adb already shows it works");
+
+        let state = adb_after_look(&[Phone::Mtp { name: "Jo".into() }], || {
+            asked.set(true);
+            phone::AdbState::Missing
+        });
+        assert_eq!(state, phone::AdbState::Missing);
+        assert!(asked.get(), "without a phone over adb it asks");
+    }
+
+    #[test]
+    fn a_look_reaches_the_window_when_only_adb_changed() {
+        let mut last = None;
+        let phone = adb_phone("S1", "Pixel 8");
+        let seen = |state| (vec![phone.clone()], state);
+
+        let adb = |found: Option<(Vec<Phone>, phone::AdbState)>| found.map(|p| p.1);
+        assert_eq!(
+            adb(new_look(false, &mut last, || seen(phone::AdbState::Ready))),
+            Some(phone::AdbState::Ready)
+        );
+        assert!(new_look(false, &mut last, || seen(phone::AdbState::Ready)).is_none());
+        assert_eq!(
+            adb(new_look(false, &mut last, || seen(
+                phone::AdbState::TooSlow
+            ))),
+            Some(phone::AdbState::TooSlow)
+        );
+    }
+
     fn summary(name: &str) -> Summary {
         Summary {
             name: name.into(),
@@ -3073,14 +3136,21 @@ mod tests {
 
     #[test]
     fn warnings_name_the_phone_only_when_more_than_one_is_connected() {
-        assert_eq!(named_warning("warn", "Pixel 8", false), "warn");
-        assert_eq!(named_warning("warn", "Pixel 8", true), "Pixel 8: warn");
+        let name = |models: &[&str]| named_warning("warn", "R58M1234", "Pixel 8", models);
+        assert_eq!(name(&["Pixel 8"]), "warn");
+        assert_eq!(name(&["Pixel 8", "Galaxy S23"]), "Pixel 8: warn");
+        assert_eq!(name(&["Pixel 8", "Pixel 8"]), "Pixel 8 (…1234): warn");
     }
 
     #[test]
     fn the_refused_awake_note_of_a_finished_backup_is_as_before() {
         let mut s = summary("Pixel 8");
-        let shown = named_warning(phone::AWAKE_REFUSED, "Pixel 8", true);
+        let shown = named_warning(
+            phone::AWAKE_REFUSED,
+            "S1",
+            "Pixel 8",
+            &["Pixel 8", "Galaxy"],
+        );
         assert_ne!(shown, phone::AWAKE_REFUSED);
 
         add_awake_note(&mut s, Some(phone::AWAKE_REFUSED));
