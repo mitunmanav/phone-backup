@@ -140,9 +140,17 @@ fn drill_until(
     words(&found)
 }
 
+/// Where the temporary folder goes: Windows' temp folder on the system drive; on Linux the
+/// user's cache folder, in the home folder (see `restore::Scratch`).
+const SCRATCH_DRIVE: &str = if cfg!(target_os = "linux") {
+    "the drive that holds your home folder"
+} else {
+    "the system drive"
+};
+
 fn no_room(e: io::Error) -> String {
     format!(
-        "No temporary folder could be made on this computer ({e}). Free some space on the system drive, then try again."
+        "No temporary folder could be made on this computer ({e}). Free some space on {SCRATCH_DRIVE}, then try again."
     )
 }
 
@@ -487,6 +495,20 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::path::PathBuf;
+
+    #[test]
+    fn no_room_for_the_temporary_folder_says_which_drive_to_free() {
+        let said = no_room(io::Error::other("disk full"));
+
+        #[cfg(target_os = "linux")]
+        assert!(
+            said.contains("the drive that holds your home folder"),
+            "{said}"
+        );
+        #[cfg(windows)]
+        assert!(said.contains("the system drive"), "{said}");
+        assert!(said.contains("disk full"), "{said}");
+    }
 
     #[test]
     fn a_pass_names_what_came_back() {
