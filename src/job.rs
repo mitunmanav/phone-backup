@@ -295,6 +295,15 @@ impl From<JobError> for String {
     }
 }
 
+/// What a backup says about the phone it is on now: the phone it is about (its adb serial, or
+/// None in File transfer mode), and the warning for the user. `None` words start a phone and
+/// take the warning of the phone before away.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub serial: Option<String>,
+    pub words: Option<String>,
+}
+
 /// What the backup reports back to the window while it runs.
 pub enum Msg {
     Status(String),
@@ -353,9 +362,8 @@ pub enum Msg {
     FolderSizes(Vec<(PathBuf, u64)>),
     /// The job needs this backup's password first.
     Locked(PathBuf),
-    /// What the user should know while the job runs, such as a phone that may lock during it:
-    /// shown until the job ends.
-    Warning(String),
+    /// What the user should know while the job runs, such as a phone that may lock during it.
+    Warning(Warning),
 }
 
 /// Keeps Windows from sleeping while this thread runs a job; `false` lets it sleep again.

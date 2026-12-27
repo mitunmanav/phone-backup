@@ -121,7 +121,10 @@ impl App {
                 ));
             } else if adb.is_empty() {
                 // Over File transfer nothing can keep the phone awake.
-                report(Msg::Warning(phone::MAY_LOCK.into()));
+                report(Msg::Warning(job::Warning {
+                    serial: None,
+                    words: Some(phone::MAY_LOCK.into()),
+                }));
                 match backup::mtp_backup(&dest, &pick, report) {
                     Ok(mut s) => {
                         prune(&mut s);
@@ -131,18 +134,30 @@ impl App {
                 }
             } else {
                 // One phone failing (say, unplugged) must not skip the others.
+                let many = adb.len() > 1;
                 for (serial, model) in &adb {
+                    // The next phone's start takes the warning of the phone before away.
+                    report(Msg::Warning(job::Warning {
+                        serial: Some(serial.to_string()),
+                        words: None,
+                    }));
                     let device = phone::AdbDevice::new(serial.as_str());
                     let (_awake, warning) = phone::awake_for_job(&device, &phone::awake_marks());
                     if let Some(w) = warning {
-                        report(Msg::Warning(w.into()));
+                        report(Msg::Warning(job::Warning {
+                            serial: Some(serial.to_string()),
+                            words: Some(named_warning(w, model, many)),
+                        }));
                     }
                     // The charger is read again every few minutes while the backup runs; what
                     // it finds goes out with the backup's next message.
                     let (stop_watch, watched) = watch_charging(serial.to_string());
                     let with_charger = |m: Msg| {
                         if let Ok(w) = watched.try_recv() {
-                            report(Msg::Warning(w.into()));
+                            report(Msg::Warning(job::Warning {
+                                serial: Some(serial.to_string()),
+                                words: Some(named_warning(w, model, many)),
+                            }));
                         }
                         report(m);
                     };
@@ -151,9 +166,7 @@ impl App {
                     drop(stop_watch);
                     match backed_up {
                         Ok(mut s) => {
-                            if warning == Some(phone::AWAKE_REFUSED) {
-                                s.notes.push(phone::AWAKE_REFUSED.into());
-                            }
+                            add_awake_note(&mut s, warning);
                             prune(&mut s);
                             done.push(s)
                         }
@@ -436,6 +449,7 @@ impl App {
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;
         self.job_warning = None;
+        self.settings_press.clear();
         true
     }
 
@@ -974,6 +988,24 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
         }
     }
     out
+}
+
+/// A warning about an ADB phone: with more than one phone `model` goes first, so the user
+/// knows which phone it is about.
+pub(crate) fn named_warning(words: &str, model: &str, many: bool) -> String {
+    if many {
+        format!("{model}: {words}")
+    } else {
+        words.to_string()
+    }
+}
+
+/// Adds the note a finished backup keeps when the phone refused to stay awake: as before,
+/// without the phone's name or any warning shown on screen.
+fn add_awake_note(s: &mut Summary, warning: Option<&str>) {
+    if warning == Some(phone::AWAKE_REFUSED) {
+        s.notes.push(phone::AWAKE_REFUSED.into());
+    }
 }
 
 /// How often the phone's charger is read again while a backup runs.
@@ -3040,14 +3072,49 @@ mod tests {
     }
 
     #[test]
+    fn warnings_name_the_phone_only_when_more_than_one_is_connected() {
+        assert_eq!(named_warning("warn", "Pixel 8", false), "warn");
+        assert_eq!(named_warning("warn", "Pixel 8", true), "Pixel 8: warn");
+    }
+
+    #[test]
+    fn the_refused_awake_note_of_a_finished_backup_is_as_before() {
+        let mut s = summary("Pixel 8");
+        let shown = named_warning(phone::AWAKE_REFUSED, "Pixel 8", true);
+        assert_ne!(shown, phone::AWAKE_REFUSED);
+
+        add_awake_note(&mut s, Some(phone::AWAKE_REFUSED));
+
+        assert_eq!(s.notes, vec![phone::AWAKE_REFUSED.to_string()]);
+        let mut other = summary("Pixel 8");
+        add_awake_note(&mut other, None);
+        assert!(other.notes.is_empty());
+    }
+
+    #[test]
     fn a_warning_from_a_backup_shows_until_the_next_job_starts() {
         let mut app = app();
         assert!(app.begin(Job::Backup));
         let id = app.job_id;
+        let warning = |words: &str| {
+            Msg::Warning(job::Warning {
+                serial: Some("S1".into()),
+                words: Some(words.into()),
+            })
+        };
+        app.on_event(Event::Msg(
+            id,
+            Msg::Warning(job::Warning {
+                serial: Some("S1".into()),
+                words: None,
+            }),
+        ));
+        app.on_event(Event::Msg(id, warning(phone::MAY_LOCK)));
 
-        app.on_event(Event::Msg(id, Msg::Warning(phone::MAY_LOCK.into())));
-
-        assert_eq!(app.job_warning.as_deref(), Some(phone::MAY_LOCK));
+        assert_eq!(
+            app.job_warning.as_ref().and_then(|w| w.words.as_deref()),
+            Some(phone::MAY_LOCK)
+        );
         app.busy.store(false, Ordering::Relaxed);
         assert!(app.begin(Job::Backup));
         assert_eq!(app.job_warning, None);

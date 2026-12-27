@@ -150,19 +150,42 @@ fn check_contents_note(file_transfer: bool) -> &'static str {
     }
 }
 
-/// True when nothing can keep the phone awake during a backup: in File transfer mode, or when no
-/// charger powers a phone, so "stay awake while charging" does nothing.
-fn may_lock(phones: &[Phone], mtp_only: bool) -> bool {
-    mtp_only
-        || phones.iter().any(|p| {
-            matches!(
-                p,
-                Phone::Adb {
-                    charging: Some(false),
-                    ..
-                }
-            )
-        })
+/// The button beside the lock warning: opens the phone's display settings.
+const OPEN_DISPLAY_SETTINGS: &str = "Open display settings on the phone";
+
+/// What the page says after the phone opened its display settings.
+const SETTINGS_OPEN: &str = "Settings are open on the phone. Set the screen timeout to its longest, then go back. Phone Backup's notice may be behind it, and it keeps the phone awake.";
+
+/// What the page says when the phone did not open its display settings.
+const SETTINGS_NOT_OPEN: &str = "Phone Backup could not open the display settings. On the phone, open Settings, Display, Screen timeout and set it to its longest.";
+
+/// The phone that may lock during a backup: the first phone that holds for, with its adb serial
+/// (None in File transfer mode) and its warning, named when more than one phone is connected.
+fn may_lock(phones: &[Phone], mtp_only: bool) -> Option<job::Warning> {
+    if mtp_only {
+        return Some(job::Warning {
+            serial: None,
+            words: Some(phone::MAY_LOCK.into()),
+        });
+    }
+    let many = phones
+        .iter()
+        .filter(|p| matches!(p, Phone::Adb { .. }))
+        .count()
+        > 1;
+    let (serial, model) = phones.iter().find_map(|p| match p {
+        Phone::Adb {
+            serial,
+            model,
+            charging: Some(false),
+            ..
+        } => Some((serial, model)),
+        _ => None,
+    })?;
+    Some(job::Warning {
+        serial: Some(serial.clone()),
+        words: Some(crate::jobs::named_warning(phone::MAY_LOCK, model, many)),
+    })
 }
 
 /// The line under the tiles: which folders the photos and files come from, and the size limit,
@@ -909,7 +932,7 @@ impl App {
             .as_ref()
             .is_some_and(|(_, kinds, _)| !files_on || kinds.is_some());
         let sizes_err = self.sizes_problem(adb.len(), sizes_known);
-        let lock_warning = self.lock_warning(ready, mtp_only, busy);
+        let lock_warning = self.lock_warning(busy);
         // What the next backup copies, how long that takes and the room after it, for one phone.
         let estimate = if adb.len() == 1 && !busy {
             self.read_held();
@@ -946,6 +969,11 @@ impl App {
             .count() as f32
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
+            + f32::from(u8::from(
+                lock_warning
+                    .as_ref()
+                    .is_some_and(|w| self.settings_said(w).is_some()),
+            ))
             + f32::from(u8::from(slow_cable.is_some()))
             + 2.0 * f32::from(u8::from(drive_failing))
             + f32::from(u8::from(room_warning.is_some()));
@@ -973,7 +1001,23 @@ impl App {
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
         if let Some(w) = &lock_warning {
-            ui.add(egui::Label::new(RichText::new(w).color(t.warning)).wrap());
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(w.words.as_deref().unwrap_or_default()).color(t.warning),
+                    )
+                    .wrap(),
+                );
+                if self.settings_target(w).is_some()
+                    && quiet(ui, t, OPEN_DISPLAY_SETTINGS, !self.settings_press.running).clicked()
+                    && self.fixture == Fixture::Real
+                {
+                    self.open_settings_on(w, phone::open_display_settings);
+                }
+            });
+            if let Some(said) = self.settings_said(w) {
+                ui.add(egui::Label::new(RichText::new(said).color(t.warning)).wrap());
+            }
         }
         if let Some(why) = sizes_err {
             ui.add(egui::Label::new(RichText::new(why).color(t.warning)).wrap());
@@ -1574,16 +1618,108 @@ impl App {
         }
     }
 
-    /// The warning that the phone may lock during the backup: while a backup runs, what it said;
-    /// before one, when nothing can keep the phone awake (File transfer mode, or a phone no
-    /// charger powers, where "stay awake while charging" does nothing).
-    fn lock_warning(&self, ready: bool, mtp_only: bool, busy: bool) -> Option<String> {
+    /// The warning that the phone may lock during the backup: while a backup runs, what it said
+    /// about the phone it is on now; before one, the first phone no charger powers or a phone in
+    /// File transfer mode.
+    fn lock_warning(&self, busy: bool) -> Option<job::Warning> {
         if busy {
-            return self.job_warning.clone().filter(|_| self.job == Job::Backup);
+            return self
+                .job_warning
+                .clone()
+                .filter(|w| self.job == Job::Backup && w.words.is_some());
         }
-        let phones = self.phones.as_deref().unwrap_or_default();
-        (ready && self.result.is_none() && may_lock(phones, mtp_only))
-            .then(|| phone::MAY_LOCK.to_string())
+        if self.result.is_some() {
+            return None;
+        }
+        let (adb, mtp) = self.connected();
+        if adb.is_empty() && mtp.is_none() {
+            return None;
+        }
+        let mtp_only = adb.is_empty() && mtp.is_some();
+        may_lock(self.phones.as_deref().unwrap_or_default(), mtp_only)
+    }
+
+    /// The warning shown now, as the Backup page draws it.
+    fn current_lock_warning(&self) -> Option<job::Warning> {
+        self.lock_warning(self.busy.load(Ordering::Relaxed))
+    }
+
+    /// The serial of the connected USB-debugging phone the warning's button opens display
+    /// settings on. None in File transfer mode or when that phone is gone.
+    fn settings_target(&self, w: &job::Warning) -> Option<String> {
+        let serial = w.serial.as_deref()?;
+        self.has_adb_phone(serial).then(|| serial.to_string())
+    }
+
+    /// What the display settings button last said, when it belongs to this warning and that
+    /// phone is still connected.
+    fn settings_said(&self, w: &job::Warning) -> Option<&str> {
+        let serial = w.serial.as_deref()?;
+        let words = w.words.as_deref()?;
+        let press = &self.settings_press;
+        (press.matches(serial, words) && self.has_adb_phone(serial))
+            .then_some(press.said.as_deref())
+            .flatten()
+    }
+
+    /// Opens the display settings of the phone `w` is about, off the window's thread, with
+    /// `open`. One press at a time; what comes of it shows below the same warning while that
+    /// phone is still here.
+    fn open_settings_on(
+        &mut self,
+        w: &job::Warning,
+        open: impl FnOnce(&str) -> bool + Send + 'static,
+    ) {
+        if self.settings_press.running || self.settings_target(w).is_none() {
+            return;
+        }
+        let (Some(serial), Some(words)) = (&w.serial, &w.words) else {
+            return;
+        };
+        let (serial, words) = (serial.clone(), words.clone());
+        self.settings_press.about = Some((serial.clone(), words.clone()));
+        self.settings_press.running = true;
+        self.settings_press.said = None;
+        let for_work = serial.clone();
+        self.later(
+            move || open(&for_work),
+            move |app, answer| app.settings_answered(&serial, &words, answer.unwrap_or(false)),
+        );
+    }
+
+    fn settings_answered(&mut self, serial: &str, words: &str, ok: bool) {
+        if !self.settings_press.running {
+            return;
+        }
+        let matches = self.settings_press.matches(serial, words);
+        self.settings_press.running = false;
+        if !matches {
+            return;
+        }
+        let still = self.current_lock_warning().is_some_and(|w| {
+            w.serial.as_deref() == Some(serial) && w.words.as_deref() == Some(words)
+        }) && self.has_adb_phone(serial);
+        if still {
+            self.settings_press.said =
+                Some(if ok { SETTINGS_OPEN } else { SETTINGS_NOT_OPEN }.into());
+        } else {
+            self.settings_press.clear();
+        }
+    }
+
+    /// Drops what the display settings button said once its warning is no longer shown or that
+    /// phone is gone.
+    pub(crate) fn keep_settings_with_warning(&mut self) {
+        let Some((serial, words)) = self.settings_press.about.clone() else {
+            return;
+        };
+        let still = self.current_lock_warning().is_some_and(|w| {
+            w.serial.as_deref() == Some(serial.as_str())
+                && w.words.as_deref() == Some(words.as_str())
+        }) && self.has_adb_phone(&serial);
+        if !still {
+            self.settings_press.clear();
+        }
     }
 
     /// Ends a reading of the phone's sizes under way, as a job starts: its phone command is
@@ -4046,11 +4182,343 @@ mod tests {
 
     #[test]
     fn a_phone_may_lock_without_a_charger_or_in_file_transfer_mode() {
-        assert!(!may_lock(&[phone(Some(true))], false));
-        assert!(may_lock(&[phone(Some(false))], false));
+        assert!(may_lock(&[phone(Some(true))], false).is_none());
+        assert!(may_lock(&[phone(Some(false))], false).is_some());
         // A phone that does not say is not warned of: a wrong warning is worse than none.
-        assert!(!may_lock(&[phone(None)], false));
-        assert!(may_lock(&[], true));
+        assert!(may_lock(&[phone(None)], false).is_none());
+        assert!(may_lock(&[], true).is_some());
+    }
+
+    #[test]
+    fn the_display_settings_button_is_beside_the_lock_warning_over_usb_debugging() {
+        let mut app = estimating(&[], 0, None);
+        app.fixture = Fixture::Pixel;
+        if let Some(Phone::Adb { charging, .. }) = app.phones.as_mut().unwrap().first_mut() {
+            *charging = Some(false);
+        }
+
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+
+        assert!(text.contains(phone::MAY_LOCK), "{text}");
+        assert!(
+            text.contains("Open display settings on the phone"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn file_transfer_mode_says_where_to_look_without_a_display_settings_button() {
+        let mut app = estimating(&[], 0, None);
+        app.fixture = Fixture::Pixel;
+        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
+
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+
+        assert!(text.contains("Settings, Display, Screen timeout"), "{text}");
+        assert!(
+            !text.contains("Open display settings on the phone"),
+            "{text}"
+        );
+
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        app.job_warning = Some(job::Warning {
+            serial: None,
+            words: Some(phone::MAY_LOCK.into()),
+        });
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+        assert!(text.contains("Settings, Display, Screen timeout"), "{text}");
+        assert!(
+            !text.contains("Open display settings on the phone"),
+            "{text}"
+        );
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    fn adb_phone(serial: &str, model: &str, charging: Option<bool>) -> Phone {
+        Phone::Adb {
+            serial: serial.into(),
+            model: model.into(),
+            wifi: false,
+            battery: None,
+            level: Some(80),
+            charging,
+            form: Default::default(),
+        }
+    }
+
+    fn app_with_phones(phones: Vec<Phone>) -> App {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.fixture = Fixture::Pixel;
+        app.phones = Some(phones);
+        app
+    }
+
+    fn shown_page(app: &mut App) -> String {
+        drawn_text(app, |app, ui, t| _ = app.backup_tab(ui, t))
+    }
+
+    fn press_display_settings(app: &mut App, ok: bool) {
+        let w = app.current_lock_warning().expect("a lock warning");
+        app.open_settings_on(&w, move |_| ok);
+        let ev = app
+            .rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the settings command ends");
+        app.on_event(ev);
+    }
+
+    #[test]
+    fn with_two_phones_the_lock_warning_names_its_phone_and_the_button_is_for_that_one() {
+        let mut app = app_with_phones(vec![
+            adb_phone("S1", "Pixel 8", Some(false)),
+            adb_phone("S2", "Galaxy S23", Some(false)),
+        ]);
+        let w = app.lock_warning(false).expect("a lock warning");
+
+        let text = shown_page(&mut app);
+
+        assert!(
+            text.contains(&format!("Pixel 8: {}", phone::MAY_LOCK)),
+            "{text}"
+        );
+        assert!(
+            !text.contains(&format!("Galaxy S23: {}", phone::MAY_LOCK)),
+            "{text}"
+        );
+        assert_eq!(app.settings_target(&w).as_deref(), Some("S1"));
+    }
+
+    #[test]
+    fn the_warning_for_the_phone_being_backed_up_opens_that_phones_settings() {
+        let mut app = app_with_phones(vec![
+            adb_phone("S1", "Pixel 8", Some(false)),
+            adb_phone("S2", "Galaxy S23", Some(false)),
+        ]);
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        app.job_warning = Some(job::Warning {
+            serial: Some("S2".into()),
+            words: Some(format!("Galaxy S23: {}", phone::MAY_LOCK)),
+        });
+        let w = app.lock_warning(true).expect("a lock warning");
+        let (tx, rx) = mpsc::channel();
+
+        app.open_settings_on(&w, move |serial| {
+            tx.send(serial.to_string()).unwrap();
+            true
+        });
+
+        assert_eq!(rx.recv_timeout(Duration::from_secs(30)).unwrap(), "S2");
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert!(shown_page(&mut app).contains(SETTINGS_OPEN));
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_display_settings_button_shows_while_a_backup_runs() {
+        let mut app = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        app.job_warning = Some(job::Warning {
+            serial: Some("S1".into()),
+            words: Some(phone::MAY_LOCK.into()),
+        });
+
+        let text = shown_page(&mut app);
+
+        assert!(text.contains(phone::MAY_LOCK), "{text}");
+        assert!(text.contains(OPEN_DISPLAY_SETTINGS), "{text}");
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn pressing_open_display_settings_runs_off_the_window_thread_once_at_a_time() {
+        let mut app = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        let w = app.lock_warning(false).expect("a lock warning");
+        let main = std::thread::current().id();
+        let (started, heard) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        app.open_settings_on(&w, move |serial| {
+            started
+                .send((serial.to_string(), std::thread::current().id() != main))
+                .unwrap();
+            wait.recv().unwrap();
+            true
+        });
+        let (serial, elsewhere) = heard.recv_timeout(Duration::from_secs(30)).unwrap();
+        let second = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ran = second.clone();
+
+        app.open_settings_on(&w, move |_| {
+            ran.fetch_add(1, Ordering::Relaxed);
+            true
+        });
+
+        assert_eq!(serial, "S1");
+        assert!(elsewhere, "the adb command runs off the window's thread");
+        assert_eq!(second.load(Ordering::Relaxed), 0, "one press at a time");
+        go.send(()).unwrap();
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert!(shown_page(&mut app).contains(SETTINGS_OPEN));
+    }
+
+    #[test]
+    fn opening_display_settings_says_what_to_do_next_and_a_failure_says_where_to_look() {
+        let mut opened = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        press_display_settings(&mut opened, true);
+        let text = shown_page(&mut opened);
+        assert!(text.contains(SETTINGS_OPEN), "{text}");
+        assert!(text.contains("then go back"), "{text}");
+
+        let mut failed = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        press_display_settings(&mut failed, false);
+        let text = shown_page(&mut failed);
+        assert!(text.contains(SETTINGS_NOT_OPEN), "{text}");
+        assert!(text.contains("Settings, Display, Screen timeout"), "{text}");
+    }
+
+    #[test]
+    fn the_display_settings_words_go_when_the_warning_changes() {
+        let mut app = app_with_phones(vec![
+            adb_phone("S1", "Pixel 8", Some(false)),
+            adb_phone("S2", "Galaxy S23", Some(false)),
+        ]);
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        app.job_warning = Some(job::Warning {
+            serial: Some("S1".into()),
+            words: Some(format!("Pixel 8: {}", phone::MAY_LOCK)),
+        });
+        press_display_settings(&mut app, true);
+        assert!(shown_page(&mut app).contains(SETTINGS_OPEN));
+
+        app.on_msg(Msg::Warning(job::Warning {
+            serial: Some("S2".into()),
+            words: None,
+        }));
+
+        let text = shown_page(&mut app);
+        assert!(!text.contains(SETTINGS_OPEN), "{text}");
+        assert!(app.settings_press.said.is_none());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_display_settings_words_go_with_the_next_job_and_a_gone_phone() {
+        let mut app = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        press_display_settings(&mut app, true);
+        app.fixture = Fixture::Real;
+        assert!(app.begin(Job::Backup));
+        assert!(app.settings_press.said.is_none());
+        assert!(!shown_page(&mut app).contains(SETTINGS_OPEN));
+        app.busy.store(false, Ordering::Relaxed);
+
+        let mut gone = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        press_display_settings(&mut gone, true);
+        assert!(shown_page(&mut gone).contains(SETTINGS_OPEN));
+        gone.fixture = Fixture::Real;
+        gone.on_msg(Msg::Phones(Vec::new()));
+        assert!(gone.settings_press.said.is_none());
+        assert!(!shown_page(&mut gone).contains(SETTINGS_OPEN));
+    }
+
+    #[test]
+    fn a_late_display_settings_answer_does_not_show_after_the_phone_is_gone() {
+        let mut app = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        let w = app.lock_warning(false).expect("a lock warning");
+        let (started, heard) = mpsc::channel();
+        let (go, wait) = mpsc::channel::<()>();
+        app.open_settings_on(&w, move |_| {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+            true
+        });
+        heard.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        app.fixture = Fixture::Real;
+        app.on_msg(Msg::Phones(Vec::new()));
+        go.send(()).unwrap();
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+
+        assert!(app.settings_press.said.is_none());
+        assert!(app.settings_press.about.is_none());
+        assert!(!shown_page(&mut app).contains(SETTINGS_OPEN));
+    }
+
+    #[test]
+    fn the_next_phones_start_takes_the_first_warning_away_and_a_late_charger_message_does_not_bring_it_back()
+     {
+        let mut app = app_with_phones(vec![
+            adb_phone("S1", "Pixel 8", Some(false)),
+            adb_phone("S2", "Galaxy S23", Some(true)),
+        ]);
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        app.on_msg(Msg::Warning(job::Warning {
+            serial: Some("S1".into()),
+            words: None,
+        }));
+        app.on_msg(Msg::Warning(job::Warning {
+            serial: Some("S1".into()),
+            words: Some(format!("Pixel 8: {}", phone::MAY_LOCK)),
+        }));
+        assert_eq!(
+            app.lock_warning(true)
+                .as_ref()
+                .and_then(|w| w.serial.as_deref()),
+            Some("S1")
+        );
+
+        app.on_msg(Msg::Warning(job::Warning {
+            serial: Some("S2".into()),
+            words: None,
+        }));
+        assert!(app.lock_warning(true).is_none());
+
+        app.on_msg(Msg::Warning(job::Warning {
+            serial: Some("S1".into()),
+            words: Some(format!("Pixel 8: {}", phone::MAY_LOCK)),
+        }));
+        assert!(
+            app.lock_warning(true).is_none(),
+            "a late charger message of the phone before stays away"
+        );
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn the_display_settings_command_is_not_part_of_the_backups_stop() {
+        let mut app = app_with_phones(vec![adb_phone("S1", "Pixel 8", Some(false))]);
+        app.fixture = Fixture::Real;
+        assert!(app.begin(Job::Backup));
+        app.job_warning = Some(job::Warning {
+            serial: Some("S1".into()),
+            words: Some(phone::MAY_LOCK.into()),
+        });
+        let cancel = app.cancel.clone();
+        let _held = cancel.enter();
+        cancel.stop();
+        let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let saw = stopped.clone();
+        let w = app.lock_warning(true).expect("a lock warning");
+
+        app.open_settings_on(&w, move |_| {
+            saw.store(job::stopped(), Ordering::Relaxed);
+            true
+        });
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+
+        assert!(!stopped.load(Ordering::Relaxed));
+        assert!(app.settings_press.said.is_some());
+        app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]

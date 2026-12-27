@@ -77,6 +77,7 @@ impl App {
                     End::Msg(msg) => self.on_msg(msg),
                     End::Backup(done, failed) => self.backup_ended(done, failed),
                 }
+                self.keep_settings_with_warning();
                 // A phone that already finished only copies what changed, so this is quick.
                 if let Some(rerun) = self.again.take() {
                     self.unlocked(Some(rerun));
@@ -143,6 +144,7 @@ impl App {
                     self.auto_said = None;
                 }
                 self.phones = Some(p);
+                self.keep_settings_with_warning();
                 if before_mtp != self.phones.as_deref().map(mtp_names) {
                     self.mtp_folders = None;
                 }
@@ -179,7 +181,7 @@ impl App {
                     self.pace.see(self.tiles, self.fraction, Instant::now());
                 }
             }
-            Msg::Warning(w) => self.job_warning = Some(w),
+            Msg::Warning(w) => self.take_warning(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {
                 self.timed = false;
@@ -377,6 +379,35 @@ impl App {
                 }
                 self.drilled = Some((folder, r));
             }
+        }
+    }
+
+    /// Takes a warning from a backup. Words are for the phone the backup is on now: a warning
+    /// without words starts the next phone and takes the warning of the phone before away, and
+    /// a warning about another phone than the current one is late and dropped. A new warning
+    /// also ends what the display settings button said.
+    fn take_warning(&mut self, w: job::Warning) {
+        if w.words.is_none() {
+            self.job_warning = Some(w);
+            self.settings_press.clear();
+            return;
+        }
+        if let Some(serial) = &w.serial {
+            let current = self
+                .job_warning
+                .as_ref()
+                .and_then(|old| old.serial.as_deref());
+            if current != Some(serial.as_str()) {
+                return;
+            }
+        }
+        let same = self
+            .job_warning
+            .as_ref()
+            .is_some_and(|old| old.serial == w.serial && old.words == w.words);
+        self.job_warning = Some(w);
+        if !same {
+            self.settings_press.clear();
         }
     }
 

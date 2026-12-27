@@ -388,6 +388,32 @@ impl Ask {
     }
 }
 
+/// The "Open display settings on the phone" button under the lock warning: the warning it
+/// belongs to (the phone's serial and the warning's words), whether its command still runs, and
+/// what to say below the warning once it answered.
+#[derive(Default)]
+struct SettingsPress {
+    about: Option<(String, String)>,
+    running: bool,
+    said: Option<String>,
+}
+
+impl SettingsPress {
+    fn clear(&mut self) {
+        let running = self.running;
+        *self = Self {
+            running,
+            ..Self::default()
+        };
+    }
+
+    fn matches(&self, serial: &str, words: &str) -> bool {
+        self.about
+            .as_ref()
+            .is_some_and(|(s, w)| s == serial && w == words)
+    }
+}
+
 struct App {
     /// Wakes the window when a worker has news for it.
     ctx: egui::Context,
@@ -443,9 +469,11 @@ struct App {
     sizes_err: Option<(String, String)>,
     /// The number of the newest reading of the phone's sizes; only its answer is taken.
     sizes_asked: u64,
-    /// What the running job said the user should know, such as a phone that may lock: shown
-    /// until the next job starts.
-    job_warning: Option<String>,
+    /// The phone the running backup is on now, and its warning: a new phone's start takes the
+    /// warning of the phone before away.
+    job_warning: Option<job::Warning>,
+    /// The display settings button's last press under the lock warning.
+    settings_press: SettingsPress,
     /// The number of the newest Wi-Fi request; older answers are dropped.
     wifi_req: u64,
     /// Diagnostics are being written.
@@ -958,6 +986,7 @@ impl App {
             sizes_err: None,
             sizes_asked: 0,
             job_warning: None,
+            settings_press: SettingsPress::default(),
             wifi_req: 0,
             diag_working: false,
             diag_err: None,

@@ -5,10 +5,12 @@
 //! an unplug. Over File transfer the app cannot change the setting.
 
 use super::Device;
+use super::adb::{QUICK, adb, logged_for};
 use super::changed::{Changed, mark_of, put_back_left};
 use super::devices::{is_wifi, on_charger};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// The setting, as `settings get`, `put` and `delete` name it.
 const SETTING: &str = "global stay_on_while_plugged_in";
@@ -97,7 +99,7 @@ pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a
 
 /// What a backup tells the user when the phone may lock during it: it is not charging, so "stay
 /// awake while charging" does nothing.
-pub const MAY_LOCK: &str = "Your phone may lock during the backup. Plug it into a charger, or set the screen timeout to its longest.";
+pub const MAY_LOCK: &str = "Your phone may lock during the backup. Plug it into a charger, or set the screen timeout to its longest in Settings, Display, Screen timeout.";
 
 /// What a job tells the user when the phone would not take "stay awake while charging".
 pub const AWAKE_REFUSED: &str = "The phone did not let Phone Backup keep it awake, so it may lock during the backup. Keep it unlocked, or set the screen timeout to its longest.";
@@ -105,6 +107,40 @@ pub const AWAKE_REFUSED: &str = "The phone did not let Phone Backup keep it awak
 /// Whether a charger powers the phone, from `dumpsys battery`; None when the phone does not say.
 pub fn charging(device: &dyn Device) -> Option<bool> {
     on_charger(&device.shell_to_end("dumpsys battery").ok()?)
+}
+
+/// The shell line that opens the phone's display settings, where the screen timeout is.
+const DISPLAY_SETTINGS: &str = "am start -a android.settings.DISPLAY_SETTINGS";
+
+/// The adb command that opens `serial`'s display settings.
+fn display_settings_command(serial: &str) -> Command {
+    let mut c = adb();
+    c.args(["-s", serial, "shell", DISPLAY_SETTINGS]);
+    c
+}
+
+/// Whether `am start` opened the screen: it exited well (`Some(true)`) and printed no "Error:"
+/// line. Phones can exit 0 and still print one when they could not start the activity; `None`
+/// means adb did not answer.
+fn opened(exit_ok: Option<bool>, said: &str) -> bool {
+    exit_ok == Some(true) && !said.lines().any(|l| l.trim_start().starts_with("Error:"))
+}
+
+/// Opens the display settings of the phone `serial` through adb's short command path, with its
+/// time limit. True only when the phone opened them. Changes no setting.
+pub fn open_display_settings(serial: &str) -> bool {
+    let mut c = display_settings_command(serial);
+    match logged_for(&mut c, QUICK) {
+        Ok(out) => {
+            let said = format!(
+                "{}{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            opened(Some(out.status.success()), &said)
+        }
+        Err(_) => opened(None, ""),
+    }
 }
 
 /// [`stay_awake`] for a job, with what to tell the user, if anything: [`AWAKE_REFUSED`] when the
@@ -280,5 +316,39 @@ mod tests {
         std::mem::forget(stay_awake(&phone, marks.path()).unwrap());
 
         assert!(mark_of(marks.path(), "R58M123").exists());
+    }
+
+    #[test]
+    fn opening_display_settings_runs_am_start_on_the_phone() {
+        let c = display_settings_command("R58M123");
+        let args: Vec<String> = c
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+
+        assert_eq!(
+            args,
+            [
+                "-s",
+                "R58M123",
+                "shell",
+                "am start -a android.settings.DISPLAY_SETTINGS"
+            ]
+        );
+    }
+
+    #[test]
+    fn display_settings_count_as_open_only_when_am_started_without_an_error() {
+        assert!(opened(
+            Some(true),
+            "Starting: Intent { act=android.settings.DISPLAY_SETTINGS }\n"
+        ));
+        // am start can exit 0 and still print an error when it could not open the screen.
+        assert!(!opened(
+            Some(true),
+            "Starting: Intent { act=android.settings.DISPLAY_SETTINGS }\nError: Activity not started, unable to resolve Intent\n"
+        ));
+        assert!(!opened(Some(false), ""));
+        assert!(!opened(None, ""));
     }
 }
