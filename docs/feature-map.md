@@ -245,7 +245,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Pause and carry on | Stop now, continue later without starting over | none of the suites | ✓ |
 | Stop button that really stops | Kills the copy, keeps what is done | most | ✓ |
 | Progress with counts and percent | X of Y files, MB copied | all | ✓ |
-| Time left estimate | Minutes remaining | MT, DF, SS | — |
+| Time left estimate | Minutes remaining | MT, DF, SS | ✓ |
 | Checks free disk space first | Stops before the PC fills up | SS | ✓ |
 | Handles long Windows paths | Deep folders over 260 characters | rarely mentioned | ✓ |
 | Handles names that clash on Windows | `IMG.jpg` and `img.jpg` both kept | rarely mentioned | ✓ |
@@ -253,9 +253,9 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Keeps file dates | Modified dates preserved | most | ✓ |
 | Checksums saved with the backup | SHA-256 per file | none of the suites | ✓ |
 | Verify a backup later | Re-check every file against its checksum | NB (verification batch), TB | ✓ |
-| Compression | Smaller backups (zip, zstd) | NB (zstd), SBR (zip, Pro), TB, SB | — |
-| Password encryption | Backup unreadable without a password | AP, SS, HS (media not encrypted), SB, NB (AES-256 or PGP), SBR (Pro), SV (AES-GCM, 12-word key), WA (E2E), TB | Planned (AES-256-GCM, Argon2id) |
-| Recovery key instead of password | Long generated key you write down | SV, WA | — |
+| Compression | Smaller backups (zip, zstd) | NB (zstd), SBR (zip, Pro), TB, SB | ~ (optional .zip archive) |
+| Password encryption | Backup unreadable without a password | AP, SS, HS (media not encrypted), SB, NB (AES-256 or PGP), SBR (Pro), SV (AES-GCM, 12-word key), WA (E2E), TB | ✓ (AES-256-GCM, Argon2id) |
+| Recovery key instead of password | Long generated key you write down | SV, WA | ✓ (recovery key if password is forgotten) |
 | De-duplication inside the backup | Same file stored once | ST (block level) | — |
 | Report of what was copied | List of copied, skipped, failed files | PB, SS (summary) | ✓ |
 | Read-only on the phone | Backing up never changes the phone | CM claims it; PB | ✓ |
@@ -299,9 +299,9 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Feature | What it means | Who has it | PB |
 |---|---|---|---|
 | List of backups | See all backups with dates and sizes | MT, DF, CM, MK, AP, SS, HS, SB | ✓ |
-| Several dated versions | Keep last week's backup as well as today's | MT, DF, CM, AP, SS, SB, NB, TB, ST (versioning) | ~ (one folder per phone, updated in place; old files are kept) |
+| Several dated versions | Keep last week's backup as well as today's | MT, DF, CM, AP, SS, SB, NB, TB, ST (versioning) | ✓ (keeps replaced copies; restore or read any earlier version) |
 | Keep only the last N versions | Auto-delete old backups | NB, SB, SBR, TB | — |
-| File history | Older copies of a changed file | ST, FS (some targets) | — |
+| File history | Older copies of a changed file | ST, FS (some targets) | ✓ (older copies of changed files kept) |
 | Rename a backup | Give it a friendly name | PB | ✓ |
 | Delete a backup | Remove from disk safely | most | ✓ (to Recycle Bin) |
 | Merge two backups | Copy one backup's files into another | none found | ✓ |
@@ -318,10 +318,10 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Restore files and photos | Copy back to the phone | all suites, SS, HS, CP | ✓ |
 | Restore apps | Reinstall APKs | MT, DF, CM, MK, AD, SY, SS, HS, G1, SB, NB, TB | ✓ |
 | Restore app data | Logins and saves back into apps | SB (R), NB (R), TB (R), G1, SS (Samsung apps) | Out of scope |
-| Restore contacts to the phone | Write contacts back | all suites, SS, HS, G1 | Planned (vCard import by hand works today) |
-| Restore SMS and MMS | Write messages back (needs default-SMS role) | all suites, SS, SBR, SB, G1 | Planned |
-| Restore call history | Write calls back | all suites, SS, SBR, SB, G1 | Planned |
-| Restore calendar | Write events back | MT, DF, SS | Planned |
+| Restore contacts to the phone | Write contacts back | all suites, SS, HS, G1 | ✓ |
+| Restore SMS and MMS | Write messages back (needs default-SMS role) | all suites, SS, SBR, SB, G1 | ✓ |
+| Restore call history | Write calls back | all suites, SS, SBR, SB, G1 | ✓ |
+| Restore calendar | Write events back | MT, DF, SS | ✓ |
 | Restore settings, Wi-Fi, wallpaper | Put phone settings back | SS, G1, SB, NB | — |
 | Restore everything in one click | No choices | MT, CM, MK, AP, SS | ✓ |
 | Choose by type | Only photos, only apps | all | ✓ |
@@ -331,7 +331,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Restore to a different phone | Any Android phone, not only the one backed up | MT, DF, CM, MK, SS | ✓ |
 | Restore to a different brand | Samsung backup to a Pixel | MT, DF, CM, MK | ✓ |
 | Restore from older Android to newer only | Version rules | G1 (newer only) | ✓ (no version rule) |
-| Resume a restore after a break | Continue where it stopped | none found | Planned (for personal data) |
+| Resume a restore after a break | Continue where it stopped | none found | ✓ |
 | Count of what arrived | "1,203 messages restored" | PB (files), SS | ~ |
 | Restore during phone setup | From the setup screen | G1, SC, SS | — |
 | Restore WhatsApp | Put chats back | MT, DF, IC, WA | Planned (Android to Android, guided) |
@@ -349,7 +349,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | See what will change first | Preview before copying | PB | ✓ |
 | Back up the first phone along the way | Transfer also leaves a backup | PB | ✓ |
 | Safety backup of the second phone | Before it is changed | PB | ✓ |
-| Copy contacts, messages, calls to the new phone | Personal data | MT, DF, SS, CP, MM, VE, G1 | Planned |
+| Copy contacts, messages, calls to the new phone | Personal data | MT, DF, SS, CP, MM, VE, G1 | ✓ (beta) |
 | Copy apps | Reinstall on the new phone | MT, SS, CP, MM, G1 | ✓ |
 | Copy app data | Logins and saves | SS (Samsung), CP (some), G1 (some) | Out of scope |
 | Copy settings and home screen | Feels like the old phone | SS, G1 (Pixel) | — |
@@ -570,7 +570,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 |---|---|---|---|
 | Windows | | all PC tools, PB | ✓ |
 | Mac | | MT, DF, CM, MK, AD, SY, AP, EM, SS, OM | Idea |
-| Linux | | KC, ST, SCR | Idea |
+| Linux | | KC, ST, SCR | ~ (test version, .deb and .rpm) |
 | Runs on the phone itself | No PC | SS, CP, MM, VE, G1, SB, NB, SBR, FS, ST | — |
 | Web version | | AIR, IZ | — |
 | No install needed (portable exe) | | PB | ✓ |
@@ -586,29 +586,23 @@ pause and resume, SHA-256 checks, a "what will change" preview, a safety backup 
 transfer, merging backups, or "free up space" that deletes only files whose checksum
 matches. None of them keeps the backup as an open folder you can use without the app. Add
 free, no account, open source and no telemetry, and that is the pitch against Wondershare
-and the rest.
+and the rest. Personal data restore, version history, and password encryption
+(AES-256-GCM) are now shipped.
 
 **Gaps in the core job: back up, restore, move.** Ranked by how often users meet them:
 
-1. **Put contacts, messages, calls and calendar back on a phone.** Every competitor does it.
-   It is the first thing people try after a backup. (1.0 plan: *Personal data restore*.)
-2. **Several dated backups and file history.** Most suites keep each run separately; ours
-   updates one folder. Users want "the backup from before I deleted it". Fits the
-   *history of backups* idea.
-3. **WhatsApp chats.** The headline feature of MobileTrans, Dr.Fone and iCareFone. The
+1. **WhatsApp chats.** The headline feature of MobileTrans, Dr.Fone and iCareFone. The
    Android-only guided move in the 1.0 plan covers the safe part.
-4. **Password-protected backups.** Apeaksoft, Smart Switch, HiSuite, Swift Backup, Neo
-   Backup, Seedvault and SMS Backup & Restore all have it. (1.0 plan: *Comfort*.)
-5. **Phone manager.** Browse and copy files both ways, install and uninstall apps.
+2. **Phone manager.** Browse and copy files both ways, install and uninstall apps.
    (1.0 plan: *Phone manager*.)
-6. **Settings, Wi-Fi networks, wallpaper, alarms, bookmarks, blocked numbers.** Smart
+3. **Settings, Wi-Fi networks, wallpaper, alarms, bookmarks, blocked numbers.** Smart
    Switch, Google One and MobileTrans cover some of these. Most are readable over adb or
    by the helper without root; worth checking one by one.
 
 **Smaller ideas worth weighing:** single SMS conversations in backup and restore;
-compression; time-left estimate; keep the last N backups; include/exclude by file type;
+compression; keep the last N backups; include/exclude by file type;
 export messages as text and PDF; edit contacts and send SMS from the PC; secure erase
-before selling a phone; iPhone to Android; translations; Mac and Linux builds.
+before selling a phone; iPhone to Android; translations; Mac build (Linux is now in test).
 
 **Leave alone:** screen-lock and FRP removal, fake GPS, password readers and media
 downloaders clash with the trust promise. Deleted-data "recovery" mostly needs root and
