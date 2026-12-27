@@ -939,8 +939,33 @@ fn the_folders_to_choose_from_come_without_listing_every_file() {
 
     let folders = read_folders(&phone).unwrap();
 
-    assert_eq!(folders, ["", "DCIM", "Download"]);
+    assert_eq!(folders.names, ["", "DCIM", "Download"]);
+    assert!(!folders.partial);
     assert!(!phone.shell_lines().iter().any(|l| l.contains("find ")));
+}
+
+#[test]
+fn a_top_folder_with_a_line_break_is_not_offered_and_marks_the_list_partial() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/odd\nfile.jpg", "photo");
+    assert!(
+        !read_folders(&phone).unwrap().partial,
+        "no folder is missing"
+    );
+    phone.put("/sdcard/odd\nfolder/a.jpg", "photo");
+
+    let folders = read_folders(&phone).unwrap();
+
+    assert_eq!(folders.names, ["DCIM"]);
+    assert!(folders.partial);
+}
+
+#[test]
+fn an_empty_phone_has_no_folders_to_choose_from_and_is_no_error() {
+    let folders = read_folders(&FakePhone::new()).unwrap();
+
+    assert!(folders.names.is_empty() && !folders.partial, "{folders:?}");
 }
 
 #[test]

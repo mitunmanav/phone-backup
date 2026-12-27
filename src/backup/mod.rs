@@ -98,6 +98,15 @@ pub struct Summary {
     pub report_saved: bool,
 }
 
+/// The top folders of a phone for the folder choice, and whether some could not be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderList {
+    /// Folder names; "" stands for files not in any folder, as in [`Pick::folders`].
+    pub names: Vec<String>,
+    /// True when entries the phone could not describe were left out, so a folder may be missing.
+    pub partial: bool,
+}
+
 /// What the user chose to back up.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {

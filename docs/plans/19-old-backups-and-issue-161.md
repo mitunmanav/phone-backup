@@ -183,8 +183,7 @@ Done, with all tests passing: the samples, the tests that take them through 2.2,
 and those tests were first reviewed on 28 December, after they were saved; what that found is put right
 in them, and in A2, B10 and B11 above. Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away.
 
-Next is A2, not begun. Its reviewer also looks at `begin_sizes_reading` and `held_more` in ccbeea0,
-which were changed after the review. The rest of Part A comes before Part B (the owner's wish).
+A2 is done too. Next is A3. The rest of Part A comes before Part B (the owner's wish).
 
 Still to write, after Part A: tests of Transfer from an old backup's phone, of a backup by itself that
 goes on in an old folder, of 2.1.2 opening a 2.2 backup, and File transfer samples of 2.0.0 to 2.1.0.

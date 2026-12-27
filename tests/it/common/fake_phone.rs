@@ -1518,16 +1518,24 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         if s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
             return "__pb_end=1\n".to_string();
         }
+        let mut partial = false;
         let tops: std::collections::BTreeSet<String> = s
             .files
             .keys()
             .filter_map(|p| p.strip_prefix(&root))
-            .map(|p| match p.split_once('/') {
-                Some((folder, _)) => format!("{folder}/\n"),
-                None => format!("{p}\n"),
+            .filter_map(|p| match p.split_once('/') {
+                Some((folder, _)) if folder.contains(['\n', '\r']) => {
+                    partial = true;
+                    None
+                }
+                Some((folder, _)) => Some(format!("{folder}/")),
+                None if p.contains(['\n', '\r']) => None,
+                None => Some(p.to_string()),
             })
             .collect();
-        return tops.into_iter().collect::<String>() + "__pb_end=0\n";
+        let marker = if partial { "/\n" } else { "" };
+        let tops: String = tops.into_iter().map(|t| t + "\n").collect();
+        return format!("\n{tops}{marker}__pb_end=0\n");
     }
     if line.starts_with("find ") {
         let root = under(arg(1));

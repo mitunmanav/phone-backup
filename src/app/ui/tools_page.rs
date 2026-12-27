@@ -135,6 +135,7 @@ impl App {
         }
         self.tool_cancel = job::Cancel::new();
         self.end_sizes_reading();
+        self.end_adb_folders_reading();
         self.tool_busy = Some(which);
         // Looking for phones asks adb too, which must wait while a tool works on the phone.
         self.lookout.set_busy(which == "phone");

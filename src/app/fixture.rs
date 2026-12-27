@@ -18,6 +18,15 @@ pub(crate) enum Fixture {
 impl App {
     pub(crate) fn load_fixture(&mut self, f: Fixture) {
         self.fixture = f;
+        let adb_folders_for = |files: &[(String, u64)]| FolderList {
+            names: files
+                .iter()
+                .map(|(p, _)| p.split_once('/').map_or("", |(top, _)| top).to_string())
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect(),
+            partial: false,
+        };
         let saved = |name: &str, files: bool, apps: bool, age: Option<u64>| library::Saved {
             path: PathBuf::from(format!(
                 r"C:\fixture\{name}_R5CT{:04X}",
@@ -121,7 +130,7 @@ impl App {
                 self.connect_addr =
                     "aleksandras-redmi-note-13-pro-plus.northwind.local:41235".into();
                 let long = "Aleksandra's scanned university documents and receipts 2019-2024";
-                let list = [
+                let list: Vec<(String, u64)> = [
                     ("DCIM/Camera/PXL_20240817_183455123.NIGHT.jpg", 48_213_000_000),
                     ("DCIM/Camera/VID_20240817.mp4", 96_100_000_000),
                     ("Download/bartholomew.fitzgerald@northwind-industries-holdings.example.com_invoice.pdf", 1_200_000),
@@ -134,6 +143,10 @@ impl App {
                 .iter()
                 .map(|(p, s)| (p.to_string(), *s))
                 .collect();
+                self.adb_folders = Some((
+                    "Redmi Note 13 Pro+ 5G-serial".into(),
+                    Some(Ok(adb_folders_for(&list))),
+                ));
                 self.sizes = Some((
                     "Redmi Note 13 Pro+ 5G-serial".into(),
                     Some(Measured {
@@ -170,7 +183,10 @@ impl App {
                 let tops = ["", "DCIM", "Download", "Music", "WhatsApp"];
                 self.mtp_folders = Some((
                     "Jo".into(),
-                    Some(Ok(tops.iter().map(|s| s.to_string()).collect())),
+                    Some(Ok(FolderList {
+                        names: tops.iter().map(|s| s.to_string()).collect(),
+                        partial: false,
+                    })),
                 ));
             }
             // One ordinary phone with USB debugging and a few backups: the everyday case.
@@ -181,7 +197,7 @@ impl App {
                     saved("Pixel 8 Pro", true, true, Some(30)),
                     saved("Galaxy S21", true, false, Some(190)),
                 ];
-                let list = [
+                let list: Vec<(String, u64)> = [
                     ("DCIM/Camera/a.jpg", 31_400_000_000),
                     ("DCIM/Camera/a.mp4", 11_200_000_000),
                     ("Music/a.mp3", 2_100_000_000),
@@ -191,6 +207,10 @@ impl App {
                 .iter()
                 .map(|(p, s)| (p.to_string(), *s))
                 .collect();
+                self.adb_folders = Some((
+                    "Pixel 8 Pro-serial".into(),
+                    Some(Ok(adb_folders_for(&list))),
+                ));
                 self.sizes = Some((
                     "Pixel 8 Pro-serial".into(),
                     Some(Measured {
@@ -209,6 +229,13 @@ impl App {
                 self.backups = (0..40)
                     .map(|i| saved(&format!("Pixel {}", i % 9), true, i % 3 == 0, Some(i * 17)))
                     .collect();
+                self.adb_folders = Some((
+                    "MiTV AYFR0-serial".into(),
+                    Some(Ok(FolderList {
+                        names: ["DCIM".to_string(), "Download".to_string()].into(),
+                        partial: false,
+                    })),
+                ));
             }
         }
         self.chosen = self.backups.first().map(|b| b.path.clone());
@@ -575,5 +602,27 @@ mod tests {
         app.load_fixture(Fixture::One);
         assert!(!app.begin(Job::Delete));
         assert!(!app.running());
+    }
+
+    #[test]
+    fn the_usb_debugging_test_data_has_the_folder_list_of_its_sizes() {
+        for (fixture, serial) in [
+            ("pixel", "Pixel 8 Pro-serial"),
+            ("worst", "Redmi Note 13 Pro+ 5G-serial"),
+            ("many", "MiTV AYFR0-serial"),
+        ] {
+            let mut app = app();
+            let ctx = app.ctx.clone();
+            assert!(app.apply_fixture(&ctx, fixture).is_empty());
+
+            let Some((s, Some(Ok(list)))) = &app.adb_folders else {
+                panic!("{fixture}: no folder list: {:?}", app.adb_folders);
+            };
+            assert_eq!(s, serial, "{fixture}");
+            assert!(
+                !list.names.is_empty() && !list.partial,
+                "{fixture}: {list:?}"
+            );
+        }
     }
 }

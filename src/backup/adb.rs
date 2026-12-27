@@ -17,7 +17,7 @@ use crate::backup::names::{Names, file_name, natural_on, unclashed};
 use crate::backup::pull::{Arrived, Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
-use crate::backup::{Kept, Pick, Summary, kind, tag};
+use crate::backup::{FolderList, Kept, Pick, Summary, kind, tag};
 use crate::disk::{
     BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, name_count, safe_name,
     stale_staging_note, write_whole,
@@ -230,11 +230,12 @@ pub fn read_sizes(phone: &dyn Device, files: bool) -> Result<(Vec<(String, u64)>
 /// `ls` in Android 6 is toolbox's, which knows only `l n s R d Z a F i` and fails on `ls -1Ap`
 /// with "Unknown option" (<https://android.googlesource.com/platform/system/core/+/refs/tags/android-6.0.1_r81/toolbox/ls.c>).
 /// `ls -aF` is no help: Android 6 prints the kind before the name and newer Androids after it.
-/// `print -r --` is a mksh builtin, so no program starts per name. A storage that cannot be
-/// read ends with a code other than 0, from `cd` and `[ -r . ]`.
+/// `print -r --` is a mksh builtin, so no program starts per name. A name with a line break is
+/// not printed, as it would split into two rows; a folder's is marked by a line that is only `/`. A storage
+/// that cannot be read ends with a code other than 0, from `cd` and `[ -r . ]`.
 fn tops_command(root: &str) -> String {
     format!(
-        "echo; cd {} && [ -r . ] && for f in * .*; do case $f in .|..) continue ;; esac; if [ -d \"$f\" ]; then print -r -- \"$f/\"; elif [ -f \"$f\" ]; then print -r -- \"$f\"; fi; done; echo {DATA_END}$?",
+        "echo; cd {} && [ -r . ] && for f in * .*; do case $f in .|..) continue ;; *$'\\n'*|*$'\\r'*) [ -d \"$f\" ] && print -r -- /; continue ;; esac; if [ -d \"$f\" ]; then print -r -- \"$f/\"; elif [ -f \"$f\" ]; then print -r -- \"$f\"; fi; done; echo {DATA_END}$?",
         sh_quote(&format!("{root}/"))
     )
 }
@@ -242,28 +243,49 @@ fn tops_command(root: &str) -> String {
 /// The top folders of the phone, on all its storages, for the folder choice; "" stands for files
 /// not in any folder, as in `Pick::folders`. It takes a moment, where [`read_sizes`] reads the
 /// whole phone and can take minutes, so the folders can be chosen before their sizes are known.
-pub fn read_folders(phone: &dyn Device) -> Result<Vec<String>, String> {
-    let (found, checked) = storages(&|cmd| phone.shell(cmd).unwrap_or_default());
-    let mut tops = BTreeSet::new();
-    for (root, _) in found.iter().filter(|_| checked) {
-        let said = phone.shell(&tops_command(root)).unwrap_or_default();
-        let names = complete(&said).ok_or(NOT_MEASURED)?;
-        add_tops(
-            &mut tops,
-            names
-                .lines()
-                .map(|l| l.trim_end_matches('\r'))
-                .filter(|l| !l.is_empty())
-                .map(|l| {
-                    l.strip_suffix('/')
-                        .map_or((l, false), |folder| (folder, true))
-                }),
-        );
-    }
-    if tops.is_empty() {
+pub fn read_folders(phone: &dyn Device) -> Result<FolderList, String> {
+    let ended = || match stopped() {
+        true => Err(JobError::Stopped.into()),
+        false => phone
+            .interrupted()
+            .map_or(Ok(()), |why| Err(String::from(why))),
+    };
+    let ask = |cmd: &str| -> Result<String, String> {
+        ended()?;
+        let out = phone.shell(cmd).unwrap_or_default();
+        ended().map(|()| out)
+    };
+    let said = ask(STORAGES)?;
+    let (found, checked) = storages(&|_| said.clone());
+    if !checked {
         return Err(NOT_MEASURED.into());
     }
-    Ok(tops.into_iter().collect())
+    let mut tops = BTreeSet::new();
+    let mut partial = false;
+    for (root, _) in &found {
+        let said = ask(&tops_command(root))?;
+        let names = complete(&said).ok_or(NOT_MEASURED)?;
+        let mut top = Vec::new();
+        for line in names
+            .lines()
+            .map(|l| l.trim_end_matches('\r'))
+            .filter(|l| !l.is_empty())
+        {
+            if line == "/" {
+                partial = true;
+            } else {
+                top.push(
+                    line.strip_suffix('/')
+                        .map_or((line, false), |folder| (folder, true)),
+                );
+            }
+        }
+        add_tops(&mut tops, top);
+    }
+    Ok(FolderList {
+        names: tops.into_iter().collect(),
+        partial,
+    })
 }
 
 /// The size of all the app installers `apks`.
@@ -1871,6 +1893,10 @@ mod tests {
 
         assert!(cmd.contains("cd '/sdcard/Jo'\\''s phone/' &&"), "{cmd}");
         assert!(!cmd.contains("ls "), "{cmd}");
+        assert!(
+            cmd.contains("*$'\\n'*|*$'\\r'*) [ -d \"$f\" ] && print -r -- /; continue ;;"),
+            "{cmd}"
+        );
     }
 
     /// A sealed copy is hashed as it is sealed: it is not queued to be read again. A plain one
@@ -3021,12 +3047,12 @@ mod tests {
             shell(&serial(), &format!("rm -rf {}", sh_quote(&path)));
             let (folders, (files, _)) = (folders.unwrap(), sizes.unwrap());
 
-            assert!(folders.iter().any(|f| f == folder), "{folders:?}");
-            assert!(folders.iter().any(|f| f == "E2E"), "{folders:?}");
+            assert!(folders.names.iter().any(|f| f == folder), "{folders:?}");
+            assert!(folders.names.iter().any(|f| f == "E2E"), "{folders:?}");
             let wrong: Vec<&str> = files
                 .iter()
                 .map(|(p, _)| p.split_once('/').map_or("", |(top, _)| top))
-                .filter(|top| !folders.iter().any(|f| f == top))
+                .filter(|top| !folders.names.iter().any(|f| f == top))
                 .collect();
             assert!(wrong.is_empty(), "{wrong:?} are not in {folders:?}");
         }

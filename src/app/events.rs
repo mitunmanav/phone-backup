@@ -45,6 +45,20 @@ fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
     matches!(rerun, Some(Rerun::Job(Job::Backup) | Rerun::ByItself(_)))
 }
 
+/// The names of the phones in File transfer mode, sorted, so a list read for one phone is
+/// dropped when another set of phones is connected.
+fn mtp_names(phones: &[Phone]) -> Vec<String> {
+    let mut names: Vec<String> = phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Mtp { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    names.sort();
+    names
+}
+
 impl App {
     /// Takes in one piece of news from a worker. Messages of a job other than the one running
     /// (or last run) are dropped: they would land on the wrong job's page.
@@ -113,6 +127,7 @@ impl App {
             Msg::Phones(_) if self.fixture != Fixture::Real => {}
             Msg::Phones(p) => {
                 let before = self.phones.as_deref().map(adb_serials);
+                let before_mtp = self.phones.as_deref().map(mtp_names);
                 let now = adb_serials(&p);
                 let plugged = auto::arrived(before.as_deref(), &now);
                 // Words go once none of the phones listed before is still here; "More than one
@@ -128,6 +143,14 @@ impl App {
                     self.auto_said = None;
                 }
                 self.phones = Some(p);
+                if before_mtp != self.phones.as_deref().map(mtp_names) {
+                    self.mtp_folders = None;
+                }
+                if let Some((serial, _)) = &self.adb_folders
+                    && !now.contains(serial)
+                {
+                    self.adb_folders = None;
+                }
                 // Unplugged: the next cable is looked at afresh.
                 if self.adb_phone().is_none() {
                     self.cable = None;

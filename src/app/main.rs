@@ -19,7 +19,7 @@ use eframe::egui::{
 use fixture::*;
 use jobs::Event;
 use lifecycle::remove_old_open_copies;
-use phone_backup::backup::{KINDS, Kept, Pick, Summary, Tally};
+use phone_backup::backup::{FolderList, KINDS, Kept, Pick, Summary, Tally};
 use phone_backup::job::Msg;
 use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
@@ -192,7 +192,7 @@ pub(crate) struct Measured {
     pub(crate) apps: u64,
 }
 /// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
-type TopFolders = Result<Vec<String>, String>;
+type TopFolders = Result<FolderList, String>;
 /// What one part of a phone's backup folder was read to hold: None when it was not asked for
 /// (files or apps were not wanted), Some(None) when it could not be read, Some(Some(_)) when read.
 type ReadPart<T> = Option<Option<T>>;
@@ -485,8 +485,12 @@ struct App {
     /// The "Choose folders and files" dialog is open.
     choosing: bool,
     /// The top folders `backup::read_folders` found on the phone with this serial, for the
-    /// folder choice while the sizes are still being read; None inside while they are read.
-    adb_folders: Option<(String, Option<Vec<String>>)>,
+    /// folder choice; None inside while they are read.
+    adb_folders: Option<(String, Option<TopFolders>)>,
+    /// The number of the newest quick reading of USB-debugging folders; only its answer is taken.
+    adb_asked: u64,
+    /// The buttons of the quick folder read: any job that starts presses its Stop.
+    adb_folders_cancel: job::Cancel,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
     mtp_folders: Option<(String, Option<TopFolders>)>,
@@ -973,6 +977,8 @@ impl App {
             tally: None,
             choosing: false,
             adb_folders: None,
+            adb_asked: 0,
+            adb_folders_cancel: job::Cancel::new(),
             mtp_folders: None,
             mtp_reading: false,
             again: None,

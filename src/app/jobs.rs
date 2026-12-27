@@ -411,6 +411,7 @@ impl App {
         self.busy.store(true, Ordering::Relaxed);
         self.lookout.set_busy(uses_phone(job));
         self.end_sizes_reading();
+        self.end_adb_folders_reading();
         self.cancel = job::Cancel::new();
         phone::forget_stalled();
         self.paused_at = None;

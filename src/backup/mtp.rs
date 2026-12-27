@@ -17,7 +17,7 @@ use crate::backup::names::{Names, natural, natural_on, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
-use crate::backup::{Pick, Summary, is_junk};
+use crate::backup::{FolderList, Pick, Summary, is_junk};
 use crate::disk::{
     BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
     name_count, safe_name, stale_staging_note,
@@ -426,28 +426,51 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
 /// The top folders of the phone in File transfer mode, on all its storages, for the folder
 /// choice; "" stands for files not in any folder, as in `Pick::folders`. Only the top of each
 /// storage is read: a size would need every file listed, which takes minutes this way.
-pub fn mtp_folders() -> Result<Vec<String>, String> {
+pub fn mtp_folders() -> Result<FolderList, String> {
     futures_executor::block_on(folders_mtp())
 }
 
-async fn folders_mtp() -> Result<Vec<String>, String> {
+async fn folders_mtp() -> Result<FolderList, String> {
     let devices = listed().map_err(phone)?;
     let found = only_phone(&devices, |d| d.vendor_id)?;
     let device = MtpDevice::open_by_location(found.location_id)
         .await
         .map_err(phone)?;
     let mut tops = BTreeSet::new();
-    for storage in device.storages().await.map_err(phone)? {
+    let mut partial = false;
+    for storage in some_storage(storages(&device).await.map_err(phone)?)? {
         let listed = storage.collect_objects(None).await.map_err(phone)?;
-        add_tops(
+        partial |= !listed.skipped.is_empty();
+        add_mtp_tops(
             &mut tops,
+            &mut partial,
             listed
                 .objects
                 .iter()
                 .map(|o| (o.filename.as_str(), o.is_folder())),
         );
     }
-    Ok(tops.into_iter().collect())
+    Ok(FolderList {
+        names: tops.into_iter().collect(),
+        partial,
+    })
+}
+
+/// Adds what one storage's top holds to `tops`, as [`add_tops`] does, leaving out a folder
+/// whose name has a line break and marking `partial`: the backup copies nothing from such a
+/// folder.
+fn add_mtp_tops<'a>(
+    tops: &mut BTreeSet<String>,
+    partial: &mut bool,
+    top: impl IntoIterator<Item = (&'a str, bool)>,
+) {
+    for (name, folder) in top {
+        if folder && broken_name(name).is_some() {
+            *partial = true;
+        } else {
+            add_tops(tops, [(name, folder)]);
+        }
+    }
 }
 
 /// Adds to `tops` what one storage's top holds, as (name, is a folder): each folder the backup
@@ -1278,6 +1301,91 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_list_says_when_an_entry_could_not_be_read() {
+        use mtp_rs::virtual_device::{
+            VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
+            unregister_virtual_device,
+        };
+        struct Cleanup(u64);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                mtp_lists_only(None);
+                unregister_virtual_device(self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        fs::create_dir_all(storage.join("DCIM")).unwrap();
+        fs::write(storage.join("hidden.txt"), "x").unwrap();
+        let config = VirtualDeviceConfig {
+            manufacturer: "Google".into(),
+            model: "Pixel MTP".into(),
+            serial: "MTPTEST0002".into(),
+            storages: vec![VirtualStorageConfig {
+                description: "Internal shared storage".into(),
+                capacity: 1 << 30,
+                backing_dir: storage,
+                read_only: false,
+            }],
+            dates_include_offset: true,
+            watch_backing_dirs: false,
+            event_poll_interval: std::time::Duration::ZERO,
+            undescribable_objects: vec!["hidden.txt".into()],
+            ..Default::default()
+        };
+        let listed = register_virtual_device(&config);
+        let _cleanup = Cleanup(listed.location_id);
+        mtp_lists_only(Some(vec![listed]));
+
+        let list = mtp_folders().unwrap();
+
+        assert!(list.partial, "{list:?}");
+        assert_eq!(list.names, ["DCIM"]);
+    }
+
+    #[test]
+    fn a_locked_phone_shows_no_storage_rather_than_no_folders() {
+        use mtp_rs::virtual_device::{
+            VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
+            unregister_virtual_device,
+        };
+        struct Cleanup(u64);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                mtp_shows_no_storage(false);
+                mtp_lists_only(None);
+                unregister_virtual_device(self.0);
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let storage = dir.path().join("storage");
+        fs::create_dir_all(storage.join("DCIM")).unwrap();
+        let config = VirtualDeviceConfig {
+            manufacturer: "Google".into(),
+            model: "Pixel MTP".into(),
+            serial: "MTPTEST0003".into(),
+            storages: vec![VirtualStorageConfig {
+                description: "Internal shared storage".into(),
+                capacity: 1 << 30,
+                backing_dir: storage,
+                read_only: false,
+            }],
+            dates_include_offset: true,
+            watch_backing_dirs: false,
+            event_poll_interval: std::time::Duration::ZERO,
+            ..Default::default()
+        };
+        let listed = register_virtual_device(&config);
+        let _cleanup = Cleanup(listed.location_id);
+        mtp_lists_only(Some(vec![listed]));
+        mtp_shows_no_storage(true);
+
+        let list = mtp_folders();
+
+        assert_eq!(list, Err(NO_STORAGE.to_string()));
+    }
+
+    #[test]
     fn a_phone_time_near_a_clock_change_reads_as_its_own_moment() {
         let hour = 3600;
         // 01:30 on the clock in spring, half an hour before it moves on: 00:30 UTC.
@@ -1997,6 +2105,22 @@ mod tests {
 
         let names: Vec<&str> = tops.iter().map(String::as_str).collect();
         assert_eq!(names, ["", "DCIM", "Download", "Music"]);
+    }
+
+    #[test]
+    fn a_mtp_folder_with_a_line_break_is_left_out_and_marks_the_list_partial() {
+        let mut tops = BTreeSet::new();
+        let mut partial = false;
+
+        add_mtp_tops(
+            &mut tops,
+            &mut partial,
+            [("DCIM", true), ("odd\nfolder", true), ("notes.txt", false)],
+        );
+
+        let names: Vec<&str> = tops.iter().map(String::as_str).collect();
+        assert_eq!(names, ["", "DCIM"]);
+        assert!(partial);
     }
 
     #[test]
