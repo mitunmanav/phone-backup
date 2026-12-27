@@ -13,12 +13,19 @@ const base = process.argv[2] ?? "http://127.0.0.1:4173";
 // Lighthouse as installed from the lock file, run by this same node: the same on Windows and Linux.
 const LIGHTHOUSE = fileURLToPath(new URL("node_modules/lighthouse/cli/index.js", import.meta.url));
 const BAR = { performance: 95, accessibility: 95, "best-practices": 95, seo: 95 };
+// Which slice of the pages this run checks: SHARD out of SHARDS (both 1 locally: every page).
+const shard = Number(process.env.SHARD ?? 1);
+const shards = Number(process.env.SHARDS ?? 1);
+if (!Number.isInteger(shard) || !Number.isInteger(shards) || shards < 1 || shard < 1 || shard > shards) {
+  throw new Error(`Bad SHARD/SHARDS: ${process.env.SHARD}/${process.env.SHARDS}`);
+}
 const out = "site-report";
 mkdirSync(out, { recursive: true });
 
 // Each page as it is served: "index.html" is "/", "guide.html" is "/guide". 404 is checked as itself.
 const pages = readdirSync(root).filter(f => f.endsWith(".html")).sort()
-  .map(f => f === "index.html" ? "/" : "/" + f.replace(/\.html$/, ""));
+  .map(f => f === "index.html" ? "/" : "/" + f.replace(/\.html$/, ""))
+  .filter((_, i) => i % shards === shard - 1);
 
 const failed = [];
 for (const page of pages) {
