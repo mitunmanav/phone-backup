@@ -1,0 +1,163 @@
+# 19 Old backups keep working, and the faults of issue #161
+
+Goal: everyone on 2.0.0, 2.0.1, 2.1.0, 2.1.1 or 2.1.2 can move to 2.2 and go on with their
+backups, passwords and settings, whichever features they used. Every fault the tester of issue
+#161 reported is gone. Releases before 2.0.0 are out of scope.
+
+Built on `claude/issue-161-and-old-backups`, from `dev/2.2.0` at bcde4af. One commit for each fix,
+with a test that fails before it. No check, second read, flush, signature or history is loosened.
+The plan was reviewed before any code was written; every point below was then checked in the code.
+
+## Part A: issue #161
+
+**A1. Only what is ticked is looked at.**
+
+- One rule, `Pick::saves_files`: single files are picked, or `files` is on and a type is ticked.
+  The job works on its own copy with `files` set by that rule. Saved choices are not rewritten.
+- The same rule for measuring the phone, the estimate, the Start button and the end message. Apps
+  alone measure only apps, not every storage. The look before an automatic backup measures nothing
+  when neither files nor apps are chosen, and still checks the free room.
+- The walk of the backup folder for the estimate (`read_held`) is split: which folder it is (the
+  automatic backup's switch needs that) and what it holds (only for files or apps).
+- Picking single files works after every type was unticked, or after "Untick all". The choose
+  window may measure the phone when it is opened, so the list of files can still be had.
+- A choice that saves nothing at all never starts, also not by itself at a plug-in: today it would
+  end clean, count as today's backup and remove older versions.
+- File transfer mode uses the same rule.
+- A measuring that began before the tiles were unticked may end by itself, as Start stops it. Its
+  error is not shown when nothing it measures is chosen.
+- Must stay true: `limits()`, `plan.whole`, `gone_from` and the free-room check of the job as they
+  are; nothing is noted as gone from the phone.
+
+**A2. The folder choice.** Unticking "All folders" unticks every folder, and "Untick all" stays for
+a part of them. No folder ticked is `files` off, never an empty list, which means all folders. The
+list of folders is waiting, whole, empty, failed or partly read, in both connection modes: failed and
+partly read say so and can be tried again.
+
+**A3. The time left** comes only from progress that was seen to move: at least twice, some seconds
+apart. Between two moves it counts down and never grows; when nothing moved for much longer than
+between the moves before, it goes away. One huge file may show none. Bytes on their way never count
+as copied. Restore and Transfer share it. The clock of the learned speed is not touched.
+
+**A4. The slow read of picture message senders** shows how many are done, as `Msg::Step`, counted
+after a batch came whole, with the ones the helper gave. Stop is seen between batches. A cut-off read
+still gives None, so the last full copy stays.
+
+**A5. Keep the phone awake.** When the phone does not take the setting, or may lock, a button opens
+its display settings, on the phone the warning is about: the warning carries the phone and goes when
+the next phone starts. In File transfer mode the words say where to look. It changes no setting.
+
+**A6. adb.** Found and trusted but not able to start, too slow, and missing are told apart, off the
+window's thread. "Get adb" replaces the app's own `platform-tools`: the new one is checked first, the
+old folder is set aside, and put back when the move fails. Today it refuses when the folder is there,
+also when a virus scanner took `adb.exe` out of it. An adb on PATH or of the SDK is never changed.
+
+**A7. The end of a backup of personal data alone** says what was saved, not "Nothing new to copy"
+nor "No files were found on the phone".
+
+**A8. Checksums of personal data.** A backup of contacts alone takes the sums of every kind out of
+the checksum file before it reads (`personal_first`), so a crash there leaves the others without. Only
+the kinds picked, and the files made from them, lose theirs first.
+
+## Part B: backups and settings from 2.0.0 to 2.1.2
+
+**B1. A backup with only `storage_*` folders is listed**, when its checksum file reads and lists a
+file in one of those folders, or it holds a valid phone ID or a run's record. A `report.txt` or
+`errors.log` alone is not enough: such a folder could be the user's own. Rename, merge, delete and
+"Find another" use the same test.
+
+**B2. Files of an SD card get their real names back** in a restore, also of an older version: the
+entry of `card-names.txt` for exactly that folder, ` (2)` included, is made into a path on the card,
+then checked to stay inside it.
+
+- Two saved cards that would go to the same place on the one card in the phone are named, never
+  left out in silence, as today.
+- 2.1.0 kept no card names: nothing is guessed, so one extra copy may stay.
+- Free up space goes on leaving files of `storage_*` on the phone: it cannot be sure of the card.
+
+**B3. A password backup of 2.0.x or 2.1.0 cut off at its first unlock** no longer counts as changed.
+
+- Order: the data key is held, then every list is signed, then the password file is saved signed.
+- A list that has a signature which does not match is left as it is, so a change still shows.
+- When a list cannot be signed, the password file stays unsigned and the next unlock goes on.
+- The same for unlocking with the recovery key and for a change of password or scope (`update`).
+- A signature file that is there but cannot be read is an error, not an empty one, before a write.
+- A new password: when its lists cannot be signed, that is said. What a crash there leaves is shown
+  by a test first, then settled.
+- Never repaired in silence: a backup already in that state still warns.
+
+**B4. Two phones that share a serial number.** When the folder found holds no ID, the serial is one
+many phones share and no Android ID settles it, over USB debugging too:
+
+- The job ends before it writes anything and the window asks: is this the phone of that backup? As
+  for a password, it starts again with the answer, which holds for that phone and that folder only.
+- Yes: goes on there. A phone that cannot hold the ID is asked again next time.
+- No: a new folder, once the phone holds the ID. When it cannot, nothing is copied and the words say
+  to use USB debugging.
+- A backup by itself waits for the user. The estimate and the look treat it as no folder yet.
+
+**B5. `.part-download`:** the rule that moves such files to history goes. No release from 2.0.0 on
+makes them. Copies already in history stay.
+
+**B6. Airplane mode left on by a 2.1.0 restore that was cut off** is turned off: its mark has another
+file name but holds the phone's serial, which must match exactly. The old marks of "stay awake" do not
+say which phone they are of, so they are left alone.
+
+**B7. An older version of a backup** whose whole card folder is gone from the latest copy shows and
+restores those files too.
+
+**B8. Fix contacts:** Undo is there after a restart too, whenever the merged file exists.
+
+**B9. A comment** in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
+until 2.1.1.
+
+When `claude/storage-check` joins: its move of the settings must also carry `auto`, `auto_picks`,
+`drills` and `speeds`, and keep keys it does not know.
+
+## Part C: proof with real old versions
+
+Small backups and settings made by the code of each of the five releases, with made-up data, kept
+as test files. Each has been used the way a user would: every tool, exports, a merge, a rename, a
+password with both scopes, a recovery key, a password change, older versions, a `.zip`, and jobs cut
+off half way (backup, restore, protecting).
+
+2.0.0 to 2.1.0 have a made-up phone for USB debugging but none for File transfer mode. Their File
+transfer samples are written by hand from what that release's code saves, and say so in their name.
+
+Each sample then goes through every feature of 2.2:
+
+- Backup: goes on in the same folder, copies only what is new, moves nothing it should not. USB
+  debugging, then File transfer mode, and the other way round.
+- Restore page: all, single files, an older version, Test, Open, Rename, Verify, Export, Copy files
+  into another backup, Lock, passwords, recovery key, Delete, Find another.
+- Tools: Read, Find copies, HEIC to JPG, Fix contacts and Undo, Free up space, One file both ways.
+  See screen saves nothing.
+- Transfer, its check and its safety backup.
+- Settings: folders (2.0.x saved names as they are, later ones with `\n` and `\\` written out),
+  types, sizes, versions kept, checks, helper kept.
+- Personal data: contacts from before photos and groups, a text file without its JSON, a crash
+  between the three files of the contacts.
+- Password file: a missing main file, an old second one, a crash or a full drive at every write.
+- Drives: FAT32's 4 GB limit before and after locking, exFAT times, names in other capitals, links.
+- On the phone (emulators on GitHub): what a restore or Free up space cut off leaves behind.
+- The tools folder: the exe moved or replaced, the Store version, Linux.
+- Going back: 2.1.2 reads and restores a 2.2 backup and loses nothing. It cannot get these fixes.
+
+From then on the tests run on every push, each release adds its own sample, and the release
+checklist has a step for it.
+
+## Order
+
+1. Samples of the five releases, and the tests that take them through 2.2.
+2. A1, A7, A2, A3 (the Backup page).
+3. A8, A4, A5, A6 (the phone and its jobs).
+4. B5, B9, B8, B1, B2, B7 (finding and reading backups).
+5. B6, then B4.
+6. B3 alone, with a test for a cut-off at every write.
+7. All tests, the phone tests on GitHub, then a review of everything.
+
+## Looked at and left out
+
+- Time left of a restore by bytes: a restore counts files, so a big last file can still make it
+  wrong. Later.
+- A time limit for installing the helper: the phone may be asking the user, and the page says so.
