@@ -25,9 +25,10 @@ use phone_backup::phone::Phone;
 use phone_backup::restore::FLAGS;
 use phone_backup::words::{count, files, or_list, size};
 use phone_backup::{
-    backup, disk, export, job, library, password, phone, restore, store, tools, words,
+    auto, backup, disk, estimate, export, job, library, password, phone, restore, store, tools,
+    words,
 };
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -185,6 +186,10 @@ type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 type Measured = (Vec<(String, u64)>, u64);
 /// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
 type TopFolders = Result<Vec<String>, String>;
+/// The files and apps size a phone's backup folder holds (None before its first backup there),
+/// or why they could not be read. The files are None when the backup's files could not be read.
+/// The apps size is None when the backup's apps folder could not be read.
+type HeldReading = Result<Option<(PathBuf, Option<estimate::Held>, Option<u64>)>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -214,6 +219,8 @@ enum Job {
     Delete,
     /// Re-hashing a backup against its checksums.
     Verify,
+    /// Reading a sample of a backup back to a temporary folder to prove it comes back.
+    Drill,
     /// Exporting a backup to files other apps open.
     Export,
     /// Sealing or opening a backup's files after its password changed.
@@ -297,6 +304,23 @@ const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
     ("From the last year", None, Some(12)),
 ];
 
+/// Runs a job or a backup by itself again once the password it stopped for is typed.
+#[derive(Clone)]
+enum Rerun {
+    /// The job that stopped for the password.
+    Job(Job),
+    /// The backup by itself that stopped for its folder's password.
+    ByItself(Box<ByItself>),
+}
+
+/// A backup that started by itself: the phone, and its folder and choices.
+#[derive(Clone)]
+struct ByItself {
+    serial: String,
+    model: String,
+    look: auto::Look,
+}
+
 enum Ask {
     /// The backup, and how many older versions go with it.
     Delete(PathBuf, usize),
@@ -310,13 +334,13 @@ enum Ask {
     /// The backup to copy from, and the one chosen to copy into.
     Copy(PathBuf, Option<PathBuf>),
     /// A backup's password is needed: the backup, the password (or recovery key) being typed,
-    /// why the last try failed, the job to run again once it is unlocked, whether the
-    /// recovery key is typed instead of the password, and whether the backup has one.
+    /// why the last try failed, what to run again once it is unlocked, whether the recovery key
+    /// is typed instead of the password, and whether the backup has one.
     Unlock(
         PathBuf,
         zeroize::Zeroizing<String>,
         Option<String>,
-        Option<Job>,
+        Option<Rerun>,
         bool,
         bool,
     ),
@@ -348,10 +372,10 @@ enum Ask {
 }
 
 impl Ask {
-    /// Asks for the password of `root`, then runs `job` again when it stopped for it.
-    fn unlock(root: PathBuf, job: Option<Job>) -> Ask {
+    /// Asks for the password of `root`, then runs `rerun` when it stopped for it.
+    fn unlock(root: PathBuf, rerun: Option<Rerun>) -> Ask {
         let recovery = password::has_recovery(&root);
-        Ask::Unlock(root, Default::default(), None, job, false, recovery)
+        Ask::Unlock(root, Default::default(), None, rerun, false, recovery)
     }
 }
 
@@ -367,6 +391,8 @@ struct App {
     lookout: phone::Lookout,
     /// The number of the running or last job; messages of other jobs are dropped.
     job_id: u64,
+    /// The number of the last backup started; a look that returns after one stays silent.
+    backup_id: u64,
     /// What the running copy or delete works on: the backup, and the one copied into.
     tidying: Option<(PathBuf, Option<PathBuf>)>,
     /// Phones that failed in a backup that saved another phone: one line each.
@@ -382,6 +408,8 @@ struct App {
     ask_busy: bool,
     /// A backup is being renamed on a worker: the Rename dialog waits for the answer.
     renaming: bool,
+    /// A backup folder was renamed while a plugged-in phone was looked at.
+    look_again: bool,
     /// When Stop and close was chosen, while the job is still stopping.
     closing_since: Option<Instant>,
     /// The user chose Close anyway: the window closes without waiting for the job.
@@ -404,6 +432,8 @@ struct App {
     sizes_cancel: job::Cancel,
     /// Why the phone with this serial could not tell its sizes, until a reading works.
     sizes_err: Option<(String, String)>,
+    /// The number of the newest reading of the phone's sizes; only its answer is taken.
+    sizes_asked: u64,
     /// What the running job said the user should know, such as a phone that may lock: shown
     /// until the next job starts.
     job_warning: Option<String>,
@@ -452,9 +482,9 @@ struct App {
     mtp_folders: Option<(String, Option<TopFolders>)>,
     /// `backup::mtp_folders` has the phone open: a backup in File transfer mode waits for it.
     mtp_reading: bool,
-    /// A backup was unlocked while another phone's was still copying: a new backup starts when
-    /// the running job ends.
-    again: bool,
+    /// A backup by hand or by itself was unlocked while another job was running: it runs when
+    /// that job ends.
+    again: Option<Rerun>,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -468,6 +498,33 @@ struct App {
     free: Option<(PathBuf, Option<u64>, Instant, bool)>,
     /// The number of the last free-space question; only its answer is taken.
     free_asked: u64,
+    /// The whole size of the drive holding the backup folder, with the folder it was read for.
+    drive_size: Option<(PathBuf, u64)>,
+    /// The files and apps the connected phone's backup folder holds, for the estimate of what
+    /// the next backup copies: the phone's serial, the backup folder setting it was read for,
+    /// and None while it is read, then the backup folder, its files and the size of its apps
+    /// (the files None when the backup's files could not be read, the apps size None when the
+    /// apps folder could not be read) or why they could not be read; all None before the
+    /// phone's first backup there.
+    held: Option<(String, PathBuf, Option<HeldReading>)>,
+    /// The number of the newest reading of what a phone's backup folder holds; only its
+    /// answer is taken.
+    held_asked: u64,
+    /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
+    speeds: BTreeMap<String, u64>,
+    /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
+    drills: BTreeMap<PathBuf, (u64, bool)>,
+    /// Backup folders whose phone backs itself up when plugged in, with when the last backup
+    /// by itself that finished started (Unix seconds).
+    auto: BTreeMap<PathBuf, u64>,
+    /// The choices of the last backup made by hand of each folder in `auto`.
+    auto_picks: BTreeMap<PathBuf, Pick>,
+    /// The backup that started by itself and is running, and when it started (Unix seconds);
+    /// None for any other backup.
+    auto_running: Option<(ByItself, u64)>,
+    /// For each folder in `auto`, when its last backup by itself started (Unix seconds) and how
+    /// many started that day. Not saved: opening the app again starts the count anew.
+    auto_tries: BTreeMap<PathBuf, (u64, u8)>,
     /// When the progress bar last appeared, for the time left.
     progress_from: Instant,
     /// True once this job's progress started its clock; a later status line does not restart it.
@@ -526,6 +583,10 @@ struct App {
     job: Job,
     /// The backup last checked and what the check found.
     verified: Option<(PathBuf, Result<String, String>)>,
+    /// The backup last given a test restore and what it found.
+    drilled: Option<(PathBuf, Result<String, String>)>,
+    /// What became of the last phone plugged in that backs itself up: it started, or why not.
+    auto_said: Option<String>,
     /// The last restore or transfer: what it did and how many files and apps failed, or why it stopped.
     restore_msg: Option<Result<(String, usize), String>>,
     /// What the last export made, and its folder for the Open folder button.
@@ -534,6 +595,8 @@ struct App {
     checking: Option<Plan>,
     /// The last check and what it found. Restore now is offered only while the choices still match.
     preview: Option<(Plan, Result<String, String>)>,
+    /// The rows of the last restore check, for the preview table, with the plan checked.
+    rows: Option<(Plan, Vec<restore::Row>)>,
     backups: Vec<library::Saved>,
     /// The folder `backups` was read from.
     scanned: PathBuf,
@@ -855,6 +918,7 @@ impl App {
             busy: Arc::new(AtomicBool::new(false)),
             lookout: phone::Lookout::default(),
             job_id: 0,
+            backup_id: 0,
             tidying: None,
             phones_failed: Vec::new(),
             asks_waiting: Vec::new(),
@@ -862,6 +926,7 @@ impl App {
             awake_tried: HashSet::new(),
             ask_busy: false,
             renaming: false,
+            look_again: false,
             closing_since: None,
             force_close: false,
             scan_id: 0,
@@ -873,6 +938,7 @@ impl App {
             measure_after: None,
             sizes_cancel: job::Cancel::new(),
             sizes_err: None,
+            sizes_asked: 0,
             job_warning: None,
             wifi_req: 0,
             diag_working: false,
@@ -897,7 +963,7 @@ impl App {
             adb_folders: None,
             mtp_folders: None,
             mtp_reading: false,
-            again: false,
+            again: None,
             status: String::new(),
             now: String::new(),
             fraction: None,
@@ -905,6 +971,15 @@ impl App {
             tiles: None,
             free: None,
             free_asked: 0,
+            drive_size: None,
+            held: None,
+            held_asked: 0,
+            speeds: prefs.speeds,
+            drills: prefs.drills,
+            auto: prefs.auto,
+            auto_picks: prefs.auto_picks,
+            auto_running: None,
+            auto_tries: BTreeMap::new(),
             progress_from: Instant::now(),
             timed: false,
             counted: (0, 0),
@@ -939,10 +1014,13 @@ impl App {
             restore_report: None,
             job: Job::Backup,
             verified: None,
+            drilled: None,
+            auto_said: None,
             restore_msg: None,
             export_msg: None,
             checking: None,
             preview: None,
+            rows: None,
             backups: Vec::new(),
             scanned: PathBuf::new(),
             chosen: None,
@@ -998,6 +1076,10 @@ impl App {
             keep: self.keep,
             grey: GREY.load(Ordering::Relaxed),
             auto_zoom: self.auto_zoom.is_some(),
+            speeds: self.speeds.clone(),
+            drills: self.drills.clone(),
+            auto: self.auto.clone(),
+            auto_picks: self.auto_picks.clone(),
         }
     }
 }

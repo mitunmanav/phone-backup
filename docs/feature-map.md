@@ -185,7 +185,7 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | SD card | Files on a removable card | DF, AD, SY, SS (backup to card), TB | ✓ |
 | Very large files | Files over a few GB (videos) | most PC tools; SC refuses files over 1 GB | ✓ (with a "skip files over" option) |
 | Contacts | Names, numbers, emails, photos, notes | all suites, SS, SC, HS, CP, MM, VE, G1 (via Google account) | ✓ |
-| Contact groups and labels | Which contacts are in which group | DF, CM, MK, SY | — |
+| Contact groups and labels | Which contacts are in which group | DF, CM, MK, SY | ✓ (groups the user made, by name) |
 | Blocked numbers list | The phone's call and SMS block list | MT (contact blacklist) | — |
 | Text messages (SMS) | All conversations | all suites, SS, SC, HS, CP, MM, G1, SB, SBR, NB (special backup) | ✓ |
 | Picture and group messages (MMS) | Messages with pictures, group threads | SS, SC, G1, SBR, SY, SB | ✓ |
@@ -270,8 +270,8 @@ These are new since the catalog was made, so the catalog's rows do not name them
 | Manual backup | You press a button | all | ✓ |
 | Scheduled backups | Daily, weekly, at a time | G1, SB (Paid), NB, TB (Paid), SBR, FS, WA, AD | Out of scope |
 | Unlimited schedules | Several schedules with different contents | NB, TB | Out of scope |
-| Back up on plug-in | Starts when the phone is connected | DT (continuous backup), Apple-style tools | — |
-| Only on Wi-Fi or while charging | Conditions for automatic runs | G1, GP, FS, SB, WA | — |
+| Back up on plug-in | Starts when the phone is connected | DT (continuous backup), Apple-style tools | ✓ (phones you choose, once a day, while the app is open) |
+| Only on Wi-Fi or while charging | Conditions for automatic runs | G1, GP, FS, SB, WA | Partly (a backup on plug-in waits when the battery is low and not charging) |
 | Continuous / instant upload | Each new photo uploads as taken | GP, AIR (Paid), FS (instant sync), ST | — |
 | Reminder to back up | Nudge after N days | Smart Switch-style prompts | Never (no reminder pop-ups) |
 

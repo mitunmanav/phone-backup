@@ -6,11 +6,12 @@ use crate::common::{
 };
 use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
+use phone_backup::job::Msg;
 use phone_backup::library::runs;
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::{Device, LINE};
 use phone_backup::restore::{
-    SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
+    Part, Row, SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
     restore_apps, restore_files, restore_version, take_over, transfer_check, transfer_now,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
@@ -1252,6 +1253,109 @@ fn contacts_calls_and_calendar_come_back_after_a_restore() {
     assert_eq!(new.calls(), old.calls());
     assert_eq!(new.events(), old.events());
     assert!(new.texts().is_empty());
+}
+
+#[test]
+fn contact_photos_and_groups_come_back() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    old.give_photo("Asha Rao", "/9j/4AAQSkZJRg==");
+    old.put_in_group("Asha Rao", "Book club");
+    old.put_in_group("Asha Rao", "Family");
+    old.add_contact("Dev Menon", &[("phone_v2", "+91 99000 54321")]);
+    old.put_in_group("Dev Menon", "Book club");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(backup.errors.is_empty(), "{:?}", backup.errors);
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &backup.root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Contacts: added 2 of 2."), "{said}");
+    assert_eq!(new.contacts(), old.contacts());
+    assert_eq!(new.photos(), ["Asha Rao: /9j/4AAQSkZJRg=="]);
+    assert_eq!(
+        new.groups(),
+        [
+            "Asha Rao: Book club",
+            "Asha Rao: Family",
+            "Dev Menon: Book club"
+        ]
+    );
+}
+
+#[test]
+fn event_reminders_come_back() {
+    let dest = folder();
+    let ms = TIME * 1000;
+    let old = FakePhone::with_helper();
+    old.add_event("Dentist", ms, ms + 3_600_000, "");
+    old.remind("Dentist", 30);
+    old.remind("Dentist", 1440);
+    old.add_event("Team call", ms, ms + 1_800_000, "FREQ=WEEKLY");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(backup.errors.is_empty(), "{:?}", backup.errors);
+    let new = FakePhone::with_helper();
+    let pick = Pick {
+        personal: [false, false, true, false],
+        ..personal_only()
+    };
+
+    let (said, failed) =
+        restore_version(&new, "Pixel", &backup.root, pick, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Calendar: added 2 of 2."), "{said}");
+    assert_eq!(new.events(), old.events());
+    assert_eq!(new.reminders(), ["Dentist: 30, 1440"]);
+}
+
+#[test]
+fn a_photo_or_group_already_on_the_phone_is_not_added_twice() {
+    let dest = folder();
+    let old = FakePhone::with_helper();
+    old.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    old.give_photo("Asha Rao", "/9j/4AAQSkZJRg==");
+    old.put_in_group("Asha Rao", "Book club");
+    let backup = adb_backup(&old, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    let new = FakePhone::with_helper();
+    let contacts_only = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+    restore_version(
+        &new,
+        "Pixel",
+        &backup.root,
+        contacts_only.clone(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    let (said, _) = restore_version(
+        &new,
+        "Pixel",
+        &backup.root,
+        contacts_only,
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(said.contains("Contacts: added 0 of 1."), "{said}");
+    assert_eq!(new.photos().len(), 1);
+    assert_eq!(new.groups().len(), 1);
 }
 
 /// The `files` folder can be picked in place of the backup; contacts still come back.
@@ -2629,4 +2733,128 @@ mod across_systems {
         assert_eq!(new.events(), old.events());
         assert_eq!(new.texts(), old.texts());
     }
+}
+
+/// Runs a restore check of `pick` from `root` to `phone` and keeps the preview rows it sends.
+fn preview(phone: &FakePhone, root: &std::path::Path, pick: Pick) -> Vec<Row> {
+    let rows = std::cell::RefCell::new(Vec::new());
+    let keep = |msg: Msg| {
+        if let Msg::Preview(row) = msg {
+            rows.borrow_mut().push(row);
+        }
+    };
+    restore_version(phone, "Pixel", root, pick, None, None, true, &keep).unwrap();
+    rows.into_inner()
+}
+
+#[test]
+fn a_restore_check_counts_what_each_kind_would_add_and_changes_nothing() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.add_contact(
+        "Asha Rao",
+        &[
+            ("phone_v2", "+91 98450 12345"),
+            ("email_v2", "asha@example.com"),
+        ],
+    );
+    let pick = Pick {
+        personal: [true, true, true, false],
+        ..personal_only()
+    };
+
+    let rows = preview(&new, &root, pick);
+
+    let contacts = rows.iter().find(|r| r.kind == "Contacts").unwrap();
+    assert_eq!(contacts.part, Part::Personal(0));
+    assert_eq!(
+        (contacts.in_backup, contacts.already, contacts.add),
+        (2, 1, 1)
+    );
+    assert_eq!(contacts.examples, ["Dev Menon"]);
+    let calls = rows.iter().find(|r| r.kind == "Call history").unwrap();
+    assert_eq!((calls.in_backup, calls.already, calls.add), (2, 0, 2));
+    let calendar = rows.iter().find(|r| r.kind == "Calendar").unwrap();
+    assert_eq!(calendar.add, 2);
+    assert!(
+        calendar.examples.contains(&"Dentist".to_string()),
+        "{calendar:?}"
+    );
+    assert_eq!(new.contacts().len(), 1);
+    assert!(new.calls().is_empty());
+    assert!(new.events().is_empty());
+}
+
+#[test]
+fn the_files_a_restore_check_counts_are_the_files_the_restore_copies() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let new = FakePhone::new();
+    new.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+
+    let rows = preview(&new, &root, files_only());
+
+    let files = rows.iter().find(|r| r.part == Part::Files).unwrap();
+    assert_eq!((files.in_backup, files.already, files.add), (3, 1, 2));
+    assert_eq!(files.bytes, Some(("photo b".len() + "notes".len()) as u64));
+    assert_eq!(new.paths().len(), 1);
+
+    restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+    assert_eq!(new.paths().len(), 1 + files.add);
+}
+
+/// A restore cut off partway adds only what is still missing when run again.
+#[test]
+fn a_personal_restore_cut_short_adds_only_the_rest_when_run_again() {
+    let dest = folder();
+    let (old, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.hang_up_after_insert();
+
+    let cut = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        personal_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    );
+    let added_before_the_cut = new.contacts();
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        personal_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert!(
+        cut.as_ref().map_or(true, |(_, failed)| *failed > 0),
+        "{cut:?}"
+    );
+    assert_eq!(added_before_the_cut, old.contacts());
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.contains("Contacts: added 0 of 2."), "{said}");
+    assert!(said.contains("Call history: added 2 of 2."), "{said}");
+    assert_eq!(new.contacts(), old.contacts());
+    assert_eq!(new.calls(), old.calls());
+    assert_eq!(new.events(), old.events());
+    assert_eq!(new.texts(), old.texts());
 }

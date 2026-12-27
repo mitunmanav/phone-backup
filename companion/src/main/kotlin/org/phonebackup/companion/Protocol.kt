@@ -62,6 +62,18 @@ internal val EVENT_FIELDS = arrayOf(
 /** The columns of a contact's detail row the helper writes: Android has data1 to data15. Ids are Android's own. */
 private val CONTACT_COLUMN = Regex("data([1-9]|1[0-5])|mimetype|is_primary|is_super_primary")
 
+/** A contact's photo row: its thumbnail is in data15, as bytes. */
+internal const val PHOTO_MIMETYPE = "vnd.android.cursor.item/photo"
+
+/** A contact's group row: data1 is the group's id on the phone it was read on. */
+internal const val GROUP_MIMETYPE = "vnd.android.cursor.item/group_membership"
+
+/** The title of a contact's group, which the listing adds and the restore finds the group by. */
+internal const val GROUP_TITLE = "group_title"
+
+/** The most reminders an event comes back with; Android's calendars offer five. */
+internal const val MAX_REMINDERS = 5
+
 /**
  * What the protocol needs from the phone. [BridgeService] answers from Android; the JVM tests
  * answer from memory, replaying the transcripts in tests/it/data/helper-protocol that the PC's
@@ -261,8 +273,7 @@ internal fun smsRow(item: JSONObject): Map<String, Any> = fields(item, SMS_FIELD
  */
 internal fun eventRow(item: JSONObject, zone: String): Map<String, Any>? {
     val event = fields(item, EVENT_FIELDS)
-    // Reminders are not in backups.
-    event["hasAlarm"] = 0
+    event["hasAlarm"] = if (eventReminders(item).isEmpty()) 0 else 1
     val allDay = item.optString("allDay") == "1"
     // Android keeps all-day events in UTC.
     if (allDay) event["eventTimezone"] = "UTC"
@@ -277,11 +288,49 @@ internal fun eventRow(item: JSONObject, zone: String): Map<String, Any>? {
     return event
 }
 
-/** A contact's detail rows as the helper writes them, or null when the item has none. */
-internal fun contactRows(item: JSONObject): List<Map<String, String>>? {
+/**
+ * An event's reminders as the helper adds them: `minutes` before the start and `method` (1 is
+ * an alert), each once, at most [MAX_REMINDERS]. Minutes of -1 mean the calendar's usual time.
+ */
+internal fun eventReminders(item: JSONObject): List<Map<String, Int>> {
+    val saved = item.optJSONArray("reminders") ?: return emptyList()
+    return (0 until saved.length())
+        .mapNotNull { saved.optJSONObject(it) }
+        .mapNotNull { reminder ->
+            val minutes = reminder.optString("minutes").toIntOrNull()?.takeIf { it >= -1 } ?: return@mapNotNull null
+            val method = reminder.optString("method").toIntOrNull()?.takeIf { it in 0..4 } ?: 1
+            mapOf("minutes" to minutes, "method" to method)
+        }
+        .distinct()
+        .take(MAX_REMINDERS)
+}
+
+/**
+ * A contact's detail rows as the helper writes them, or null when the item has none. A photo
+ * row gets its thumbnail back as bytes; a group row keeps only its group's title, as the group's
+ * id is the old phone's, and the helper finds or makes the group by it. Either without what it
+ * needs is left out.
+ */
+internal fun contactRows(item: JSONObject): List<Map<String, Any>>? {
     val rows = item.optJSONArray("rows") ?: return null
-    return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.map { row ->
-        row.keys().asSequence().filter { CONTACT_COLUMN.matches(it) }.associateWith { row.optString(it) }
+    return (0 until rows.length()).mapNotNull { rows.optJSONObject(it) }.mapNotNull { row ->
+        val kept: MutableMap<String, Any> = row.keys().asSequence()
+            .filter { CONTACT_COLUMN.matches(it) }
+            .associateWithTo(LinkedHashMap()) { row.optString(it) }
+        when (row.optString("mimetype")) {
+            PHOTO_MIMETYPE -> {
+                val photo = fromBase64(row.optString("data15$BASE64_SUFFIX"))?.takeIf { it.size <= MAX_KEPT_BYTES }
+                    ?: return@mapNotNull null
+                kept.keys.retainAll(setOf("mimetype", "is_primary", "is_super_primary"))
+                kept["data15"] = photo
+            }
+            GROUP_MIMETYPE -> {
+                val title = row.optString(GROUP_TITLE).trim().takeIf { it.isNotEmpty() } ?: return@mapNotNull null
+                kept.keys.retainAll(setOf("mimetype"))
+                kept[GROUP_TITLE] = title
+            }
+        }
+        kept
     }
 }
 

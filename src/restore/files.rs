@@ -16,6 +16,7 @@ use crate::phone::{
 };
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
+use crate::restore::preview::{self, EXAMPLES, Part, Row};
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{ReadSum, first_locked, locate, own_listed_sum, plain_path, plain_size};
@@ -43,6 +44,9 @@ struct Scan {
     unsafe_names: Vec<String>,
     /// Folders and files in the backup that could not be read.
     unreadable: usize,
+    /// Folders and entries in the backup that could not be read, so files may be missing from
+    /// the list.
+    unlisted: usize,
     /// Links and junctions in the backup, left alone: they could lead anywhere on this computer.
     links: usize,
     /// Files of an earlier version whose copy in history is missing or not a plain file: the
@@ -127,6 +131,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
         // An entry that cannot be read may be a whole storage: it is counted, never dropped.
         let Some(entry) = entry.ok().filter(|e| e.file_type().is_ok()) else {
             out.unreadable += 1;
+            out.unlisted += 1;
             continue;
         };
         if !entry.file_type().is_ok_and(|t| t.is_dir()) {
@@ -177,6 +182,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
+        out.unlisted += found.errors.len();
         out.links += found.links.len();
         let top = rel(folder, &local_root);
         out.roots.push((top.clone(), remote_root.clone()));
@@ -229,6 +235,21 @@ pub fn saved_files(
         scan.jobs,
         scan.missing.into_iter().map(|(card, _)| card).collect(),
     ))
+}
+
+/// Every file saved in a backup folder and the phone path each goes back to, as
+/// [`saved_files`] lists them, or Err when part of the backup could not be read, as files may
+/// be missing from the list. A sealed file of an odd length is left out: the next backup copies
+/// it again.
+pub(crate) fn all_saved_files(folder: &Path) -> Result<Vec<Job>, String> {
+    let scan = scan(folder, None)?;
+    if scan.unlisted > 0 {
+        return Err(format!(
+            "Part of the backup in {} could not be read.",
+            folder.display()
+        ));
+    }
+    Ok(scan.jobs)
 }
 
 /// The phone path of the file at `plain_rel` (without `.pbenc`) inside the backup folder `top`,
@@ -1012,6 +1033,21 @@ fn restore_files_as(
     }
     let space_said = space_lines(unknown, check, pick.space_unknown_ok)?;
     if check {
+        let mut newest: Vec<&Job> = jobs.iter().collect();
+        newest.sort_by_key(|j| std::cmp::Reverse(j.mtime));
+        report(Msg::Preview(Row {
+            kind: "Files",
+            part: Part::Files,
+            in_backup: to_copy.saturating_add(already.len()),
+            already: already.len(),
+            add: to_copy,
+            bytes: Some(needed),
+            examples: newest
+                .iter()
+                .take(EXAMPLES)
+                .map(|j| preview::file_name(&j.remote))
+                .collect(),
+        }));
         let (same, other) = same_size(device, &already.iter().collect::<Vec<_>>());
         let msg = format!(
             "Files: will copy {} ({}) to the phone. {} already on the phone will be skipped; nothing is replaced.",
@@ -2172,6 +2208,31 @@ mod tests {
             listing.note().unwrap(),
             "1 file or folder in the backup could not be read, so what it holds is left out."
         );
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn a_folder_that_cannot_be_read_is_an_error_for_all_saved_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = backup(&["files/a.jpg", "files/Locked/b.jpg"]);
+        let locked = dir.path().join("files/Locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(
+            fs::read_dir(&locked).is_err(),
+            "this user reads any folder, as root does, so the test cannot run"
+        );
+
+        let err = all_saved_files(dir.path()).unwrap_err();
+
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.starts_with("Part of the backup in"), "{err}");
+        assert!(err.ends_with("could not be read."), "{err}");
+        let jobs = all_saved_files(dir.path()).unwrap();
+        assert_eq!(remotes(&jobs), ["/sdcard/Locked/b.jpg", "/sdcard/a.jpg"]);
     }
 
     #[test]

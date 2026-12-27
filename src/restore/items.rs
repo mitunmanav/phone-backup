@@ -139,8 +139,8 @@ pub(super) fn as_saved(kind: &str, on_phone: Vec<Value>) -> Vec<Value> {
 }
 
 /// The kinds of contact detail put back. Others belong to apps such as WhatsApp, which add
-/// their own again; photos and groups are not in backups.
-const CONTACT_KINDS: [&str; 12] = [
+/// their own again.
+const CONTACT_KINDS: [&str; 14] = [
     "name",
     "phone_v2",
     "email_v2",
@@ -153,9 +153,32 @@ const CONTACT_KINDS: [&str; 12] = [
     "contact_event",
     "relation",
     "sip_address",
+    "photo",
+    "group_membership",
 ];
 
 const MIME: &str = "vnd.android.cursor.item/";
+
+/// A contact photo's thumbnail, as the helper lists it: Base64 text of its bytes.
+const PHOTO_BYTES: &str = "data15_base64";
+
+/// A contact group's title, which the helper adds to a group row: the group's own id is the old
+/// phone's, so the new phone finds or makes the group by its title.
+const GROUP_TITLE: &str = "group_title";
+
+/// Past this many bytes a contact no longer fits one request to the helper, so it comes back
+/// without its photo rather than not at all.
+const CONTACT_ROOM: usize = 50_000;
+
+/// The fields of a photo or group row that come back; the others hold the old phone's ids.
+/// None for any other detail, which keeps all its own.
+fn kept_fields(kind: &str) -> Option<&'static [&'static str]> {
+    match kind {
+        "photo" => Some(&["mimetype", PHOTO_BYTES, "is_primary", "is_super_primary"]),
+        "group_membership" => Some(&["mimetype", GROUP_TITLE]),
+        _ => None,
+    }
+}
 
 /// Contact data rows, one per detail, as one item per contact: {"name", "rows": [{"mimetype",
 /// "data1"…}]}. Linked copies of a contact become one, each detail once.
@@ -169,11 +192,20 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
             order.push(id);
             (str_of(row, "display_name").to_string(), Vec::new())
         });
-        let mime = str_of(row, "mimetype");
-        let known = mime
+        let Some(kind) = str_of(row, "mimetype")
             .strip_prefix(MIME)
-            .is_some_and(|k| CONTACT_KINDS.contains(&k));
-        if !known {
+            .filter(|k| CONTACT_KINDS.contains(k))
+        else {
+            continue;
+        };
+        // A photo or group the backup holds nothing of (one from before they were saved) has
+        // nothing to put back.
+        let needs = match kind {
+            "photo" => PHOTO_BYTES,
+            "group_membership" => GROUP_TITLE,
+            _ => "mimetype",
+        };
+        if str_of(row, needs).trim().is_empty() {
             continue;
         }
         let detail: Map<String, Value> = row
@@ -183,10 +215,18 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
             .filter(|(k, v)| {
                 v.is_string() && (k.as_str() == "mimetype" || k.starts_with("data"))
                     || k.starts_with("is_") && v.as_str() != Some("0")
+                    || k.as_str() == GROUP_TITLE && v.is_string()
             })
+            .filter(|(k, _)| kept_fields(kind).is_none_or(|kept| kept.contains(&k.as_str())))
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect();
-        if !entry.1.contains(&detail) {
+        // Linked copies of a contact may each have a photo; a contact shows one.
+        let second_photo = kind == "photo"
+            && entry
+                .1
+                .iter()
+                .any(|d| d["mimetype"] == format!("{MIME}photo"));
+        if !second_photo && !entry.1.contains(&detail) {
             entry.1.push(detail);
         }
     }
@@ -206,9 +246,19 @@ pub(super) fn contacts(data_rows: &[Value]) -> Vec<Value> {
                     ]),
                 );
             }
-            (!details.is_empty()).then(|| json!({"name": name, "rows": details}))
+            let mut item = json!({"name": name, "rows": details});
+            if serde_json::to_string(&item).map_or(0, |t| t.len()) > CONTACT_ROOM
+                && let Some(rows) = item.get_mut("rows").and_then(Value::as_array_mut)
+            {
+                rows.retain(|d| d["mimetype"] != format!("{MIME}photo"));
+            }
+            (!details_empty(&item)).then_some(item)
         })
         .collect()
+}
+
+fn details_empty(item: &Value) -> bool {
+    item["rows"].as_array().is_none_or(Vec::is_empty)
 }
 
 /// Picture messages from mms.txt: {"date", "msg_box", "sub", "addresses": [{"address",
@@ -394,7 +444,9 @@ impl Contact {
                 .collect::<Vec<_>>()
                 .join(" ");
             match kind {
-                "name" => {}
+                // A photo or a group does not tell one person from another, and a group row's
+                // id differs from phone to phone.
+                "name" | "photo" | "group_membership" => {}
                 "phone_v2" => {
                     c.numbers.insert(number_key(value));
                 }
@@ -689,6 +741,59 @@ mod tests {
         // The phone showed Bo by email; that is not a name to put back.
         assert_eq!(people[1]["rows"].as_array().unwrap().len(), 1);
         assert_eq!(people[1]["rows"][0]["mimetype"], EMAIL);
+    }
+
+    #[test]
+    fn a_contact_keeps_one_photo_and_its_groups_by_title() {
+        const PHOTO: &str = "vnd.android.cursor.item/photo";
+        const GROUP: &str = "vnd.android.cursor.item/group_membership";
+        let rows = json!([
+            {"contact_id":"7","raw_contact_id":"1","mimetype":NAME,"display_name":"Ann Lee","data1":"Ann Lee"},
+            {"contact_id":"7","raw_contact_id":"1","mimetype":PHOTO,"data14":"31","data15_base64":"/9j/4A==","is_super_primary":"1"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":PHOTO,"data14":"32","data15_base64":"iVBORw=="},
+            {"contact_id":"7","raw_contact_id":"1","mimetype":GROUP,"data1":"3","group_title":"Book club"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":GROUP,"data1":"11","group_title":"Book club"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":GROUP,"data1":"12"},
+            {"contact_id":"7","raw_contact_id":"2","mimetype":PHOTO,"data14":"33"},
+        ]);
+        let ann = &contacts(&list(rows))[0]["rows"];
+        assert_eq!(
+            ann,
+            &json!([
+                {"mimetype":NAME,"data1":"Ann Lee"},
+                {"mimetype":PHOTO,"data15_base64":"/9j/4A==","is_super_primary":"1"},
+                {"mimetype":GROUP,"group_title":"Book club"},
+            ])
+        );
+    }
+
+    #[test]
+    fn a_photo_or_group_does_not_make_a_contact_new() {
+        let saved = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"display_name":"Ann Lee","data1":"+91 98765 43210"},
+            {"contact_id":"1","mimetype":"vnd.android.cursor.item/photo","data15_base64":"/9j/4A=="},
+            {"contact_id":"1","mimetype":"vnd.android.cursor.item/group_membership","group_title":"Family"},
+        ])));
+        let phone = as_saved(
+            "contacts",
+            list(json!([
+                {"contact_id":"40","mimetype":PHONE,"display_name":"Ann Lee","data1":"+91 98765 43210"},
+            ])),
+        );
+        assert!(missing("contacts", &saved, &phone).1.is_empty());
+        assert_eq!(more_details(&saved, &phone), 0);
+    }
+
+    #[test]
+    fn a_contact_too_big_for_one_request_comes_back_without_its_photo() {
+        let photo = "A".repeat(CONTACT_ROOM);
+        let ann = contacts(&list(json!([
+            {"contact_id":"1","mimetype":PHONE,"display_name":"Ann","data1":"1"},
+            {"contact_id":"1","mimetype":"vnd.android.cursor.item/photo","data15_base64":photo},
+        ])));
+        let rows = ann[0]["rows"].as_array().unwrap();
+        assert_eq!(rows.len(), 2, "the name and the number: {rows:?}");
+        assert!(rows.iter().all(|r| r.get(PHOTO_BYTES).is_none()));
     }
 
     #[test]

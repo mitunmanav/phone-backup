@@ -137,6 +137,12 @@ fn drive_says(dest: &Path) -> Option<bool> {
     disk::free_on(dest).map(|_| false)
 }
 
+/// The switch that lets the connected phone back itself up when plugged in.
+const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
+
+/// What the switch does, on hover.
+const AUTO_HOW: &str = "Once a day, while Phone Backup is open, into the same backup folder and with the same choices as its last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
+
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
     if file_transfer {
@@ -797,6 +803,15 @@ impl App {
         let drive_failing = self.drive_failing();
         let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
         let lock_warning = self.lock_warning(ready, mtp_only, busy);
+        // What the next backup copies, how long that takes and the room after it, for one phone.
+        let estimate = if adb.len() == 1 && !busy {
+            self.read_held();
+            let files_on = self.pick.files && self.pick.kinds.contains(&true);
+            self.estimate(files_on, self.pick.apps)
+        } else {
+            None
+        };
+        let room_warning = estimate.as_ref().and_then(|e| e.1.clone());
 
         // The cable takes what the tiles leave, so it grows with the window. The same height with
         // or without a phone, so plugging one in moves nothing.
@@ -822,11 +837,16 @@ impl App {
             + f32::from(u8::from(sizes_err.is_some()))
             + f32::from(u8::from(lock_warning.is_some()))
             + f32::from(u8::from(slow_cable.is_some()))
-            + 2.0 * f32::from(u8::from(drive_failing));
+            + 2.0 * f32::from(u8::from(drive_failing))
+            + f32::from(u8::from(room_warning.is_some()));
         let limits_row = 24.0
             * f32::from(
                 u8::from(!folders_line(&self.pick).is_empty()) + u8::from(self.pick.check_contents),
             );
+        // The switch for a phone that backs itself up, and what became of the last plug-in.
+        let auto_folder = if busy { None } else { self.auto_folder() };
+        let auto_rows = f32::from(u8::from(auto_folder.is_some()))
+            + f32::from(u8::from(self.auto_said.is_some()));
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
             - ui.cursor().top()
@@ -835,7 +855,8 @@ impl App {
             - HIT
             - 3.0 * ui.spacing().item_spacing.y
             - low * 28.0
-            - limits_row;
+            - limits_row
+            - auto_rows * 24.0;
         let min = if width < 560.0 { 136.0 } else { 148.0 };
         let hero = (rest - block).clamp(min, 300.0);
         self.hero(ui, t, hero);
@@ -856,6 +877,12 @@ impl App {
                 phone::SlowCable::CouldBeFaster => t.muted,
             };
             ui.add(egui::Label::new(RichText::new(slow.advice()).color(ink)).wrap());
+        }
+        if let Some(warning) = &room_warning {
+            ui.add(egui::Label::new(RichText::new(warning).color(t.warning)).wrap());
+        }
+        if let Some(said) = &self.auto_said {
+            ui.add(egui::Label::new(muted(said)).wrap());
         }
 
         let phase = self.phase();
@@ -882,6 +909,20 @@ impl App {
             }
             if self.pick.check_contents {
                 ui.label(txt(CHECKING_EVERY_FILE, 12.0, 400.0, t.muted));
+            }
+            if let Some(folder) = auto_folder {
+                let mut on = self.auto.contains_key(&folder);
+                let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
+                if switch.changed() {
+                    if on {
+                        self.auto_picks.insert(folder.clone(), self.pick.clone());
+                        self.auto.insert(folder, 0);
+                    } else {
+                        self.auto_picks.remove(&folder);
+                        self.auto_tries.remove(&folder);
+                        self.auto.remove(&folder);
+                    }
+                }
             }
             if adb.len() > 1 {
                 ui.label(muted("Each phone gets its own backup folder."));
@@ -982,16 +1023,20 @@ impl App {
         // Picked, but the folders and types picked hold no file and nothing else is picked.
         let nothing_to_copy = files_on && file_count == Some(0) && !apps_on && !personal_on;
         // Words only, never a block: a repeat backup copies just what changed, and the backup
-        // itself checks the exact room it needs. Nothing is said of no bytes at all.
-        let bytes = measured.and_then(|(apps, _, total)| {
-            let bytes = if files_on { total } else { 0 } + if apps_on { apps } else { 0 };
-            (bytes > 0).then(|| match self.free.as_ref().and_then(|f| f.1) {
-                Some(free) if bytes > free => {
-                    format!("needs up to {}, only {} free", size(bytes), size(free))
-                }
-                _ => format!("about {}", size(bytes)),
-            })
-        });
+        // itself checks the exact room it needs. Nothing is said of no bytes at all. The estimate,
+        // once the phone's backup folder is read, says what is new instead of the whole size.
+        let estimated = estimate.map(|e| e.0);
+        let bytes = measured
+            .filter(|_| estimated.is_none())
+            .and_then(|(apps, _, total)| {
+                let bytes = if files_on { total } else { 0 } + if apps_on { apps } else { 0 };
+                (bytes > 0).then(|| match self.free.as_ref().and_then(|f| f.1) {
+                    Some(free) if bytes > free => {
+                        format!("needs up to {}, only {} free", size(bytes), size(free))
+                    }
+                    _ => format!("about {}", size(bytes)),
+                })
+            });
         let kinds: Vec<String> = if personal_on {
             PERSONAL_TILES
                 .iter()
@@ -1003,7 +1048,12 @@ impl App {
             Vec::new()
         };
         // The helper is said before the phone shows its install screen, so the user expects it.
-        let needs = what_goes(bytes, &kinds).map(|what| match personal_on {
+        let what = match estimated {
+            Some(line) if kinds.is_empty() => Some(line.trim_end_matches('.').to_string()),
+            Some(line) => Some(format!("{line} Also {}", words::and_list(&kinds))),
+            None => what_goes(bytes, &kinds),
+        };
+        let needs = what.map(|what| match personal_on {
             true => format!(
                 "{what}. {}",
                 if self.pick.keep_helper {
@@ -1018,7 +1068,7 @@ impl App {
         let report_saved = self.phones_failed.is_empty()
             && matches!(&self.result, Some(Ok(done)) if done.iter().all(|s| s.report_saved));
         let (title, note) = match phase {
-            Phase::Running if self.again => (
+            Phase::Running if self.again.is_some() => (
                 running_words(&self.status, &self.now).0,
                 "The unlocked backup runs when this one ends.".into(),
             ),
@@ -1167,6 +1217,21 @@ impl App {
         }
     }
 
+    /// The backup folder of the one USB-debugging phone, once read: only a phone backed up
+    /// here before can back itself up.
+    pub(crate) fn auto_folder(&self) -> Option<PathBuf> {
+        let (serial, _) = self.adb_phone()?;
+        if self.connected().0.len() != 1 {
+            return None;
+        }
+        match &self.held {
+            Some((s, d, Some(Ok(Some((root, _, _)))))) if *s == serial && *d == self.dest => {
+                Some(root.clone())
+            }
+            _ => None,
+        }
+    }
+
     /// The first USB-debugging phone's serial and model.
     pub(crate) fn adb_phone(&self) -> Option<(String, String)> {
         self.phones.iter().flatten().find_map(|p| match p {
@@ -1191,35 +1256,16 @@ impl App {
         {
             return;
         }
-        self.sizes = Some((serial.clone(), None));
-        self.sizes_cancel = job::Cancel::new();
-        let (started, asked, cancel) = (self.job_id, serial.clone(), self.sizes_cancel.clone());
+        let started = self.job_id;
+        let (reading, cancel) = self.begin_sizes_reading(&serial);
+        let asked = serial.clone();
         self.later(
             move || {
                 let _reading = cancel.enter();
                 backup::read_sizes(&phone::AdbDevice::new(asked))
             },
             move |app, r| {
-                let undisturbed = started == app.job_id && !app.running();
-                match sizes_reading(undisturbed, r.and_then(|r| r)) {
-                    // Sizes for a phone that was swapped for another while they were read are
-                    // dropped.
-                    Ok(sizes) if app.sizes.as_ref().is_some_and(|(s, _)| *s == serial) => {
-                        app.sizes = Some((serial, Some(sizes)));
-                        app.tally = None;
-                        app.measure_after = None;
-                        app.sizes_err = None;
-                    }
-                    Ok(_) => {}
-                    Err(why) => {
-                        if let Some(why) = why {
-                            app.sizes_err = Some((serial.clone(), why));
-                        }
-                        app.sizes.take_if(|(s, m)| *s == serial && m.is_none());
-                        app.measure_after = Some(Instant::now() + MEASURE_AGAIN);
-                        app.ctx.request_repaint_after(MEASURE_AGAIN);
-                    }
-                }
+                app.take_sizes_answer(reading, &serial, started, Some(r.and_then(|r| r)));
             },
         );
     }
@@ -1312,6 +1358,76 @@ impl App {
         }
     }
 
+    /// Begins a reading of `serial`'s sizes: ends the one under way, and gives back the
+    /// reading's number and its Stop. Sizes already known for the phone stay shown until the new
+    /// ones come.
+    pub(crate) fn begin_sizes_reading(&mut self, serial: &str) -> (u64, job::Cancel) {
+        self.end_sizes_reading();
+        self.sizes_cancel = job::Cancel::new();
+        self.sizes_asked += 1;
+        if !self
+            .sizes
+            .as_ref()
+            .is_some_and(|(s, m)| s.as_str() == serial && m.is_some())
+        {
+            self.sizes = Some((serial.to_string(), None));
+        }
+        // Never beside a running job: such a reading ends before it asks the phone anything.
+        if self.running() {
+            self.sizes_cancel.stop();
+        }
+        (self.sizes_asked, self.sizes_cancel.clone())
+    }
+
+    /// Takes the answer of reading number `n` for `serial`, started as job `started`; an older
+    /// reading's answer is ignored. None when the look never read the sizes: its mark is taken
+    /// away without a word so the page reads them at once, and known sizes stay.
+    pub(crate) fn take_sizes_answer(
+        &mut self,
+        n: u64,
+        serial: &str,
+        started: u64,
+        answer: Option<Result<Measured, String>>,
+    ) {
+        if n != self.sizes_asked {
+            return;
+        }
+        // A reading the app itself stopped, for a job, says nothing about the phone either.
+        let Some(r) = answer.filter(|_| !self.sizes_cancel.stopped()) else {
+            self.sizes
+                .take_if(|(s, m)| s.as_str() == serial && m.is_none());
+            return;
+        };
+        let undisturbed = started == self.job_id && !self.running();
+        match sizes_reading(undisturbed, r) {
+            // Sizes for a phone that was swapped for another while they were read are
+            // dropped.
+            Ok(sizes)
+                if self
+                    .sizes
+                    .as_ref()
+                    .is_some_and(|(s, _)| s.as_str() == serial) =>
+            {
+                self.sizes = Some((serial.to_string(), Some(sizes)));
+                self.tally = None;
+                self.measure_after = None;
+                self.sizes_err = None;
+            }
+            Ok(_) => {}
+            Err(why) => {
+                // Sizes already known stay shown, so there is nothing to explain.
+                let unknown = self
+                    .sizes
+                    .take_if(|(s, m)| s.as_str() == serial && m.is_none());
+                if let (Some(why), Some(_)) = (why, unknown) {
+                    self.sizes_err = Some((serial.to_string(), why));
+                }
+                self.measure_after = Some(Instant::now() + MEASURE_AGAIN);
+                self.ctx.request_repaint_after(MEASURE_AGAIN);
+            }
+        }
+    }
+
     /// The warning that the phone may lock during the backup: while a backup runs, what it said;
     /// before one, when nothing can keep the phone awake (File transfer mode, or a phone no
     /// charger powers, where "stay awake while charging" does nothing).
@@ -1328,6 +1444,158 @@ impl App {
     /// killed, so the job is the only one reading the phone. The sizes are read again after.
     pub(crate) fn end_sizes_reading(&self) {
         self.sizes_cancel.stop();
+    }
+
+    /// Reads the files and apps the connected phone's backup folder holds in the background,
+    /// unless they are known or being read for this phone and backup folder.
+    pub(crate) fn read_held(&mut self) {
+        let Some((serial, model)) = self.adb_phone() else {
+            return;
+        };
+        if self.fixture != Fixture::Real
+            || self.running()
+            || self
+                .held
+                .as_ref()
+                .is_some_and(|(s, d, _)| *s == serial && *d == self.dest)
+        {
+            return;
+        }
+        let dest = self.dest.clone();
+        self.held_asked += 1;
+        let n = self.held_asked;
+        self.held = Some((serial.clone(), dest.clone(), None));
+        let (asked, at) = (serial.clone(), dest.clone());
+        self.later(
+            move || {
+                let phone = phone::AdbDevice::new(asked.as_str());
+                match backup::next_folder(&phone, &model, &at)? {
+                    Some(root) => {
+                        let held = estimate::held_files(&root).ok();
+                        let apps = estimate::held_apps(&root).ok();
+                        Ok(Some((root, held, apps)))
+                    }
+                    None => Ok(None),
+                }
+            },
+            move |app, r| {
+                app.take_held_answer(n, &serial, &dest, r.and_then(|r| r));
+            },
+        );
+    }
+
+    /// Takes the answer of held-files reading number `n` for `serial` in `dest`; an answer from
+    /// before a rename or delete is dropped.
+    pub(crate) fn take_held_answer(&mut self, n: u64, serial: &str, dest: &Path, r: HeldReading) {
+        if n != self.held_asked {
+            return;
+        }
+        if let Some((s, d, state)) = &mut self.held
+            && s == serial
+            && d == dest
+        {
+            *state = Some(r);
+        }
+    }
+
+    /// The estimate before a backup of the one USB-debugging phone: its line, and a warning when
+    /// the backup drive is short of room. None until the phone's sizes and its backup folder are
+    /// read, when either could not be read, or with files picked when the backup's files could
+    /// not be read, or with apps picked when the backup's apps folder could not be read.
+    fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
+        let (serial, model, wifi) = self.phones.iter().flatten().find_map(|p| match p {
+            Phone::Adb {
+                serial,
+                model,
+                wifi,
+                ..
+            } => Some((serial, model, *wifi)),
+            _ => None,
+        })?;
+        let Some((s, Some((list, apps)))) = &self.sizes else {
+            return None;
+        };
+        let Some((h, d, Some(Ok(reading)))) = &self.held else {
+            return None;
+        };
+        if s != serial || h != serial || *d != self.dest {
+            return None;
+        }
+        let first = reading.is_none();
+        let none = estimate::Held::new();
+        let (held, held_apps) = match reading {
+            Some((_, files, apps)) => {
+                if files_on && files.is_none() {
+                    return None;
+                }
+                if apps_on && apps.is_none() {
+                    return None;
+                }
+                (files.as_ref().unwrap_or(&none), apps.unwrap_or(0))
+            }
+            None => (&none, 0),
+        };
+        let mut new = if files_on {
+            estimate::new_since(list, held, &self.pick)
+        } else {
+            estimate::New::default()
+        };
+        if apps_on {
+            new.bytes = new
+                .bytes
+                .saturating_add(estimate::new_apps(*apps, held_apps));
+        }
+        let way = if wifi {
+            estimate::Way::Wifi
+        } else {
+            estimate::Way::Usb
+        };
+        let saved = self.speeds.get(&speed_key(way, model)).copied();
+        let speed = estimate::speed_or_guess(saved, way);
+        let time = estimate::took(new.bytes, new.files, speed, way);
+        let free = self
+            .free
+            .as_ref()
+            .filter(|f| f.0 == self.dest)
+            .and_then(|f| f.1);
+        let total = self
+            .drive_size
+            .as_ref()
+            .filter(|(d, _)| *d == self.dest)
+            .map(|(_, total)| *total);
+        let room = estimate::room(new.bytes, free.zip(total));
+        Some((
+            estimate::line(&new, first, files_on, apps_on, &time, &room),
+            room.warning(),
+        ))
+    }
+
+    /// Keeps the speed the backup that just ended reached, for the next estimate of the same
+    /// phone over the same connection. Only a backup of one phone over USB debugging teaches
+    /// anything: with two, the bytes are shared between them.
+    pub(crate) fn learn_speed(&mut self, done: &[Summary]) {
+        let ([one], Some((copied, _))) = (done, self.tiles) else {
+            return;
+        };
+        if !self.timed {
+            return;
+        }
+        let Some(way) = self.phones.iter().flatten().find_map(|p| match p {
+            Phone::Adb { model, wifi, .. } if *model == one.name => Some(if *wifi {
+                estimate::Way::Wifi
+            } else {
+                estimate::Way::Usb
+            }),
+            _ => None,
+        }) else {
+            return;
+        };
+        let bytes = copied.iter().fold(0u64, |a, b| a.saturating_add(*b));
+        if let Some(speed) = estimate::learned(bytes, self.progress_from.elapsed()) {
+            let key = speed_key(way, &one.name);
+            let old = self.speeds.get(&key).copied();
+            self.speeds.insert(key, estimate::mixed(old, speed));
+        }
     }
 
     /// Why the sizes of the one USB-debugging phone could not be read, while none are known.
@@ -1355,8 +1623,16 @@ impl App {
             self.free_asked += 1;
             let n = self.free_asked;
             self.later(
-                move || disk::free_on(&dest),
-                move |app, r| app.free_answer(n, r.ok().flatten()),
+                move || disk::space_on(&dest),
+                move |app, r| {
+                    let space = r.ok().flatten();
+                    if n == app.free_asked
+                        && let (Some((_, total)), Some(f)) = (space, &app.free)
+                    {
+                        app.drive_size = Some((f.0.clone(), total));
+                    }
+                    app.free_answer(n, space.map(|(free, _)| free));
+                },
             );
         }
         self.free.as_ref().and_then(|f| f.1)
@@ -1728,7 +2004,7 @@ impl App {
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
-                                    ui.label(muted(&format!("Contacts are in data\\contacts.vcf, which Google Contacts or any phone can import. {}", phone_backup::backup::NO_CONTACT_PHOTOS)));
+                                    ui.label(muted(&format!("Contacts are in data\\contacts.vcf, which Google Contacts or any phone can import. {}", phone_backup::backup::CONTACT_PHOTOS)));
                                 }
                             }
                             if !refused.is_empty() {
@@ -1832,6 +2108,11 @@ fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
         );
     }
 }
+/// The name a backup's speed is kept under: the connection, then the phone model.
+fn speed_key(way: estimate::Way, model: &str) -> String {
+    format!("{} {model}", way.key())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1872,6 +2153,238 @@ mod tests {
             pick: Pick::default(),
             report_saved: true,
         }
+    }
+
+    /// The files and apps bytes a backup folder holds in `estimating`.
+    type EstimateHeld<'a> = Option<(&'a [(&'a str, u64)], Option<u64>)>;
+
+    /// The window with one phone plugged in by USB, its sizes (`on_phone` files and `apps`
+    /// bytes) read, and its backup folder read: `held` lists what that folder holds (its files
+    /// and apps bytes, None apps when the apps folder could not be read), None for a phone never
+    /// backed up there.
+    fn estimating(on_phone: &[(&str, u64)], apps: u64, held: EstimateHeld<'_>) -> App {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.phones = Some(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        }]);
+        let list = on_phone.iter().map(|(r, b)| (r.to_string(), *b)).collect();
+        app.sizes = Some(("R58M".into(), Some((list, apps))));
+        let held = held.map(|(files, apps)| {
+            let mut h = estimate::Held::new();
+            for (rel, size) in files {
+                h.entry(rel.to_string()).or_default().insert(*size);
+            }
+            (app.dest.join("Galaxy A14_R58M"), Some(h), apps)
+        });
+        app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
+        app
+    }
+
+    const GB: u64 = 1_000_000_000;
+
+    #[test]
+    fn the_estimate_counts_what_is_new_and_the_time_over_the_cable() {
+        let app = estimating(
+            &[("DCIM/old.jpg", 5 * GB), ("DCIM/new.mp4", 12 * GB)],
+            0,
+            Some((&[("DCIM/old.jpg", 5 * GB)], Some(0))),
+        );
+
+        let (line, warning) = app.estimate(true, false).unwrap();
+
+        // 12 GB at the careful USB guess of 20 MB a second.
+        assert_eq!(
+            line,
+            "About 12.0 GB new since the last backup, about 10 minutes over this cable."
+        );
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn the_estimate_uses_the_speed_this_phone_reached_before() {
+        let mut app = estimating(&[("DCIM/new.mp4", 12 * GB)], 0, None);
+        app.speeds
+            .insert(speed_key(estimate::Way::Usb, "Galaxy A14"), 40_000_000);
+
+        let (line, _) = app.estimate(true, false).unwrap();
+
+        assert_eq!(
+            line,
+            "About 12.0 GB to copy, about 5 minutes over this cable."
+        );
+    }
+
+    #[test]
+    fn a_backup_that_leaves_the_drive_nearly_full_is_warned_about() {
+        let mut app = estimating(&[("DCIM/new.mp4", 40 * GB)], 0, None);
+        let dest = app.dest.clone();
+        app.free = Some((dest.clone(), Some(45 * GB), Instant::now(), false));
+        app.drive_size = Some((dest, 500 * GB));
+
+        let (_, warning) = app.estimate(true, false).unwrap();
+
+        assert!(
+            warning
+                .unwrap()
+                .contains("only 5.0 GB free after this backup")
+        );
+    }
+
+    #[test]
+    fn apps_ticked_for_the_first_time_are_counted_in_the_line_and_room_warning() {
+        let mut app = estimating(
+            &[("DCIM/old.jpg", 5 * GB)],
+            10 * GB,
+            Some((&[("DCIM/old.jpg", 5 * GB)], Some(0))),
+        );
+        let dest = app.dest.clone();
+        app.free = Some((dest.clone(), Some(5 * GB), Instant::now(), false));
+        app.drive_size = Some((dest, 500 * GB));
+
+        let (line, warning) = app.estimate(true, true).unwrap();
+
+        assert_eq!(
+            line,
+            "About 10.0 GB new since the last backup, about 9 minutes over this cable."
+        );
+        assert!(
+            warning
+                .unwrap()
+                .contains("needs about 10.0 GB, but only 5.0 GB is free"),
+            "the apps are part of the room warning"
+        );
+    }
+
+    #[test]
+    fn half_the_apps_in_the_backup_leaves_the_rest_to_copy() {
+        let app = estimating(
+            &[("DCIM/a.jpg", GB)],
+            10 * GB,
+            Some((&[("DCIM/a.jpg", GB)], Some(5 * GB))),
+        );
+
+        let (line, warning) = app.estimate(true, true).unwrap();
+
+        assert_eq!(
+            line,
+            "About 5.0 GB new since the last backup, about 5 minutes over this cable."
+        );
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn all_apps_in_the_backup_say_new_or_updated_ones_are_copied() {
+        let files = [("DCIM/a.jpg", GB)];
+        let app = estimating(&files, 10 * GB, Some((&files[..], Some(10 * GB))));
+
+        assert_eq!(
+            app.estimate(true, true).unwrap().0,
+            "No new photos or files since the last backup. Any new or updated apps will be copied."
+        );
+        assert_eq!(
+            app.estimate(false, true).unwrap().0,
+            "Any apps new or updated since the last backup will be copied."
+        );
+        assert_eq!(
+            app.estimate(true, false).unwrap().0,
+            "Nothing new since the last backup."
+        );
+    }
+
+    #[test]
+    fn a_first_backup_counts_files_and_apps_as_before() {
+        let app = estimating(&[("DCIM/a.jpg", 4 * GB)], 8 * GB, None);
+
+        let (line, warning) = app.estimate(true, true).unwrap();
+
+        assert_eq!(
+            line,
+            "About 12.0 GB to copy, about 10 minutes over this cable."
+        );
+        assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn only_a_phone_backed_up_here_before_offers_to_back_itself_up() {
+        let page = |app: &mut App| drawn_text(app, |app, ui, t| _ = app.backup_tab(ui, t));
+        let mut before = estimating(&[("DCIM/a.jpg", GB)], 0, Some((&[], Some(0))));
+        let mut never = estimating(&[("DCIM/a.jpg", GB)], 0, None);
+
+        assert!(page(&mut before).contains(AUTO_SWITCH));
+        assert!(!page(&mut never).contains(AUTO_SWITCH));
+    }
+
+    #[test]
+    fn what_became_of_a_plug_in_shows_on_the_page() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], 0, Some((&[], Some(0))));
+        let said =
+            "Galaxy A14 already backed up by itself today. Press Back up now for another backup.";
+        app.auto_said = Some(said.into());
+
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+
+        assert!(text.contains(said), "{text}");
+    }
+
+    #[test]
+    fn no_estimate_while_the_backup_folder_is_still_being_read() {
+        let mut app = estimating(&[("DCIM/new.mp4", GB)], 0, None);
+        app.held = Some(("R58M".into(), app.dest.clone(), None));
+
+        assert_eq!(app.estimate(true, false), None);
+    }
+
+    #[test]
+    fn no_estimate_with_apps_picked_when_the_apps_folder_cannot_be_read() {
+        let app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], None)));
+
+        assert_eq!(app.estimate(true, true), None);
+        assert_eq!(
+            app.estimate(true, false).unwrap().0,
+            "About 1.0 GB new since the last backup, under a minute over this cable."
+        );
+        assert_eq!(app.auto_folder(), Some(app.dest.join("Galaxy A14_R58M")));
+    }
+
+    #[test]
+    fn no_estimate_with_files_picked_when_the_backup_files_cannot_be_read() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], Some(10 * GB))));
+        if let Some((_, _, Some(Ok(Some((_, files, _)))))) = &mut app.held {
+            *files = None;
+        }
+
+        assert_eq!(app.estimate(true, false), None);
+        assert_eq!(app.estimate(true, true), None);
+        assert_eq!(
+            app.estimate(false, true).unwrap().0,
+            "Any apps new or updated since the last backup will be copied."
+        );
+        assert_eq!(app.auto_folder(), Some(app.dest.join("Galaxy A14_R58M")));
+    }
+
+    #[test]
+    fn a_long_backup_of_one_phone_teaches_its_speed() {
+        let mut app = estimating(&[], 0, None);
+        let mut done = backed_up(true);
+        done.name = "Galaxy A14".into();
+        app.tiles = Some(([3 * GB, 0, 0, 0, 0, GB], [3 * GB, 0, 0, 0, 0, GB]));
+        app.timed = true;
+        app.progress_from = Instant::now() - Duration::from_secs(100);
+
+        app.learn_speed(&[done]);
+
+        let speed = app.speeds[&speed_key(estimate::Way::Usb, "Galaxy A14")];
+        // 4 GB in a little over 100 seconds.
+        assert!((39_000_000..=40_000_000).contains(&speed), "{speed}");
     }
 
     #[test]

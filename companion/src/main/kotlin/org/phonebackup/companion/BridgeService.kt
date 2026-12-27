@@ -198,24 +198,36 @@ class BridgeService : Service() {
 
         override fun list(kind: String, each: (JSONObject) -> Unit): Boolean {
             when (kind) {
-                "contacts" -> rows(
-                    ContactsContract.Data.CONTENT_URI,
-                    arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") +
-                        (1..15).map { "data$it" },
-                    each,
-                )
+                "contacts" -> {
+                    val groups = userGroups()
+                    rows(
+                        ContactsContract.Data.CONTENT_URI,
+                        arrayOf("contact_id", "raw_contact_id", "mimetype", "display_name", "is_primary", "is_super_primary") +
+                            (1..15).map { "data$it" },
+                        // A photo row's thumbnail.
+                        bytes = setOf("data15"),
+                    ) { each(withGroupTitle(it, groups)) }
+                }
                 "sms" -> listSms(each)
-                "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each)
-                "calendar" -> rows(
-                    CalendarContract.Events.CONTENT_URI,
-                    EVENT_FIELDS + arrayOf(
-                        "hasAlarm", "calendar_id", "calendar_displayName", "account_name", "account_type",
-                        // So the PC can leave out deleted and cancelled events, and the single
-                        // changed or cancelled occurrences of a repeating one.
-                        "deleted", "eventStatus", "original_id", "original_sync_id",
-                    ),
-                    each,
-                )
+                "calllog" -> rows(CallLog.Calls.CONTENT_URI, CALL_FIELDS + arrayOf("new", "is_read"), each = each)
+                "calendar" -> {
+                    val reminders = reminders()
+                    rows(
+                        CalendarContract.Events.CONTENT_URI,
+                        EVENT_FIELDS + arrayOf(
+                            "hasAlarm", "calendar_id", "calendar_displayName", "account_name", "account_type",
+                            // So the PC can leave out deleted and cancelled events, and the single
+                            // changed or cancelled occurrences of a repeating one.
+                            "deleted", "eventStatus", "original_id", "original_sync_id",
+                            // Only to find the event's reminders; another phone's ids mean nothing.
+                            "_id",
+                        ),
+                    ) { event ->
+                        val id = event.remove("_id")
+                        reminders[id]?.let { event.put("reminders", it) }
+                        each(event)
+                    }
+                }
                 "mms" -> listMms(each)
                 else -> return false
             }
@@ -252,13 +264,36 @@ class BridgeService : Service() {
     private fun granted(permission: String) = checkSelfPermission(permission) == PackageManager.PERMISSION_GRANTED
 
     /** Each row at `uri`, its text and number columns as text; empty ones are left out. */
-    private fun rows(uri: Uri, columns: Array<String>, each: (JSONObject) -> Unit) {
-        rowsOf(uri, columns).use { eachRow(it, each) }
+    private fun rows(uri: Uri, columns: Array<String>, bytes: Set<String> = emptySet(), each: (JSONObject) -> Unit) {
+        rowsOf(uri, columns).use { eachRow(it, bytes, each) }
+    }
+
+    /**
+     * The contact groups the user made, by id. A phone that will not tell is listed without
+     * them: the contacts themselves still matter more.
+     */
+    private fun userGroups(): Map<String, String> = try {
+        rowsOf(
+            ContactsContract.Groups.CONTENT_URI,
+            arrayOf("_id", "title", "system_id", "deleted"),
+        ).use { userGroups(it) }
+    } catch (_: Exception) {
+        emptyMap()
     }
 
     /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
     private fun listSms(each: (JSONObject) -> Unit) {
-        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, row) }, each)
+        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, each = row) }, each)
+    }
+
+    /** Every event's reminders, by the event's id; none when the phone will not tell. */
+    private fun reminders(): Map<String, JSONArray> = try {
+        rowsOf(
+            CalendarContract.Reminders.CONTENT_URI,
+            arrayOf("event_id", "minutes", "method"),
+        ).use { tablesByKey(it, arrayOf("minutes", "method")) }
+    } catch (_: Exception) {
+        emptyMap()
     }
 
     /**
@@ -327,11 +362,41 @@ class BridgeService : Service() {
         for (row in rows) {
             val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                 .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-            for ((key, value) in row) op.withValue(key, value)
+            val title = row[GROUP_TITLE] as? String
+            if (title != null) {
+                // A group the phone will not make leaves the contact out of it, not off the phone.
+                val group = try { groupId(title) } catch (_: Exception) { null } ?: continue
+                op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
+            } else {
+                for ((key, value) in row) op.withValue(key, value)
+            }
             ops += op.build()
         }
         contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
         return true
+    }
+
+    /**
+     * The id of the group called `title` in the phone's own (local) account, where restored
+     * contacts go: Android puts a contact only in a group of its own account. Made when missing.
+     */
+    private fun groupId(title: String): Long? {
+        val found = contentResolver.query(
+            ContactsContract.Groups.CONTENT_URI,
+            arrayOf("_id"),
+            "title=? AND account_type IS NULL AND account_name IS NULL AND deleted=0",
+            arrayOf(title),
+            null,
+        )?.use { if (it.moveToFirst()) it.getLong(0) else null }
+        return found ?: contentResolver.insert(
+            ContactsContract.Groups.CONTENT_URI,
+            ContentValues().apply {
+                put("title", title)
+                putNull("account_type")
+                putNull("account_name")
+                put("group_visible", 1)
+            },
+        )?.lastPathSegment?.toLongOrNull()
     }
 
     private var calendarId: Long? = null
@@ -373,7 +438,20 @@ class BridgeService : Service() {
         val event = eventRow(item, TimeZone.getDefault().id) ?: return false
         val values = event.toValues()
         values.put("calendar_id", restoredCalendar())
-        return contentResolver.insert(CalendarContract.Events.CONTENT_URI, values).added()
+        val added = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
+        if (!added.added()) return false
+        val id = added?.lastPathSegment ?: return true
+        for (reminder in eventReminders(item)) {
+            // A reminder the phone refuses leaves the event without it, not off the calendar.
+            try {
+                contentResolver.insert(
+                    CalendarContract.Reminders.CONTENT_URI,
+                    reminder.toValues().apply { put("event_id", id.toLong()) },
+                )
+            } catch (_: Exception) {
+            }
+        }
+        return true
     }
 
     /** A picture message, its people and its parts. Attachments wait in files/in, put there by the PC. */

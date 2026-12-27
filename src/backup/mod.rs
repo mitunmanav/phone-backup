@@ -27,7 +27,8 @@ mod report;
 pub(crate) mod tag;
 
 pub use adb::{
-    Job, PHONE_ID, adb_backup, adb_backup_run, pull_one, read_folders, read_sizes, too_long,
+    Job, PHONE_ID, adb_backup, adb_backup_run, next_folder, pull_one, read_folders, read_sizes,
+    too_long,
 };
 pub(crate) use adb::{PIECES, app_folder_denied};
 pub use checksums::{
@@ -44,7 +45,7 @@ pub use mtp::{mtp_backup, mtp_folders};
 #[doc(hidden)]
 pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
 pub use report::{
-    NO_CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
+    CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
 pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
@@ -98,7 +99,7 @@ pub struct Summary {
 }
 
 /// What the user chose to back up.
-#[derive(Clone, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {
     pub files: bool,
     pub apps: bool,

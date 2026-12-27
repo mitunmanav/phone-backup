@@ -8,7 +8,7 @@ use crate::*;
 /// The bar never passes the end, even when files appear while the job runs.
 pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Option<f32>) {
     let (verb, past) = match job {
-        Job::Verify => ("Checking", "checked"),
+        Job::Verify | Job::Drill => ("Checking", "checked"),
         Job::Protect => ("Changing", "changed"),
         _ => ("Copying", "copied"),
     };
@@ -18,6 +18,31 @@ pub(crate) fn progress_words(job: Job, done: usize, total: usize) -> (String, Op
     } else {
         (format!("{} {past} so far", files(done)), None)
     }
+}
+
+/// True when a test restore looked at the backup: every pass, and every failure whose words
+/// start "Test restore failed.". A test that was stopped, had no room or could not start says
+/// nothing about the backup.
+pub(crate) fn test_ran(r: &Result<String, String>) -> bool {
+    r.as_ref()
+        .map_or_else(|e| e.starts_with("Test restore failed"), |_| true)
+}
+
+/// The serials of the USB-debugging phones in `phones`.
+fn adb_serials(phones: &[Phone]) -> Vec<String> {
+    phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Adb { serial, .. } => Some(serial.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether a password question runs a backup once unlocked: a backup by hand or by itself does;
+/// questions that only unlock a backup for something else do not.
+fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
+    matches!(rerun, Some(Rerun::Job(Job::Backup) | Rerun::ByItself(_)))
 }
 
 impl App {
@@ -39,8 +64,8 @@ impl App {
                     End::Backup(done, failed) => self.backup_ended(done, failed),
                 }
                 // A phone that already finished only copies what changed, so this is quick.
-                if std::mem::take(&mut self.again) {
-                    self.start();
+                if let Some(rerun) = self.again.take() {
+                    self.unlocked(Some(rerun));
                 }
             }
         }
@@ -54,6 +79,22 @@ impl App {
             && !library::keeps_run(&folder, &name)
         {
             self.use_version(folder, None);
+        }
+        self.learn_speed(&done);
+        // The backup added to the phone's folder: what it holds is read again.
+        self.held = None;
+        // A backup by itself counts as done only when it gained a Summary of its folder whose
+        // report was saved: Stop, an unplugged phone or a missing password ends with no Summary,
+        // and a drive pulled out part way can end with a Summary but no saved report. A Summary
+        // with files it could not read (`errors` or `problems`) still counts, or one unreadable
+        // file would start a backup at every plug-in. The time kept is when it started.
+        if let Some((by_itself, started)) = self.auto_running.take()
+            && done
+                .iter()
+                .any(|s| s.root == by_itself.look.root && s.report_saved)
+            && let Some(last) = self.auto.get_mut(&by_itself.look.root)
+        {
+            *last = started;
         }
         let (result, failed) = backup_outcome(done, failed);
         let clean = failed.is_empty() && result.as_ref().is_ok_and(|d| ui::problems(d) == 0);
@@ -71,6 +112,21 @@ impl App {
         match msg {
             Msg::Phones(_) if self.fixture != Fixture::Real => {}
             Msg::Phones(p) => {
+                let before = self.phones.as_deref().map(adb_serials);
+                let now = adb_serials(&p);
+                let plugged = auto::arrived(before.as_deref(), &now);
+                // Words go once none of the phones listed before is still here; "More than one
+                // phone" also goes once at most one is left. This runs before `plugged_in`, so
+                // words about a new plug-in are not cleared.
+                let more_phones = auto::Wait::MorePhones.words("");
+                let none_left = before
+                    .as_deref()
+                    .is_none_or(|before| !before.iter().any(|serial| now.contains(serial)));
+                if none_left
+                    || (now.len() <= 1 && self.auto_said.as_deref() == Some(more_phones.as_str()))
+                {
+                    self.auto_said = None;
+                }
                 self.phones = Some(p);
                 // Unplugged: the next cable is looked at afresh.
                 if self.adb_phone().is_none() {
@@ -79,6 +135,15 @@ impl App {
                 self.adb_ok = phone::adb_installed();
                 self.airplane_left_on();
                 self.awake_left_on();
+                self.plugged_in(&plugged);
+            }
+            // Rows only come from the check now running; a restore check collects them.
+            Msg::Preview(row) => {
+                if let (Some(checking), Some((checked, rows))) = (&self.checking, &mut self.rows)
+                    && checking == checked
+                {
+                    rows.push(row);
+                }
             }
             Msg::Status(s) => {
                 self.status = s;
@@ -180,8 +245,43 @@ impl App {
                 self.scan(&dir);
             }
             Msg::Locked(root) => {
-                let ask = Ask::unlock(root, Some(self.job));
-                self.offer_ask(ask);
+                let by_itself = match &self.auto_running {
+                    Some((by, _)) if by.look.root == root => Some(by.clone()),
+                    _ => None,
+                };
+                if let Some(by) = by_itself {
+                    // A backup by itself asks once while its question is open or waiting. A
+                    // question that already runs a backup stays; otherwise only the first one
+                    // takes the backup by itself over.
+                    let (mut asked, mut runs_backup) = (false, false);
+                    for ask in self.ask.iter().chain(&self.asks_waiting) {
+                        if let Ask::Unlock(path, _, _, rerun, ..) = ask
+                            && *path == root
+                        {
+                            asked = true;
+                            if runs_a_backup(rerun) {
+                                runs_backup = true;
+                            }
+                        }
+                    }
+                    if !asked {
+                        self.offer_ask(Ask::unlock(root, Some(Rerun::ByItself(Box::new(by)))));
+                    } else if !runs_backup {
+                        let first = self
+                            .ask
+                            .iter_mut()
+                            .chain(self.asks_waiting.iter_mut())
+                            .find_map(|ask| match ask {
+                                Ask::Unlock(path, _, _, rerun, ..) if *path == root => Some(rerun),
+                                _ => None,
+                            });
+                        if let Some(rerun) = first {
+                            *rerun = Some(Rerun::ByItself(Box::new(by)));
+                        }
+                    }
+                } else {
+                    self.offer_ask(Ask::unlock(root, Some(Rerun::Job(self.job))));
+                }
             }
             Msg::FolderSizes(sizes) => self.got_sizes(sizes),
             Msg::Restored(r) => match self.checking.take() {
@@ -225,6 +325,16 @@ impl App {
                 self.finished(r.is_ok());
                 self.verified = Some((folder, r));
             }
+            Msg::Drilled(folder, r) => {
+                self.finished(r.is_ok());
+                if test_ran(&r) {
+                    let now = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_secs());
+                    self.drills.insert(folder.clone(), (now, r.is_ok()));
+                }
+                self.drilled = Some((folder, r));
+            }
         }
     }
 
@@ -239,23 +349,62 @@ impl App {
             // The backup copied into holds more now: an earlier check or verify no longer fits.
             (Job::Copy, Some(into)) => {
                 self.verified.take_if(|(f, _)| *f == into);
+                self.drilled.take_if(|(f, _)| *f == into);
                 self.preview.take_if(|(p, _)| p.1 == into);
             }
             _ => {}
         }
     }
 
-    /// Forgets everything chosen for or found about the backup at `path`, deleted or renamed:
-    /// folder names repeat, and a new backup there must start clean.
+    /// Forgets everything chosen for or found about the deleted backup at `path`: folder names
+    /// repeat, and a new backup there must start clean.
     pub(crate) fn forget_backup(&mut self, path: &Path) {
         self.only.take_if(|(f, ..)| f == path);
         self.version.take_if(|(f, _)| f == path);
         self.verified.take_if(|(f, _)| f == path);
+        self.drilled.take_if(|(f, _)| f == path);
+        self.drills.remove(path);
+        self.auto.remove(path);
+        self.auto_picks.remove(path);
+        self.auto_tries.remove(path);
+        self.held = None;
         self.preview.take_if(|(p, _)| p.1 == path);
         self.source.take_if(|(_, f, _)| f == path);
         self.free_pick.take_if(|(f, _)| f == path);
         self.export_msg.take_if(|(f, _)| f.starts_with(path));
         self.size_cache.remove(path);
+    }
+
+    /// The backup at `from` is now at `to`: it still backs itself up as before, and its last
+    /// test restore still counts. What the page shows about the old name is forgotten, and so is
+    /// what an earlier backup left under the new one. A password question that waits behind
+    /// another dialog asks about the new folder.
+    pub(crate) fn renamed_backup(&mut self, from: &Path, to: &Path) {
+        if from == to {
+            return;
+        }
+        self.look_again = true;
+        fn moved<T>(map: &mut BTreeMap<PathBuf, T>, from: &Path, to: &Path) {
+            map.remove(to);
+            if let Some(kept) = map.remove(from) {
+                map.insert(to.to_path_buf(), kept);
+            }
+        }
+        moved(&mut self.auto, from, to);
+        moved(&mut self.auto_picks, from, to);
+        moved(&mut self.auto_tries, from, to);
+        moved(&mut self.drills, from, to);
+        self.forget_backup(from);
+        for ask in &mut self.asks_waiting {
+            if let Ask::Unlock(path, _, _, rerun, ..) = ask
+                && path == from
+            {
+                *path = to.to_path_buf();
+                if let Some(Rerun::ByItself(by)) = rerun {
+                    by.look.root = to.to_path_buf();
+                }
+            }
+        }
     }
 
     /// A backup or a password change is starting: it may add to or seal the backup a transfer
@@ -428,6 +577,75 @@ mod tests {
     }
 
     #[test]
+    fn a_test_restore_that_ran_is_remembered_and_a_stopped_one_is_not() {
+        let mut app = app();
+        let (good, bad, stopped) = (
+            PathBuf::from("good"),
+            PathBuf::from("bad"),
+            PathBuf::from("stopped"),
+        );
+        let results = [
+            (good.clone(), Ok("Test restore passed.".to_string())),
+            (
+                bad.clone(),
+                Err("Test restore failed. 1 of the 50...".to_string()),
+            ),
+            (
+                stopped.clone(),
+                Err("You stopped the test restore.".to_string()),
+            ),
+        ];
+        for (id, (folder, result)) in (1..).zip(results) {
+            running(&mut app, Job::Drill, id);
+            app.on_event(Event::End(id, End::Msg(Msg::Drilled(folder, result))));
+        }
+
+        assert!(!app.running());
+        assert_eq!(app.drills.get(&good).map(|d| d.1), Some(true));
+        assert_eq!(app.drills.get(&bad).map(|d| d.1), Some(false));
+        assert!(!app.drills.contains_key(&stopped));
+        assert_eq!(app.drilled.as_ref().map(|d| &d.0), Some(&stopped));
+
+        // A test that had no room on this computer says nothing about the backup and is not
+        // remembered; an earlier pass or failure of the same backup stays.
+        let no_room = || {
+            Err::<String, String>(
+                "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4."
+                    .to_string(),
+            )
+        };
+        let fresh = PathBuf::from("no-room");
+        for (id, folder) in [(4, fresh.clone()), (5, good.clone()), (6, bad.clone())] {
+            running(&mut app, Job::Drill, id);
+            app.on_event(Event::End(id, End::Msg(Msg::Drilled(folder, no_room()))));
+        }
+        assert!(!app.drills.contains_key(&fresh));
+        assert_eq!(app.drills.get(&good).map(|d| d.1), Some(true));
+        assert_eq!(app.drills.get(&bad).map(|d| d.1), Some(false));
+        assert_eq!(app.drilled.as_ref().map(|d| &d.0), Some(&bad));
+    }
+
+    #[test]
+    fn only_a_test_restore_that_looked_at_the_backup_counts() {
+        let ran = |r: Result<String, String>| test_ran(&r);
+        assert!(ran(Ok(
+            "Test restore passed. 50 files and 2 apps came back exactly as they were backed up. The test copies were deleted.".into()
+        )));
+        assert!(ran(Err(
+            "Test restore failed. 1 of the 50 read back could not be read, for example files/a.jpg. Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them.".into()
+        )));
+        assert!(!ran(Err(
+            "You stopped the test restore. The backup was not changed.".into()
+        )));
+        assert!(!ran(Err(
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4.".into()
+        )));
+        assert!(!ran(Err(
+            "This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".into()
+        )));
+    }
+
+    #[test]
     fn an_older_jobs_result_does_not_land_on_the_new_job() {
         let mut app = app();
         running(&mut app, Job::Restore, 2);
@@ -451,15 +669,15 @@ mod tests {
         app.dest = file.path().join("backups");
         running(&mut app, Job::Backup, 1);
 
-        app.unlocked(Some(Job::Backup));
+        app.unlocked(Some(Rerun::Job(Job::Backup)));
 
-        assert!(app.again);
+        assert!(app.again.is_some());
         assert_eq!(app.job_id, 1, "nothing starts while the job runs");
         app.on_event(Event::End(
             1,
             End::Backup(Vec::new(), vec!["One: locked".into()]),
         ));
-        assert!(!app.again);
+        assert!(app.again.is_none());
         assert!(app.running() && app.job == Job::Backup);
         assert_eq!(app.job_id, 2);
 
@@ -631,6 +849,310 @@ mod tests {
         app.on_event(answer);
         assert!(!app.renaming);
         assert!(matches!(&app.ask, Some(Ask::Rename(_, _, Some(_)))));
+    }
+
+    #[test]
+    fn a_rename_waits_for_a_running_job_and_changes_nothing() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+        running(&mut app, Job::Backup, 1);
+
+        app.rename(old.clone(), "Trip".into());
+
+        assert!(old.exists() && !new.exists());
+        assert!(!app.renaming);
+        assert!(matches!(
+            &app.ask,
+            Some(Ask::Rename(path, name, Some(why)))
+                if *path == old
+                    && name == "Trip"
+                    && why == "A job is running. Press Rename again when it ends."
+        ));
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&new));
+        assert!(!app.auto_picks.contains_key(&new));
+        assert!(!app.auto_tries.contains_key(&new));
+        assert!(!app.drills.contains_key(&new));
+
+        app.busy.store(false, Ordering::Relaxed);
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(!old.exists() && new.exists());
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+    }
+
+    #[test]
+    fn a_rename_clears_held_and_drops_its_old_answer() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let dest = app.dest.clone();
+        // A held-files reading was begun before the rename.
+        app.held = Some(("R58M".into(), dest.clone(), None));
+        app.held_asked += 1;
+        let before = app.held_asked;
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(app.held.is_none());
+        // A reading begun after the rename is not filled by the old reading's answer.
+        app.held = Some(("R58M".into(), dest.clone(), None));
+        app.held_asked += 1;
+        let after = app.held_asked;
+        app.take_held_answer(
+            before,
+            "R58M",
+            &dest,
+            Ok(Some((
+                dir.path().join("Trip"),
+                Some(estimate::Held::new()),
+                Some(0),
+            ))),
+        );
+        assert!(matches!(
+            &app.held,
+            Some((s, d, None)) if s == "R58M" && *d == dest
+        ));
+        app.take_held_answer(after, "R58M", &dest, Ok(None));
+        assert!(matches!(&app.held, Some((_, _, Some(Ok(None))))));
+    }
+
+    #[test]
+    fn a_finished_delete_clears_held() {
+        let mut app = app();
+        let gone = PathBuf::from("Pixel_1");
+        app.held = Some(("R58M".into(), app.dest.clone(), None));
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((gone, None));
+
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
+
+        assert!(app.held.is_none());
+    }
+
+    /// A real backup folder in `root` named `name`, with a report and an empty files folder.
+    fn real_backup(root: &Path, name: &str) -> PathBuf {
+        let folder = root.join(name);
+        fs::create_dir_all(folder.join("files")).unwrap();
+        fs::write(folder.join(backup::REPORT), "").unwrap();
+        folder
+    }
+
+    /// Puts all four of a backup folder's own settings under `path`.
+    fn choose_settings(app: &mut App, path: &Path, pick: &Pick, when: u64) {
+        app.auto.insert(path.to_path_buf(), when);
+        app.auto_picks.insert(path.to_path_buf(), pick.clone());
+        app.auto_tries.insert(path.to_path_buf(), (when, 2));
+        app.drills.insert(path.to_path_buf(), (when, true));
+    }
+
+    /// Renames `from` to `name` through the window, waiting for the worker's answer.
+    fn rename_through_window(app: &mut App, from: &Path, name: &str) {
+        app.rename(from.to_path_buf(), name.into());
+        while app.renaming {
+            let ev = app
+                .rx
+                .recv_timeout(Duration::from_secs(30))
+                .expect("the rename ends");
+            app.on_event(ev);
+        }
+    }
+
+    #[test]
+    fn a_rename_keeps_all_four_settings_under_the_new_path() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+        app.only = Some((old.clone(), Arc::new(HashSet::new()), 3));
+        app.size_cache.insert(old.clone(), 42);
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&old));
+        assert!(!app.auto_picks.contains_key(&old));
+        assert!(!app.auto_tries.contains_key(&old));
+        assert!(!app.drills.contains_key(&old));
+        assert!(app.only.is_none());
+        assert!(!app.size_cache.contains_key(&old));
+    }
+
+    #[test]
+    fn a_rename_does_not_take_over_settings_left_under_the_new_path() {
+        // Nothing was kept under the old path: nothing may be there under the new one either.
+        let mut first = app();
+        let dir = tempfile::tempdir().unwrap();
+        first.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "One");
+        let new = dir.path().join("Two");
+        let stale = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut first, &new, &stale, 1_600_000_000);
+
+        rename_through_window(&mut first, &old, "Two");
+
+        assert!(!first.auto.contains_key(&new));
+        assert!(!first.auto_picks.contains_key(&new));
+        assert!(!first.auto_tries.contains_key(&new));
+        assert!(!first.drills.contains_key(&new));
+
+        // The renamed backup's own settings win over an earlier folder's under the new name.
+        let mut second = app();
+        second.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Three");
+        let new = dir.path().join("Four");
+        let own = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut second, &old, &own, 1_700_000_000);
+        choose_settings(&mut second, &new, &stale, 1_600_000_000);
+
+        rename_through_window(&mut second, &old, "Four");
+
+        assert_eq!(second.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(second.auto_picks.get(&new), Some(&own));
+        assert_eq!(second.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(second.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!second.auto.contains_key(&old));
+        assert!(!second.auto_picks.contains_key(&old));
+        assert!(!second.auto_tries.contains_key(&old));
+        assert!(!second.drills.contains_key(&old));
+    }
+
+    #[test]
+    fn a_rename_to_the_same_name_or_other_capitals_loses_nothing() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "pixel 8");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+
+        rename_through_window(&mut app, &old, "pixel 8");
+
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+
+        rename_through_window(&mut app, &old, "Pixel 8");
+        let new = dir.path().join("Pixel 8");
+
+        assert_eq!(app.auto.get(&new), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&new), Some(&pick));
+        assert_eq!(app.auto_tries.get(&new), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&new), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&old));
+        assert!(!app.auto_picks.contains_key(&old));
+        assert!(!app.auto_tries.contains_key(&old));
+        assert!(!app.drills.contains_key(&old));
+    }
+
+    #[test]
+    fn a_failed_rename_changes_no_settings() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let taken = real_backup(dir.path(), "Taken");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &old, &pick, 1_700_000_000);
+
+        rename_through_window(&mut app, &old, "Taken");
+
+        assert_eq!(app.auto.get(&old), Some(&1_700_000_000));
+        assert_eq!(app.auto_picks.get(&old), Some(&pick));
+        assert_eq!(app.auto_tries.get(&old), Some(&(1_700_000_000, 2)));
+        assert_eq!(app.drills.get(&old), Some(&(1_700_000_000, true)));
+        assert!(!app.auto.contains_key(&taken));
+        assert!(!app.auto_picks.contains_key(&taken));
+        assert!(!app.auto_tries.contains_key(&taken));
+        assert!(!app.drills.contains_key(&taken));
+        assert!(old.exists());
+    }
+
+    #[test]
+    fn a_waiting_password_question_follows_a_renamed_backup() {
+        let mut app = app();
+        let dir = tempfile::tempdir().unwrap();
+        app.scanned = dir.path().to_path_buf();
+        let old = real_backup(dir.path(), "Pixel 8");
+        let new = dir.path().join("Trip");
+        let by = ByItself {
+            serial: "R58M".into(),
+            model: "Pixel 8".into(),
+            look: auto::Look {
+                root: old.clone(),
+                pick: Pick::default(),
+                room: estimate::Room::Unknown,
+            },
+        };
+        app.asks_waiting.push(Ask::unlock(
+            old.clone(),
+            Some(Rerun::ByItself(Box::new(by))),
+        ));
+
+        rename_through_window(&mut app, &old, "Trip");
+
+        assert!(matches!(
+            &app.asks_waiting[..],
+            [Ask::Unlock(path, _, _, Some(Rerun::ByItself(by)), ..)]
+                if *path == new && by.look.root == new
+        ));
+    }
+
+    #[test]
+    fn deleting_a_backup_still_forgets_all_four_settings() {
+        let mut app = app();
+        let gone = PathBuf::from("Pixel_1");
+        let pick = Pick {
+            apps: false,
+            ..Pick::default()
+        };
+        choose_settings(&mut app, &gone, &pick, 1_700_000_000);
+        running(&mut app, Job::Delete, 1);
+        app.tidying = Some((gone.clone(), None));
+
+        app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
+
+        assert!(!app.auto.contains_key(&gone));
+        assert!(!app.auto_picks.contains_key(&gone));
+        assert!(!app.auto_tries.contains_key(&gone));
+        assert!(!app.drills.contains_key(&gone));
     }
 
     #[test]

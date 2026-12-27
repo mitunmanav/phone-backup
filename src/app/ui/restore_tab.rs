@@ -1,6 +1,7 @@
 use super::backup_tab::{Cord, Phase};
 use super::progress::{finished_with, running_words};
 use super::recovery_key::recovery_dialog;
+use crate::events::test_ran;
 
 /// The line under a finished restore's or transfer's title: where its `problems` are said. A
 /// report that could not be saved is never pointed to: the one there is an earlier one.
@@ -13,6 +14,16 @@ pub(crate) fn restore_done_note(problems: usize, report_saved: bool) -> &'static
     }
 }
 use crate::*;
+
+/// The title and color above a test restore's result. A test that had no room, was stopped or
+/// could not start found nothing out about the backup.
+fn test_title(r: &Result<String, String>, t: &Tokens) -> (&'static str, egui::Color32) {
+    match (test_ran(r), r.is_ok()) {
+        (true, true) => ("Test restore passed", t.ink),
+        (true, false) => ("Test restore did not pass", t.error),
+        (false, _) => ("Test restore not finished", t.ink),
+    }
+}
 
 /// "Today", "3 days ago": when a backup was made, to start a line.
 fn saved_when(days: Option<u64>) -> String {
@@ -35,8 +46,9 @@ fn backup_card(
     locked: bool,
     many: bool,
     motion: bool,
+    tested: Option<(u64, bool)>,
 ) -> (bool, Option<usize>, f32) {
-    const ACTIONS: [(&str, &str, &str); 7] = [
+    const ACTIONS: [(&str, &str, &str); 8] = [
         ("\u{E838}", "Open", "Opens the backup's folder."),
         (
             "\u{E8AC}",
@@ -47,6 +59,11 @@ fn backup_card(
             "\u{E9D5}",
             "Verify",
             "Checks every file against its checksum. Nothing changes.",
+        ),
+        (
+            "\u{E777}",
+            "Test",
+            "Restores a sample of this backup to a temporary folder on this PC and checks that it came back whole. Nothing goes to the phone, and the backup is not changed.",
         ),
         (
             "\u{EDE1}",
@@ -128,7 +145,17 @@ fn backup_card(
         _ => "Apps",
     };
     let lock = if b.password { " · Password" } else { "" };
-    let line = format!("{}: {holds}{lock}", saved_when(b.age_days));
+    let test = tested.map_or(String::new(), |(when, passed)| {
+        let ago = days_since(when);
+        match (passed, ago) {
+            (true, Some(0)) => " · Tested today".into(),
+            (true, Some(1)) => " · Tested yesterday".into(),
+            (true, Some(d)) => format!(" · Tested {d} days ago"),
+            (true, None) => " · Tested".into(),
+            (false, _) => " · Test restore failed".into(),
+        }
+    });
+    let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
     let line_at = egui::pos2(tx, top.top() + 30.0);
     put(
         ui,
@@ -143,7 +170,7 @@ fn backup_card(
         let cell_w = (w - 12.0) / ACTIONS.len() as f32;
         for (k, (glyph, name, hint)) in ACTIONS.iter().enumerate() {
             // Copying needs another backup to copy into.
-            let live = !locked && (k != 4 || many);
+            let live = !locked && (k != 5 || many);
             let cell = Rect::from_min_size(
                 rect.min + vec2(6.0 + k as f32 * cell_w, 54.0),
                 vec2(cell_w, 46.0),
@@ -186,6 +213,29 @@ const PROTECT_WAITS: &str = "Another job is running, so the backup's files were 
 
 /// Said when what a password protects is to change while another job runs: nothing changed.
 const SCOPE_WAITS: &str = "Another job is running, so what the password protects was not changed. Change it again once the job ends.";
+
+/// A backup not given a test restore for this many days is offered one.
+const TEST_EVERY_DAYS: u64 = 30;
+
+const TEST_DUE: &str = "This backup has not had a test restore in the last 30 days. Choose Test on it to check that it comes back whole; nothing goes to the phone.";
+
+/// Whole days since `when` (Unix seconds); None when the clock reads earlier than it.
+fn days_since(when: u64) -> Option<u64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs();
+    now.checked_sub(when).map(|s| s / 86_400)
+}
+
+/// True when a backup last tested as `last` (when, passed) is offered a test restore: never
+/// tested, failed, or not tested in `TEST_EVERY_DAYS`.
+fn test_due(last: Option<(u64, bool)>) -> bool {
+    match last {
+        Some((when, true)) => days_since(when).is_none_or(|d| d >= TEST_EVERY_DAYS),
+        _ => true,
+    }
+}
 
 /// The Versions dialog: the latest and every older run, newest first, each with what it changed.
 /// A run that kept replaced copies offers to show them.
@@ -790,7 +840,9 @@ impl App {
             let on = self.chosen.as_ref() == Some(&b.path);
             let label = Self::label(&self.backups, b);
             let many = self.backups.len() > 1;
-            let (press, act, y) = backup_card(ui, t, b, &label, on, locked, many, self.motion);
+            let tested = self.drills.get(&b.path).copied();
+            let (press, act, y) =
+                backup_card(ui, t, b, &label, on, locked, many, self.motion, tested);
             if press {
                 pressed = Some(b.path.clone());
             }
@@ -817,9 +869,10 @@ impl App {
                 self.show_ask(Ask::Rename(path, name, None));
             }
             Some((2, path)) => self.verify(path),
-            Some((3, path)) => self.export(path),
-            Some((4, path)) => self.show_ask(Ask::Copy(path, None)),
-            Some((5, path)) => {
+            Some((3, path)) => self.drill(path),
+            Some((4, path)) => self.export(path),
+            Some((5, path)) => self.show_ask(Ask::Copy(path, None)),
+            Some((6, path)) => {
                 if !password::has_password(&path) {
                     self.show_ask(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
@@ -841,6 +894,7 @@ impl App {
         let title = match self.job {
             Job::Backup => format!("Backing up…{percent}"),
             Job::Verify => format!("Checking the backup…{percent}"),
+            Job::Drill => format!("Testing a restore…{percent}"),
             Job::Copy => format!("Copying between backups…{percent}"),
             Job::Delete => "Deleting the backup…".into(),
             Job::Export => format!("Exporting…{percent}"),
@@ -927,10 +981,17 @@ impl App {
     }
 
     /// What the last check found, while the choices still match it.
+    /// A plan that only leaves out kinds the check covered still has its check: the preview
+    /// table's ticks do that.
     pub(crate) fn preview_for(&self, plan: Option<&Plan>) -> Option<&Result<String, String>> {
         self.preview
             .as_ref()
-            .filter(|(p, _)| Some(p) == plan)
+            .filter(|(p, _)| {
+                Some(p) == plan
+                    || plan.is_some_and(|plan| {
+                        narrows(p, plan) && self.rows.as_ref().is_some_and(|(c, _)| c == p)
+                    })
+            })
             .map(|(_, r)| r)
     }
 
@@ -955,6 +1016,30 @@ impl App {
                 ui.label(text.as_str());
             });
         }
+        if let Some((_, r)) = self
+            .drilled
+            .as_ref()
+            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
+            .filter(|_| !self.busy.load(Ordering::Relaxed))
+        {
+            ui.add_space(16.0);
+            result_box(t).show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let (title, color) = test_title(r, t);
+                let text = match r {
+                    Ok(m) | Err(m) => m,
+                };
+                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
+                ui.label(text.as_str());
+            });
+        } else if restore
+            && !self.busy.load(Ordering::Relaxed)
+            && let Some(chosen) = &self.chosen
+            && test_due(self.drills.get(chosen).copied())
+        {
+            ui.add_space(12.0);
+            ui.add(egui::Label::new(txt(TEST_DUE, 12.0, 400.0, t.muted)).wrap());
+        }
         if self.tab == Tab::Restore
             && let Some(r) = &self.tidy_msg
             && !self.busy.load(Ordering::Relaxed)
@@ -977,17 +1062,36 @@ impl App {
         if let Some(r) = self
             .preview_for(plan)
             .filter(|_| !self.busy.load(Ordering::Relaxed))
+            .cloned()
         {
+            let rows = match (&r, plan) {
+                (Ok(_), Some(plan)) if restore => self
+                    .rows_for(Some(plan))
+                    .map(|rows| (rows.to_vec(), plan.clone())),
+                _ => None,
+            };
             ui.add_space(16.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let (title, color, text) = match r {
-                    Ok(m) => ("What will happen", t.ink, m),
-                    Err(e) if self.tab == Tab::Transfer => ("Cannot transfer", t.error, e),
-                    Err(e) => ("Cannot restore", t.error, e),
+                let (title, color, text) = match &r {
+                    Ok(m) => ("What will happen", t.ink, m.clone()),
+                    Err(e) if self.tab == Tab::Transfer => ("Cannot transfer", t.error, e.clone()),
+                    Err(e) => ("Cannot restore", t.error, e.clone()),
                 };
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                match rows {
+                    Some((rows, plan)) if !rows.is_empty() => {
+                        self.preview_table(ui, t, &rows, &plan);
+                        ui.add_space(6.0);
+                        let rest = lines_kept(&text, &rows, &plan);
+                        if !rest.is_empty() {
+                            ui.label(rest);
+                        }
+                    }
+                    _ => {
+                        ui.label(text.as_str());
+                    }
+                }
             });
         }
         if let Some((folder, r)) = self.export_msg.as_ref().filter(|_| restore) {
@@ -1067,6 +1171,14 @@ impl App {
     /// Renames the backup `path` to `name` on a worker, as a slow or sleeping drive may take a
     /// while. The Rename dialog stays, waiting, until the answer: then it closes, or says why not.
     pub(crate) fn rename(&mut self, path: PathBuf, name: String) {
+        if self.running() {
+            self.show_ask(Ask::Rename(
+                path,
+                name,
+                Some("A job is running. Press Rename again when it ends.".into()),
+            ));
+            return;
+        }
         self.show_ask(Ask::Rename(path.clone(), name.clone(), None));
         self.renaming = true;
         let (from, to) = (path.clone(), name.clone());
@@ -1077,7 +1189,7 @@ impl App {
                 app.ask.take_if(|a| matches!(a, Ask::Rename(..)));
                 match r.and_then(|r| r) {
                     Ok(new) => {
-                        app.forget_backup(&path);
+                        app.renamed_backup(&path, &new);
                         app.choose(Some(new.clone()));
                         // A backup folder chosen on its own is listed under its new name.
                         let dir = if app.scanned == path {
@@ -1165,7 +1277,7 @@ impl App {
                         ui.label(RichText::new(e.as_str()).color(t.error));
                     }
                     ui.label(muted(
-                        "The next backup of this phone starts a new folder with its usual name.",
+                        "The next backup of this phone usually goes on in the renamed folder. If the phone cannot be matched to it, the backup goes to a folder with the usual name.",
                     ));
                 })
                 .or(entered.then_some(true))
@@ -1401,7 +1513,7 @@ impl App {
     }
 
     /// Checks a typed password or recovery key off the window's thread (it takes a second on
-    /// purpose) while the dialog waits, then runs the job that asked for it.
+    /// purpose) while the dialog waits, then runs what the question on screen holds to run.
     fn check_password(&mut self, ask: Ask) {
         let Ask::Unlock(path, typed, _, job, recovery, can) = ask else {
             return;
@@ -1421,10 +1533,10 @@ impl App {
                 app.ask_busy = false;
                 match r.and_then(|r| r) {
                     Ok(()) => {
-                        let Some(Ask::Unlock(root, ..)) = app.ask.take() else {
+                        let Some(Ask::Unlock(root, _, _, rerun, ..)) = app.ask.take() else {
                             return;
                         };
-                        app.unlocked(job);
+                        app.unlocked(rerun);
                         // The password was forgotten, so a new one is asked for.
                         if recovery {
                             let step = PwStep::Change {
@@ -1649,16 +1761,41 @@ impl App {
         }
     }
 
-    /// Runs the job that stopped to ask for a password again. A backup still copying another
-    /// phone cannot start a second one, so the new backup waits for it to end.
-    pub(crate) fn unlocked(&mut self, job: Option<Job>) {
-        if job != Some(Job::Backup) {
-            return;
+    /// Runs the job that stopped to ask for a password again, or the backup by itself with the
+    /// folder and choices it started with. While another command-bar job runs it waits in
+    /// `again` for that job to end.
+    pub(crate) fn unlocked(&mut self, job: Option<Rerun>) {
+        let Some(job) = job else { return };
+        match &job {
+            Rerun::Job(Job::Backup) => {}
+            Rerun::ByItself(by) => {
+                // The user is here now: the folder's used-up tries do not hold this backup back.
+                self.auto_tries.remove(&by.look.root);
+            }
+            Rerun::Job(_) => return,
         }
         if self.busy.load(Ordering::Relaxed) {
-            self.again = true;
+            if self.again.is_none() {
+                self.again = Some(job);
+            }
         } else {
-            self.start();
+            self.run_unlocked(job);
+        }
+    }
+
+    /// Runs what an unlocked question asked for: a backup by hand, or a backup by itself with
+    /// the folder and choices its phone started with.
+    fn run_unlocked(&mut self, job: Rerun) {
+        match job {
+            Rerun::Job(Job::Backup) => self.start(),
+            Rerun::ByItself(by) => {
+                if !self.has_adb_phone(&by.serial) {
+                    self.auto_said = Some(auto::Wait::Gone.words(&by.model));
+                } else {
+                    self.back_up_by_itself(&by.serial, &by.model, None, &by.look);
+                }
+            }
+            Rerun::Job(_) => {}
         }
     }
 
@@ -2080,6 +2217,42 @@ fn password_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backup_is_offered_a_test_restore_when_never_tested_failed_or_tested_long_ago() {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let days = |d: u64| now - d * 86_400;
+
+        assert!(test_due(None));
+        assert!(test_due(Some((days(1), false))));
+        assert!(test_due(Some((days(TEST_EVERY_DAYS), true))));
+        assert!(!test_due(Some((days(TEST_EVERY_DAYS - 1), true))));
+        assert!(!test_due(Some((now, true))));
+    }
+
+    #[test]
+    fn a_test_restore_title_says_when_it_did_not_check_the_backup() {
+        let t = tokens(false);
+        let title = |r: &Result<String, String>| test_title(r, &t);
+        assert_eq!(
+            title(&Ok("Test restore passed.".into())),
+            ("Test restore passed", t.ink)
+        );
+        assert_eq!(
+            title(&Err("Test restore failed. 1 of the 50...".into())),
+            ("Test restore did not pass", t.error)
+        );
+        for r in [
+            "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4.".to_string(),
+            "You stopped the test restore. The backup was not changed.".to_string(),
+            "This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".to_string(),
+        ] {
+            assert_eq!(title(&Err(r)), ("Test restore not finished", t.ink));
+        }
+    }
 
     #[test]
     fn typing_kept_by_a_password_field_is_dropped() {

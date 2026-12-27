@@ -47,10 +47,14 @@ What only a real phone can show is in [docs/PHONE-CHECKLIST.md](docs/PHONE-CHECK
 | Folders of small files from the phone in one `tar` stream: the phone's `tar` tested, the stream read and split into files | `src/phone/tar.rs`, used by `src/phone/link.rs` |
 | Backup over adb | `src/backup/adb.rs`, the phone's file listing in `src/backup/listing.rs`; messages and contacts during a backup in `src/backup/data.rs` |
 | Copying files from the phone whole, file names in the backup, what the backup already holds | `src/backup/pull.rs`, `src/backup/names.rs`, `src/backup/local.rs` |
+| The estimate before a backup: what is new since the last one, how long it takes, the room left on the backup drive | `src/estimate/` (`size.rs`, `time.rs`, `room.rs`); its line on the Backup page in `src/app/ui/backup_tab.rs`, speeds learned per phone kept in `src/app/prefs.rs` |
 | Backup over MTP | `src/backup/mtp.rs`; its clock-time maths in `src/export/time.rs` |
 | Checksums, reports | `src/backup/checksums.rs`, `src/backup/report.rs` |
 | Restore and phone to phone | `src/restore/` (`files.rs`, `apps.rs`, `personal.rs`, `transfer.rs`) |
 | What a backup holds and the phone lacks (no phone needed), temporary plain copies | `src/restore/items.rs`, `src/restore/scratch.rs` |
+| Backup on plug-in: whether a chosen phone may back itself up now, and why not | `src/auto/` (`rules.rs`, `look.rs`); hearing the plug-in in `src/app/events.rs`, starting it in `src/app/jobs.rs`, the switch on the Backup page in `src/app/ui/backup_tab.rs`, the chosen phones kept in `src/app/prefs.rs` |
+| Test restore: a sample of a backup read back to a temporary folder and checked, never sent to a phone | `src/drill/` (`sample.rs`, `check.rs`) |
+| The restore preview: per kind, what the backup holds, what the phone has, what a restore adds | `src/restore/preview.rs`, rows sent by each part's check; its table in `src/app/ui/restore_preview.rs` |
 | Saved backups: listing, renaming, deleting, merging | `src/library/mod.rs`, `src/library/manage.rs` |
 | Older versions (`history/`, `run.json`), pruning | `src/library/history.rs`, the record read and written as typed data in `src/library/record.rs`; pruning in `src/library/prune.rs`; checking the copies kept in history in `src/library/history_check.rs` |
 | Saving and opening a backup as one zip | `src/library/archive.rs`, the look over its entries before opening in `src/library/survey.rs` |

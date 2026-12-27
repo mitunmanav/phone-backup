@@ -352,7 +352,7 @@ impl App {
             if yes {
                 self.cancel.stop();
                 // Stop also drops a backup that was waiting for this one to end.
-                self.again = false;
+                self.again = None;
                 if tool.is_some() {
                     self.tool_cancel.stop();
                 }
@@ -403,6 +403,12 @@ impl App {
                 "The backup is not changed. You can check it again later.",
                 stop,
                 "Keep checking",
+            ),
+            Job::Drill => (
+                "Stop the test restore?",
+                "The backup is not changed, and the test copies made so far are deleted.",
+                stop,
+                "Keep testing",
             ),
             Job::Export => (
                 "Stop exporting?",

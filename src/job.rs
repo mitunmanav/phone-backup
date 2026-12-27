@@ -298,6 +298,8 @@ impl From<JobError> for String {
 /// What the backup reports back to the window while it runs.
 pub enum Msg {
     Status(String),
+    /// A restore check's count for one kind of thing: what a restore would add.
+    Preview(crate::restore::Row),
     Progress {
         done: usize,
         total: usize,
@@ -334,6 +336,9 @@ pub enum Msg {
     Restored(Result<(String, usize), String>),
     /// The backup folder checked and what the check found.
     Verified(PathBuf, Result<String, String>),
+    /// A test restore of a backup folder ended: Ok when it passed, Err when it did not, both in
+    /// words.
+    Drilled(PathBuf, Result<String, String>),
     /// An export ended: its folder, and what it made or why it stopped.
     Exported(PathBuf, Result<String, JobError>),
     /// A phone-to-phone check: the source phone's serial, its backup folder and the files and

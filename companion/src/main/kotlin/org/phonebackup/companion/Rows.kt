@@ -6,17 +6,27 @@ import org.json.JSONObject
 
 /**
  * Each row of `rows` as an object of its text and number columns, as text; empty ones and
- * bytes are left out. Only the Cursor interface is used, so the JVM tests can give their own.
+ * bytes are left out. The bytes of a column named in `bytes` are kept as Base64 text under the
+ * column's name and [BASE64_SUFFIX], when there are at most [MAX_KEPT_BYTES] of them: a
+ * contact's photo is small, and an item must fit one line of the restore's requests. Only the
+ * Cursor interface is used, so the JVM tests can give their own.
  */
-internal fun eachRow(rows: Cursor, each: (JSONObject) -> Unit) {
+internal fun eachRow(rows: Cursor, bytes: Set<String> = emptySet(), each: (JSONObject) -> Unit) {
     // The names are the same on every row; only a cell's kind can differ from row to row.
     val names = Array(rows.columnCount) { rows.getColumnName(it) }
     while (rows.moveToNext()) {
         val item = JSONObject()
         for (column in names.indices) {
-            // shortcut: photos are left out because bytes do not travel in JSON, add them with `adb pull` (section 3.3) when restore needs them.
-            val type = rows.getType(column)
-            if (type != Cursor.FIELD_TYPE_NULL && type != Cursor.FIELD_TYPE_BLOB) item.put(names[column], rows.getString(column))
+            when (rows.getType(column)) {
+                Cursor.FIELD_TYPE_NULL -> {}
+                Cursor.FIELD_TYPE_BLOB -> if (names[column] in bytes) {
+                    val kept = rows.getBlob(column)
+                    if (kept != null && kept.isNotEmpty() && kept.size <= MAX_KEPT_BYTES) {
+                        item.put(names[column] + BASE64_SUFFIX, toBase64(kept))
+                    }
+                }
+                else -> item.put(names[column], rows.getString(column))
+            }
         }
         each(item)
     }
@@ -47,4 +57,26 @@ internal fun tablesByKey(rows: Cursor, columns: Array<String>): Map<String, JSON
         tables.getOrPut(key) { JSONArray() }.put(textRow(rows, columns, 1))
     }
     return tables
+}
+
+/**
+ * The groups the user made, by id: rows of `_id`, `title`, `system_id` and `deleted`. Android's
+ * own groups, such as My Contacts, have a system id and come with every account, so they are
+ * left out, as are deleted ones and those with no title.
+ */
+internal fun userGroups(rows: Cursor): Map<String, String> {
+    val groups = HashMap<String, String>()
+    while (rows.moveToNext()) {
+        val id = rows.getString(0) ?: continue
+        val title = rows.getString(1)?.trim().orEmpty()
+        if (title.isEmpty() || !rows.getString(2).isNullOrEmpty() || rows.getString(3) == "1") continue
+        groups[id] = title
+    }
+    return groups
+}
+
+/** A contact's group row names its group by id, which only this phone knows: adds the title. */
+internal fun withGroupTitle(row: JSONObject, groups: Map<String, String>): JSONObject {
+    if (row.optString("mimetype") == GROUP_MIMETYPE) groups[row.optString("data1")]?.let { row.put(GROUP_TITLE, it) }
+    return row
 }

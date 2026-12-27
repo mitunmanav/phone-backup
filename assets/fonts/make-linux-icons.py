@@ -38,6 +38,7 @@ ICONS = {
     0xE76B: "chevron_left",
     0xE76C: "chevron_right",
     0xE774: "globe",
+    0xE777: "arrow_counterclockwise",  # test restore
     0xE77B: "person",  # contacts
     0xE787: "calendar_ltr",
     0xE7B8: "box",  # archive

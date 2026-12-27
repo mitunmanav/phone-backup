@@ -1,0 +1,74 @@
+//! What a backup on plug-in needs to know before it starts: the phone's backup folder, the
+//! choices it backs up with, and whether the backup drive has room for what is new since that
+//! folder's last backup.
+
+use crate::backup::{Pick, next_folder};
+use crate::disk::space_on;
+use crate::estimate::{Held, Room, held_apps, held_files, new_apps, new_since, room};
+use crate::phone::Device;
+use std::path::{Path, PathBuf};
+
+/// The phone's backup folder, the choices its backup uses and the room left after it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Look {
+    pub root: PathBuf,
+    pub pick: Pick,
+    pub room: Room,
+}
+
+impl Look {
+    /// The backup drive's folder that holds the phone's backup folder.
+    pub fn dest(&self) -> &Path {
+        self.root.parent().unwrap_or(&self.root)
+    }
+}
+
+/// Looks at `phone` (of model `model`) before a backup on plug-in. Its backup folder is looked
+/// for in each of `dests` in turn, and the first one that `pick_for` gives choices for wins:
+/// only a phone chosen to back itself up, so backed up once already, has them. None when no
+/// folder is chosen. `sizes` reads the phone's files (path in its storage, size) and apps size,
+/// as `backup::read_sizes` gives them; when they cannot be read the room is not known, and the
+/// backup itself still checks the room for each file. Nothing is written.
+pub fn look(
+    phone: &dyn Device,
+    model: &str,
+    dests: &[PathBuf],
+    pick_for: impl Fn(&Path) -> Option<Pick>,
+    sizes: impl FnOnce() -> Result<(Vec<(String, u64)>, u64), String>,
+) -> Result<Option<Look>, String> {
+    let mut chosen = None;
+    for dest in dests {
+        if let Some(root) = next_folder(phone, model, dest)?
+            && let Some(pick) = pick_for(&root)
+        {
+            chosen = Some((dest, root, pick));
+            break;
+        }
+    }
+    let Some((dest, root, pick)) = chosen else {
+        return Ok(None);
+    };
+    let files_held = if pick.files {
+        held_files(&root)
+    } else {
+        Ok(Held::new())
+    };
+    let apps_held = if pick.apps { held_apps(&root) } else { Ok(0) };
+    let room = match (sizes(), files_held, apps_held) {
+        (Ok((list, apps)), Ok(held), Ok(apps_held)) => {
+            let files = if pick.files {
+                new_since(&list, &held, &pick).bytes
+            } else {
+                0
+            };
+            let apps = if pick.apps {
+                new_apps(apps, apps_held)
+            } else {
+                0
+            };
+            room(files.saturating_add(apps), space_on(dest))
+        }
+        _ => Room::Unknown,
+    };
+    Ok(Some(Look { root, pick, room }))
+}

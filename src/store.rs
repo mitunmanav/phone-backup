@@ -283,7 +283,7 @@ impl StoredFile {
 
     /// [`copy_plain`] of this file to `dst`.
     pub fn copy_to(&self, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-        copy_with(self, dst, seal, false, false).map(|c| c.at)
+        copy_with(self, dst, seal, false, false, &|| false).map(|c| c.at)
     }
 }
 
@@ -361,13 +361,28 @@ pub fn own_listed_sum<'a>(path: &Path, listed: Option<&'a str>) -> Option<&'a st
 /// file is opened and hashed in one read that also checks its sealed bytes against the line.
 /// None when there is no line, or a sealed file cannot be opened or is not as listed.
 pub fn own_sum(path: &Path, listed: Option<&str>) -> Option<String> {
+    own_sum_until(path, listed, &|| false)
+}
+
+/// [`own_sum`], ending early once `stop` says to.
+pub(crate) fn own_sum_until(
+    path: &Path,
+    listed: Option<&str>,
+    stop: &dyn Fn() -> bool,
+) -> Option<String> {
     let listed = listed?;
     let stored = StoredFile::at(path);
     let Some((at, home)) = stored.sealed_home() else {
         return Some(listed.to_string());
     };
     let (key, place) = key_and_place(home).ok()?;
-    let mut sealed = Tee::new(BufReader::new(fs::File::open(at).ok()?), true);
+    let mut sealed = Tee::new(
+        BufReader::new(Stopping {
+            inner: fs::File::open(at).ok()?,
+            stop,
+        }),
+        true,
+    );
     let mut own = Hasher(sha2::Digest::new());
     crypt::open(&LEAVE, &key, &place, &mut sealed, &mut own).ok()?;
     io::copy(&mut sealed, &mut io::sink()).ok()?;
@@ -638,6 +653,15 @@ pub fn plain_sha256(path: &Path) -> io::Result<[u8; 32]> {
     locate(path).ok_or(io::ErrorKind::NotFound)?.hash()
 }
 
+/// [`plain_sha256`] of a plain file, ending early once `stop` says to.
+pub(crate) fn plain_sha256_until(path: &Path, stop: &dyn Fn() -> bool) -> io::Result<[u8; 32]> {
+    let file = fs::File::open(path)?;
+    let mut r = BufReader::with_capacity(1 << 18, Stopping { inner: file, stop });
+    let mut h = Hasher(sha2::Digest::new());
+    io::copy(&mut r, &mut h)?;
+    Ok(sha2::Digest::finalize(h.0).into())
+}
+
 /// SHA-256 of the file sealed at `path` for `home`, opened with its backup's key.
 fn sealed_sha256(path: &Path, home: &Path) -> io::Result<[u8; 32]> {
     let (k, place) = key_and_place(home)?;
@@ -650,6 +674,21 @@ fn sealed_sha256(path: &Path, home: &Path) -> io::Result<[u8; 32]> {
         &mut h,
     )?;
     Ok(sha2::Digest::finalize(h.0).into())
+}
+
+/// A reader that passes reads through unchanged until `stop` says to end them.
+struct Stopping<'a, R> {
+    inner: R,
+    stop: &'a dyn Fn() -> bool,
+}
+
+impl<R: Read> Read for Stopping<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if (self.stop)() {
+            return Err(io::Error::other("the read was stopped"));
+        }
+        self.inner.read(buf)
+    }
 }
 
 /// A reader or writer that hashes the bytes going through it, when asked to.
@@ -715,24 +754,28 @@ pub(crate) struct Copied {
 /// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
 pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, false, false).map(|c| c.at)
+    copy_with(&src, dst, seal, false, false, &|| false).map(|c| c.at)
 }
 
 /// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
 pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, true, true)
+    copy_with(&src, dst, seal, true, true, &|| false)
 }
 
 /// [`copy_plain`] that also hashes what it reads, in the same pass, and returns that SHA-256:
-/// the bytes as stored, which `checksums.sha256` lists.
-pub(crate) fn copy_read_hashed(src: &Path, dst: &Path) -> io::Result<String> {
+/// the bytes as stored, which `checksums.sha256` lists. Ends early once `stop` says to.
+pub(crate) fn copy_read_hashed(
+    src: &Path,
+    dst: &Path,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<String> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, None, true, false).map(|c| c.source_sum)
+    copy_with(&src, dst, None, true, false, stop).map(|c| c.source_sum)
 }
 
 /// [`copy_plain`] of the stored file `src`, hashing what it reads with `hash_source` and what it
-/// writes with `hash_copy`. A sealed copy is sealed for its own place, so a sealed file is only
+/// writes with `hash_copy`, and failing once `stop` says to end. A sealed copy is sealed for its own place, so a sealed file is only
 /// copied as it is when it goes to the same place with the same key.
 fn copy_with(
     src: &StoredFile,
@@ -740,6 +783,7 @@ fn copy_with(
     seal: Option<&crypt::Key>,
     hash_source: bool,
     hash_copy: bool,
+    stop: &dyn Fn() -> bool,
 ) -> io::Result<Copied> {
     let at = src.path();
     let target = match seal {
@@ -749,7 +793,16 @@ fn copy_with(
     let source = fs::File::open(at)?;
     let when = source.metadata()?.modified().ok();
     let mut staged = Staged::new(&target)?;
-    let mut r = Tee::new(BufReader::with_capacity(1 << 18, source), hash_source);
+    let mut r = Tee::new(
+        BufReader::with_capacity(
+            1 << 18,
+            Stopping {
+                inner: source,
+                stop,
+            },
+        ),
+        hash_source,
+    );
     let mut w = Tee::new(BufWriter::with_capacity(1 << 18, staged.file()?), hash_copy);
     match (src.sealed_home(), seal) {
         (None, None) => io::copy(&mut r, &mut w).map(|_| ()),
@@ -1517,5 +1570,79 @@ mod tests {
         assert_eq!(fs::read(&opened.path).unwrap(), b"photo");
         assert_eq!(opened.folder.as_deref(), opened.path.parent());
         fs::remove_dir_all(opened.folder.unwrap()).unwrap();
+    }
+
+    #[test]
+    fn stopping_passes_reads_through_until_stopped() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.bin");
+        let bytes: Vec<u8> = (0..(1 << 19) + 5).map(|i| (i % 251) as u8).collect();
+        fs::write(&file, &bytes).unwrap();
+
+        let mut read = Vec::new();
+        Stopping {
+            inner: fs::File::open(&file).unwrap(),
+            stop: &|| false,
+        }
+        .read_to_end(&mut read)
+        .unwrap();
+        assert_eq!(read, bytes);
+
+        let asked = std::cell::Cell::new(0);
+        let stop = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 2
+        };
+        let mut r = Stopping {
+            inner: fs::File::open(&file).unwrap(),
+            stop: &stop,
+        };
+        let mut got = Vec::new();
+        let err = loop {
+            let mut buf = [0u8; 1024];
+            match r.read(&mut buf) {
+                Ok(0) => panic!("read the whole file"),
+                Ok(n) => got.extend_from_slice(&buf[..n]),
+                Err(e) => break e,
+            }
+        };
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert_eq!(asked.get(), 3);
+        assert_eq!(got, bytes[..got.len()]);
+        assert!(got.len() < bytes.len());
+    }
+
+    #[test]
+    fn a_copy_and_sums_not_stopped_are_whole_for_plain_and_sealed() {
+        let root = Protected::new(Scope::All);
+        let bytes: Vec<u8> = (0..(1 << 20) + 17).map(|i| (i % 251) as u8).collect();
+        let (sealed, out) = sealed_and_plain(&root, "files/DCIM/a.mp4", &bytes);
+        let plain = out.path().join("plain");
+        let when = UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        for at in [&plain, &sealed] {
+            fs::File::options()
+                .write(true)
+                .open(at)
+                .unwrap()
+                .set_modified(when)
+                .unwrap();
+        }
+        let dst = tempfile::tempdir().unwrap();
+        for (n, at) in [&plain, &sealed].into_iter().enumerate() {
+            let copy = dst.path().join(format!("copy{n}"));
+            let sum = copy_read_hashed(at, &copy, &|| false).unwrap();
+            assert_eq!(sum, hex(&sum_of(&fs::read(at).unwrap())));
+            assert_eq!(fs::read(&copy).unwrap(), bytes);
+            assert_eq!(fs::metadata(&copy).unwrap().modified().unwrap(), when);
+        }
+
+        let plain_sum = plain_sha256(&plain).unwrap();
+        assert_eq!(plain_sha256_until(&plain, &|| false).unwrap(), plain_sum);
+        let listed = hex(&sum_of(&fs::read(&sealed).unwrap()));
+        assert_eq!(
+            own_sum_until(&sealed, Some(&listed), &|| false),
+            Some(hex(&plain_sum))
+        );
+        assert_eq!(own_sum_until(&sealed, Some(&listed), &|| true), None);
     }
 }
