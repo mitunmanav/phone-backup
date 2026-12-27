@@ -19,7 +19,7 @@ mod wifi;
 
 pub(crate) use backup_tab::DriveFailing;
 pub(crate) use picker::*;
-pub(crate) use progress::problems;
+pub(crate) use progress::{Pace, problems};
 pub(crate) use read_page::*;
 pub(crate) use restore_preview::{lines_kept, narrows};
 pub(crate) use shell::side_page;

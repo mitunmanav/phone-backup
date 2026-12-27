@@ -408,7 +408,9 @@ impl App {
                 "stopask" => (self.confirm_close, self.stop_only) = (true, true),
                 "paused" => {
                     self.cancel.pause(true);
-                    self.paused_at = Some(Instant::now());
+                    let now = Instant::now();
+                    self.paused_at = Some(now);
+                    self.pace.pause(now);
                 }
                 "stoptool" => (self.tool_busy, self.stop_tool) = (Some("dupes"), true),
                 "badusb" => self.phones = Some(vec![Phone::UsbFailed]),
@@ -433,19 +435,34 @@ impl App {
                     self.status = "Copying 48,213 of 128,456 files…".into();
                     self.now = r"/sdcard/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4".into();
                     self.fraction = Some(0.375);
-                    self.progress_from = Instant::now() - Duration::from_secs(431);
+                    let now = Instant::now();
+                    self.progress_from = now - Duration::from_secs(431);
                     self.timed = true;
-                    self.tiles = Some((
-                        [19_200_000_000, 0, 0, 0, 0, 0],
-                        [
-                            31_400_000_000,
-                            9_800_000_000,
-                            0,
-                            1_200_000_000,
-                            2_600_000_000,
-                            3_100_000_000,
-                        ],
-                    ));
+                    let total = [
+                        31_400_000_000,
+                        9_800_000_000,
+                        0,
+                        1_200_000_000,
+                        2_600_000_000,
+                        3_100_000_000,
+                    ];
+                    let done = [19_200_000_000, 0, 0, 0, 0, 0];
+                    self.tiles = Some((done, total));
+                    self.pace.clear();
+                    self.pace.see(
+                        Some(([0; 6], total)),
+                        self.fraction,
+                        now - Duration::from_secs(431),
+                    );
+                    self.pace.see(
+                        Some(([9_600_000_000, 0, 0, 0, 0, 0], total)),
+                        self.fraction,
+                        now - Duration::from_secs(200),
+                    );
+                    self.pace.see(Some((done, total)), self.fraction, now);
+                    if let Some(at) = self.paused_at {
+                        self.pace.pause(at);
+                    }
                 }
                 "install" => self.status = phone::HELPER_INSTALLING.into(),
                 "done" if self.tab != Tab::Backup => {
@@ -594,6 +611,31 @@ mod tests {
         let ctx = app.ctx.clone();
         assert_eq!(app.apply_fixture(&ctx, "scroll=40 wat"), ["wat"]);
         assert_eq!(app.scroll, Some(40.0));
+    }
+
+    #[test]
+    fn busy_test_data_shows_a_time_left() {
+        let mut app = app();
+        let ctx = app.ctx.clone();
+        assert!(app.apply_fixture(&ctx, "busy").is_empty());
+
+        let left = app.time_left_now();
+        assert!(
+            left.as_deref().is_some_and(|s| s.contains("min left")),
+            "{left:?}"
+        );
+    }
+
+    #[test]
+    fn paused_test_data_is_paused_in_either_order() {
+        for words in ["paused busy", "busy paused"] {
+            let mut app = app();
+            let ctx = app.ctx.clone();
+            assert!(app.apply_fixture(&ctx, words).is_empty());
+
+            assert_eq!(app.time_left_now().as_deref(), Some("Paused"), "{words}");
+            assert!(app.pace.is_paused(), "{words}");
+        }
     }
 
     #[test]

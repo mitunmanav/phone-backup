@@ -48,13 +48,18 @@ fn uses_phone(job: Job) -> bool {
 impl App {
     /// Pause, or Resume: the job waits between batches while paused.
     pub(crate) fn pause_or_resume(&mut self) {
+        let now = Instant::now();
         match self.paused_at.take() {
             // Time paused does not count towards the time left, but a clock that started during
             // the pause starts no later than now.
             Some(at) => {
-                self.progress_from = (self.progress_from + at.elapsed()).min(Instant::now());
+                self.progress_from = (self.progress_from + at.elapsed()).min(now);
+                self.pace.resume(now);
             }
-            None => self.paused_at = Some(Instant::now()),
+            None => {
+                self.paused_at = Some(now);
+                self.pace.pause(now);
+            }
         }
         self.cancel.pause(self.paused_at.is_some());
     }
@@ -425,6 +430,7 @@ impl App {
         self.progress_from = Instant::now();
         self.timed = false;
         self.counted = (0, 0);
+        self.pace.clear();
         self.tiles = None;
         self.tidying = None;
         // An old copy or delete result would otherwise read as this job's.
@@ -1112,6 +1118,8 @@ const PROGRESS_GAP: Duration = Duration::from_millis(100);
 struct Paced {
     sent: Option<Instant>,
     held: Option<Msg>,
+    /// What the last count, when a step's, counted up to.
+    step: Option<usize>,
 }
 
 impl Paced {
@@ -1125,7 +1133,11 @@ impl Paced {
         };
         // A count with no total yet (0) is never the last.
         let last = *total > 0 && done >= total;
-        if !last && self.sent.is_some_and(|t| now < t + PROGRESS_GAP) {
+        // The first count of a step goes out at once: the next may be a minute away.
+        let step = matches!(m, Msg::Step { .. }).then_some(*total);
+        let new = step.is_some() && step != self.step;
+        self.step = step;
+        if !last && !new && self.sent.is_some_and(|t| now < t + PROGRESS_GAP) {
             self.held = Some(m);
             return Vec::new();
         }
@@ -2816,6 +2828,22 @@ mod tests {
         assert_eq!(paced.pass(checked(1), at(0)).len(), 1);
         assert!(paced.pass(checked(2), at(30)).is_empty());
         assert_eq!(paced.pass(checked(100), at(40)).len(), 1);
+    }
+
+    #[test]
+    fn the_first_count_of_a_slow_step_reaches_the_window_at_once() {
+        let mut paced = Paced::default();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let step = |done, total| Msg::Step {
+            done,
+            total,
+            line: String::new(),
+        };
+
+        assert_eq!(paced.pass(step(3, 4), at(0)).len(), 1);
+        assert_eq!(paced.pass(step(0, 60), at(20)).len(), 1);
+        assert!(paced.pass(step(1, 60), at(40)).is_empty());
     }
 
     #[test]

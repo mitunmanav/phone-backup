@@ -1,6 +1,4 @@
-use super::progress::{
-    done_note, finished_with, running_words, sizes_reading, tile_progress, time_left_guess,
-};
+use super::progress::{done_note, finished_with, running_words, sizes_reading, tile_progress};
 use crate::*;
 use egui::{Pos2, pos2};
 
@@ -348,8 +346,9 @@ impl App {
         if !self.timed {
             return None;
         }
-        let spent = self.progress_from.elapsed().as_secs_f32();
-        time_left_guess(self.tiles, self.fraction, spent)
+        // None while a step that counts nothing runs (the helper, checksums): it can take minutes.
+        self.fraction?;
+        self.pace.left(Instant::now())
     }
 
     /// How the running or last backup stands.
@@ -3176,6 +3175,46 @@ mod tests {
 
         let speed = app.speeds[&speed_key(estimate::Way::Usb, "Galaxy A14")];
         // 4 GB in a little over 100 seconds.
+        assert!((39_000_000..=40_000_000).contains(&speed), "{speed}");
+    }
+
+    #[test]
+    fn a_long_backup_through_events_teaches_the_same_speed() {
+        use crate::jobs::{End, Event};
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.phones = Some(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Galaxy A14".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        }]);
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        let all = [3 * GB, 0, 0, 0, 0, GB];
+        let progress = |done| Msg::Progress {
+            done,
+            total: 9,
+            now: String::new(),
+        };
+        app.on_event(Event::Msg(id, Msg::Tiles([0; 6], all)));
+        app.on_event(Event::Msg(id, progress(0)));
+        // Nothing after the first count may start this clock again.
+        app.progress_from -= Duration::from_secs(100);
+        app.on_event(Event::Msg(id, progress(5)));
+        app.on_event(Event::Msg(id, Msg::Tiles(all, all)));
+        app.on_event(Event::Msg(id, progress(9)));
+        let mut done = backed_up(true);
+        done.name = "Galaxy A14".into();
+
+        app.on_event(Event::End(id, End::Backup(vec![done], vec![])));
+
+        let speed = app.speeds[&speed_key(estimate::Way::Usb, "Galaxy A14")];
         assert!((39_000_000..=40_000_000).contains(&speed), "{speed}");
     }
 

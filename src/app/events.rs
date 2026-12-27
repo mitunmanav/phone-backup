@@ -173,11 +173,17 @@ impl App {
                 self.now.clear();
                 self.fraction = None;
             }
-            Msg::Tiles(done, total) => self.tiles = Some((done, total)),
+            Msg::Tiles(done, total) => {
+                self.tiles = Some((done, total));
+                if self.timed {
+                    self.pace.see(self.tiles, self.fraction, Instant::now());
+                }
+            }
             Msg::Warning(w) => self.job_warning = Some(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {
                 self.timed = false;
+                self.pace.reset();
                 self.now = now;
                 self.status = format!("Checking {} of {}…", count(done.min(total)), files(total));
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
@@ -185,31 +191,38 @@ impl App {
             // Not a copy: no time left shows, as for a check of file contents.
             Msg::Step { done, total, line } => {
                 self.timed = false;
+                self.pace.reset();
                 self.now.clear();
                 self.status = line;
                 self.fraction = (total > 0).then(|| (done as f32 / total as f32).min(1.0));
             }
             Msg::Progress { done, total, now } => {
+                let at = Instant::now();
                 self.now = now;
                 let (line, fraction) = progress_words(self.job, done, total);
                 self.status = line;
                 // A count that starts over, as the next phone or the next phase of a transfer
-                // does, starts the time left over too. Bytes all copied belong to the phase
-                // before; a next phone's own bytes, none copied yet, came just before its count.
+                // does, starts the time left over too. Bytes copied belong to the phase before,
+                // also when a file failed; a next phone's own, none copied yet, came just before
+                // its count.
                 let (was_done, was_total) = std::mem::replace(&mut self.counted, (done, total));
                 if fraction.is_some() && (total != was_total || done < was_done) {
                     self.timed = false;
-                    if self.tiles.is_some_and(|(d, t)| d == t) {
+                    self.pace.reset();
+                    if self.tiles.is_some_and(|(d, _)| d != [0; 6]) {
                         self.tiles = None;
                     }
                 }
                 // The clock starts at the phase's first counted progress, once: a status line
                 // between two counts must not start the time left over.
                 if fraction.is_some() && !self.timed {
-                    self.progress_from = Instant::now();
+                    self.progress_from = at;
                     self.timed = true;
                 }
                 self.fraction = fraction;
+                if self.timed {
+                    self.pace.see(self.tiles, self.fraction, at);
+                }
             }
             Msg::Wifi(r) => {
                 self.wifi_working = false;
@@ -603,6 +616,18 @@ mod tests {
         app.job_id = id;
         app.job = job;
         app.busy.store(true, Ordering::Relaxed);
+    }
+
+    fn age_time(app: &mut App, by: Duration) {
+        app.pace.age(by);
+    }
+
+    fn progress(done: usize, total: usize) -> Msg {
+        Msg::Progress {
+            done,
+            total,
+            now: String::new(),
+        }
     }
 
     #[test]
@@ -1302,6 +1327,276 @@ mod tests {
         ));
 
         assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_stall_after_two_moves_lowers_the_time_left_then_hides_it() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+
+        assert_eq!(app.time_left_now().as_deref(), Some("about 2 min left"));
+        age_time(&mut app, Duration::from_secs(25));
+        assert_eq!(
+            app.time_left_now().as_deref(),
+            Some("less than a minute left")
+        );
+        // Longer than three times the ten-second wait between moves.
+        age_time(&mut app, Duration::from_secs(8));
+        assert_eq!(app.time_left_now(), None);
+        app.on_event(Event::Msg(id, progress(3, 10)));
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn one_move_alone_shows_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn two_moves_within_five_seconds_show_no_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(1));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(1));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        age_time(&mut app, Duration::from_secs(8));
+
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_phase_that_starts_at_forty_percent_does_not_count_it_as_speed() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(40, 100)));
+        age_time(&mut app, Duration::from_secs(27));
+        app.on_event(Event::Msg(id, progress(45, 100)));
+        age_time(&mut app, Duration::from_secs(27));
+        app.on_event(Event::Msg(id, progress(50, 100)));
+
+        assert_eq!(app.time_left_now().as_deref(), Some("about 5 min left"));
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_slow_phone_keeps_its_time_left_between_moves() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(30));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(58));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+
+        assert_eq!(app.time_left_now().as_deref(), Some("about 6 min left"));
+        age_time(&mut app, Duration::from_secs(100));
+        assert_eq!(app.time_left_now().as_deref(), Some("about 5 min left"));
+        age_time(&mut app, Duration::from_secs(100));
+        assert_eq!(app.time_left_now(), None);
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_second_phone_starts_the_time_left_record_anew() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        assert!(app.time_left_now().is_some());
+
+        app.on_event(Event::Msg(id, progress(0, 40)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(10, 40)));
+
+        assert_eq!(app.time_left_now(), None);
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(20, 40)));
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn checking_file_contents_starts_the_time_left_record_anew() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        assert!(app.time_left_now().is_some());
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Checking {
+                done: 1,
+                total: 10,
+                now: String::new(),
+            },
+        ));
+        assert_eq!(app.time_left_now(), None);
+        app.on_event(Event::Msg(id, progress(3, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(4, 10)));
+
+        assert_eq!(app.time_left_now(), None);
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(5, 10)));
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_step_starts_the_time_left_record_anew() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        assert!(app.time_left_now().is_some());
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Step {
+                done: 0,
+                total: 4,
+                line: "Saving contacts (1 of 4)…".into(),
+            },
+        ));
+        assert_eq!(app.time_left_now(), None);
+        // The count goes on, so only the step itself can have started the record anew.
+        app.on_event(Event::Msg(id, progress(3, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(4, 10)));
+
+        assert_eq!(app.time_left_now(), None);
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(5, 10)));
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn bytes_of_a_backup_that_missed_a_file_do_not_stand_for_the_next_phase() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(9, 10)));
+        app.on_event(Event::Msg(
+            id,
+            Msg::Tiles([900, 0, 0, 0, 0, 0], [1_000, 0, 0, 0, 0, 0]),
+        ));
+
+        // The check of a transfer counts the apps, by files alone.
+        for done in 0..3 {
+            app.on_event(Event::Msg(id, progress(done, 40)));
+            age_time(&mut app, Duration::from_secs(10));
+        }
+
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn a_status_line_keeps_the_time_left_record() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+
+        app.on_event(Event::Msg(id, Msg::Status("Saving checksums…".into())));
+        assert_eq!(app.time_left_now(), None, "nothing is counted meanwhile");
+        age_time(&mut app, Duration::from_secs(15));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+
+        assert_eq!(
+            app.time_left_now().as_deref(),
+            Some("less than a minute left")
+        );
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn bytes_arriving_after_files_start_the_time_left_record_anew() {
+        let mut app = app();
+        assert!(app.begin(Job::Backup));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        assert!(app.time_left_now().is_some());
+
+        app.on_event(Event::Msg(
+            id,
+            Msg::Tiles([100, 0, 0, 0, 0, 0], [1_000, 0, 0, 0, 0, 0]),
+        ));
+
+        assert_eq!(app.time_left_now(), None);
+        age_time(&mut app, Duration::from_secs(5));
+        app.on_event(Event::Msg(
+            id,
+            Msg::Tiles([200, 0, 0, 0, 0, 0], [1_000, 0, 0, 0, 0, 0]),
+        ));
+        assert_eq!(app.time_left_now(), None);
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(
+            id,
+            Msg::Tiles([300, 0, 0, 0, 0, 0], [1_000, 0, 0, 0, 0, 0]),
+        ));
+        assert!(app.time_left_now().is_some());
+        app.busy.store(false, Ordering::Relaxed);
+    }
+
+    #[test]
+    fn restore_and_transfer_share_the_time_left() {
+        let mut app = app();
+        assert!(app.begin(Job::Restore));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+
+        assert_eq!(app.time_left_now().as_deref(), Some("about 2 min left"));
         app.busy.store(false, Ordering::Relaxed);
     }
 

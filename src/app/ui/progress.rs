@@ -80,26 +80,154 @@ pub(super) fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     }
 }
 
-/// The time left: by bytes when a backup reports them, else by the share of files done. None
-/// while a step that counts nothing runs (the helper, contacts and messages): the bytes of the
-/// files before it would say "less than a minute left" for as long as that step takes.
-pub(super) fn time_left_guess(
-    tiles: Option<([u64; 6], [u64; 6])>,
-    file_fraction: Option<f32>,
-    spent: f32,
-) -> Option<String> {
-    file_fraction?;
-    let bytes = tiles.and_then(|(done, total)| {
-        let sum = |t: &[u64]| t.iter().copied().sum::<phone_backup::disk::Bytes>().0;
-        let (done, total) = (sum(&done[..]), sum(&total[..]));
-        (total > 0).then(|| done as f32 / total as f32)
-    });
-    bytes
-        .or(file_fraction)
+/// Whether the share of a job is counted in bytes or in files.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum By {
+    Bytes,
+    Files,
+}
+
+/// The time left of a running job, learned only from progress seen to move. A move is the share
+/// growing; a big file holding the share still never makes the time left grow. Between moves it
+/// counts down, and after a wait much longer than the moves before it hides until the next move.
+#[derive(Default)]
+pub(crate) struct Pace {
+    by: Option<By>,
+    started: Option<Instant>,
+    start_share: f64,
+    /// The share at the last move, or at the start before any move. As f64: in a backup of
+    /// hundreds of GB, small files are less than an f32 can tell apart.
+    share: f64,
+    moved_at: Option<Instant>,
+    moves: u32,
+    longest_wait: Duration,
+    paused_at: Option<Instant>,
+    paused: Duration,
+}
+
+impl Pace {
+    /// Starts the record anew for the next phase, keeping any pause under way.
+    pub(crate) fn reset(&mut self) {
+        self.by = None;
+        self.started = None;
+        self.start_share = 0.0;
+        self.share = 0.0;
+        self.moved_at = None;
+        self.moves = 0;
+        self.longest_wait = Duration::ZERO;
+    }
+
+    /// A new job: no record and no pause.
+    pub(crate) fn clear(&mut self) {
+        *self = Pace::default();
+    }
+
+    pub(crate) fn pause(&mut self, now: Instant) {
+        if self.paused_at.is_none() {
+            self.paused_at = Some(now);
+        }
+    }
+
+    pub(crate) fn resume(&mut self, now: Instant) {
+        if let Some(at) = self.paused_at.take() {
+            self.paused = self
+                .paused
+                .saturating_add(now.saturating_duration_since(at));
+        }
+    }
+
+    fn clock(&self, now: Instant) -> Instant {
+        let now = self.paused_at.map_or(now, |at| at.min(now));
+        now.checked_sub(self.paused).unwrap_or(now)
+    }
+
+    fn share(tiles: Option<([u64; 6], [u64; 6])>, fraction: Option<f32>) -> Option<(By, f64)> {
+        let bytes = tiles.and_then(|(done, total)| {
+            let sum = |t: &[u64]| t.iter().copied().sum::<phone_backup::disk::Bytes>().0;
+            let (done, total) = (sum(&done[..]), sum(&total[..]));
+            (total > 0).then(|| done as f64 / total as f64)
+        });
         // More done than counted at the start (files that grew) is all done, not a negative wait.
-        .map(|f| f.min(1.0))
-        .filter(|f| *f > 0.0 && spent > 5.0)
-        .map(|f| time_left((spent * (1.0 - f) / f) as u64))
+        bytes
+            .map(|f| (By::Bytes, f.min(1.0)))
+            .or_else(|| fraction.map(|f| (By::Files, f64::from(f).min(1.0))))
+    }
+
+    /// Records the share now reported, if any. A change of source starts the record anew; a
+    /// share that grew counts as a move.
+    pub(crate) fn see(
+        &mut self,
+        tiles: Option<([u64; 6], [u64; 6])>,
+        fraction: Option<f32>,
+        now: Instant,
+    ) {
+        let Some((by, share)) = Self::share(tiles, fraction) else {
+            return;
+        };
+        let now = self.clock(now);
+        if self.by != Some(by) {
+            self.reset();
+            self.by = Some(by);
+            self.started = Some(now);
+            self.start_share = share;
+            self.share = share;
+            return;
+        }
+        if share > self.share {
+            if let Some(at) = self.moved_at {
+                let wait = now.saturating_duration_since(at);
+                self.longest_wait = self.longest_wait.max(wait);
+            }
+            self.share = share;
+            self.moved_at = Some(now);
+            self.moves = self.moves.saturating_add(1);
+        }
+    }
+
+    fn seconds(&self, now: Instant) -> Option<u64> {
+        self.by?;
+        let started = self.started?;
+        if self.moves < 2 {
+            return None;
+        }
+        let moved = self.moved_at?;
+        if moved.saturating_duration_since(started) <= Duration::from_secs(5) {
+            return None;
+        }
+        let now = self.clock(now);
+        let idle = now.saturating_duration_since(moved);
+        if idle > self.longest_wait.saturating_mul(3) && idle >= Duration::from_secs(20) {
+            return None;
+        }
+        let done = self.share - self.start_share;
+        if done <= 0.0 {
+            return None;
+        }
+        let elapsed = moved.saturating_duration_since(started).as_secs_f64();
+        let at_move = elapsed * (1.0 - self.share) / done;
+        Some((at_move - idle.as_secs_f64()).max(0.0).round() as u64)
+    }
+
+    /// The time left, or None until the share has moved twice more than five seconds on, or
+    /// after a stall much longer than the waits between moves before it.
+    pub(crate) fn left(&self, now: Instant) -> Option<String> {
+        self.seconds(now).map(time_left)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_paused(&self) -> bool {
+        self.paused_at.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age(&mut self, by: Duration) {
+        if let Some(started) = &mut self.started {
+            *started = started.checked_sub(by).unwrap_or(*started);
+        }
+        if let Some(at) = &mut self.moved_at {
+            *at = at.checked_sub(by).unwrap_or(*at);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -192,50 +320,267 @@ mod tests {
         assert!(tile_progress(2_000_000_000, 5_000_000_000, false).contains(" of "));
     }
 
+    fn at(base: Instant, secs: f64) -> Instant {
+        base + Duration::from_secs_f64(secs)
+    }
+
+    fn files(pace: &mut Pace, t: Instant, share: f32) {
+        pace.see(None, Some(share), t);
+    }
+
     #[test]
     fn time_left_goes_by_bytes_when_known() {
-        // 99 small photos done, one 4 GB video left: 99% of files but about 7% of bytes.
-        let done = 99 * 3_000_000;
-        let tiles = Some(([done, 0, 0, 0, 0, 0], [done + 4_000_000_000, 0, 0, 0, 0, 0]));
-        // The file count alone would say the backup is nearly there.
-        assert_eq!(
-            time_left_guess(None, Some(0.99), 60.0).as_deref(),
-            Some("less than a minute left")
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        let total = [100, 0, 0, 0, 0, 0];
+        pace.see(Some(([0; 6], total)), Some(0.98), at(base, 0.0));
+        pace.see(
+            Some(([10, 0, 0, 0, 0, 0], total)),
+            Some(0.985),
+            at(base, 10.0),
         );
+        pace.see(
+            Some(([20, 0, 0, 0, 0, 0], total)),
+            Some(0.99),
+            at(base, 20.0),
+        );
+
+        assert_eq!(pace.seconds(at(base, 20.0)), Some(80));
         assert_eq!(
-            time_left_guess(tiles, Some(0.99), 60.0).as_deref(),
-            Some("about 14 min left")
+            pace.left(at(base, 20.0)).as_deref(),
+            Some("about 2 min left")
         );
     }
 
     #[test]
     fn time_left_falls_back_to_file_count() {
-        // MTP backups, restore and verify send no tiles; a zero total means none are known yet.
         for tiles in [None, Some(([0; 6], [0; 6]))] {
-            assert_eq!(
-                time_left_guess(tiles, Some(0.5), 300.0).as_deref(),
-                Some("about 5 min left")
-            );
+            let base = Instant::now();
+            let mut pace = Pace::default();
+            pace.see(tiles, Some(0.0), at(base, 0.0));
+            pace.see(tiles, Some(0.1), at(base, 10.0));
+            pace.see(tiles, Some(0.2), at(base, 20.0));
+            assert_eq!(pace.seconds(at(base, 20.0)), Some(80));
         }
     }
 
     #[test]
-    fn time_left_waits_for_a_real_guess() {
-        // No guess at fraction 0, by files or by bytes, and none in the first five seconds.
-        assert_eq!(time_left_guess(None, Some(0.0), 60.0), None);
-        // Files that grew while copied can count past the total: that is done, not negative.
+    fn more_done_than_counted_is_all_done_not_negative() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        let total = [100, 0, 0, 0, 0, 0];
+        pace.see(Some(([0; 6], total)), None, at(base, 0.0));
+        pace.see(Some(([50, 0, 0, 0, 0, 0], total)), None, at(base, 10.0));
+        pace.see(Some(([300, 0, 0, 0, 0, 0], total)), None, at(base, 20.0));
+        assert_eq!(pace.seconds(at(base, 20.0)), Some(0));
         assert_eq!(
-            time_left_guess(Some(([3_000; 6], [2_000; 6])), Some(0.9), 60.0).as_deref(),
+            pace.left(at(base, 20.0)).as_deref(),
             Some("less than a minute left")
         );
+
+        let mut grew = Pace::default();
+        files(&mut grew, at(base, 0.0), 0.5);
+        files(&mut grew, at(base, 10.0), 0.7);
+        files(&mut grew, at(base, 20.0), 1.2);
+        assert_eq!(grew.seconds(at(base, 20.0)), Some(0));
         assert_eq!(
-            time_left_guess(Some(([0; 6], [2_000; 6])), None, 60.0),
-            None
+            grew.left(at(base, 20.0)).as_deref(),
+            Some("less than a minute left")
         );
-        assert_eq!(time_left_guess(None, Some(0.5), 5.0), None);
+    }
+
+    #[test]
+    fn small_files_count_as_moves_in_a_backup_of_hundreds_of_gigabytes() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        let half = 128 << 30;
+        for n in 0..3 {
+            let done = [half + n * 4096, 0, 0, 0, 0, 0];
+            let total = [2 * half, 0, 0, 0, 0, 0];
+            pace.see(Some((done, total)), None, at(base, n as f64 * 10.0));
+        }
+
+        assert_eq!(pace.moves, 2);
+    }
+
+    #[test]
+    fn nothing_shows_at_share_zero() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 30.0), 0.0);
+
+        assert_eq!(pace.seconds(at(base, 60.0)), None);
+    }
+
+    #[test]
+    fn one_move_alone_shows_nothing() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+
+        assert_eq!(pace.seconds(at(base, 20.0)), None);
+    }
+
+    #[test]
+    fn two_moves_within_five_seconds_show_nothing() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 2.0), 0.05);
+        files(&mut pace, at(base, 4.0), 0.1);
+
+        assert_eq!(pace.seconds(at(base, 20.0)), None);
+    }
+
+    #[test]
+    fn steady_progress_is_right_within_a_tenth_and_falls_between_moves() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+        files(&mut pace, at(base, 20.0), 0.2);
+
+        let s = pace.seconds(at(base, 20.0)).unwrap() as f64;
+        assert!((s - 80.0).abs() <= 8.0, "{s}");
+        let later = pace.seconds(at(base, 30.0)).unwrap();
+        let later2 = pace.seconds(at(base, 40.0)).unwrap();
+        assert!(later < 80 && later2 < later, "{later} {later2}");
+    }
+
+    #[test]
+    fn a_phase_that_starts_at_forty_percent_does_not_count_it_as_speed() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.4);
+        files(&mut pace, at(base, 30.0), 0.45);
+        files(&mut pace, at(base, 60.0), 0.5);
+
+        let s = pace.seconds(at(base, 60.0)).unwrap() as f64;
+        assert!((s - 300.0).abs() <= 30.0, "{s}");
+    }
+
+    #[test]
+    fn a_big_file_after_small_ones_never_grows_then_hides_and_returns() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+        files(&mut pace, at(base, 20.0), 0.2);
+
+        let mut prev = pace.seconds(at(base, 20.0)).unwrap();
+        assert_eq!(prev, 80);
+        for secs in [21.0, 30.0, 40.0, 50.0] {
+            let now = pace.seconds(at(base, secs)).unwrap();
+            assert!(now <= prev, "grows at {secs}: {now} > {prev}");
+            prev = now;
+        }
+        assert_eq!(pace.seconds(at(base, 51.0)), None);
+
+        files(&mut pace, at(base, 60.0), 0.25);
+        assert_eq!(pace.seconds(at(base, 60.0)), Some(180));
+    }
+
+    #[test]
+    fn a_slow_phone_keeps_its_time_left_between_moves() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 30.0), 0.1);
+        files(&mut pace, at(base, 90.0), 0.2);
+
+        assert_eq!(pace.seconds(at(base, 90.0)), Some(360));
+        assert_eq!(pace.seconds(at(base, 190.0)), Some(260));
+        assert_eq!(pace.seconds(at(base, 270.0)), Some(180));
+        assert_eq!(pace.seconds(at(base, 271.0)), None);
+    }
+
+    #[test]
+    fn a_pause_in_the_middle_changes_neither_the_time_left_nor_the_wait() {
+        let base = Instant::now();
+        let mut plain = Pace::default();
+        files(&mut plain, at(base, 0.0), 0.0);
+        files(&mut plain, at(base, 10.0), 0.1);
+        files(&mut plain, at(base, 20.0), 0.2);
+
+        let mut paused = Pace::default();
+        files(&mut paused, at(base, 0.0), 0.0);
+        files(&mut paused, at(base, 10.0), 0.1);
+        paused.pause(at(base, 15.0));
+        paused.resume(at(base, 115.0));
+        files(&mut paused, at(base, 120.0), 0.2);
+
         assert_eq!(
-            time_left_guess(Some(([1_000; 6], [2_000; 6])), None, 5.0),
-            None
+            paused.seconds(at(base, 120.0)),
+            plain.seconds(at(base, 20.0))
         );
+        assert_eq!(paused.seconds(at(base, 120.0)), Some(80));
+        assert_eq!(paused.seconds(at(base, 151.0)), None);
+    }
+
+    #[test]
+    fn a_move_during_a_pause_does_not_count_the_pause_as_work() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+        pace.pause(at(base, 15.0));
+        files(&mut pace, at(base, 50.0), 0.2);
+        pace.resume(at(base, 115.0));
+
+        assert_eq!(pace.seconds(at(base, 115.0)), Some(60));
+        assert_eq!(
+            pace.left(at(base, 115.0)).as_deref(),
+            Some("less than a minute left")
+        );
+        assert_eq!(pace.seconds(at(base, 134.0)), Some(41));
+        assert_eq!(pace.seconds(at(base, 136.0)), None);
+    }
+
+    #[test]
+    fn two_pauses_between_moves_are_left_out_of_the_wait() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+        pace.pause(at(base, 12.0));
+        pace.resume(at(base, 112.0));
+        pace.pause(at(base, 115.0));
+        pace.resume(at(base, 215.0));
+        files(&mut pace, at(base, 220.0), 0.2);
+
+        assert_eq!(pace.seconds(at(base, 220.0)), Some(80));
+        assert_eq!(pace.seconds(at(base, 251.0)), None);
+    }
+
+    #[test]
+    fn a_switch_from_files_to_bytes_starts_the_record_anew() {
+        let base = Instant::now();
+        let mut pace = Pace::default();
+        let total = [100, 0, 0, 0, 0, 0];
+        files(&mut pace, at(base, 0.0), 0.0);
+        files(&mut pace, at(base, 10.0), 0.1);
+        files(&mut pace, at(base, 20.0), 0.2);
+        assert_eq!(pace.seconds(at(base, 20.0)), Some(80));
+
+        pace.see(
+            Some(([10, 0, 0, 0, 0, 0], total)),
+            Some(0.2),
+            at(base, 25.0),
+        );
+        assert_eq!(pace.seconds(at(base, 25.0)), None);
+        pace.see(
+            Some(([20, 0, 0, 0, 0, 0], total)),
+            Some(0.3),
+            at(base, 30.0),
+        );
+        assert_eq!(pace.seconds(at(base, 30.0)), None);
+        pace.see(
+            Some(([30, 0, 0, 0, 0, 0], total)),
+            Some(0.4),
+            at(base, 45.0),
+        );
+        assert_eq!(pace.seconds(at(base, 45.0)), Some(70));
     }
 }
