@@ -23,6 +23,10 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Tests in CI flush every file to the drive, overriding .cargo/config.toml's local setting.
+env:
+  PB_TEST_FLUSH: "yes"
+
 # Each job has a time limit, well above the longest it has taken: a test that hung on the NTFS
 # drive held a run for GitHub's own limit, six hours.
 jobs:
@@ -72,8 +76,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
-          cache: gradle
+          # Keeps Gradle and its downloads between runs on main and dev/*; feature branches skip
+          # saving a ~500 MB Gradle cache they never read again once the APK is cached.
+          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
       - name: Build companion app
@@ -155,8 +160,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          # Keeps Gradle and its downloads between runs, so later runs do not depend on the download servers.
-          cache: gradle
+          # Keeps Gradle and its downloads between runs on main and dev/*; feature branches skip
+          # saving a ~500 MB Gradle cache they never read again once the APK is cached.
+          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       - name: Build companion app
         if: steps.helper.outputs.cache-hit != 'true'
@@ -408,7 +414,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -429,7 +435,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # How many of the library's lines the tests reach, on this run's page. A report, never a
       # gate: the `linux-tests` job decides, so a problem here leaves the job green. A run of its own,

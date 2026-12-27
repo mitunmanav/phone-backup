@@ -23,6 +23,10 @@ concurrency:
   group: phone-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+# Phone tests in CI flush every file to the drive, overriding .cargo/config.toml's local setting.
+env:
+  PB_TEST_FLUSH: "yes"
+
 jobs:
   # The phone helper and the tests, built once for the emulators below.
   build:
@@ -47,7 +51,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          cache: gradle
+          # Keeps Gradle and its downloads on main and dev/* only, matching ci.yml.
+          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       # The helper tests install it. Signed with the debug key, as in CI.
       - name: Build companion app

@@ -411,6 +411,23 @@ fn cheap_test_passwords_are_only_turned_on_by_tests() {
     }
 }
 
+/// Tests on CI and Release override `.cargo/config.toml`'s local `PB_TEST_FLUSH = "no"`, so every
+/// remote test run still flushes files to the drive.
+#[test]
+fn ci_and_release_tests_always_flush_to_the_drive() {
+    for workflow in [
+        ".github/workflows/ci.yml",
+        ".github/workflows/phone.yml",
+        ".github/workflows/release.yml",
+    ] {
+        let text = read(workflow);
+        assert!(
+            text.contains("PB_TEST_FLUSH: \"yes\""),
+            "{workflow} must set `PB_TEST_FLUSH: \"yes\"` so remote test runs still flush every file."
+        );
+    }
+}
+
 #[test]
 fn a_release_publishes_the_version_its_source_says() {
     // The tag points at the commit merged, so rewriting the number on the build machine would

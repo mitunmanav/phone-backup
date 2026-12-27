@@ -31,6 +31,10 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Release tests flush every file to the drive, overriding .cargo/config.toml's local setting.
+env:
+  PB_TEST_FLUSH: "yes"
+
 jobs:
   release:
     name: Build Windows release
