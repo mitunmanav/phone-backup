@@ -1,0 +1,269 @@
+//! Reads backups that today's code went on with, using the 2.1.2 code itself, and prints what
+//! it finds, verifies, restores and writes when backing up into a copy.
+
+use crate::common::{FakeMtp, FakePhone, ID_FILE, TIME, files_only, folder};
+use phone_backup::backup::{Pick, adb_backup, mtp_backup, verify};
+use phone_backup::job::Msg;
+use phone_backup::library::saved_backups;
+use phone_backup::password::{forget, unlock};
+use phone_backup::restore::restore_version;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn quiet(_: Msg) {}
+
+fn copy_tree(from: &Path, to: &Path) {
+    fs::create_dir_all(to).unwrap();
+    for entry in fs::read_dir(from).unwrap() {
+        let entry = entry.unwrap();
+        let target = to.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_tree(&entry.path(), &target);
+        } else {
+            fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+fn only_dir(parent: &Path) -> PathBuf {
+    let mut dirs: Vec<PathBuf> = fs::read_dir(parent)
+        .unwrap()
+        .flatten()
+        .filter(|entry| entry.file_type().unwrap().is_dir())
+        .map(|entry| entry.path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one backup folder in {}", parent.display());
+    dirs.pop().unwrap()
+}
+
+fn new_phone() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/photo.jpg", "photo one");
+    phone.put("/sdcard/DCIM/Case.jpg", "upper case photo");
+    phone.put("/sdcard/DCIM/case.jpg", "lower case photo");
+    phone.put("/sdcard/Documents/note.txt", "a note");
+    phone.put("/sdcard/Documents/a:b.txt", "colon name");
+    phone.put("/sdcard/Documents/same-two.bin", "duplicate bytes");
+    phone.put("/sdcard/Download/data.bin", "download data");
+    phone.put("/sdcard/Download/remove-me.bin", "removed later");
+    phone.put("/sdcard/Download/same-one.bin", "duplicate bytes");
+    phone.put("/storage/1234-ABCD/Pictures/card.jpg", "card photo");
+    phone.add_app("com.example.tiny", &[("base.apk", "tiny apk")]);
+    phone.add_contact("Ann Lee", &[("phone_v2", "+1 555 0100")]);
+    phone.add_contact("Ann Lee", &[("phone_v2", "+1 555 0100")]);
+    phone.add_contact("Bob Ray", &[("email_v2", "bob@example.com")]);
+    phone.add_call("+15550100", TIME, 60, 1);
+    phone.add_event("Meeting", TIME, TIME + 3600, "");
+    phone.add_text("+15550100", TIME, 1, "Hello there");
+    phone.add_picture_message("+15550100", TIME, "A tiny picture", "tiny.jpg", b"tinyjpg");
+    phone
+}
+
+fn final_phone(password: bool) -> FakePhone {
+    let phone = new_phone();
+    phone.put_at("/sdcard/DCIM/photo.jpg", "photo one edited", TIME + 60);
+    phone.put("/sdcard/Documents/added.txt", "added in run two");
+    phone.remove("/sdcard/Download/remove-me.bin");
+    if password {
+        phone.add_text("+15550100", TIME + 120, 1, "After the password");
+        phone.put("/sdcard/Documents/after-password.txt", "copied after password");
+    }
+    phone
+}
+
+fn put_tag(phone: &FakePhone, root: &Path) {
+    if let Ok(text) = fs::read_to_string(root.join("phone-tag.txt"))
+        && let Some(tag) = text.lines().next()
+    {
+        phone.put(ID_FILE, format!("{}\n", tag.trim()));
+    }
+}
+
+fn snapshot(root: &Path) -> BTreeMap<String, Vec<u8>> {
+    fn visit(root: &Path, dir: &Path, out: &mut BTreeMap<String, Vec<u8>>) {
+        let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let path = entry.path();
+            if entry.file_type().unwrap().is_dir() {
+                visit(root, &path, out);
+            } else {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.insert(rel, fs::read(&path).unwrap());
+            }
+        }
+    }
+    let mut out = BTreeMap::new();
+    visit(root, root, &mut out);
+    out
+}
+
+fn show_diff(before: &BTreeMap<String, Vec<u8>>, after: &BTreeMap<String, Vec<u8>>) {
+    let lost: Vec<&String> = before.keys().filter(|p| !after.contains_key(*p)).collect();
+    let new: Vec<&String> = after.keys().filter(|p| !before.contains_key(*p)).collect();
+    let changed: Vec<&String> = before
+        .iter()
+        .filter(|(p, b)| after.get(*p).is_some_and(|a| a != *b))
+        .map(|(p, _)| p)
+        .collect();
+    println!("LOST FILES: {lost:?}");
+    println!("NEW FILES: {new:?}");
+    println!("CHANGED FILES: {changed:?}");
+}
+
+fn show_files(phone: &FakePhone) {
+    let paths = phone.paths();
+    println!("    restored {} files:", paths.len());
+    for path in &paths {
+        let bytes = phone.file(path).unwrap_or_default();
+        println!("      {path} ({} bytes)", bytes.len());
+    }
+    println!("    contacts: {:?}", phone.contacts());
+    println!("    calls: {:?}", phone.calls());
+    println!("    events: {:?}", phone.events());
+    println!("    texts: {:?}", phone.texts());
+    println!("    picture messages: {:?}", phone.picture_messages());
+}
+
+fn report_sample(out: &Path, sample: &str) {
+    let parent = out.join(sample);
+    let root = only_dir(&parent);
+    println!("\n=== {sample} ===");
+
+    let listed = saved_backups(&parent);
+    println!("LIST found {} backups", listed.len());
+    for s in &listed {
+        println!(
+            "  path={} name={} password={} files={} apps={} personal={:?}",
+            s.path.display(),
+            s.name,
+            s.password,
+            s.files,
+            s.apps,
+            s.personal
+        );
+    }
+
+    let locked = sample == "password-all";
+    let mut verified = false;
+    println!("UNLOCK: {:?}", if locked { unlock(&root, "pw") } else { Ok(()) });
+    let v = verify(&root, &quiet);
+    println!("VERIFY: {v:?}");
+    if v.is_ok() {
+        verified = true;
+    }
+    println!("verified={verified}");
+
+    let phone = FakePhone::with_helper();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+    let pick = if sample == "file-transfer" {
+        files_only()
+    } else {
+        Pick::default()
+    };
+    let restored = restore_version(&phone, "Pixel", &root, pick, None, None, false, &quiet);
+    match restored {
+        Ok((said, failed)) => {
+            println!("RESTORE OK failed={failed}: {}", said.replace('\n', " | "));
+            show_files(&phone);
+        }
+        Err(e) => println!("RESTORE ERR: {}", e.replace('\n', " | ")),
+    }
+    if locked {
+        forget(&root);
+    }
+
+    let tmp = folder();
+    let copied = tmp.path().join(root.file_name().unwrap());
+    copy_tree(&root, &copied);
+    let before_backup = snapshot(&copied);
+    println!("BACKUP COPY: {}", copied.display());
+    if sample == "file-transfer" {
+        let tag = fs::read_to_string(&root.join("phone-tag.txt"))
+            .unwrap_or_default()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .trim()
+            .to_string();
+        let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
+        phone.put(0, &[(".phone-backup-id", &format!("{tag}\n"))]);
+        phone.put(
+            0,
+            &[
+                ("DCIM/phone.jpg", "phone photo"),
+                ("Documents/note.txt", "phone note"),
+            ],
+        );
+        phone.put(
+            1,
+            &[
+                ("CardDocs/CON.txt", "card console file"),
+                ("CardDocs/card.txt", "card note edited today"),
+                ("CardDocs/added.txt", "added on the card"),
+                ("CardDocs/today.txt", "new on the card"),
+            ],
+        );
+        let s = mtp_backup(tmp.path(), &files_only(), &quiet);
+        match s {
+            Ok(s) => println!(
+                "BACKUP OK root={} copied={} errors={:?} problems={:?} notes={:?}",
+                s.root.display(),
+                s.copied,
+                s.errors,
+                s.problems,
+                s.notes
+            ),
+            Err(e) => println!("BACKUP ERR: {}", e.replace('\n', " | ")),
+        }
+    } else {
+        let phone = final_phone(locked);
+        put_tag(&phone, &copied);
+        let unlocked = if locked {
+            println!("BACKUP UNLOCK: {:?}", unlock(&copied, "pw"));
+            true
+        } else {
+            false
+        };
+        let s = adb_backup(&phone, "Pixel", tmp.path(), Pick::default(), &quiet);
+        match s {
+            Ok(s) => println!(
+                "BACKUP OK root={} copied={} errors={:?} problems={:?} notes={:?}",
+                s.root.display(),
+                s.copied,
+                s.errors,
+                s.problems,
+                s.notes
+            ),
+            Err(e) => println!("BACKUP ERR: {}", e.replace('\n', " | ")),
+        }
+        if locked && unlocked {
+            forget(&copied);
+        }
+    }
+    let after = saved_backups(&copied);
+    println!("LIST AFTER BACKUP: {} backups", after.len());
+    if locked {
+        let _ = unlock(&copied, "pw");
+    }
+    println!("VERIFY AFTER BACKUP: {:?}", verify(&copied, &quiet));
+    if locked {
+        forget(&copied);
+    }
+    show_diff(&before_backup, &snapshot(&copied));
+}
+
+#[test]
+fn going_back() {
+    let out = PathBuf::from(
+        std::env::var_os("PB_GOING_BACK_OUT").expect("set PB_GOING_BACK_OUT"),
+    );
+    for sample in ["plain", "used", "password-all", "file-transfer"] {
+        report_sample(&out, sample);
+    }
+}

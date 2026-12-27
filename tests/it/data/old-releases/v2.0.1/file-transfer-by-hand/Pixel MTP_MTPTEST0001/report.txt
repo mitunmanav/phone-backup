@@ -1,9 +1,10 @@
 Phone Backup 2.0.1
 Backup of Pixel MTP, 2026-12-27 21:45
 
-Copied 2 files this time. The backup holds 5 files.
+Copied 3 files this time. The backup holds 6 files.
 
-Copied (2):
+Copied (3):
+storage_SD card\CardDocs\_CON (2).txt
 storage_SD card\CardDocs\added.txt
 storage_SD card\CardDocs\card.txt
 

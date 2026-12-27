@@ -28,5 +28,8 @@ then passwords are made with the settings the shipped program uses.
 into `src/app/prefs.rs` of that release, set `PB_SAMPLE_OUT` to the folder and run
 `cargo test --bin phone-backup -- prefs::make_settings_sample --ignored --exact`.
 
-For going back: set `PB_GOING_BACK_OUT` to an empty folder and run `cargo test --test it -- --ignored make_going_back_samples`,
-then run `going_back` in `target/old-releases/v2.1.2` with the same `PB_GOING_BACK_OUT`.
+For going back: unpack the release (`git archive v2.1.2`), put `going_back.rs.txt` in its
+`tests/it/going_back.rs` with a `mod going_back;` line in its `tests/it/main.rs`. Set
+`PB_GOING_BACK_OUT` to an empty folder, run
+`cargo test --test it -- --ignored make_going_back_samples` in today's code, then in that release
+run `cargo test --test it -- going_back` with the same `PB_GOING_BACK_OUT`.

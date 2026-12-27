@@ -1158,6 +1158,8 @@ fn next_mtp_backup_goes_on_in_by_hand_file_transfer_samples() {
         let sample = "file-transfer-by-hand";
         let at = format!("{release} {sample}");
         let (_dir, parent, root) = copy_sample(release, sample);
+        let before_runs = runs(&root);
+        assert_eq!(before_runs.len(), 2, "{at}: runs before");
         let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
         if let Some(tag) = sample_phone_tag(&root) {
             phone.put(0, &[(".phone-backup-id", &tag)]);
@@ -1189,10 +1191,11 @@ fn next_mtp_backup_goes_on_in_by_hand_file_transfer_samples() {
             }
         }
         let mut expected = user_files(&root);
-        // These releases did not write down which card file `_CON.txt` is, and nothing is guessed:
-        // `CON.txt` is saved once more, and the old copy stays.
+        // These releases wrote down no list of card names, so the next run does not know that
+        // `CON.txt` is the old card file: it saves `_CON (3).txt`, keeps the old copies, and
+        // notes `_CON (2).txt` gone from the phone.
         expected.push((
-            "storage_SD card/CardDocs/_CON (2).txt".to_string(),
+            "storage_SD card/CardDocs/_CON (3).txt".to_string(),
             b"card console file".to_vec(),
         ));
         expected.sort_by(|a, b| a.0.cmp(&b.0));
@@ -1205,6 +1208,28 @@ fn next_mtp_backup_goes_on_in_by_hand_file_transfer_samples() {
         assert_eq!(s.copied, 1, "{at}: copied");
         assert_eq!(user_files(&root), expected, "{at}: files in the backup");
         assert_verify_clean(&root, &at);
+        let after_runs = runs(&root);
+        assert_eq!(after_runs.len(), before_runs.len() + 1, "{at}: runs");
+        assert_eq!(
+            &after_runs[..before_runs.len()],
+            &before_runs[..],
+            "{at}: earlier runs changed"
+        );
+        let new = after_runs.last().unwrap();
+        assert!(new.finished, "{at}: new run not finished");
+        let added: Vec<(&str, u64)> = new.added.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+        assert_eq!(
+            added,
+            [("storage_SD card/CardDocs/_CON (3).txt", 17)],
+            "{at}: added"
+        );
+        assert!(new.replaced.is_empty(), "{at}: replaced {:?}", new.replaced);
+        let gone: Vec<&str> = new.gone.iter().map(|p| p.as_str()).collect();
+        assert_eq!(
+            gone,
+            ["storage_SD card/CardDocs/_CON (2).txt"],
+            "{at}: gone"
+        );
     }
 }
 
@@ -1262,7 +1287,7 @@ fn usb_backup_after_file_transfer(release: &str, sample: &str) {
             root
         }
     };
-    let expected: Vec<(String, Vec<u8>)> = vec![
+    let mut expected: Vec<(String, Vec<u8>)> = vec![
         ("files/DCIM/phone.jpg".to_string(), b"phone photo".to_vec()),
         (
             "files/Documents/note.txt".to_string(),
@@ -1281,7 +1306,16 @@ fn usb_backup_after_file_transfer(release: &str, sample: &str) {
             b"card note edited".to_vec(),
         ),
     ];
+    if sample == "file-transfer-by-hand" {
+        expected.push((
+            "storage_SD card/CardDocs/_CON (2).txt".to_string(),
+            b"card console file".to_vec(),
+        ));
+    }
+    expected.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(user_files(&root), expected, "{at}: before");
+    let before_runs = runs(&root);
+    assert_eq!(before_runs.len(), 2, "{at}: runs before");
     let phone = FakePhone::new();
     if let Some(tag) = sample_phone_tag(&root) {
         phone.put(ID_FILE, format!("{tag}\n"));
@@ -1322,16 +1356,41 @@ fn usb_backup_after_file_transfer(release: &str, sample: &str) {
     assert_eq!(s.root, root, "{at}: started {} instead", s.root.display());
     assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
     // Each mode names the card's folder its own way, so the card's files are saved once more.
+    // The hand samples' second copy of the console file is on the card only, not in the backup
+    // this mode makes, which has one CON.txt from the phone.
     let mut after = expected.clone();
-    for (path, bytes) in &expected {
-        if let Some(rest) = path.strip_prefix("storage_SD card/") {
-            after.push((format!("sdcard_1234-ABCD/{rest}"), bytes.clone()));
-        }
+    for &(rest, bytes) in &[
+        ("CardDocs/_CON.txt", &b"card console file"[..]),
+        ("CardDocs/added.txt", &b"added on the card"[..]),
+        ("CardDocs/card.txt", &b"card note edited"[..]),
+    ] {
+        after.push((format!("sdcard_1234-ABCD/{rest}"), bytes.to_vec()));
     }
     after.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(user_files(&root), after, "{at}: after");
     assert_eq!(s.copied, 3, "{at}: copied");
     assert_verify_clean(&root, &at);
+    let after_runs = runs(&root);
+    assert_eq!(after_runs.len(), before_runs.len() + 1, "{at}: runs");
+    assert_eq!(
+        &after_runs[..before_runs.len()],
+        &before_runs[..],
+        "{at}: earlier runs changed"
+    );
+    let new = after_runs.last().unwrap();
+    assert!(new.finished, "{at}: new run not finished");
+    let added: Vec<(&str, u64)> = new.added.iter().map(|(p, s)| (p.as_str(), *s)).collect();
+    assert_eq!(
+        added,
+        [
+            ("sdcard_1234-ABCD/CardDocs/_CON.txt", 17),
+            ("sdcard_1234-ABCD/CardDocs/added.txt", 17),
+            ("sdcard_1234-ABCD/CardDocs/card.txt", 16),
+        ],
+        "{at}: added"
+    );
+    assert!(new.replaced.is_empty(), "{at}: replaced {:?}", new.replaced);
+    assert!(new.gone.is_empty(), "{at}: gone {:?}", new.gone);
 }
 
 #[test]
@@ -1409,6 +1468,8 @@ fn transfer_from_the_phone_of_an_old_backup_goes_on_in_its_folder() {
             &quiet,
         )
         .unwrap_or_else(|e| panic!("{at}: transfer: {e}"));
+        // Today case.jpg beside Case.jpg is left out without a word and counted as no failure:
+        // see transfer_names_a_file_the_new_phone_cannot_hold.
         assert_eq!(failed, 0, "{at}: transfer reported a failure: {said}");
         assert_eq!(
             user_files(&root),
@@ -1458,6 +1519,50 @@ fn transfer_from_the_phone_of_an_old_backup_goes_on_in_its_folder() {
             "{at}: picture messages"
         );
     }
+}
+
+#[test]
+#[ignore = "fails today: Transfer leaves out case.jpg beside Case.jpg without a word"]
+fn transfer_names_a_file_the_new_phone_cannot_hold() {
+    let at = "v2.1.2 plain as the source";
+    let (_dir, parent, root) = copy_sample("v2.1.2", "plain");
+    let old_phone = maker_phone(&root, "plain");
+    let target = FakePhone::with_helper();
+    target.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (made, checked) = transfer_check(
+        (&old_phone, "Pixel"),
+        (&target, "New"),
+        &parent,
+        Pick::default(),
+        &quiet,
+    );
+    let (source_root, ran) = made.unwrap_or_else(|| panic!("{at}: no backup for {checked:?}"));
+    let checked = match checked {
+        Ok(said) | Err(said) => said,
+    };
+    assert!(
+        checked.contains("/sdcard/DCIM/case.jpg")
+            && checked.contains("same name apart from capital letters"),
+        "{at}: the check did not name case.jpg: {checked}"
+    );
+
+    let (said, failed) = transfer_now(
+        (&target, "New"),
+        &parent,
+        &source_root,
+        &ran,
+        Pick::default(),
+        false,
+        &quiet,
+    )
+    .unwrap_or_else(|e| panic!("{at}: transfer: {e}"));
+    assert!(
+        said.contains("/sdcard/DCIM/case.jpg")
+            && said.contains("same name apart from capital letters"),
+        "{at}: the transfer did not name case.jpg: {said}"
+    );
+    assert_eq!(failed, 1, "{at}: {said}");
 }
 
 #[test]
@@ -1933,25 +2038,38 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
         )
         .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
         assert_eq!(failed, 0, "{at}: {said}");
-        assert_eq!(
-            phone.file("/sdcard/DCIM/phone.jpg").as_deref(),
-            Some(&b"phone photo"[..]),
-            "{at}: phone file"
-        );
-        assert_eq!(
-            phone
-                .file("/storage/1234-ABCD/CardDocs/card.txt")
-                .as_deref(),
-            Some(&b"card note edited"[..]),
-            "{at}: card note"
-        );
-        assert_eq!(
-            phone
-                .file("/storage/1234-ABCD/CardDocs/added.txt")
-                .as_deref(),
-            Some(&b"added on the card"[..]),
-            "{at}: added card file"
-        );
+        let mut expected: Vec<(String, Vec<u8>)> = vec![
+            (
+                "/sdcard/DCIM/phone.jpg".to_string(),
+                b"phone photo".to_vec(),
+            ),
+            (
+                "/sdcard/Documents/note.txt".to_string(),
+                b"phone note".to_vec(),
+            ),
+            ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
+            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
+            (
+                "/storage/1234-ABCD/CardDocs/_CON.txt".to_string(),
+                b"card console file".to_vec(),
+            ),
+            (
+                "/storage/1234-ABCD/CardDocs/added.txt".to_string(),
+                b"added on the card".to_vec(),
+            ),
+            (
+                "/storage/1234-ABCD/CardDocs/card.txt".to_string(),
+                b"card note edited".to_vec(),
+            ),
+        ];
+        if sample == "file-transfer-by-hand" {
+            expected.push((
+                "/storage/1234-ABCD/CardDocs/_CON (2).txt".to_string(),
+                b"card console file".to_vec(),
+            ));
+        }
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(phone_files(&phone), expected, "{at}: files on the phone");
     }
     for release in MTP_RELEASES {
         let at = format!("{release} card-only");
@@ -1970,17 +2088,20 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
         )
         .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
         assert_eq!(failed, 0, "{at}: {said}");
-        assert_eq!(
-            phone
-                .file("/storage/1234-ABCD/CardOnly/card.txt")
-                .as_deref(),
-            Some(&b"card note"[..]),
-            "{at}: card note"
-        );
-        assert!(
-            phone.file("/sdcard/DCIM/phone.jpg").is_none(),
-            "{at}: card-only restored a phone file"
-        );
+        let mut expected: Vec<(String, Vec<u8>)> = vec![
+            ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
+            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
+            (
+                "/storage/1234-ABCD/CardOnly/_CON.txt".to_string(),
+                b"card console file".to_vec(),
+            ),
+            (
+                "/storage/1234-ABCD/CardOnly/card.txt".to_string(),
+                b"card note".to_vec(),
+            ),
+        ];
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(phone_files(&phone), expected, "{at}: files on the phone");
     }
 }
 
@@ -2006,24 +2127,27 @@ fn restore_an_older_file_transfer_version_brings_back_the_earlier_card_note() {
         .unwrap_or_else(|e| panic!("{at}: older restore: {e}"));
 
         assert_eq!(failed, 0, "{at}: {said}");
-        assert_eq!(
-            phone.file("/sdcard/DCIM/phone.jpg").as_deref(),
-            Some(&b"phone photo"[..]),
-            "{at}: phone file"
-        );
-        assert_eq!(
-            phone
-                .file("/storage/1234-ABCD/CardDocs/card.txt")
-                .as_deref(),
-            Some(&b"card note"[..]),
-            "{at}: earlier card note"
-        );
-        assert!(
-            phone
-                .file("/storage/1234-ABCD/CardDocs/added.txt")
-                .is_none(),
-            "{at}: a file added in the second run was in the first"
-        );
+        let expected: Vec<(String, Vec<u8>)> = vec![
+            (
+                "/sdcard/DCIM/phone.jpg".to_string(),
+                b"phone photo".to_vec(),
+            ),
+            (
+                "/sdcard/Documents/note.txt".to_string(),
+                b"phone note".to_vec(),
+            ),
+            ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
+            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
+            (
+                "/storage/1234-ABCD/CardDocs/_CON.txt".to_string(),
+                b"card console file".to_vec(),
+            ),
+            (
+                "/storage/1234-ABCD/CardDocs/card.txt".to_string(),
+                b"card note".to_vec(),
+            ),
+        ];
+        assert_eq!(phone_files(&phone), expected, "{at}: files on the phone");
     }
 }
 
