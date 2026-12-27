@@ -470,11 +470,13 @@ fn every_branch_push_runs_the_checks() {
 }
 
 /// The jobs of ci.yml that build or test, and wait for no other job.
-const HEAVY_JOBS: [&str; 8] = [
+const HEAVY_JOBS: [&str; 10] = [
     "checks",
     "test-build",
     "windows-lint",
     "linux-tests",
+    "linux-lint",
+    "linux-coverage",
     "drive-tests",
     "linux-packages",
     "fuzz-build",
@@ -1337,7 +1339,8 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
         "ci.yml: the Linux tests must also run without coverage, so a problem with the coverage tool never hides a failed test."
     );
 
-    let step: Vec<&str> = linux
+    let coverage = job(&ci, "linux-coverage");
+    let step: Vec<&str> = coverage
         .iter()
         .skip_while(|l| l.trim() != "- name: Report line coverage")
         .map(|l| l.trim())
@@ -1345,7 +1348,7 @@ fn every_push_reports_line_coverage_and_is_never_stopped_by_it() {
     assert!(
         step.iter().any(|l| l.starts_with("cargo llvm-cov "))
             && step.iter().any(|l| l.contains("GITHUB_STEP_SUMMARY")),
-        "ci.yml: the Linux job must put a line-coverage figure on the page of each run."
+        "ci.yml: the `linux-coverage` job must put a line-coverage figure on the page of each run."
     );
     assert!(
         step.iter()
