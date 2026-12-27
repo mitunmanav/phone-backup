@@ -4,6 +4,7 @@
 //! only ever moved, never copied and deleted, so when it cannot go to a Trash it stays where it
 //! is.
 
+use super::staging::sync;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::OsStrExt;
@@ -127,7 +128,7 @@ fn move_into(path: &Path, trash: &Path, noted: &[u8], deleted: &str) -> Result<P
     let (mut file, info, place) = reserve(trash, name).map_err(|e| cannot(path, &e))?;
     let written = file
         .write_all(trash_info(noted, deleted).as_bytes())
-        .and_then(|()| file.sync_all());
+        .and_then(|()| sync(&file));
     if let Err(e) = written {
         let _ = fs::remove_file(&info);
         return Err(cannot(path, &e));
