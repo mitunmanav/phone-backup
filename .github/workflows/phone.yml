@@ -87,7 +87,8 @@ jobs:
       fail-fast: false
       matrix:
         api-level: [34, 23]
-        # Half of the tests each, every other one, on an emulator of its own.
+        # Half of the tests each, on an emulator of its own. The 3 slowest tests are
+        # split across the two halves; the rest alternate.
         part: [1, 2]
         include:
           - api-level: 34
@@ -112,10 +113,26 @@ jobs:
       - name: Pick this emulator's half of the tests
         env:
           PART: ${{ matrix.part }}
+          SLOW: |
+            backs_up_and_restores_the_seeded_files 1
+            stop_and_unplug_leave_no_half_files_and_a_phone_is_listed_once 2
+            phone_to_phone_moves_only_this_run 2
         run: |
           chmod +x test-programs/phone_backup
           ./test-programs/phone_backup --list --format terse --ignored on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved | sed -n 's/: test$//p' > all.txt
-          awk -v part="$PART" 'NR % 2 == part % 2' all.txt > half.txt
+          awk -v part="$PART" '
+            BEGIN {
+              n = split(ENVIRON["SLOW"], lines, "\n")
+              for (k = 1; k <= n; k++)
+                if (split(lines[k], kv) == 2) pin[kv[1]] = kv[2] + 0
+            }
+            {
+              n = split($0, p, "::")
+              name = p[n]
+              target = (name in pin) ? pin[name] : (++i % 2 == 1 ? 1 : 2)
+              if (target == part + 0) print $0
+            }
+          ' all.txt > half.txt
           echo "$(wc -l < half.txt) of $(wc -l < all.txt) tests:"
           cat half.txt
           test -s half.txt
