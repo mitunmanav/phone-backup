@@ -5,9 +5,7 @@
 use crate::common::{
     FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only,
 };
-use phone_backup::backup::{
-    PHONE_TAG, Pick, adb_backup, load_renamed, mtp_backup, update_sums, verify,
-};
+use phone_backup::backup::{PHONE_TAG, Pick, adb_backup, mtp_backup, update_sums, verify};
 use phone_backup::disk::walk;
 use phone_backup::drill::drill;
 use phone_backup::estimate::{held_apps, held_files};
@@ -29,7 +27,7 @@ use phone_backup::tools::{
     chosen_on_phone, delete_copies, delete_from_phone, duplicates, heic_to_jpg, match_on_phone,
     merge_contacts, unmerge_contacts,
 };
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
@@ -296,6 +294,81 @@ fn user_files(root: &Path) -> Vec<(String, Vec<u8>)> {
     out
 }
 
+/// The files the maker's phone left in the plain sample, with their bytes.
+fn plain_backup_files() -> Vec<(String, Vec<u8>)> {
+    let files: Vec<(&str, Vec<u8>)> = vec![
+        ("apps/com.example.tiny/base.apk", b"tiny apk".to_vec()),
+        ("apps/com.example.tiny/pieces.txt", b"base.apk\t8\n".to_vec()),
+        (
+            "data/calendar.json",
+            b"[\n{\"allDay\":\"0\",\"calendar_displayName\":\"Personal\",\"dtend\":\"1700003600\",\"dtstart\":\"1700000000\",\"title\":\"Meeting\"}\n]\n".to_vec(),
+        ),
+        (
+            "data/calendar.txt",
+            b"Row: 0 title=Meeting, dtstart=1700000000, dtend=1700003600, allDay=0, eventLocation=NULL, description=NULL, rrule=NULL\n".to_vec(),
+        ),
+        (
+            "data/call_log.json",
+            b"[\n{\"date\":\"1700000000\",\"duration\":\"60\",\"number\":\"+15550100\",\"type\":\"1\"}\n]\n".to_vec(),
+        ),
+        (
+            "data/call_log.txt",
+            b"Row: 0 number=+15550100, name=NULL, date=1700000000, duration=60, type=1\n".to_vec(),
+        ),
+        (
+            "data/contacts.json",
+            b"[\n{\"contact_id\":\"1\",\"data1\":\"Ann Lee\",\"display_name\":\"Ann Lee\",\"mimetype\":\"vnd.android.cursor.item/name\",\"raw_contact_id\":\"1\"},\n{\"contact_id\":\"1\",\"data1\":\"+1 555 0100\",\"display_name\":\"Ann Lee\",\"mimetype\":\"vnd.android.cursor.item/phone_v2\",\"raw_contact_id\":\"1\"},\n{\"contact_id\":\"2\",\"data1\":\"Ann Lee\",\"display_name\":\"Ann Lee\",\"mimetype\":\"vnd.android.cursor.item/name\",\"raw_contact_id\":\"2\"},\n{\"contact_id\":\"2\",\"data1\":\"+1 555 0100\",\"display_name\":\"Ann Lee\",\"mimetype\":\"vnd.android.cursor.item/phone_v2\",\"raw_contact_id\":\"2\"},\n{\"contact_id\":\"3\",\"data1\":\"Bob Ray\",\"display_name\":\"Bob Ray\",\"mimetype\":\"vnd.android.cursor.item/name\",\"raw_contact_id\":\"3\"},\n{\"contact_id\":\"3\",\"data1\":\"bob@example.com\",\"display_name\":\"Bob Ray\",\"mimetype\":\"vnd.android.cursor.item/email_v2\",\"raw_contact_id\":\"3\"}\n]\n".to_vec(),
+        ),
+        (
+            "data/contacts.txt",
+            b"Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/name, display_name=Ann Lee, data1=Ann Lee\nRow: 1 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100\nRow: 2 contact_id=2, mimetype=vnd.android.cursor.item/name, display_name=Ann Lee, data1=Ann Lee\nRow: 3 contact_id=2, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann Lee, data1=+1 555 0100\nRow: 4 contact_id=3, mimetype=vnd.android.cursor.item/name, display_name=Bob Ray, data1=Bob Ray\nRow: 5 contact_id=3, mimetype=vnd.android.cursor.item/email_v2, display_name=Bob Ray, data1=bob@example.com\n".to_vec(),
+        ),
+        (
+            "data/contacts.vcf",
+            b"BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann Lee\r\nN:;Ann Lee;;;\r\nTEL:+1 555 0100\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann Lee\r\nN:;Ann Lee;;;\r\nTEL:+1 555 0100\r\nEND:VCARD\r\nBEGIN:VCARD\r\nVERSION:3.0\r\nFN:Bob Ray\r\nN:;Bob Ray;;;\r\nEMAIL:bob@example.com\r\nEND:VCARD\r\n".to_vec(),
+        ),
+        (
+            "data/mms.txt",
+            b"Row: 0 _id=1, date=1700000000, msg_box=1, sub=NULL\n\nParts:\nRow: 0 _id=1, mid=1, ct=image/jpeg, cl=tiny.jpg, text=NULL\nRow: 1 _id=2, mid=1, ct=text/plain, cl=text_0.txt, text=A tiny picture\n\nAddresses:\nRow: 0 msg_id=1, address=+15550100, type=137\n".to_vec(),
+        ),
+        (
+            "data/mms/1_tiny.jpg",
+            b"tinyjpg".to_vec(),
+        ),
+        (
+            "data/mms/parts.txt",
+            b"1\t1\t1700000000\t7\t1_tiny.jpg\n".to_vec(),
+        ),
+        (
+            "data/sms.json",
+            b"[\n{\"address\":\"+15550100\",\"body\":\"Hello there\",\"date\":\"1700000000\",\"read\":\"1\",\"seen\":\"1\",\"type\":\"1\"}\n]\n".to_vec(),
+        ),
+        (
+            "data/sms.txt",
+            b"Row: 0 address=+15550100, date=1700000000, type=1, body=Hello there\n".to_vec(),
+        ),
+        ("files/DCIM/Case.jpg", b"upper case photo".to_vec()),
+        ("files/DCIM/case (2).jpg", b"lower case photo".to_vec()),
+        ("files/DCIM/photo.jpg", b"photo one edited".to_vec()),
+        ("files/DCIM/tiny.heic", TWO_COLORS.to_vec()),
+        ("files/Documents/a_b.txt", b"colon name".to_vec()),
+        ("files/Documents/added.txt", b"added in run two".to_vec()),
+        ("files/Documents/note.txt", b"a note".to_vec()),
+        ("files/Documents/same-two.bin", b"duplicate bytes".to_vec()),
+        ("files/Download/data.bin", b"download data".to_vec()),
+        ("files/Download/remove-me.bin", b"removed later".to_vec()),
+        ("files/Download/same-one.bin", b"duplicate bytes".to_vec()),
+        (
+            "sdcard_1234-ABCD/Pictures/card.jpg",
+            b"card photo".to_vec(),
+        ),
+    ];
+    files
+        .into_iter()
+        .map(|(path, bytes)| (path.to_string(), bytes))
+        .collect()
+}
+
 fn expected_after(
     before: &[(String, Vec<u8>)],
     changes: &[(&str, &[u8])],
@@ -557,7 +630,9 @@ fn changing_scope_password_and_recovery_key_keeps_every_old_file() {
         assert!(!has_password(&root), "{at}: still has a password");
         assert_eq!(user_files(&root), before, "{at}: after removing password");
         assert_verify_clean(&root, &at);
-        for path in walk(&root.join("files"), |_| false).files {
+        let walked = walk(&root.join("files"), |_| false).files;
+        assert_eq!(walked.len(), 12, "{at}: files in the folder");
+        for path in walked {
             assert!(
                 !phone_backup::store::is_sealed(&path.path),
                 "{at}: still sealed: {}",
@@ -765,6 +840,7 @@ fn next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release() {
         let phone = maker_phone(&root, "used");
         set_phone_tag(&phone, &root);
         change_note_on_phone(&phone, &root);
+        let before = user_files(&root);
         let summary = adb_backup(&phone, "Pixel", &parent, Pick::default(), &quiet)
             .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
         assert!(
@@ -772,7 +848,9 @@ fn next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release() {
             "{at}: errors {:?}",
             summary.errors
         );
-        if sample_phone_tag(&root).is_some() {
+        let changes: &[(&str, &[u8])] = &[("files/Documents/note.txt", b"note, edited again")];
+        let stays = !matches!(release, "v2.0.0" | "v2.0.1");
+        if stays {
             assert_eq!(
                 summary.root, root,
                 "{at}: did not stay in the renamed folder"
@@ -783,14 +861,32 @@ fn next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release() {
                 "{at}: copied; added {:?}, replaced {:?}",
                 new.added, new.replaced
             );
+            let adds: &[(&str, &[u8])] = &[("files/Download/same-one.bin", b"duplicate bytes")];
+            assert_eq!(
+                user_files(&root),
+                expected_after(&before, changes, adds),
+                "{at}: files after the backup"
+            );
         } else {
             let new = parent.join("Pixel_FAKE0001");
             assert_eq!(summary.root, new, "{at}: expected a new folder");
-            assert!(
-                root.join("files/DCIM/photo.jpg").is_file(),
-                "{at}: old backup changed"
-            );
+            assert_eq!(user_files(&root), before, "{at}: old backup changed");
+            let mut on_phone = expected_after(&plain_backup_files(), changes, &[]);
+            on_phone.retain(|(p, _)| p != "files/Download/remove-me.bin");
+            assert_eq!(user_files(&new), on_phone, "{at}: the new folder");
         }
+        let mut folders: Vec<String> = fs::read_dir(&parent)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        folders.sort();
+        let expected_folders: Vec<&str> = if stays {
+            vec!["Renamed phone"]
+        } else {
+            vec!["Pixel_FAKE0001", "Renamed phone"]
+        };
+        assert_eq!(folders, expected_folders, "{at}: backup folders");
     }
 }
 
@@ -953,7 +1049,6 @@ fn next_mtp_backup_goes_on_in_plain_made_over_usb_debugging() {
     for release in RELEASES {
         let at = format!("{release} plain");
         let (_dir, parent, root) = copy_sample(release, "plain");
-        let original = user_files(&root);
         if let Some(tag) = sample_phone_tag(&root) {
             phone_guard.put(0, &[(".phone-backup-id", format!("{tag}\n").as_bytes())]);
         } else {
@@ -979,16 +1074,13 @@ fn next_mtp_backup_goes_on_in_plain_made_over_usb_debugging() {
         assert_eq!(s.root, root, "{at}: started another folder");
         assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
         assert_verify_clean(&root, &at);
-        for (path, bytes) in original {
-            assert_eq!(
-                user_files(&root)
-                    .iter()
-                    .find(|(p, _)| *p == path)
-                    .map(|(_, b)| b.clone()),
-                Some(bytes),
-                "{at}: {path} changed"
-            );
-        }
+        // Each mode names the card's folder its own way, so the card's files are saved once more.
+        let mut expected = plain_backup_files();
+        expected.push((
+            "storage_SD card/Pictures/card.jpg".to_string(),
+            b"card photo".to_vec(),
+        ));
+        assert_eq!(user_files(&root), expected, "{at}: backup files");
     }
 }
 
@@ -998,6 +1090,26 @@ fn next_usb_backup_after_old_file_transfer_goes_on_in_its_folder() {
         let at = format!("{release} file-transfer");
         let (_dir, parent, old_root) = copy_sample(release, "file-transfer");
         let root = old_root.clone();
+        let expected: Vec<(String, Vec<u8>)> = vec![
+            ("files/DCIM/phone.jpg".to_string(), b"phone photo".to_vec()),
+            (
+                "files/Documents/note.txt".to_string(),
+                b"phone note".to_vec(),
+            ),
+            (
+                "storage_SD card/CardDocs/_CON.txt".to_string(),
+                b"card console file".to_vec(),
+            ),
+            (
+                "storage_SD card/CardDocs/added.txt".to_string(),
+                b"added on the card".to_vec(),
+            ),
+            (
+                "storage_SD card/CardDocs/card.txt".to_string(),
+                b"card note edited".to_vec(),
+            ),
+        ];
+        assert_eq!(user_files(&root), expected, "{at}: before");
         let tag = sample_phone_tag(&root).unwrap();
         let phone = FakePhone::new();
         phone.put(ID_FILE, format!("{tag}\n"));
@@ -1036,6 +1148,16 @@ fn next_usb_backup_after_old_file_transfer_goes_on_in_its_folder() {
             .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
         assert_eq!(s.root, root, "{at}: started another folder");
         assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
+        // Each mode names the card's folder its own way, so the card's files are saved once more.
+        let mut after = expected.clone();
+        for (path, bytes) in &expected {
+            if let Some(rest) = path.strip_prefix("storage_SD card/") {
+                after.push((format!("sdcard_1234-ABCD/{rest}"), bytes.clone()));
+            }
+        }
+        after.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(user_files(&root), after, "{at}: after");
+        assert_eq!(s.copied, 3, "{at}: copied");
         assert_verify_clean(&root, &at);
     }
 }
@@ -1096,61 +1218,62 @@ fn restore_everything_on_an_empty_phone_for_old_backups() {
                     && said.contains("same name apart from capital letters"),
                 "{at}: did not name the case twin: {said}"
             );
+            let mut expected_files: Vec<(String, Vec<u8>)> = plain_backup_files()
+                .into_iter()
+                .filter_map(|(rel, bytes)| {
+                    let phone = if rel == "files/DCIM/case (2).jpg" {
+                        return None;
+                    } else if rel == "files/Documents/a_b.txt" {
+                        "/sdcard/Documents/a:b.txt".to_string()
+                    } else if let Some(rest) = rel.strip_prefix("files/") {
+                        format!("/sdcard/{rest}")
+                    } else {
+                        let rest = rel.strip_prefix("sdcard_")?;
+                        let (card, path) = rest.split_once('/').unwrap();
+                        format!("/storage/{card}/{path}")
+                    };
+                    Some((phone, bytes))
+                })
+                .collect();
+            expected_files.push(("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()));
+            match sample {
+                "cut-off" => {
+                    expected_files.retain(|(p, _)| p != "/sdcard/Documents/added.txt");
+                }
+                "used" => {
+                    expected_files.retain(|(p, _)| p != "/sdcard/Download/same-one.bin");
+                    expected_files.push((
+                        "/sdcard/Documents/from-second.txt".to_string(),
+                        b"from the second backup".to_vec(),
+                    ));
+                }
+                _ => {}
+            }
+            if extra_text(sample) {
+                expected_files.push((
+                    "/sdcard/Documents/after-password.txt".to_string(),
+                    b"copied after password".to_vec(),
+                ));
+            }
+            expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+            let restored_files: Vec<(String, Vec<u8>)> = new
+                .paths()
+                .into_iter()
+                .map(|path| {
+                    let bytes = new.file(&path).unwrap();
+                    (path, bytes)
+                })
+                .collect();
+            assert_eq!(restored_files, expected_files, "{at}: restored files");
             assert_eq!(
-                new.file("/sdcard/DCIM/photo.jpg").as_deref(),
-                Some(&b"photo one edited"[..]),
-                "{at}: photo"
+                new.installed(),
+                vec![vec!["base.apk".to_string()]],
+                "{at}: installed apps"
             );
             assert_eq!(
-                new.file("/sdcard/DCIM/tiny.heic").as_deref(),
-                Some(TWO_COLORS),
-                "{at}: tiny.heic"
-            );
-            assert_eq!(
-                new.file("/sdcard/DCIM/Case.jpg").as_deref(),
-                Some(&b"upper case photo"[..]),
-                "{at}: Case.jpg"
-            );
-            assert!(
-                new.file("/sdcard/DCIM/case.jpg").is_none(),
-                "{at}: case twin was put back"
-            );
-            assert_eq!(
-                new.file("/sdcard/Documents/a:b.txt").as_deref(),
-                Some(&b"colon name"[..]),
-                "{at}: a:b.txt"
-            );
-            assert!(new.file("/sdcard/Documents/a_b.txt").is_none(), "{at}");
-            assert_eq!(
-                new.file("/sdcard/Download/remove-me.bin").as_deref(),
-                Some(&b"removed later"[..]),
-                "{at}: removed file not in backup"
-            );
-            assert_eq!(
-                new.file("/storage/1234-ABCD/Pictures/card.jpg").as_deref(),
-                Some(&b"card photo"[..]),
-                "{at}: card file"
-            );
-            assert_eq!(
-                new.file("/sdcard/Documents/added.txt").is_some(),
-                sample != "cut-off",
-                "{at}: added.txt"
-            );
-            assert_eq!(
-                new.file("/sdcard/Documents/after-password.txt").as_deref(),
-                extra_text(sample).then_some(&b"copied after password"[..]),
-                "{at}: after-password.txt"
-            );
-            assert_eq!(
-                new.file("/sdcard/Documents/from-second.txt").as_deref(),
-                (sample == "used").then_some(&b"from the second backup"[..]),
-                "{at}: from-second.txt"
-            );
-            assert!(
-                new.installed()
-                    .iter()
-                    .any(|files| files.iter().any(|f| f == "base.apk")),
-                "{at}: app not installed"
+                new.installed_bytes(),
+                [[b"tiny apk".to_vec()]],
+                "{at}: the app's bytes"
             );
             let expected = maker_personal(extra_text(sample));
             assert_eq!(
@@ -1852,30 +1975,21 @@ fn prune_old_backup_and_estimate_what_it_holds() {
 }
 
 fn phone_with_backup_files(root: &Path) -> FakePhone {
-    let renamed: BTreeMap<String, String> = load_renamed(root)
-        .unwrap()
-        .into_iter()
-        .map(|(local, remote)| (local.as_str().to_string(), remote))
-        .collect();
     let phone = FakePhone::new();
-    for (local, _size, _mtime) in backup_files(root, None).unwrap() {
-        let rel = local
-            .strip_prefix(root)
-            .unwrap()
-            .to_string_lossy()
-            .replace('\\', "/");
-        let remote = if let Some(remote) = renamed.get(&rel) {
-            remote.clone()
-        } else if let Some(rest) = rel.strip_prefix("files/") {
-            format!("/sdcard/{rest}")
-        } else if let Some(rest) = rel.strip_prefix("sdcard_") {
-            let (card, path) = rest.split_once('/').unwrap();
-            format!("/storage/{card}/{path}")
-        } else {
-            continue;
+    for (rel, bytes) in plain_backup_files() {
+        let remote = match rel.as_str() {
+            "files/DCIM/case (2).jpg" => "/sdcard/DCIM/case.jpg".to_string(),
+            "files/Documents/a_b.txt" => "/sdcard/Documents/a:b.txt".to_string(),
+            "sdcard_1234-ABCD/Pictures/card.jpg" => {
+                "/storage/1234-ABCD/Pictures/card.jpg".to_string()
+            }
+            _ => match rel.strip_prefix("files/") {
+                Some(rest) => format!("/sdcard/{rest}"),
+                None => continue,
+            },
         };
-        let bytes = read_file(&local).unwrap();
-        phone.put(&remote, &*bytes);
+        let at = stored_mtime(root, &rel).unwrap_or(TIME + 120);
+        phone.put_at(&remote, bytes, at);
     }
     phone
 }
@@ -1884,9 +1998,24 @@ fn phone_with_backup_files(root: &Path) -> FakePhone {
 fn free_up_space_frees_same_files_and_keeps_a_changed_one_in_old_backups() {
     for release in RELEASES {
         let at = format!("{release} plain");
+        let all_phone_paths = [
+            "/sdcard/DCIM/Case.jpg",
+            "/sdcard/DCIM/case.jpg",
+            "/sdcard/DCIM/photo.jpg",
+            "/sdcard/DCIM/tiny.heic",
+            "/sdcard/Documents/a:b.txt",
+            "/sdcard/Documents/added.txt",
+            "/sdcard/Documents/note.txt",
+            "/sdcard/Documents/same-two.bin",
+            "/sdcard/Download/data.bin",
+            "/sdcard/Download/remove-me.bin",
+            "/sdcard/Download/same-one.bin",
+            "/storage/1234-ABCD/Pictures/card.jpg",
+        ];
         for changed in [false, true] {
             let (_dir, _parent, root) = copy_sample(release, "plain");
             let phone = phone_with_backup_files(&root);
+            assert_eq!(phone.paths(), all_phone_paths, "{at}: phone files");
             if changed {
                 phone.put("/sdcard/DCIM/photo.jpg", "PHOTO one edited");
             }
@@ -1896,29 +2025,44 @@ fn free_up_space_frees_same_files_and_keeps_a_changed_one_in_old_backups() {
                 .map(|f| f.0)
                 .collect();
             let wanted = chosen_on_phone(&root, &chosen).unwrap();
-            assert!(!wanted.is_empty(), "{at}: nothing wanted");
             let (matched, left) = match_on_phone(&phone, &root, &wanted).unwrap();
-            if changed {
-                assert_eq!(
-                    (matched.len(), left),
-                    (wanted.len() - 1, 1),
-                    "{at}: changed match"
-                );
-            } else {
-                assert_eq!((matched.len(), left), (wanted.len(), 0), "{at}: same match");
-            }
+            let mut matched_paths: Vec<String> =
+                matched.iter().map(|(path, ..)| path.clone()).collect();
+            matched_paths.sort();
+            let expected_matched: Vec<&str> = all_phone_paths
+                .iter()
+                .copied()
+                .filter(|p| *p != "/sdcard/DCIM/case.jpg")
+                .filter(|p| !changed || *p != "/sdcard/DCIM/photo.jpg")
+                .collect();
+            assert_eq!(matched_paths, expected_matched, "{at}: matched");
+            assert_eq!(left, usize::from(changed), "{at}: left count");
             let said = delete_from_phone(&phone, &root, &matched)
                 .unwrap_or_else(|e| panic!("{at}: delete: {e}"));
             assert!(said.starts_with("Deleted "), "{at}: {said}");
+            assert_eq!(
+                phone.file("/sdcard/DCIM/case.jpg").as_deref(),
+                Some(&b"lower case photo"[..]),
+                "{at}: the case twin"
+            );
             if changed {
-                assert_eq!(phone.paths(), ["/sdcard/DCIM/photo.jpg"], "{at}: {said}");
+                assert_eq!(
+                    phone.paths(),
+                    ["/sdcard/DCIM/case.jpg", "/sdcard/DCIM/photo.jpg"],
+                    "{at}: {said}"
+                );
                 assert_eq!(
                     phone.file("/sdcard/DCIM/photo.jpg").as_deref(),
                     Some(&b"PHOTO one edited"[..]),
                     "{at}"
                 );
             } else {
-                assert!(phone.paths().is_empty(), "{at}: left {:?}", phone.paths());
+                assert_eq!(
+                    phone.paths(),
+                    ["/sdcard/DCIM/case.jpg"],
+                    "{at}: left {:?}",
+                    phone.paths()
+                );
             }
         }
     }
@@ -2037,19 +2181,17 @@ fn cut_off_old_backup_is_finished_and_run_one_is_kept() {
         let before = runs(&root);
         assert_eq!(before.len(), 2, "{at}: runs before");
         assert!(!before[1].finished, "{at}: second run finished");
-        let run_one_files: Vec<(String, Vec<u8>)> = before[0]
-            .added
-            .iter()
-            .map(|(path, _)| {
-                let local = file_as_of(&root, Some(&before[0].name), path.as_str())
-                    .unwrap_or_else(|e| panic!("{at}: as of run one {}: {e}", path))
-                    .unwrap_or_else(|| panic!("{at}: run one file missing: {path}"));
-                (
-                    path.as_str().to_string(),
-                    read_file(&local).unwrap().to_vec(),
-                )
+        let run_one_files: Vec<(String, Vec<u8>)> = plain_backup_files()
+            .into_iter()
+            .filter(|(path, _)| path != "files/Documents/added.txt")
+            .map(|(path, bytes)| match path.as_str() {
+                "files/DCIM/photo.jpg" => (path, b"photo one".to_vec()),
+                _ => (path, bytes),
             })
             .collect();
+        let added: Vec<&str> = before[0].added.iter().map(|(p, _)| p.as_str()).collect();
+        let expected: Vec<&str> = run_one_files.iter().map(|(p, _)| p.as_str()).collect();
+        assert_eq!(added, expected, "{at}: run one added files");
         let phone = maker_phone(&root, "cut-off");
         let summary = adb_backup(&phone, "Pixel", &parent, Pick::default(), &quiet)
             .unwrap_or_else(|e| panic!("{at}: backup: {e}"));

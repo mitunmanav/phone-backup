@@ -43,6 +43,13 @@ The plan was reviewed before any code was written; every point below was then ch
   the real reason, also that of the sizes, and "Try again"; "Turn on USB debugging" only when no phone
   is connected that way. Partly read (File transfer mode ignores `skipped` today) says so, and no row
   can be unticked out of "All folders": a list with holes never stands in for all.
+- With more than one phone connected no row can be unticked out of "All folders" either: the list is
+  the first phone's, and the choice holds for every phone, so a folder only the second one has would
+  be left out in silence.
+- The sizes are added to the list of folders and never replace it: they come from files, so a folder
+  that is empty today would be missing, and then left out once it holds something.
+- In File transfer mode the list goes when that phone does, and an answer asked for before that is not
+  taken: another phone can have the same name.
 - "Try again" does not wait for `measure_after`, and starts nothing while a job or a read runs.
 
 **A3. The time left** comes only from progress that was seen to move: at least twice, some seconds
@@ -124,12 +131,16 @@ until 2.1.1.
 
 **B10. Verify after Fix contacts** says one file could not be checked, in every release, also after the
 next backup: `data/contacts-merged.vcf` has no checksum. The app made it from `contacts.vcf` and can
-make it again, so Verify leaves it out, plain or locked, as it does `exports` and `jpg`.
+make it again, so Verify does not count it among the files without a checksum, plain or locked. When it
+has one, as after "Copy files into another backup", it is checked like any other file.
+`verify_of_old_used_says_what_the_old_release_said` expects today's complaint and changes with it.
 
 **B11. A backup renamed in 2.0.x** is not found again: those releases save no phone ID in the folder,
 only Android's, and only the folder with the phone's own name is asked for that. The next backup then
 copies everything into a new folder. Over USB debugging, one folder without a phone ID whose Android ID
 is exactly this phone's is taken, whatever its name; with two such folders, or none, all is as today.
+`next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release` then expects the old folder, and
+no second one, for every release.
 
 When `claude/storage-check` joins: its move of the settings must also carry `auto`, `auto_picks`,
 `drills` and `speeds`, and keep keys it does not know.
@@ -168,8 +179,9 @@ checklist has a step for it.
 
 ## Where it stands (28 December 2026)
 
-Done, each reviewed and with all tests passing: the samples, the tests that take them through 2.2, A1
-and A7. Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away.
+Done, with all tests passing: the samples, the tests that take them through 2.2, A1 and A7. The samples
+and those tests were first reviewed on 28 December, after they were saved; what that found is put right
+in them, and in A2, B10 and B11 above. Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away.
 
 Next is A2, not begun. Its reviewer also looks at `begin_sizes_reading` and `held_more` in ccbeea0,
 which were changed after the review. The rest of Part A comes before Part B (the owner's wish).
@@ -192,3 +204,7 @@ goes on in an old folder, of 2.1.2 opening a 2.2 backup, and File transfer sampl
 - Time left of a restore by bytes: a restore counts files, so a big last file can still make it
   wrong. Later.
 - A time limit for installing the helper: the phone may be asking the user, and the page says so.
+- The files of an SD card are saved once more when a phone backed up over USB debugging is then backed up
+  in File transfer mode, or the other way round, in every release: `sdcard_1234-ABCD` and
+  `storage_SD card` are two folders. Nothing is lost, it costs room. File transfer mode does not say for
+  sure which card it is, so joining the two is the owner's choice. Two tests hold today's result.

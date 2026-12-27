@@ -19,3 +19,10 @@ worth something as that release left it. `.gitattributes` keeps their bytes as t
 To make them again: unpack the release (`git archive <tag>`), put its `make_sample.rs.txt` in
 `tests/it/make_sample.rs` with a `mod make_sample;` line in `tests/it/main.rs`, set `PB_SAMPLE_OUT` to
 an empty folder and run `cargo test --test it -- --ignored make_samples`.
+
+For 2.1.1 and 2.1.2, first take `cheap-test-passwords` out of the release's `[dev-dependencies]`;
+then passwords are made with the settings the shipped program uses.
+
+`settings.txt` is made on its own: put the commented-out test at the end of `make_sample.rs.txt`
+into `src/app/prefs.rs` of that release, set `PB_SAMPLE_OUT` to the folder and run
+`cargo test --bin phone-backup -- prefs::make_settings_sample --ignored --exact`.

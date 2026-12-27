@@ -168,8 +168,10 @@ fn only_contacts_never_reads_sizes_and_checks_room_for_nothing_new() {
 
     assert!(!called.get(), "no sizes are read for contacts alone");
     // The drive's free room changes while other tests write, so only the kind is known.
-    assert!(
+    let known = phone_backup::disk::space_on(dest.path()).is_some();
+    assert_eq!(
         !matches!(found.room, Room::Unknown),
+        known,
         "the room is still looked at: {:?}",
         found.room
     );

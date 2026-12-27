@@ -1,0 +1,29 @@
+{
+  "added": [
+    {
+      "path": "files/Documents/after-password.txt.pbenc",
+      "size": 21
+    }
+  ],
+  "finished": true,
+  "gone": [
+    "files/Download/remove-me.bin.pbenc"
+  ],
+  "how": "USB or Wi-Fi",
+  "phone_times": false,
+  "replaced": [
+    {
+      "path": "data/sms.json.pbenc",
+      "sha256": "84075a6f62cf04d400ebd7df98df776f5b5ef97bfa176f14c6da99f6f9f8eaaf",
+      "size": 154
+    },
+    {
+      "path": "data/sms.txt.pbenc",
+      "sha256": "844ebd6ac0d72b4c7cc473dba34f1e7705fd23b82f323cbc9cca99dded1bfb11",
+      "size": 120
+    }
+  ],
+  "seq": 4,
+  "started": 1798398160,
+  "version": 1
+}

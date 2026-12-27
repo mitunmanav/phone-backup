@@ -119,6 +119,8 @@ struct State {
     /// For each push, how many plain copies pushed before it were still on the computer then.
     left_at_push: Vec<usize>,
     installed: Vec<Vec<String>>,
+    /// The bytes of each file of `installed`, in the same order.
+    installed_bytes: Vec<Vec<Vec<u8>>>,
     /// The next install fails because Stop is pressed while it runs.
     stop_in_install: bool,
     /// Airplane mode as `cmd connectivity airplane-mode` reads and sets it; None on a phone
@@ -1010,6 +1012,11 @@ impl FakePhone {
         self.state().installed.clone()
     }
 
+    /// The bytes of the files each install was given, as `installed` names them.
+    pub fn installed_bytes(&self) -> Vec<Vec<Vec<u8>>> {
+        self.state().installed_bytes.clone()
+    }
+
     fn run(&self, line: &str) -> Result<String, String> {
         let mut s = self.state();
         if s.line_cut.is_some_and(|n| s.lines.len() >= n) {
@@ -1331,6 +1338,8 @@ impl Device for FakePhone {
             .map(|a| a.file_name().unwrap_or_default().to_string_lossy().into())
             .collect();
         s.installed.push(names);
+        let bytes = apks.iter().map(|a| fs::read(a).unwrap()).collect();
+        s.installed_bytes.push(bytes);
         Ok(())
     }
 
