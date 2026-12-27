@@ -13,11 +13,12 @@ on:
 permissions:
   contents: read
 
-# Built dependencies are kept between runs (rust-cache). Only main's runs save them: a branch can
-# read the caches of main and its own, never another branch's, and every branch saving its own
-# went over GitHub's 10 GB, which threw main's away. So a new branch found none and its Windows
-# checks took up to 44 minutes, not 15. When main has none (a new Rust version, or a week without a run),
-# start CI by hand on main once.
+# Built dependencies are kept between runs (rust-cache). Only main's and dev/* branches' runs save
+# them: a branch push can read main's cache and its own (a pull request can also read its base
+# branch's), never another branch's. Every branch saving its own went over GitHub's 10 GB, which
+# threw main's away, so a new branch found none and its Windows checks took up to 44 minutes, not
+# 15. When main or a dev branch has none (a new Rust version, or a week without a run), start CI
+# by hand on that branch once.
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
@@ -85,7 +86,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -167,8 +168,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Only main's runs save it: branches read main's.
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Only main and dev/* runs save it: branch pushes read main's or their own; PRs also read their base.
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Build release binary
         run: cargo build --locked --release
@@ -215,7 +216,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -332,7 +333,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # The window program and the library, with every test, as the Windows job checks them.
       - name: Run Clippy
@@ -475,7 +476,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Build the tests
         run: |
@@ -781,7 +782,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Build the program
         run: |
@@ -867,7 +868,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
           workspaces: fuzz
 
       - name: Build every fuzz target
