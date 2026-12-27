@@ -463,6 +463,150 @@ fn a_file_goes_back_in_a_version_from_before_the_one_with_the_same_name_in_capit
 }
 
 #[test]
+fn an_older_version_goes_back_though_the_latest_copy_is_damaged() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "first");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/DCIM/a.jpg", "second", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    // A sealed copy cut off so short that its own size cannot be told.
+    let latest = root.join("files/DCIM/a.jpg");
+    fs::remove_file(&latest).unwrap();
+    fs::write(root.join("files/DCIM/a.jpg.pbenc"), "x").unwrap();
+    let old = file_as_of(&root, Some(&first), "files/DCIM/a.jpg");
+    let picked: std::collections::HashSet<_> = [old.unwrap().unwrap()].into_iter().collect();
+
+    for only in [None, Some(&picked)] {
+        let new = FakePhone::new();
+        let version = Some(first.as_str());
+        let (said, _) = restore_version(
+            &new,
+            "Pixel",
+            &root,
+            files_only(),
+            only,
+            version,
+            false,
+            &quiet,
+        )
+        .unwrap();
+
+        let bytes = new.file("/sdcard/DCIM/a.jpg");
+        assert_eq!(bytes.as_deref(), Some(&b"first"[..]), "{said}");
+    }
+}
+
+#[test]
+fn a_file_goes_back_from_the_version_that_held_only_its_copy_of_the_other_mode() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/note.txt", "note");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/storage/1234-ABCD/a.jpg", "photo", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    // Saved in File transfer mode in the first run: the other copy came only with the second.
+    put(&root, &[("storage_SD card/a.jpg", "photo")]);
+    let copy = root.join("storage_SD card/a.jpg");
+    update_sums(&root, &[], &[copy], &quiet).unwrap();
+    let new = FakePhone::new();
+    new.put("/storage/1234-ABCD/.on-phone", "");
+
+    let version = Some(first.as_str());
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        version,
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    let bytes = new.file("/storage/1234-ABCD/a.jpg");
+    assert_eq!(bytes.as_deref(), Some(&b"photo"[..]), "{said}");
+}
+
+#[test]
+fn a_picked_locked_copy_is_the_one_asked_for_beside_a_plain_one() {
+    let dest = folder();
+    let root = dest.path();
+    put(root, &[("files/a.jpg", "photo")]);
+    set_password(root, "pw", Scope::All).unwrap();
+    protect(root, &quiet).unwrap();
+    let sealed = root.join("files/a.jpg.pbenc");
+    fs::write(root.join("files/a.jpg"), "left over").unwrap();
+    let only: std::collections::HashSet<_> = [sealed.clone()].into_iter().collect();
+    update_sums(root, &[], &[sealed], &quiet).unwrap();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+    forget(root);
+
+    assert_eq!(failed, 0, "{said}");
+    let bytes = phone.file("/sdcard/a.jpg");
+    assert_eq!(bytes.as_deref(), Some(&b"photo"[..]), "{said}");
+}
+
+#[test]
+fn a_picked_file_is_named_when_the_whole_folder_of_files_is_gone() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let file = root.join("files/DCIM/Camera/a.jpg");
+    let only: std::collections::HashSet<_> = [file].into_iter().collect();
+    fs::remove_dir_all(root.join("files")).unwrap();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, &root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.contains("/sdcard/DCIM/Camera/a.jpg"), "{said}");
+}
+
+/// The copy saved over USB debugging wins, but with no checksum it may not be whole.
+#[test]
+fn the_other_copy_of_a_file_goes_back_when_the_first_has_no_checksum() {
+    let rels = ["sdcard_1234-ABCD/a.jpg", "storage_SD card/a.jpg"];
+    for (whole, picked) in [(true, true), (true, false), (false, true)] {
+        let at = format!("whole {whole}, picked {picked}");
+        let dest = folder();
+        let root = dest.path();
+        put(
+            root,
+            &[(rels[0], "cut"), (rels[1], "whole"), ("files/b.txt", "b")],
+        );
+        let both = rels.map(|rel| root.join(rel));
+        let mut summed = vec![root.join("files/b.txt")];
+        summed.extend(whole.then(|| both[1].clone()));
+        update_sums(root, &[], &summed, &quiet).unwrap();
+        let only = picked.then(|| both.into_iter().collect());
+        let phone = FakePhone::new();
+        phone.put("/storage/1234-ABCD/.on-phone", "");
+
+        let (said, failed) =
+            restore_files(&phone, root, only.as_ref(), None, false, &quiet).unwrap();
+
+        let bytes = phone.file("/storage/1234-ABCD/a.jpg");
+        assert_eq!(
+            bytes.as_deref(),
+            whole.then_some(&b"whole"[..]),
+            "{at}: {said}"
+        );
+        assert_eq!(failed, if whole { 1 } else { 2 }, "{at}: {said}");
+        assert!(
+            said.contains("the backup has no checksum for them"),
+            "{at}: {said}"
+        );
+        assert!(!said.contains("goes back instead"), "{at}: {said}");
+    }
+}
+
+#[test]
 fn a_picked_file_that_is_gone_is_named_and_counted() {
     let dest = folder();
     let root = dest.path();
