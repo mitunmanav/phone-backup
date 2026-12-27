@@ -12,7 +12,7 @@
 //!   `history/<run>/` in front, in small letters. A sealed file moved to another place, such as
 //!   two files swapped, then fails to open; one moved into history and back still opens.
 //!
-//! Files sealed before 2.2 start with `PBE1` and carry no place. They still open.
+//! Files sealed before 2.1.1 start with `PBE1` and carry no place. They still open.
 //!
 //! Files are read and written a chunk at a time, so videos never sit whole in memory.
 
@@ -69,7 +69,7 @@ const LIST_INFO: &[u8] = b"phone-backup list v1\n";
 enum Bound<'a> {
     /// Its place in the backup (`PBE2`).
     Place(&'a str),
-    /// Nothing: how files were sealed before 2.2 (`PBE1`). Only tests still write these.
+    /// Nothing: how files were sealed before 2.1.1 (`PBE1`). Only tests still write these.
     #[cfg(test)]
     Nothing,
 }
@@ -481,7 +481,7 @@ fn decrypt(key: &Key, place: &str, r: &mut impl Read, w: &mut impl Write) -> io:
 pub struct Opener<R: Read> {
     r: R,
     cipher: Aes256Gcm,
-    /// The data every chunk is bound to: none for a file sealed before 2.2.
+    /// The data every chunk is bound to: none for a file sealed before 2.1.1.
     aad: Option<Vec<u8>>,
     /// The size of a whole sealed chunk.
     sealed_chunk: usize,
