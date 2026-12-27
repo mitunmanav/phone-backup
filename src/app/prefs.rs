@@ -548,4 +548,51 @@ mod tests {
     fn the_default_folder_is_absolute() {
         assert!(default_dest().is_absolute());
     }
+
+    #[test]
+    fn the_settings_samples_of_every_old_release_read_as_their_maker_chose_them() {
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/it/data/old-releases");
+        for release in ["v2.0.0", "v2.0.1", "v2.1.0", "v2.1.1", "v2.1.2"] {
+            let file = root.join(release).join("settings.txt");
+            let text =
+                fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let map: BTreeMap<String, String> =
+                serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
+            let p = Prefs::from_kv(|k| map.get(k).cloned(), env::temp_dir().join("default"));
+            assert_eq!(
+                p.dest,
+                PathBuf::from(r"C:\PhoneBackupSample\Backups"),
+                "{release}: dest"
+            );
+            assert!(!p.first_run, "{release}: first_run");
+            let folders: BTreeSet<String> = ["DCIM", "Documents", r"Work\Stuff"]
+                .into_iter()
+                .map(String::from)
+                .collect();
+            assert_eq!(p.pick.folders, folders, "{release}: folders");
+            assert_eq!(
+                p.pick.kinds,
+                [true, false, true, false, true],
+                "{release}: kinds"
+            );
+            assert_eq!(p.pick.max_size, Some(4_000_000_000), "{release}: max_size");
+            assert!(
+                p.pick.files && p.pick.apps && p.pick.data,
+                "{release}: pick flags"
+            );
+            assert_eq!(p.keep, 1, "{release}: keep");
+            assert!(!p.sound, "{release}: sound");
+            let saved: BTreeMap<String, String> = p
+                .to_kv()
+                .into_iter()
+                .map(|(k, v)| (k.to_string(), v))
+                .collect();
+            let again = Prefs::from_kv(
+                |k| saved.get(k).cloned(),
+                env::temp_dir().join("other-default"),
+            );
+            assert!(again == p, "{release}: written and read again");
+        }
+    }
 }

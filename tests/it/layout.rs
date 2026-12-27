@@ -13,7 +13,7 @@ const SHARED: [&str; 3] = ["job", "words", "store"];
 const NO_SCENARIO: [(&str, &str); 0] = [];
 
 /// Files in `tests/it/` that are not a feature's scenarios.
-const NOT_FEATURES: [&str; 3] = ["main", "common", "layout"];
+const NOT_FEATURES: [&str; 4] = ["main", "common", "layout", "old_backups"];
 
 /// build.rs's check that the helper APK is whole, with its tests.
 #[path = "../../build/apk.rs"]

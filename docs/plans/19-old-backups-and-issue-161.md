@@ -111,6 +111,15 @@ restores those files too.
 **B9. A comment** in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
 until 2.1.1.
 
+**B10. Verify after Fix contacts** says one file could not be checked, in every release, also after the
+next backup: `data/contacts-merged.vcf` has no checksum. The app made it from `contacts.vcf` and can
+make it again, so Verify leaves it out, plain or locked, as it does `exports` and `jpg`.
+
+**B11. A backup renamed in 2.0.x** is not found again: those releases save no phone ID in the folder,
+only Android's, and only the folder with the phone's own name is asked for that. The next backup then
+copies everything into a new folder. Over USB debugging, one folder without a phone ID whose Android ID
+is exactly this phone's is taken, whatever its name; with two such folders, or none, all is as today.
+
 When `claude/storage-check` joins: its move of the settings must also carry `auto`, `auto_picks`,
 `drills` and `speeds`, and keep keys it does not know.
 
@@ -151,8 +160,8 @@ checklist has a step for it.
 1. Samples of the five releases, and the tests that take them through 2.2.
 2. A1, A7, A2, A3 (the Backup page).
 3. A8, A4, A5, A6 (the phone and its jobs).
-4. B5, B9, B8, B1, B2, B7 (finding and reading backups).
-5. B6, then B4.
+4. B5, B9, B10, B8, B1, B2, B7 (finding and reading backups).
+5. B6, then B4 with B11.
 6. B3 alone, with a test for a cut-off at every write.
 7. All tests, the phone tests on GitHub, then a review of everything.
 
