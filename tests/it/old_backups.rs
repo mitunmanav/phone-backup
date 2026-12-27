@@ -1468,9 +1468,8 @@ fn transfer_from_the_phone_of_an_old_backup_goes_on_in_its_folder() {
             &quiet,
         )
         .unwrap_or_else(|e| panic!("{at}: transfer: {e}"));
-        // Today case.jpg beside Case.jpg is left out without a word and counted as no failure:
-        // see transfer_names_a_file_the_new_phone_cannot_hold.
-        assert_eq!(failed, 0, "{at}: transfer reported a failure: {said}");
+        // case.jpg beside Case.jpg: see transfer_names_a_file_the_new_phone_cannot_hold.
+        assert_eq!(failed, 1, "{at}: transfer: {said}");
         assert_eq!(
             user_files(&root),
             before,
@@ -1522,7 +1521,6 @@ fn transfer_from_the_phone_of_an_old_backup_goes_on_in_its_folder() {
 }
 
 #[test]
-#[ignore = "fails today: Transfer leaves out case.jpg beside Case.jpg without a word"]
 fn transfer_names_a_file_the_new_phone_cannot_hold() {
     let at = "v2.1.2 plain as the source";
     let (_dir, parent, root) = copy_sample("v2.1.2", "plain");

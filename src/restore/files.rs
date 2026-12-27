@@ -55,6 +55,10 @@ struct Scan {
     /// Phone paths that differ from an earlier file's only in capital letters: the phone's
     /// storage ignores letter case, so it cannot hold both.
     case_twins: Vec<String>,
+    /// The copy in the backup of each of `unsafe_names` and `case_twins` in the latest version.
+    left: BTreeMap<String, PathBuf>,
+    /// Sealed files whose own size could not be read; `unreadable` counts them too.
+    no_size: Vec<PathBuf>,
     /// Each folder of the backup that goes back to the phone, as (folder, phone path).
     roots: Vec<(String, String)>,
     /// `renamed.txt`: path inside the backup to the phone path.
@@ -190,6 +194,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
             // A sealed file goes back under its own name and size.
             let Some(len) = plain_size(&f.path, f.len) else {
                 out.unreadable += 1;
+                out.no_size.push(f.path);
                 continue;
             };
             let plain_rel = f
@@ -198,6 +203,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 .unwrap_or(&f.rel);
             let remote = remote_for(&out.renamed, &top, &remote_root, plain_rel);
             if validate_restore_destination(&remote_root, &remote).is_err() {
+                out.left.insert(remote.clone(), f.path);
                 out.unsafe_names.push(remote);
                 continue;
             }
@@ -205,6 +211,7 @@ fn scan(folder: &Path, volumes: Option<&str>) -> Result<Scan, String> {
                 Take::New => {}
                 Take::Same => continue,
                 Take::Twin => {
+                    out.left.insert(remote.clone(), f.path);
                     out.case_twins.push(remote);
                     continue;
                 }
@@ -926,13 +933,16 @@ fn restore_files_as(
     let mut scan = scan_as_of(folder, Some(&volumes.join(" ")), version)?;
     let mut jobs = std::mem::take(&mut scan.jobs);
     jobs.retain(|j| only.is_none_or(|o| o.contains(&j.local)));
-    // Picked files are chosen from a list that already named what the backup leaves out; a
-    // restore of them speaks of them alone.
+    // A restore of picked files, or a transfer, speaks of the files asked for alone; those it
+    // leaves out are said, as nobody else does in a transfer.
     if let Some(only) = only {
-        scan.unsafe_names.clear();
+        let left = std::mem::take(&mut scan.left);
+        let asked = |remote: &String| left.get(remote).is_some_and(|local| only.contains(local));
+        scan.unsafe_names.retain(asked);
+        scan.case_twins.retain(asked);
         scan.missing_old.clear();
-        scan.case_twins.clear();
-        (scan.unreadable, scan.links) = (0, 0);
+        scan.unreadable = scan.no_size.iter().filter(|p| only.contains(*p)).count();
+        scan.links = 0;
         let root = backup_root(folder);
         let picked_in = |top: &str| {
             only.iter()

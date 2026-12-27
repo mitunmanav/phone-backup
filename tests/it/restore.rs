@@ -95,6 +95,19 @@ fn a_restore_of_picked_files_speaks_only_of_them() {
     assert!(!said.contains("not safe"), "{said}");
     let (whole, _) = restore_files(&FakePhone::new(), &root, None, None, false, &quiet).unwrap();
     assert!(whole.contains("not safe to write to"), "{whole}");
+
+    // A transfer asks for what the backup just saved: that file is named and counted.
+    let saved = [root.join("files/Documents/notes.txt")]
+        .into_iter()
+        .chain(picked)
+        .collect();
+    let new = FakePhone::new();
+    let (said, failed) = restore_files(&new, &root, Some(&saved), None, false, &quiet).unwrap();
+    assert_eq!(failed, 1, "{said}");
+    assert!(
+        said.contains("1 file is not put back because their names"),
+        "{said}"
+    );
 }
 
 #[test]
