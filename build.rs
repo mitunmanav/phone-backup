@@ -17,14 +17,26 @@ use std::path::Path;
 mod apk;
 
 fn main() {
-    // Not the APK itself: cargo counts a missing watched file as changed and would rebuild every time.
-    println!("cargo::rerun-if-changed=companion");
-    println!("cargo::rerun-if-changed=build.rs");
-    println!("cargo::rerun-if-changed=build/apk.rs");
-    println!("cargo::rerun-if-env-changed=PB_REQUIRE_HELPER");
     let out = std::env::var("OUT_DIR").unwrap();
     let embedded = Path::new(&out).join("helper.apk");
     let apk = "companion/build/outputs/apk/release/companion-release.apk";
+    // Always watch the version file. Once companion/build/outputs/apk/release exists, watch only
+    // that folder so Gradle intermediates and test outputs under companion/build/ do not trigger
+    // Rust rebuilds, while creating, replacing (even with an older timestamp) or deleting the APK
+    // still triggers one. Before that folder exists, watch its deepest existing parent instead
+    // (cargo treats a missing watched path as always changed) so building the helper still
+    // triggers a rebuild.
+    println!("cargo::rerun-if-changed=companion/build.gradle.kts");
+    let watch = Path::new(apk)
+        .ancestors()
+        .skip(1)
+        .filter(|p| !p.as_os_str().is_empty())
+        .find(|p| p.exists())
+        .unwrap_or_else(|| Path::new("companion"));
+    println!("cargo::rerun-if-changed={}", watch.display());
+    println!("cargo::rerun-if-changed=build.rs");
+    println!("cargo::rerun-if-changed=build/apk.rs");
+    println!("cargo::rerun-if-env-changed=PB_REQUIRE_HELPER");
     // "0" or nothing means not required, as a reader of PB_REQUIRE_HELPER=0 would expect.
     let required = std::env::var("PB_REQUIRE_HELPER").is_ok_and(|v| !v.is_empty() && v != "0");
     let problem = match std::fs::copy(apk, &embedded) {
