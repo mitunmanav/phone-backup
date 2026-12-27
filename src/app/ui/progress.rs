@@ -143,7 +143,10 @@ mod tests {
 
     #[test]
     fn a_reading_beside_a_job_is_dropped_without_a_word() {
-        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        let sizes = Measured {
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            apps: 5,
+        };
         assert_eq!(sizes_reading(false, Ok(sizes)), Err(None));
         assert_eq!(sizes_reading(false, Err("locked".into())), Err(None));
     }
@@ -158,7 +161,10 @@ mod tests {
 
     #[test]
     fn a_finished_reading_is_kept_even_when_the_phone_is_empty() {
-        let empty = (Vec::new(), 0);
+        let empty = Measured {
+            files: Some(Vec::new()),
+            apps: 0,
+        };
         assert_eq!(sizes_reading(true, Ok(empty.clone())), Ok(empty));
     }
 

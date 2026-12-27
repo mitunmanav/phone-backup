@@ -830,26 +830,39 @@ impl App {
         } else {
             None
         };
+        let files_on = self.pick.saves_files();
+        let apps_wanted = self.pick.apps;
         // Sizes are of the first phone: with more, they would say the wrong thing.
         let measured = if adb.len() == 1 {
-            self.measured()
-                .map(|(apps, t)| (apps, t.kinds.map(u64::from), t.total.into()))
+            self.measured().map(|(apps, t)| {
+                (
+                    apps,
+                    t.map(|t| t.kinds.map(u64::from)),
+                    t.map_or(0, |t| u64::from(t.total)),
+                )
+            })
         } else {
             None
         };
         let file_count = if adb.len() == 1 {
-            self.measured().map(|(_, t)| t.count)
+            self.measured().and_then(|(_, t)| t.map(|t| t.count))
         } else {
             None
         };
         let drive_failing = self.drive_failing();
-        let sizes_err = self.sizes_problem(adb.len(), measured.is_some());
+        let sizes_known = measured
+            .as_ref()
+            .is_some_and(|(_, kinds, _)| !files_on || kinds.is_some());
+        let sizes_err = self.sizes_problem(adb.len(), sizes_known);
         let lock_warning = self.lock_warning(ready, mtp_only, busy);
         // What the next backup copies, how long that takes and the room after it, for one phone.
         let estimate = if adb.len() == 1 && !busy {
             self.read_held();
-            let files_on = self.pick.saves_files();
-            self.estimate(files_on, self.pick.apps)
+            if files_on || apps_wanted {
+                self.estimate(files_on, apps_wanted)
+            } else {
+                None
+            }
         } else {
             None
         };
@@ -1052,8 +1065,7 @@ impl App {
             self.connect_help(ui, t, true);
         }
 
-        let files_on = self.pick.saves_files();
-        let apps_on = !mtp_only && self.pick.apps;
+        let apps_on = !mtp_only && apps_wanted;
         let picked = files_on || apps_on || (!mtp_only && self.pick.saves_personal());
         let name = match (adb.as_slice(), mtp) {
             ([(model, _)], _) => model.clone(),
@@ -1070,7 +1082,10 @@ impl App {
         let estimated = estimate.map(|e| e.0);
         let bytes = measured
             .filter(|_| estimated.is_none())
-            .and_then(|(apps, _, total)| {
+            .and_then(|(apps, kinds, total)| {
+                if files_on && kinds.is_none() {
+                    return None;
+                }
                 let bytes = if files_on { total } else { 0 } + if apps_on { apps } else { 0 };
                 (bytes > 0).then(|| match self.free.as_ref().and_then(|f| f.1) {
                     Some(free) if bytes > free => {
@@ -1193,7 +1208,7 @@ impl App {
         room: f32,
         phase: Phase,
         mtp_only: bool,
-        measured: Option<(u64, [u64; 5], u64)>,
+        measured: Option<(u64, Option<[u64; 5]>, u64)>,
     ) {
         let (cols, each) = tile_grid_most(ui.available_width(), room, TILES.len(), TILES_ACROSS);
         let full = ui.available_width();
@@ -1231,7 +1246,7 @@ impl App {
                             false if done == total => "Saving".to_string(),
                             false => "Waiting".to_string(),
                         },
-                        (0..5, Some((_, kinds, _)), _) => sized(kinds[i]),
+                        (0..5, Some((_, Some(kinds), _)), _) => sized(kinds[i]),
                         (5, Some((apps, ..)), _) => sized(apps),
                         _ => (*note).to_string(),
                     };
@@ -1282,32 +1297,52 @@ impl App {
         })
     }
 
-    /// Reads the sizes on the phone in the background, unless they are known or being read.
-    /// A reading cut short (a job ran meanwhile, or the phone did not finish it) is not kept as
-    /// the phone's sizes: it is read again a little later, and a phone that did not finish says
-    /// why above the tiles.
+    /// Which sizes the page needs for `serial` now: None when nothing ticked needs them; else
+    /// whether files are wanted, so apps alone are read without listing any storage.
+    fn sizes_to_read(&self, serial: &str) -> Option<bool> {
+        let files = self.pick.saves_files() || self.choosing;
+        let apps = self.pick.apps;
+        if !files && !apps {
+            return None;
+        }
+        if self.measure_after.is_some_and(|t| Instant::now() < t) {
+            return None;
+        }
+        match &self.sizes {
+            Some((s, None)) if s == serial => None,
+            Some((s, Some(m))) if s == serial && (!files || m.files.is_some()) => None,
+            _ => Some(files),
+        }
+    }
+
+    /// Reads the sizes on the phone in the background, unless what is wanted is known or being
+    /// read. A reading cut short (a job ran meanwhile, or the phone did not finish it) is not
+    /// kept as the phone's sizes: it is read again a little later, and a phone that did not
+    /// finish says why above the tiles when what it measured is wanted.
     pub(crate) fn measure(&mut self) {
         let Some((serial, _)) = self.adb_phone() else {
             return;
         };
-        if self.fixture != Fixture::Real
-            || self.running()
-            || !self.pick.files && !self.pick.apps
-            || self.sizes.as_ref().is_some_and(|(s, _)| *s == serial)
-            || self.measure_after.is_some_and(|t| Instant::now() < t)
-        {
+        if self.fixture != Fixture::Real || self.running() {
             return;
         }
+        let Some(files) = self.sizes_to_read(&serial) else {
+            return;
+        };
         let started = self.job_id;
         let (reading, cancel) = self.begin_sizes_reading(&serial);
         let asked = serial.clone();
         self.later(
             move || {
                 let _reading = cancel.enter();
-                backup::read_sizes(&phone::AdbDevice::new(asked))
+                backup::read_sizes(&phone::AdbDevice::new(asked), files)
             },
             move |app, r| {
-                app.take_sizes_answer(reading, &serial, started, Some(r.and_then(|r| r)));
+                let answer = r.and_then(|r| r).map(|(list, apps)| Measured {
+                    files: files.then_some(list),
+                    apps,
+                });
+                app.take_sizes_answer(reading, &serial, started, Some(answer));
             },
         );
     }
@@ -1402,16 +1437,15 @@ impl App {
 
     /// Begins a reading of `serial`'s sizes: ends the one under way, and gives back the
     /// reading's number and its Stop. Sizes already known for the phone stay shown until the new
-    /// ones come.
+    /// ones come; those of apps alone go, or the page would take the files for not being read yet
+    /// and end this reading for one of its own.
     pub(crate) fn begin_sizes_reading(&mut self, serial: &str) -> (u64, job::Cancel) {
         self.end_sizes_reading();
         self.sizes_cancel = job::Cancel::new();
         self.sizes_asked += 1;
-        if !self
-            .sizes
-            .as_ref()
-            .is_some_and(|(s, m)| s.as_str() == serial && m.is_some())
-        {
+        if !self.sizes.as_ref().is_some_and(|(s, m)| {
+            s.as_str() == serial && m.as_ref().is_some_and(|m| m.files.is_some())
+        }) {
             self.sizes = Some((serial.to_string(), None));
         }
         // Never beside a running job: such a reading ends before it asks the phone anything.
@@ -1450,7 +1484,22 @@ impl App {
                     .as_ref()
                     .is_some_and(|(s, _)| s.as_str() == serial) =>
             {
-                self.sizes = Some((serial.to_string(), Some(sizes)));
+                // An apps-only reading keeps the files already known for the phone.
+                let files = match sizes.files {
+                    Some(files) => Some(files),
+                    None => self
+                        .sizes
+                        .as_ref()
+                        .and_then(|(_, m)| m.as_ref())
+                        .and_then(|m| m.files.clone()),
+                };
+                self.sizes = Some((
+                    serial.to_string(),
+                    Some(Measured {
+                        files,
+                        apps: sizes.apps,
+                    }),
+                ));
                 self.tally = None;
                 self.measure_after = None;
                 self.sizes_err = None;
@@ -1488,34 +1537,82 @@ impl App {
         self.sizes_cancel.stop();
     }
 
-    /// Reads the files and apps the connected phone's backup folder holds in the background,
-    /// unless they are known or being read for this phone and backup folder.
+    /// Which parts of the connected phone's backup folder `read_held` should read now: None when
+    /// the folder and every wanted part are known (or being read, or could not be read); else
+    /// whether files and apps should be read. The folder itself is always found.
+    fn held_to_read(&self, serial: &str) -> Option<(bool, bool)> {
+        let files = self.pick.saves_files();
+        let apps = self.pick.apps;
+        let same = self
+            .held
+            .as_ref()
+            .filter(|(s, d, _)| s == serial && *d == self.dest);
+        let (known_files, known_apps) = match same.map(|(_, _, state)| state) {
+            None => (false, false),
+            Some(None) => return None,
+            Some(Some(Ok(Some((_, f, a))))) if !self.held_more => (f.is_some(), a.is_some()),
+            Some(Some(_)) => return None,
+        };
+        let read_files = files && !known_files;
+        let read_apps = apps && !known_apps;
+        if same.is_some() && !read_files && !read_apps {
+            return None;
+        }
+        Some((read_files, read_apps))
+    }
+
+    /// Reads what the connected phone's backup folder holds in the background: always finds the
+    /// folder, and reads files only when they are wanted and apps only when ticked, unless they
+    /// are already known, being read or could not be read.
     pub(crate) fn read_held(&mut self) {
         let Some((serial, model)) = self.adb_phone() else {
             return;
         };
-        if self.fixture != Fixture::Real
-            || self.running()
-            || self
-                .held
-                .as_ref()
-                .is_some_and(|(s, d, _)| *s == serial && *d == self.dest)
-        {
+        if self.fixture != Fixture::Real || self.running() {
             return;
         }
+        let Some((read_files, read_apps)) = self.held_to_read(&serial) else {
+            return;
+        };
+        // The folder and the parts already read, when only a missing part is read now.
+        let known = match &self.held {
+            Some((s, d, Some(Ok(Some(known))))) if *s == serial && *d == self.dest => {
+                Some(known.clone())
+            }
+            _ => None,
+        };
         let dest = self.dest.clone();
         self.held_asked += 1;
         let n = self.held_asked;
-        self.held = Some((serial.clone(), dest.clone(), None));
+        // A known folder stays known: a backup started meanwhile, and the switch of the backup by
+        // itself, go by it.
+        self.held_more = known.is_some();
+        if known.is_none() {
+            self.held = Some((serial.clone(), dest.clone(), None));
+        }
         let (asked, at) = (serial.clone(), dest.clone());
         self.later(
             move || {
-                let phone = phone::AdbDevice::new(asked.as_str());
-                match backup::next_folder(&phone, &model, &at)? {
-                    Some(root) => {
-                        let held = estimate::held_files(&root).ok();
-                        let apps = estimate::held_apps(&root).ok();
-                        Ok(Some((root, held, apps)))
+                let known = match known {
+                    Some(known) => Some(known),
+                    None => {
+                        let phone = phone::AdbDevice::new(asked.as_str());
+                        backup::next_folder(&phone, &model, &at)?.map(|root| (root, None, None))
+                    }
+                };
+                match known {
+                    Some((root, kept_files, kept_apps)) => {
+                        let files = if read_files {
+                            Some(estimate::held_files(&root).ok())
+                        } else {
+                            kept_files
+                        };
+                        let apps = if read_apps {
+                            Some(estimate::held_apps(&root).ok())
+                        } else {
+                            kept_apps
+                        };
+                        Ok(Some((root, files, apps)))
                     }
                     None => Ok(None),
                 }
@@ -1532,6 +1629,7 @@ impl App {
         if n != self.held_asked {
             return;
         }
+        self.held_more = false;
         if let Some((s, d, state)) = &mut self.held
             && s == serial
             && d == dest
@@ -1545,6 +1643,9 @@ impl App {
     /// read, when either could not be read, or with files picked when the backup's files could
     /// not be read, or with apps picked when the backup's apps folder could not be read.
     fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
+        if !files_on && !apps_on {
+            return None;
+        }
         let (serial, model, wifi) = self.phones.iter().flatten().find_map(|p| match p {
             Phone::Adb {
                 serial,
@@ -1554,9 +1655,12 @@ impl App {
             } => Some((serial, model, *wifi)),
             _ => None,
         })?;
-        let Some((s, Some((list, apps)))) = &self.sizes else {
+        let Some((s, Some(measured))) = &self.sizes else {
             return None;
         };
+        if files_on && measured.files.is_none() {
+            return None;
+        }
         let Some((h, d, Some(Ok(reading)))) = &self.held else {
             return None;
         };
@@ -1567,25 +1671,35 @@ impl App {
         let none = estimate::Held::new();
         let (held, held_apps) = match reading {
             Some((_, files, apps)) => {
-                if files_on && files.is_none() {
-                    return None;
-                }
-                if apps_on && apps.is_none() {
-                    return None;
-                }
-                (files.as_ref().unwrap_or(&none), apps.unwrap_or(0))
+                let held = if files_on {
+                    match files {
+                        Some(Some(held)) => held,
+                        _ => return None,
+                    }
+                } else {
+                    &none
+                };
+                let held_apps = if apps_on {
+                    match apps {
+                        Some(Some(apps)) => *apps,
+                        _ => return None,
+                    }
+                } else {
+                    0
+                };
+                (held, held_apps)
             }
             None => (&none, 0),
         };
         let mut new = if files_on {
-            estimate::new_since(list, held, &self.pick)
+            estimate::new_since(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
         } else {
             estimate::New::default()
         };
         if apps_on {
             new.bytes = new
                 .bytes
-                .saturating_add(estimate::new_apps(*apps, held_apps));
+                .saturating_add(estimate::new_apps(measured.apps, held_apps));
         }
         let way = if wifi {
             estimate::Way::Wifi
@@ -1640,8 +1754,12 @@ impl App {
         }
     }
 
-    /// Why the sizes of the one USB-debugging phone could not be read, while none are known.
+    /// Why the sizes of the one USB-debugging phone could not be read, while none the page
+    /// needs are known. Nothing is shown when neither files nor apps are wanted.
     fn sizes_problem(&self, adb_phones: usize, measured: bool) -> Option<String> {
+        if !(self.pick.saves_files() || self.choosing || self.pick.apps) {
+            return None;
+        }
         let (serial, why) = self.sizes_err.as_ref()?;
         let current = self.adb_phone().is_some_and(|(s, _)| s == *serial);
         (adb_phones == 1 && current && !measured).then(|| why.clone())
@@ -1693,19 +1811,23 @@ impl App {
         }
     }
 
-    /// The connected phone's apps size and the sizes for the current choices, once measured.
-    pub(crate) fn measured(&mut self) -> Option<(u64, &Tally)> {
+    /// The connected phone's apps size and, when files were measured, the sizes for the current
+    /// choices.
+    pub(crate) fn measured(&mut self) -> Option<(u64, Option<&Tally>)> {
         let serial = self.adb_phone().map(|p| p.0);
-        let Some((s, Some((list, apps)))) = &self.sizes else {
+        let Some((s, Some(measured))) = &self.sizes else {
             return None;
         };
         if Some(s) != serial.as_ref() {
             return None;
         }
+        let Some(files) = &measured.files else {
+            return Some((measured.apps, None));
+        };
         if self.tally.as_ref().is_none_or(|(p, _)| *p != self.pick) {
-            self.tally = Some((self.pick.clone(), backup::tally(list, &self.pick)));
+            self.tally = Some((self.pick.clone(), backup::tally(files, &self.pick)));
         }
-        Some((*apps, &self.tally.as_ref()?.1))
+        Some((measured.apps, Some(&self.tally.as_ref()?.1)))
     }
 
     /// Folders, types and the size limit for photos, videos and files, with the size of each.
@@ -1718,13 +1840,15 @@ impl App {
         if let Some(name) = &mtp {
             self.read_mtp_folders(name);
         }
-        let tally = self.measured().map(|(_, t)| {
-            (
-                t.folders.clone(),
-                t.kinds.map(u64::from),
-                u64::from(t.total),
-                t.count,
-            )
+        let tally = self.measured().and_then(|(_, t)| {
+            t.map(|t| {
+                (
+                    t.folders.clone(),
+                    t.kinds.map(u64::from),
+                    u64::from(t.total),
+                    t.count,
+                )
+            })
         });
         if let Some(serial) = serial.as_ref().filter(|_| tally.is_none()) {
             self.read_adb_folders(serial);
@@ -2235,16 +2359,44 @@ mod tests {
             form: phone::Form::Phone,
         }]);
         let list = on_phone.iter().map(|(r, b)| (r.to_string(), *b)).collect();
-        app.sizes = Some(("R58M".into(), Some((list, apps))));
+        app.sizes = Some((
+            "R58M".into(),
+            Some(Measured {
+                files: Some(list),
+                apps,
+            }),
+        ));
         let held = held.map(|(files, apps)| {
             let mut h = estimate::Held::new();
             for (rel, size) in files {
                 h.entry(rel.to_string()).or_default().insert(*size);
             }
-            (app.dest.join("Galaxy A14_R58M"), Some(h), apps)
+            (app.dest.join("Galaxy A14_R58M"), Some(Some(h)), Some(apps))
         });
         app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
         app
+    }
+
+    fn only_contacts_pick() -> Pick {
+        Pick {
+            files: false,
+            apps: false,
+            data: true,
+            kinds: [false; 5],
+            personal: [true, false, false, false],
+            ..Pick::default()
+        }
+    }
+
+    fn only_photos_pick() -> Pick {
+        Pick {
+            files: true,
+            apps: false,
+            data: false,
+            kinds: [true, false, false, false, false],
+            personal: [false; 4],
+            ..Pick::default()
+        }
     }
 
     const GB: u64 = 1_000_000_000;
@@ -2417,7 +2569,7 @@ mod tests {
     fn no_estimate_with_files_picked_when_the_backup_files_cannot_be_read() {
         let mut app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], Some(10 * GB))));
         if let Some((_, _, Some(Ok(Some((_, files, _)))))) = &mut app.held {
-            *files = None;
+            *files = Some(None);
         }
 
         assert_eq!(app.estimate(true, false), None);
@@ -2427,6 +2579,278 @@ mod tests {
             "Any apps new or updated since the last backup will be copied."
         );
         assert_eq!(app.auto_folder(), Some(app.dest.join("Galaxy A14_R58M")));
+    }
+
+    #[test]
+    fn measure_asks_only_for_what_is_ticked_or_needed_by_the_choose_window() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = None;
+
+        app.pick = only_contacts_pick();
+        assert_eq!(app.sizes_to_read("R58M"), None, "contacts alone");
+
+        app.pick.files = false;
+        app.pick.kinds = [false; 5];
+        app.pick.apps = true;
+        app.pick.data = false;
+        assert_eq!(app.sizes_to_read("R58M"), Some(false), "apps alone");
+
+        app.pick = only_photos_pick();
+        assert_eq!(app.sizes_to_read("R58M"), Some(true), "a type ticked");
+
+        app.pick.files = false;
+        app.pick.kinds = [false; 5];
+        app.pick.only.insert("DCIM/a.jpg".into());
+        assert_eq!(
+            app.sizes_to_read("R58M"),
+            Some(true),
+            "single files with files off"
+        );
+
+        app.pick.only.clear();
+        app.choosing = true;
+        assert_eq!(
+            app.sizes_to_read("R58M"),
+            Some(true),
+            "the choose window with everything off"
+        );
+    }
+
+    #[test]
+    fn sizes_without_files_are_not_shown_as_zero_and_ticking_a_type_reads_files_once() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = None;
+        app.pick = Pick {
+            files: false,
+            apps: true,
+            data: false,
+            kinds: [false; 5],
+            ..Pick::default()
+        };
+        let (n, _) = app.begin_sizes_reading("R58M");
+        let apps = 5 * GB;
+        app.take_sizes_answer(
+            n,
+            "R58M",
+            app.job_id,
+            Some(Ok(Measured { files: None, apps })),
+        );
+
+        let (shown_apps, tally) = app.measured().unwrap();
+        assert_eq!(shown_apps, apps, "the apps size is known");
+        assert!(tally.is_none(), "no file sizes are pretended");
+        app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(None))));
+        app.cable = Some(("R58M".into(), None));
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+        assert!(!text.contains("None found"), "{text}");
+
+        app.pick.files = true;
+        app.pick.kinds[0] = true;
+        assert_eq!(app.sizes_to_read("R58M"), Some(true));
+        let (n, _) = app.begin_sizes_reading("R58M");
+        assert_eq!(
+            app.sizes_to_read("R58M"),
+            None,
+            "the reading is started once"
+        );
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+        assert!(!text.contains("None found"), "{text}");
+
+        app.take_sizes_answer(
+            n,
+            "R58M",
+            app.job_id,
+            Some(Ok(Measured {
+                files: Some(vec![("DCIM/a.jpg".into(), 2 * GB)]),
+                apps,
+            })),
+        );
+        let (shown_apps, tally) = app.measured().unwrap();
+        assert_eq!(shown_apps, apps);
+        assert_eq!(tally.unwrap().kinds[0].0, 2 * GB);
+    }
+
+    #[test]
+    fn the_error_of_a_measuring_is_hidden_with_only_contacts_and_shown_with_photos() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = None;
+        app.sizes_err = Some((
+            "R58M".into(),
+            "The sizes on the phone could not be read.".into(),
+        ));
+
+        app.pick = only_contacts_pick();
+        assert_eq!(app.sizes_problem(1, false), None);
+
+        app.pick = only_photos_pick();
+        assert!(
+            app.sizes_problem(1, false)
+                .unwrap()
+                .contains("could not be read")
+        );
+    }
+
+    #[test]
+    fn with_only_contacts_the_folder_is_known_and_ticking_photos_brings_the_estimate() {
+        let mut app = estimating(&[("DCIM/a.jpg", 2 * GB)], 0, None);
+        let root = app.dest.join("Galaxy A14_R58M");
+        app.held = Some((
+            "R58M".into(),
+            app.dest.clone(),
+            Some(Ok(Some((root.clone(), None, None)))),
+        ));
+        app.pick = only_contacts_pick();
+
+        assert_eq!(app.auto_folder(), Some(root.clone()));
+        assert_eq!(app.estimate(false, false), None);
+        assert_eq!(app.held_to_read("R58M"), None, "nothing to walk yet");
+
+        app.pick = only_photos_pick();
+        assert_eq!(app.held_to_read("R58M"), Some((true, false)));
+        app.read_held();
+        assert_eq!(app.held_to_read("R58M"), None, "read only once");
+        assert_eq!(
+            app.auto_folder(),
+            Some(root.clone()),
+            "the folder stays known while its files are read"
+        );
+        assert_eq!(app.estimate(true, false), None, "no estimate without them");
+        let n = app.held_asked;
+        app.take_held_answer(
+            n,
+            "R58M",
+            &app.dest.clone(),
+            Ok(Some((root.clone(), Some(None), None))),
+        );
+        assert_eq!(
+            app.held_to_read("R58M"),
+            None,
+            "files that could not be read are not read again and again"
+        );
+
+        app.held = Some((
+            "R58M".into(),
+            app.dest.clone(),
+            Some(Ok(Some((root, Some(Some(estimate::Held::new())), None)))),
+        ));
+        let (line, _) = app.estimate(true, false).unwrap();
+        assert!(line.contains("2.0 GB"), "{line}");
+        app.pick.apps = true;
+        assert_eq!(
+            app.held_to_read("R58M"),
+            Some((false, true)),
+            "only the missing apps are read"
+        );
+    }
+
+    #[test]
+    fn ticking_a_type_during_the_look_at_a_plug_in_does_not_end_the_look() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = Some((
+            "R58M".into(),
+            Some(Measured {
+                files: None,
+                apps: GB,
+            }),
+        ));
+        // The look reads the sizes for a backup by itself.
+        let (look, cancel) = app.begin_sizes_reading("R58M");
+
+        app.pick = only_photos_pick();
+        app.measure();
+
+        assert!(!cancel.stopped(), "the look goes on");
+        assert_eq!(app.sizes_asked, look, "its answer still counts");
+    }
+
+    #[test]
+    fn an_answer_without_files_after_a_type_was_ticked_reads_the_files_next() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = None;
+        app.pick.apps = true;
+        let (n, _) = app.begin_sizes_reading("R58M");
+        app.pick = only_photos_pick();
+        assert_eq!(app.sizes_to_read("R58M"), None, "one reading at a time");
+
+        let answer = Measured {
+            files: None,
+            apps: GB,
+        };
+        app.take_sizes_answer(n, "R58M", app.job_id, Some(Ok(answer)));
+
+        assert_eq!(app.sizes_to_read("R58M"), Some(true));
+    }
+
+    #[test]
+    fn unticking_tiles_neither_cancels_nor_restarts_a_reading_under_way() {
+        let mut app = estimating(&[], 0, None);
+        app.sizes = None;
+        app.pick = only_photos_pick();
+        let (n, cancel) = app.begin_sizes_reading("R58M");
+
+        app.pick = only_contacts_pick();
+        app.measure();
+        assert!(!cancel.stopped());
+        assert_eq!(app.sizes_asked, n);
+
+        app.pick = only_photos_pick();
+        app.measure();
+        assert!(!cancel.stopped());
+        assert_eq!(app.sizes_asked, n, "ticking again does not read twice");
+    }
+
+    #[test]
+    fn an_older_held_answer_does_not_replace_a_newer_one() {
+        let mut app = estimating(&[], 0, None);
+        app.held = Some(("R58M".into(), app.dest.clone(), None));
+        app.held_asked += 1;
+        let old = app.held_asked;
+        app.held_asked += 1;
+        let new = app.held_asked;
+        let root = app.dest.join("Galaxy A14_R58M");
+
+        app.take_held_answer(
+            old,
+            "R58M",
+            &app.dest.clone(),
+            Ok(Some((root.clone(), None, None))),
+        );
+        assert!(matches!(&app.held, Some((_, _, None))));
+
+        app.take_held_answer(new, "R58M", &app.dest.clone(), Ok(Some((root, None, None))));
+        assert!(matches!(
+            &app.held,
+            Some((_, _, Some(Ok(Some((_, None, None))))))
+        ));
+    }
+
+    #[test]
+    fn with_only_contacts_the_page_shows_no_estimate_but_keeps_the_drive_and_room_words() {
+        let mut app = estimating(&[("DCIM/a.jpg", 2 * GB)], 0, None);
+        let root = app.dest.join("Galaxy A14_R58M");
+        app.held = Some((
+            "R58M".into(),
+            app.dest.clone(),
+            Some(Ok(Some((root, Some(Some(estimate::Held::new())), None)))),
+        ));
+        app.pick = only_contacts_pick();
+        app.cable = Some(("R58M".into(), None));
+        let dest = app.dest.clone();
+        app.free = Some((dest.clone(), Some(5 * GB), Instant::now(), false));
+        app.drive_failing = Some(DriveFailing {
+            dest,
+            answer: Some(true),
+            at: Instant::now(),
+            asking: false,
+            again: false,
+        });
+
+        let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
+
+        assert!(!text.contains("new since the last backup"), "{text}");
+        assert!(!text.contains("to copy"), "{text}");
+        assert!(text.contains(DRIVE_FAILING), "{text}");
+        assert!(text.contains("5.0 GB free on "), "{text}");
     }
 
     #[test]
@@ -2827,6 +3251,47 @@ mod tests {
 
         assert!(text.contains("Nothing new to copy"), "{text}");
         assert!(!text.contains("Nothing saved"), "{text}");
+    }
+
+    #[test]
+    fn a_backup_whose_picture_messages_were_only_partly_saved_says_they_were_saved() {
+        let text = end_text(personal_only_summary(vec![(
+            "Picture messages",
+            Kept::Partly,
+        )]));
+
+        assert!(text.contains("Picture messages saved"), "{text}");
+        assert!(!text.contains("Nothing saved"), "{text}");
+        assert!(
+            text.contains("Some pictures in picture messages could not be saved"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_backup_whose_contacts_could_not_be_saved_on_this_computer_says_nothing_saved() {
+        let text = end_text(personal_only_summary(vec![("Contacts", Kept::NotSaved)]));
+
+        assert!(text.contains("Nothing saved"), "{text}");
+        assert!(!text.contains("Contacts saved"), "{text}");
+    }
+
+    #[test]
+    fn two_phones_that_saved_different_kinds_say_both_were_saved() {
+        let mut app = after(personal_only_summary(vec![("Contacts", Kept::Saved)]));
+        let messages = personal_only_summary(vec![("Messages", Kept::Saved)]);
+        let Some(Ok(done)) = &mut app.result else {
+            panic!("the test backup has a result");
+        };
+        done.push(messages);
+
+        let text = drawn_text(&mut app, |app, ui, t| {
+            let _ = app.backup_tab(ui, t);
+            app.backup_result(ui, t);
+        });
+
+        assert!(text.contains("Contacts and messages saved"), "{text}");
+        assert!(!text.contains("Nothing new to copy"), "{text}");
     }
 
     #[test]

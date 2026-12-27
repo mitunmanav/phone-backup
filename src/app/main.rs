@@ -182,14 +182,23 @@ fn adapter_rank(info: &eframe::wgpu::AdapterInfo) -> (bool, bool, u8) {
 
 /// The files in a backup: path, size and time, from `restore::backup_listing`.
 type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
-/// What `backup::read_sizes` found: every file and its size, and the size of the apps.
-type Measured = (Vec<(String, u64)>, u64);
+/// What `backup::read_sizes` found: every file and its size when files were asked for, and the
+/// size of the apps.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Measured {
+    /// Every file as (path inside its storage, size); None when only apps were measured.
+    pub(crate) files: Option<Vec<(String, u64)>>,
+    /// The total size of the installed apps.
+    pub(crate) apps: u64,
+}
 /// What `backup::mtp_folders` found: the phone's top folders, or why it could not read them.
 type TopFolders = Result<Vec<String>, String>;
+/// What one part of a phone's backup folder was read to hold: None when it was not asked for
+/// (files or apps were not wanted), Some(None) when it could not be read, Some(Some(_)) when read.
+type ReadPart<T> = Option<Option<T>>;
 /// The files and apps size a phone's backup folder holds (None before its first backup there),
-/// or why they could not be read. The files are None when the backup's files could not be read.
-/// The apps size is None when the backup's apps folder could not be read.
-type HeldReading = Result<Option<(PathBuf, Option<estimate::Held>, Option<u64>)>, String>;
+/// or why they could not be read.
+type HeldReading = Result<Option<(PathBuf, ReadPart<estimate::Held>, ReadPart<u64>)>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -468,7 +477,8 @@ struct App {
     drive_asked: u64,
     dest: PathBuf,
     pick: Pick,
-    /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
+    /// What `backup::read_sizes` found on a phone, by serial; None while it runs. Measured's
+    /// files are None when only apps were measured, until files are read too.
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
     tally: Option<(Pick, Tally)>,
@@ -502,14 +512,16 @@ struct App {
     drive_size: Option<(PathBuf, u64)>,
     /// The files and apps the connected phone's backup folder holds, for the estimate of what
     /// the next backup copies: the phone's serial, the backup folder setting it was read for,
-    /// and None while it is read, then the backup folder, its files and the size of its apps
-    /// (the files None when the backup's files could not be read, the apps size None when the
-    /// apps folder could not be read) or why they could not be read; all None before the
-    /// phone's first backup there.
+    /// and None while it is read, then the backup folder and what each wanted part was read
+    /// (None when not asked for, Some(None) when it could not be read, Some(Some(_)) when read)
+    /// or why the folder could not be read; all None before the phone's first backup there.
     held: Option<(String, PathBuf, Option<HeldReading>)>,
     /// The number of the newest reading of what a phone's backup folder holds; only its
     /// answer is taken.
     held_asked: u64,
+    /// A part of the folder in `held` that was not wanted before is being read; the folder and
+    /// what is known of it stay meanwhile.
+    held_more: bool,
     /// Bytes a second that earlier backups reached, by connection and phone model (`speed_key`).
     speeds: BTreeMap<String, u64>,
     /// The last test restore of each backup folder: when (Unix seconds) and whether it passed.
@@ -974,6 +986,7 @@ impl App {
             drive_size: None,
             held: None,
             held_asked: 0,
+            held_more: false,
             speeds: prefs.speeds,
             drills: prefs.drills,
             auto: prefs.auto,

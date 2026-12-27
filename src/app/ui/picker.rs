@@ -1010,7 +1010,10 @@ impl App {
     /// Opens the picker on the USB-debugging phone's files, as its sizes were read, to choose
     /// single files to back up. The files picked before are ticked, or every file when none were.
     pub(crate) fn open_phone_picker(&mut self) {
-        let Some((_, Some((files, _)))) = &self.sizes else {
+        let Some((_, Some(measured))) = &self.sizes else {
+            return;
+        };
+        let Some(files) = &measured.files else {
             return;
         };
         let mut list: Vec<(PathBuf, u64, i64)> = files

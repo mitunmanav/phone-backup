@@ -233,12 +233,15 @@ impl App {
                 let phone = phone::AdbDevice::new(asked.as_str());
                 let pick_for = |root: &Path| picks.get(root).cloned();
                 let mut sizes = None;
-                let look = auto::look(&phone, &named, &dests, pick_for, || {
+                let look = auto::look(&phone, &named, &dests, pick_for, |files| {
                     let answer = {
                         let _reading = cancel.enter();
-                        backup::read_sizes(&phone)
+                        backup::read_sizes(&phone, files)
                     };
-                    sizes = Some(answer.clone());
+                    sizes = Some(answer.clone().map(|(list, apps)| Measured {
+                        files: files.then_some(list),
+                        apps,
+                    }));
                     answer
                 });
                 let missing = match &look {
@@ -1239,6 +1242,37 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_in_both_modes_with_only_contacts_ticked_starts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let dest = file.path().join("backups");
+        let root = dest.join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        app.phones.as_mut().unwrap().push(Phone::Mtp {
+            name: "Pixel".into(),
+        });
+        let pick = Pick {
+            files: false,
+            apps: false,
+            data: true,
+            kinds: [false; 5],
+            personal: [true, false, false, false],
+            ..Pick::default()
+        };
+
+        app.start_with(dest, pick);
+
+        let started = app.running();
+        if started {
+            let id = app.job_id;
+            wait_for_end(&mut app, id);
+        }
+        assert!(
+            started,
+            "the USB-debugging phone can save contacts even with File transfer connected"
+        );
+    }
+
+    #[test]
     fn a_backup_that_saves_nothing_never_starts() {
         let file = tempfile::NamedTempFile::new().unwrap();
         let dest = file.path().join("backups");
@@ -1513,7 +1547,10 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         let plugged_at = app.job_id;
         let (reading, _) = app.begin_sizes_reading("R58M");
-        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        let sizes = Measured {
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            apps: 5,
+        };
 
         app.looked(
             "R58M",
@@ -1725,8 +1762,8 @@ mod tests {
             app.dest.clone(),
             Some(Ok(Some((
                 root.clone(),
-                Some(estimate::Held::new()),
-                Some(0),
+                Some(Some(estimate::Held::new())),
+                Some(Some(0)),
             )))),
         ));
         assert_eq!(app.auto_folder(), Some(root.clone()));
@@ -3069,7 +3106,10 @@ mod tests {
             "measure does not start a second reading"
         );
 
-        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        let sizes = Measured {
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            apps: 5,
+        };
         app.take_sizes_answer(reading, "R58M", app.job_id, Some(Ok(sizes.clone())));
         assert_eq!(app.sizes, Some(("R58M".into(), Some(sizes))));
 
@@ -3093,7 +3133,10 @@ mod tests {
             old,
             "R58M",
             app.job_id,
-            Some(Ok((vec![("DCIM/old.jpg".to_string(), 1)], 2))),
+            Some(Ok(Measured {
+                files: Some(vec![("DCIM/old.jpg".to_string(), 1)]),
+                apps: 2,
+            })),
         );
         assert_eq!(app.sizes, Some(("R58M".into(), None)));
 
@@ -3105,14 +3148,20 @@ mod tests {
         app.take_sizes_answer(old, "R58M", app.job_id, None);
         assert_eq!(app.sizes, Some(("R58M".into(), None)));
 
-        let sizes = (vec![("DCIM/new.jpg".to_string(), 3)], 4);
+        let sizes = Measured {
+            files: Some(vec![("DCIM/new.jpg".to_string(), 3)]),
+            apps: 4,
+        };
         app.take_sizes_answer(new, "R58M", app.job_id, Some(Ok(sizes.clone())));
         assert_eq!(app.sizes, Some(("R58M".into(), Some(sizes))));
     }
 
     #[test]
     fn known_sizes_stay_while_a_reading_runs_and_a_look_that_read_none_leaves_no_mark() {
-        let sizes = (vec![("DCIM/a.jpg".to_string(), 10)], 5);
+        let sizes = Measured {
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            apps: 5,
+        };
         let mut known = app();
         known.sizes = Some(("R58M".into(), Some(sizes.clone())));
         let (n, _) = known.begin_sizes_reading("R58M");

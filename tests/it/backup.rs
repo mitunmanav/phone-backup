@@ -857,10 +857,76 @@ fn the_sizes_on_the_phone_come_from_its_listing() {
     phone.put("/sdcard/DCIM/a.jpg", "photo");
     phone.put("/sdcard/notes.txt", "notes!");
 
-    let (files, _) = read_sizes(&phone).unwrap();
+    let (files, _) = read_sizes(&phone, true).unwrap();
 
     assert!(files.contains(&("DCIM/a.jpg".to_string(), 5)), "{files:?}");
     assert!(files.contains(&("notes.txt".to_string(), 6)), "{files:?}");
+}
+
+#[test]
+fn read_sizes_reads_only_apps_when_files_are_not_wanted() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.add_app("com.example", &[("base.apk", "12345")]);
+
+    let (files, apps) = read_sizes(&phone, false).unwrap();
+
+    assert!(files.is_empty(), "{files:?}");
+    assert_eq!(apps, 5);
+    let lines = phone.shell_lines();
+    assert!(
+        !lines
+            .iter()
+            .any(|l| l.contains("find ") || l.contains("ls /storage")),
+        "{lines:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("pkgs=$(pm list packages -3)")),
+        "{lines:?}"
+    );
+}
+
+#[test]
+fn read_sizes_for_files_still_lists_their_storages() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.add_app("com.example", &[("base.apk", "12345")]);
+
+    let (files, apps) = read_sizes(&phone, true).unwrap();
+
+    assert!(files.contains(&("DCIM/a.jpg".to_string(), 5)), "{files:?}");
+    assert_eq!(apps, 5);
+    assert!(
+        phone
+            .shell_lines()
+            .iter()
+            .any(|l| l.contains("find ") && l.contains("/sdcard")),
+        "the storage is listed"
+    );
+}
+
+#[test]
+fn a_phone_that_breaks_off_while_reading_sizes_is_an_error_for_files() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.unreadable("/sdcard");
+
+    let read = read_sizes(&phone, true);
+
+    assert!(read.is_err(), "{read:?}");
+}
+
+#[test]
+fn a_phone_that_breaks_off_while_reading_sizes_is_an_error_for_apps_alone() {
+    let phone = FakePhone::new();
+    phone.add_app("com.example", &[("base.apk", "12345")]);
+    phone.cut_answers("pkgs=$(pm list packages -3)");
+
+    let read = read_sizes(&phone, false);
+
+    assert!(read.is_err(), "{read:?}");
 }
 
 /// The folders can be chosen before the whole phone is listed for their sizes.
@@ -898,7 +964,7 @@ fn a_size_reading_ended_for_a_job_lists_nothing_more() {
     let _reading = cancel.enter();
     cancel.stop();
 
-    let read = read_sizes(&phone);
+    let read = read_sizes(&phone, true);
 
     assert_eq!(read.unwrap_err(), JobError::Stopped.to_string());
     let lines = phone.shell_lines();

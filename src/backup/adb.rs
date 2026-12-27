@@ -190,11 +190,12 @@ const NOT_MEASURED: &str =
     "The sizes on the phone could not be read. Unlock the phone and keep it unlocked.";
 
 /// What the phone holds, to show the size of each choice before a backup: every file as
-/// (path inside its storage, size), and the total size of the installed apps. A reading the
-/// phone did not finish is an error, never a smaller size. It runs under buttons of its own
-/// (see `job::Cancel::enter`): a job that starts presses its Stop, which kills the phone
-/// command running and asks nothing more, so the phone is never read twice at once.
-pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), String> {
+/// (path inside its storage, size) when `files` is true, and the total size of the installed
+/// apps. Without files it asks only for the apps, so no storage is listed. A reading the phone
+/// did not finish is an error, never a smaller size. It runs under buttons of its own (see
+/// `job::Cancel::enter`): a job that starts presses its Stop, which kills the phone command
+/// running and asks nothing more, so the phone is never read twice at once.
+pub fn read_sizes(phone: &dyn Device, files: bool) -> Result<(Vec<(String, u64)>, u64), String> {
     let ended = || match stopped() {
         true => Err(JobError::Stopped.into()),
         false => phone
@@ -206,20 +207,22 @@ pub fn read_sizes(phone: &dyn Device) -> Result<(Vec<(String, u64)>, u64), Strin
         let out = phone.shell(cmd).unwrap_or_default();
         ended().map(|()| out)
     };
-    let mut files = Vec::new();
-    let storages_said = ask(STORAGES)?;
-    let (found, checked) = storages(&|_| storages_said.clone());
-    if !checked {
-        return Err(NOT_MEASURED.into());
-    }
-    for (remote_root, _) in found {
-        files.extend(measured(
-            &ask(&listing_command(&remote_root))?,
-            &remote_root,
-        )?);
+    let mut list = Vec::new();
+    if files {
+        let storages_said = ask(STORAGES)?;
+        let (found, checked) = storages(&|_| storages_said.clone());
+        if !checked {
+            return Err(NOT_MEASURED.into());
+        }
+        for (remote_root, _) in found {
+            list.extend(measured(
+                &ask(&listing_command(&remote_root))?,
+                &remote_root,
+            )?);
+        }
     }
     let apps = parse_apps(&ask(APPS)?).ok_or(NOT_MEASURED)?;
-    Ok((files, apps_size(&apps.0)))
+    Ok((list, apps_size(&apps.0)))
 }
 
 /// Lists what the top of the storage at `root` holds, folders with a `/` after their name, then
@@ -3014,7 +3017,7 @@ mod tests {
                 ),
             );
             let folders = read_folders(&phone());
-            let sizes = read_sizes(&phone());
+            let sizes = read_sizes(&phone(), true);
             shell(&serial(), &format!("rm -rf {}", sh_quote(&path)));
             let (folders, (files, _)) = (folders.unwrap(), sizes.unwrap());
 
@@ -3178,7 +3181,7 @@ mod tests {
             assert!(!sums.contains(&format!("  {REPORT}\n")), "{sums}");
 
             // Sizes before a backup see the same files, without the junk.
-            let (sizes, apps) = read_sizes(&AdbDevice::new(serial.as_str())).unwrap();
+            let (sizes, apps) = read_sizes(&AdbDevice::new(serial.as_str()), true).unwrap();
             assert_eq!(apps > 0, has_apps);
             assert!(sizes.contains(&("E2E/Camera/big.bin".into(), 20 << 20)));
             assert!(!sizes.iter().any(|(p, _)| p.starts_with("E2E/.cache/")));

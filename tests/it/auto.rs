@@ -18,7 +18,7 @@ fn a_phone_never_backed_up_here_cannot_back_itself_up() {
     let phone = FakePhone::new();
     phone.put("/sdcard/DCIM/a.jpg", "photo");
 
-    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
+    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, |_| {
         Ok((vec![("DCIM/a.jpg".into(), 5)], 0))
     })
     .unwrap();
@@ -34,7 +34,7 @@ fn a_phone_backed_up_before_finds_its_folder() {
     phone.put("/sdcard/DCIM/a.jpg", "photo");
     let root = back_up(&phone, dest.path());
 
-    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
+    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, |_| {
         Ok((vec![("DCIM/a.jpg".into(), "photo".len() as u64)], 0))
     })
     .unwrap()
@@ -64,7 +64,7 @@ fn a_folder_not_chosen_to_back_itself_up_is_passed_over() {
         "Pixel",
         &[dest.path().into()],
         |_| None,
-        || Ok((Vec::new(), 0)),
+        |_| Ok((Vec::new(), 0)),
     )
     .unwrap();
 
@@ -91,7 +91,7 @@ fn the_phone_backs_up_into_the_drive_and_with_the_choices_it_was_chosen_with() {
         "Pixel",
         &dests,
         |folder| (folder == chosen).then(|| photos_only.clone()),
-        || Ok((Vec::new(), 0)),
+        |_| Ok((Vec::new(), 0)),
     )
     .unwrap()
     .unwrap();
@@ -115,17 +115,94 @@ fn more_new_files_than_the_drive_holds_is_short_of_room() {
     phone.put("/sdcard/DCIM/a.jpg", "photo");
     back_up(&phone, dest.path());
 
-    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
-        Ok((vec![("DCIM/huge.mp4".into(), u64::MAX / 2)], 0))
-    })
+    let asked = std::cell::Cell::new(None);
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        every_folder,
+        |files| {
+            asked.set(Some(files));
+            Ok((vec![("DCIM/huge.mp4".into(), u64::MAX / 2)], 0))
+        },
+    )
     .unwrap()
     .unwrap();
 
+    assert_eq!(asked.get(), Some(true), "files are wanted and said so");
     assert!(
         matches!(found.room, Room::Short { .. } | Room::Unknown),
         "{:?}",
         found.room
     );
+}
+
+#[test]
+fn only_contacts_never_reads_sizes_and_checks_room_for_nothing_new() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    let root = back_up(&phone, dest.path());
+    let contacts_only = Pick {
+        files: false,
+        apps: false,
+        data: true,
+        kinds: [false; 5],
+        personal: [true, false, false, false],
+        ..Pick::default()
+    };
+    let called = std::cell::Cell::new(false);
+
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == root).then(|| contacts_only.clone()),
+        |_| {
+            called.set(true);
+            Ok((vec![("DCIM/a.jpg".into(), 5)], 10))
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert!(!called.get(), "no sizes are read for contacts alone");
+    // The drive's free room changes while other tests write, so only the kind is known.
+    assert!(
+        !matches!(found.room, Room::Unknown),
+        "the room is still looked at: {:?}",
+        found.room
+    );
+}
+
+#[test]
+fn apps_only_asks_for_sizes_without_files() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    let root = back_up(&phone, dest.path());
+    let apps_only = Pick {
+        files: false,
+        apps: true,
+        data: false,
+        kinds: [false; 5],
+        ..Pick::default()
+    };
+    let asked = std::cell::Cell::new(None);
+
+    look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == root).then(|| apps_only.clone()),
+        |files| {
+            asked.set(Some(files));
+            Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2))
+        },
+    )
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(asked.get(), Some(false));
 }
 
 #[test]
@@ -135,7 +212,7 @@ fn sizes_the_phone_does_not_give_leave_the_room_unknown() {
     phone.put("/sdcard/DCIM/a.jpg", "photo");
     back_up(&phone, dest.path());
 
-    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, || {
+    let found = look(&phone, "Pixel", &[dest.path().into()], every_folder, |_| {
         Err("The phone did not answer.".into())
     })
     .unwrap()
@@ -162,7 +239,7 @@ fn apps_picked_and_too_big_for_the_drive_are_short_of_room() {
         "Pixel",
         &[dest.path().into()],
         |folder| (folder == root).then(|| apps_only.clone()),
-        || Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
+        |_| Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
     )
     .unwrap()
     .unwrap();
@@ -193,7 +270,7 @@ fn apps_are_not_counted_when_not_picked() {
         "Pixel",
         &[dest.path().into()],
         |folder| (folder == root).then(|| files_only.clone()),
-        || Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
+        |_| Ok((vec![("DCIM/a.jpg".into(), 5)], u64::MAX / 2)),
     )
     .unwrap()
     .unwrap();
@@ -220,7 +297,7 @@ fn a_backup_that_holds_only_apps_still_gives_a_room_when_the_drive_says() {
         "Pixel",
         &[dest.path().into()],
         |folder| (folder == root).then(Pick::default),
-        || Ok((vec![("DCIM/a.jpg".into(), 5)], 0)),
+        |_| Ok((vec![("DCIM/a.jpg".into(), 5)], 0)),
     )
     .unwrap()
     .unwrap();

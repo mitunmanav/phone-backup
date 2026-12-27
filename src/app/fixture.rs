@@ -136,7 +136,10 @@ impl App {
                 .collect();
                 self.sizes = Some((
                     "Redmi Note 13 Pro+ 5G-serial".into(),
-                    Some((list, 21_400_000_000)),
+                    Some(Measured {
+                        files: Some(list),
+                        apps: 21_400_000_000,
+                    }),
                 ));
                 self.pick.folders = ["DCIM".to_string(), long.to_string(), String::new()].into();
                 self.pick.kinds = [true, true, false, true, false];
@@ -188,7 +191,13 @@ impl App {
                 .iter()
                 .map(|(p, s)| (p.to_string(), *s))
                 .collect();
-                self.sizes = Some(("Pixel 8 Pro-serial".into(), Some((list, 4_300_000_000))));
+                self.sizes = Some((
+                    "Pixel 8 Pro-serial".into(),
+                    Some(Measured {
+                        files: Some(list),
+                        apps: 4_300_000_000,
+                    }),
+                ));
             }
             Fixture::Many => {
                 self.phones = Some(vec![

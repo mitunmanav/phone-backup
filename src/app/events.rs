@@ -303,7 +303,13 @@ impl App {
             Msg::Sizes(serial, list, apps)
                 if self.sizes.as_ref().is_some_and(|(s, _)| *s == serial) =>
             {
-                self.sizes = Some((serial, Some((list, apps))));
+                self.sizes = Some((
+                    serial,
+                    Some(Measured {
+                        files: Some(list),
+                        apps,
+                    }),
+                ));
                 self.tally = None;
             }
             Msg::Sizes(..) => {}
@@ -920,8 +926,8 @@ mod tests {
             &dest,
             Ok(Some((
                 dir.path().join("Trip"),
-                Some(estimate::Held::new()),
-                Some(0),
+                Some(Some(estimate::Held::new())),
+                Some(Some(0)),
             ))),
         );
         assert!(matches!(
@@ -1338,7 +1344,13 @@ mod tests {
     fn a_finished_backup_reads_the_phone_sizes_again() {
         let mut app = app();
         running(&mut app, Job::Backup, 1);
-        app.sizes = Some(("serial".into(), Some((Vec::new(), 0))));
+        app.sizes = Some((
+            "serial".into(),
+            Some(Measured {
+                files: Some(Vec::new()),
+                apps: 0,
+            }),
+        ));
         app.on_event(Event::End(
             1,
             End::Backup(Vec::new(), vec!["stopped".into()]),
