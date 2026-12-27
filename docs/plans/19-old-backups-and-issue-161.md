@@ -29,10 +29,21 @@ The plan was reviewed before any code was written; every point below was then ch
 - Must stay true: `limits()`, `plan.whole`, `gone_from` and the free-room check of the job as they
   are; nothing is noted as gone from the phone.
 
-**A2. The folder choice.** Unticking "All folders" unticks every folder, and "Untick all" stays for
-a part of them. No folder ticked is `files` off, never an empty list, which means all folders. The
-list of folders is waiting, whole, empty, failed or partly read, in both connection modes: failed and
-partly read say so and can be tried again.
+**A2. The folder choice** (`choose_dialog`, `read_adb_folders`, `read_mtp_folders`, `read_folders`,
+`folders_mtp`).
+
+- "All folders" works like any box above a list. Unticking it unticks everything: `files` off and
+  `folders` empty. Ticking it is `files` on with `folders` empty. A click that means none never leaves
+  `files` on with an empty list, which means all folders.
+- While it is ticked, a row can be unticked: every other listed folder stays ticked by name. When
+  ticking a row makes every listed folder ticked, it is "All folders" again, so folders made later are
+  backed up too. A folder of an earlier run that this phone lacks does not stop that.
+- "Untick all" shows whenever something is ticked and "All folders" is not.
+- The list is being read, whole, empty, failed or partly read, in both connection modes. Failed gives
+  the real reason, also that of the sizes, and "Try again"; "Turn on USB debugging" only when no phone
+  is connected that way. Partly read (File transfer mode ignores `skipped` today) says so, and no row
+  can be unticked out of "All folders": a list with holes never stands in for all.
+- "Try again" does not wait for `measure_after`, and starts nothing while a job or a read runs.
 
 **A3. The time left** comes only from progress that was seen to move: at least twice, some seconds
 apart. Between two moves it counts down and never grows; when nothing moved for much longer than
@@ -155,11 +166,22 @@ Each sample then goes through every feature of 2.2:
 From then on the tests run on every push, each release adds its own sample, and the release
 checklist has a step for it.
 
+## Where it stands (28 December 2026)
+
+Done, each reviewed and with all tests passing: the samples, the tests that take them through 2.2, A1
+and A7. Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away.
+
+Next is A2, not begun. Its reviewer also looks at `begin_sizes_reading` and `held_more` in ccbeea0,
+which were changed after the review. The rest of Part A comes before Part B (the owner's wish).
+
+Still to write, after Part A: tests of Transfer from an old backup's phone, of a backup by itself that
+goes on in an old folder, of 2.1.2 opening a 2.2 backup, and File transfer samples of 2.0.0 to 2.1.0.
+
 ## Order
 
 1. Samples of the five releases, and the tests that take them through 2.2.
 2. A1, A7, A2, A3 (the Backup page).
-3. A8, A4, A5, A6 (the phone and its jobs).
+3. A8, A4, A5, A6 (the phone and its jobs), then the tests still to write.
 4. B5, B9, B10, B8, B1, B2, B7 (finding and reading backups).
 5. B6, then B4 with B11.
 6. B3 alone, with a test for a cut-off at every write.
