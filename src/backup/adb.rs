@@ -3,7 +3,7 @@
 use crate::backup::checksums::{
     Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
     load_sum_file, read_sums, renamed_damage_note, save_renamed, unhashed, update_sums_before,
-    update_sums_with,
+    update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -19,8 +19,8 @@ use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{FolderList, Kept, Pick, Summary, kind, tag};
 use crate::disk::{
-    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, free_on, lock_backup, name_count, safe_name,
-    stale_staging_note, write_whole,
+    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, fold_case, free_on, lock_backup, name_count,
+    safe_name, stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
 use crate::job::{JobError, Msg, par_map, stopped};
@@ -1606,9 +1606,9 @@ pub(crate) fn listed(text: &str) -> bool {
 }
 
 /// Saves the personal data before anything else of the backup, with its checksums: the sums of
-/// `data/` leave the checksum file (`sums`, with whether it has damaged lines) before anything
-/// there changes; then each file written gets its new sum and each one left as it was its old
-/// one back, all saved before the file part starts. Returns what the step did, the sums as
+/// the picked kinds leave the checksum file (`sums`, with whether it has damaged lines) before
+/// anything of them changes; then each file written gets its new sum and each one left as it was
+/// its old one back, all saved before the file part starts. Returns what the step did, the sums as
 /// saved and how many files could not be read for theirs. Err when Stop or an unplug ended the
 /// step, or the checksum file could not be written.
 fn personal_first(
@@ -1623,12 +1623,17 @@ fn personal_first(
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
     let changing: Vec<PathBuf> = sums
         .keys()
-        .filter(|k| k.as_str().starts_with("data/"))
+        .filter(|k| of_kinds(k, picked.0))
         .map(|k| root.at(k))
         .collect();
     let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
     let mut held = Held::default();
-    let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
+    let mut wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
+    // Lines that could not be used are in no sum taken out, yet may name a file about to change.
+    if damaged && !wrote {
+        write_sums(root, &sums).map_err(cannot)?;
+        wrote = true;
+    }
     let data = save_personal(phone, root, rec, picked, report);
     // Nothing was copied: only the personal data's sums change.
     let mut step = Copied {
@@ -1649,6 +1654,22 @@ fn personal_first(
         .save_sums_after(root, &data.written, &data.held, disk, rec, report)
         .map_err(cannot)?;
     Ok((data, sums, unread))
+}
+
+/// True for a file of `data/`, plain or sealed, that saving the picked `kinds` can write: the
+/// lists of [`QUERIES`], what [`write_kind`] makes from them, and the pictures of messages. In any
+/// letter case: Windows takes `Contacts.txt` for the same file.
+fn of_kinds(file: &BackupRel, kinds: [bool; 4]) -> bool {
+    let file = fold_case(file.as_str());
+    let plain = file.strip_suffix(".pbenc").unwrap_or(&file);
+    let Some(name) = plain.strip_prefix("data/") else {
+        return false;
+    };
+    QUERIES.iter().any(|(label, list, _)| {
+        let rest = name.strip_prefix(list.trim_end_matches(".txt"));
+        kinds.get(kind_of(label)).copied().unwrap_or(false)
+            && rest.is_some_and(|r| [".txt", ".json", ".vcf"].contains(&r) || r.starts_with('/'))
+    })
 }
 
 /// Saves contacts, call log, messages, calendar and picture messages as text, read through the
@@ -1830,7 +1851,7 @@ mod tests {
     fn at(root: &Path, path: &str) -> PathBuf {
         root.at(&BackupRel::new(path).unwrap())
     }
-    use crate::backup::checksums::{sha256, write_sums};
+    use crate::backup::checksums::sha256;
     use crate::backup::pull::tests::{FakePhone, job};
 
     /// A [`FakePhone`] that holds no ID file and keeps the one it is given.
@@ -1885,6 +1906,21 @@ mod tests {
 
         assert!(done.is_ok(), "{:?}", done.err());
         assert_eq!(crate::disk::walks() - walks, 1);
+    }
+
+    #[test]
+    fn a_picked_kinds_files_are_known_in_any_letter_case_plain_or_sealed() {
+        let of = |file: &str, kind: usize| {
+            let mut kinds = [false; 4];
+            kinds[kind] = true;
+            of_kinds(&BackupRel::new(file).unwrap(), kinds)
+        };
+
+        // Windows takes both spellings for the same file.
+        assert!(of("data/Contacts.txt", 0) && of("data/CONTACTS.VCF.pbenc", 0));
+        assert!(of("data/mms/1_a.jpg.pbenc", 3) && of("data/MMS/parts.txt", 3));
+        assert!(!of("data/contacts.txt", 3) && !of("data/contacts-merged.vcf", 0));
+        assert!(!of("files/data/sms.txt", 3));
     }
 
     #[test]

@@ -1591,6 +1591,116 @@ fn a_kind_of_personal_data_left_out_keeps_its_last_copy() {
     assert!(runs(&root).pop().unwrap().gone.is_empty());
 }
 
+/// A backup cut off while it reads one kind leaves the checksum file as it is then: each file
+/// that is about to change has no sum there, and the other kinds keep theirs.
+#[test]
+fn only_the_picked_kind_is_without_checksums_while_it_is_read() {
+    for password in [false, true] {
+        for kind in 0..4 {
+            let at = format!("kind {kind}, password {password}");
+            let phone = phone_with_personal_data();
+            phone.add_picture_message("+15550100", TIME, "one", "one.jpg", b"one");
+            let dest = folder();
+            let root = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet)
+                .unwrap()
+                .root;
+            if password {
+                set_password(&root, "pw", Scope::Data).unwrap();
+                protect(&root, &quiet).unwrap();
+            }
+            let sums = || -> Vec<String> {
+                let sums = load_sums(&root).unwrap();
+                sums.keys().map(|k| k.as_str().to_string()).collect()
+            };
+            let files = |sums: &[String]| -> Vec<(String, Vec<u8>)> {
+                let data = sums.iter().filter(|k| k.starts_with("data/"));
+                data.map(|k| (k.clone(), fs::read(root.join(k)).unwrap()))
+                    .collect()
+            };
+            let before = files(&sums());
+            assert_eq!(before.len(), 12, "{at}: {before:?}");
+            phone.add_contact("Bob Ray", &[("phone_v2", "+1 555 0101")]);
+            phone.add_call("+15550101", TIME, 5, 1);
+            phone.add_event("Dentist", TIME, TIME + 60, "");
+            phone.add_text("+15550101", TIME, 1, "second");
+            phone.add_picture_message("+15550101", TIME, "two", "two.jpg", b"two");
+            let mut picked = [false; 4];
+            picked[kind] = true;
+            let while_read = std::cell::RefCell::new(None);
+            adb_backup(&phone, "Pixel", dest.path(), personal(picked), &|m| {
+                if matches!(m, Msg::Step { .. }) {
+                    while_read.borrow_mut().get_or_insert_with(sums);
+                }
+            })
+            .unwrap();
+            let while_read = while_read.take().unwrap();
+
+            let after = files(&sums());
+            let changed = |k: &String| {
+                let of = |l: &[(String, Vec<u8>)]| l.iter().find(|(p, _)| p == k).cloned();
+                of(&before) != of(&after)
+            };
+            for (file, _) in &before {
+                let name = file.trim_start_matches("data/");
+                let of_kind = [
+                    &["contacts"][..],
+                    &["call_log"],
+                    &["calendar"],
+                    &["sms", "mms"],
+                ][kind]
+                    .iter()
+                    .any(|k| name.starts_with(k));
+                assert_eq!(while_read.contains(file), !of_kind, "{at}: {file}");
+                assert!(!changed(file) || of_kind, "{at}: {file} changed");
+            }
+            assert!(before.iter().any(|(k, _)| changed(k)), "{at}: none changed");
+            assert!(before.iter().all(|(k, _)| sums().contains(k)), "{at}");
+            forget(&root);
+        }
+    }
+}
+
+/// A file with two different sums in the checksum file has none that counts, but both lines are
+/// there: they too must be gone before the file changes.
+#[test]
+fn damaged_checksum_lines_of_a_picked_kind_go_before_it_is_read() {
+    let phone = phone_with_personal_data();
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet)
+        .unwrap()
+        .root;
+    fs::remove_file(root.join("data/call_log.json")).unwrap();
+    let list = root.join(CHECKSUMS);
+    let mut lines: Vec<String> = text(&root, CHECKSUMS)
+        .lines()
+        .filter(|l| !l.contains("data/call_log."))
+        .map(String::from)
+        .collect();
+    lines.push(format!("{}  data/call_log.txt", "1".repeat(64)));
+    lines.push(format!("{}  data/call_log.txt", "2".repeat(64)));
+    fs::write(&list, lines.join("\n") + "\n").unwrap();
+    let while_read = std::cell::RefCell::new(None);
+
+    adb_backup(
+        &phone,
+        "Pixel",
+        dest.path(),
+        personal([false, true, false, false]),
+        &|m| {
+            if matches!(m, Msg::Step { .. }) {
+                while_read
+                    .borrow_mut()
+                    .get_or_insert_with(|| fs::read_to_string(&list).unwrap());
+            }
+        },
+    )
+    .unwrap();
+
+    let while_read = while_read.take().unwrap();
+    assert!(!while_read.contains("data/call_log.txt"), "{while_read}");
+    assert!(while_read.contains("data/contacts.txt"), "{while_read}");
+}
+
 #[test]
 fn no_kind_of_personal_data_picked_puts_no_helper_on_the_phone() {
     let phone = phone_with_personal_data();
