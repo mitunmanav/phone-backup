@@ -81,12 +81,12 @@ the kinds picked, and the files made from them, lose theirs first.
 
 ## Part B: backups and settings from 2.0.0 to 2.1.2
 
-**B1. A backup with only `storage_*` folders is listed**, when its checksum file reads and lists a
+**B1. A backup with only `storage_*` folders is listed** (done), when its checksum file reads and lists a
 file in one of those folders, or it holds a valid phone ID or a run's record. A `report.txt` or
 `errors.log` alone is not enough: such a folder could be the user's own. Rename, merge, delete and
 "Find another" use the same test.
 
-**B2. Files of an SD card get their real names back** in a restore, also of an older version: the
+**B2. Files of an SD card get their real names back** (done) in a restore, also of an older version: the
 entry of `card-names.txt` for exactly that folder, ` (2)` included, is made into a path on the card,
 then checked to stay inside it.
 
@@ -126,12 +126,12 @@ makes them. Copies already in history stay.
 file name but holds the phone's serial, which must match exactly. The old marks of "stay awake" do not
 say which phone they are of, so they are left alone.
 
-**B7. An older version of a backup** whose whole card folder is gone from the latest copy shows and
+**B7. An older version of a backup** (done) whose whole card folder is gone from the latest copy shows and
 restores those files too.
 
 **B8. Fix contacts:** Undo is there after a restart too, whenever the merged file exists.
 
-**B9. A comment** in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
+**B9. A comment** (done) in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
 until 2.1.1.
 
 **B10. Verify after Fix contacts** says one file could not be checked, in every release, also after the

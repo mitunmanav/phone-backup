@@ -2040,6 +2040,12 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
         )
         .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
         assert_eq!(failed, 0, "{at}: {said}");
+        // The hand-written samples of 2.0.0 to 2.1.0 kept no card names, so `_CON.txt` is
+        // the name they restore under. Later releases kept them and restore `CON.txt`.
+        let con = match sample {
+            "file-transfer-by-hand" => "_CON.txt",
+            _ => "CON.txt",
+        };
         let mut expected: Vec<(String, Vec<u8>)> = vec![
             (
                 "/sdcard/DCIM/phone.jpg".to_string(),
@@ -2050,9 +2056,8 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
                 b"phone note".to_vec(),
             ),
             ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
-            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
             (
-                "/storage/1234-ABCD/CardDocs/_CON.txt".to_string(),
+                format!("/storage/1234-ABCD/CardDocs/{con}"),
                 b"card console file".to_vec(),
             ),
             (
@@ -2092,9 +2097,8 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
         assert_eq!(failed, 0, "{at}: {said}");
         let mut expected: Vec<(String, Vec<u8>)> = vec![
             ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
-            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
             (
-                "/storage/1234-ABCD/CardOnly/_CON.txt".to_string(),
+                "/storage/1234-ABCD/CardOnly/CON.txt".to_string(),
                 b"card console file".to_vec(),
             ),
             (
@@ -2129,6 +2133,11 @@ fn restore_an_older_file_transfer_version_brings_back_the_earlier_card_note() {
         .unwrap_or_else(|e| panic!("{at}: older restore: {e}"));
 
         assert_eq!(failed, 0, "{at}: {said}");
+        // The hand-written samples of 2.0.0 to 2.1.0 kept no card names; later ones did.
+        let con = match sample {
+            "file-transfer-by-hand" => "_CON.txt",
+            _ => "CON.txt",
+        };
         let expected: Vec<(String, Vec<u8>)> = vec![
             (
                 "/sdcard/DCIM/phone.jpg".to_string(),
@@ -2139,9 +2148,8 @@ fn restore_an_older_file_transfer_version_brings_back_the_earlier_card_note() {
                 b"phone note".to_vec(),
             ),
             ("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()),
-            // Today a card's CON.txt still comes back as _CON.txt (known, point B2 of the plan).
             (
-                "/storage/1234-ABCD/CardDocs/_CON.txt".to_string(),
+                format!("/storage/1234-ABCD/CardDocs/{con}"),
                 b"card console file".to_vec(),
             ),
             (
@@ -2154,7 +2162,6 @@ fn restore_an_older_file_transfer_version_brings_back_the_earlier_card_note() {
 }
 
 #[test]
-#[ignore = "fails today: B2, an SD card's CON.txt comes back as _CON.txt"]
 fn restore_sd_card_con_file_keeps_its_real_name() {
     for release in MTP_RELEASES {
         for sample in ["file-transfer", "card-only"] {

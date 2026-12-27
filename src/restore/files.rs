@@ -1,8 +1,9 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied, load_renamed, load_sums,
-    phone_sums, rel, report_lost, save_report, sha256, tag,
+    CARD_NAMES, CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied,
+    load_names_counted, load_renamed, load_sums, phone_sums, rel, report_lost, save_report, sha256,
+    tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
@@ -81,6 +82,8 @@ struct Scan {
     roots: Vec<(String, String)>,
     /// `renamed.txt`: path inside the backup to the phone path.
     renamed: BTreeMap<BackupRel, String>,
+    /// `card-names.txt`: path inside the backup to its real path in the same `storage_*` folder.
+    card_names: BTreeMap<BackupRel, String>,
 }
 
 /// The backup folder for `folder`: the `files` folder itself works as well as its parent.
@@ -245,7 +248,7 @@ fn scan(
     }
     // Files asked for by name are named one by one when all of them are gone.
     let by_name = only.is_some_and(|paths| !asked_keys(folder, paths).is_empty());
-    if roots.is_empty() && out.missing.is_empty() && out.unplaced.is_empty() && !by_name {
+    if roots.is_empty() && out.missing.is_empty() && out.unplaced.is_empty() && !by_name && !older {
         return Err(format!(
             "{NO_FILES} Choose the phone's backup folder, the one that holds the files folder."
         ));
@@ -254,6 +257,9 @@ fn scan(
     // A list that cannot be read stops here: taken for an empty one, renamed files would go
     // back to the phone under their changed names, beside or instead of the real ones.
     out.renamed = load_renamed(folder).map_err(|e| format!("Cannot read {e}"))?;
+    out.card_names = load_names_counted(folder, CARD_NAMES)
+        .map_err(|e| format!("Cannot read {e}"))?
+        .0;
     let asked = only.map(|paths| asked_keys(folder, paths));
     let mut taken = Taken::default();
     for (local_root, remote_root) in roots {
@@ -277,16 +283,24 @@ fn scan(
                 .rel
                 .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
                 .unwrap_or(&f.rel);
-            let remote = remote_for(&out.renamed, &top, &remote_root, plain_rel);
             // First of all: an older copy of a damaged file goes back under this name too.
-            if validate_restore_destination(&remote_root, &remote).is_err() {
-                out.left.push(Left {
-                    local: f.path,
-                    remote,
-                    why: Why::Unsafe,
-                });
-                continue;
-            }
+            let remote = match restore_destination(
+                &out.renamed,
+                &out.card_names,
+                &top,
+                &remote_root,
+                plain_rel,
+            ) {
+                Ok(remote) => remote,
+                Err(remote) => {
+                    out.left.push(Left {
+                        local: f.path,
+                        remote,
+                        why: Why::Unsafe,
+                    });
+                    continue;
+                }
+            };
             // A sealed file goes back under its own name and size.
             let Some(len) = plain_size(&f.path, f.len) else {
                 out.unreadable += 1;
@@ -352,17 +366,45 @@ pub(crate) fn all_saved_files(folder: &Path) -> Result<Vec<Job>, String> {
 }
 
 /// The phone path of the file at `plain_rel` (without `.pbenc`) inside the backup folder `top`,
-/// which goes back to `remote_root`: its real name from `renamed.txt`, or the same path there.
+/// which goes back to `remote_root`: its real name from `renamed.txt`, or for an SD card saved
+/// over File transfer its real path from `card-names.txt` below `remote_root`. Err names an entry
+/// of `card-names.txt` that is not inside `top`, so it cannot name a file on that card.
 fn remote_for(
     renamed: &BTreeMap<BackupRel, String>,
+    cards: &BTreeMap<BackupRel, String>,
     top: &str,
     remote_root: &str,
     plain_rel: &str,
-) -> String {
-    renamed
-        .get(format!("{top}/{plain_rel}").as_str())
+) -> Result<String, String> {
+    let key = format!("{top}/{plain_rel}");
+    if top.starts_with("storage_")
+        && let Some(real) = cards.get(key.as_str())
+    {
+        return match real.strip_prefix(&format!("{top}/")) {
+            Some(inner) if !inner.is_empty() => Ok(format!("{remote_root}/{inner}")),
+            _ => Err(real.clone()),
+        };
+    }
+    Ok(renamed
+        .get(key.as_str())
         .cloned()
-        .unwrap_or_else(|| format!("{remote_root}/{plain_rel}"))
+        .unwrap_or_else(|| format!("{remote_root}/{plain_rel}")))
+}
+
+/// [`remote_for`] checked by [`validate_restore_destination`], returning the phone path to name
+/// when it is not safe to write there.
+fn restore_destination(
+    renamed: &BTreeMap<BackupRel, String>,
+    cards: &BTreeMap<BackupRel, String>,
+    top: &str,
+    remote_root: &str,
+    plain_rel: &str,
+) -> Result<String, String> {
+    let remote = remote_for(renamed, cards, top, remote_root, plain_rel)?;
+    match validate_restore_destination(remote_root, &remote) {
+        Ok(()) => Ok(remote),
+        Err(_) => Err(remote),
+    }
 }
 
 /// Imported rename mappings must stay inside the selected shared-storage root, by the phone's
@@ -449,6 +491,60 @@ fn scan_as_of(
     }
     scan.jobs = jobs;
     scan.left = left;
+    let empty_latest = scan.roots.is_empty() && scan.missing.is_empty() && scan.unplaced.is_empty();
+    // The card folders of the version count too, also one the latest copy no longer has.
+    let mut version_tops: BTreeSet<String> = BTreeSet::new();
+    for key in v.swap.keys() {
+        let Some((top, inner)) = key.split_once('/') else {
+            continue;
+        };
+        let ours = top == "files" || top.starts_with("sdcard_") || top.starts_with("storage_");
+        if ours && !in_app_folder(inner) && v.file(root, key).is_some() {
+            version_tops.insert(top.to_string());
+        }
+    }
+    for (card, held) in &mut scan.missing {
+        *held = held_as_of(root, v, &format!("sdcard_{card}"));
+    }
+    for (name, held) in &mut scan.unplaced {
+        *held = held_as_of(root, v, &format!("storage_{name}"));
+    }
+    scan.missing.retain(|(_, held)| *held > 0);
+    scan.unplaced.retain(|(_, held)| *held > 0);
+    let cards: Option<Vec<&str>> = volumes.map(|volumes| {
+        volumes
+            .split_whitespace()
+            .filter(|card| !["emulated", "self"].contains(card))
+            .collect()
+    });
+    for top in version_tops {
+        if scan.roots.iter().any(|(t, _)| *t == top) {
+            continue;
+        }
+        if top == "files" {
+            scan.roots.push((top, "/sdcard".to_string()));
+        } else if let Some(card) = top.strip_prefix("sdcard_").map(str::to_string) {
+            if volumes.is_none_or(|v| v.split_whitespace().any(|v| v == card)) {
+                scan.roots.push((top, format!("/storage/{card}")));
+            } else if !scan.missing.iter().any(|(c, _)| *c == card) {
+                let held = held_as_of(root, v, &top);
+                scan.missing.push((card, held));
+            }
+        } else if let Some(name) = top.strip_prefix("storage_").map(str::to_string) {
+            match cards.as_deref() {
+                Some([card]) => scan.roots.push((top, format!("/storage/{card}"))),
+                None => scan.roots.push((top, format!("/storage/{name}"))),
+                Some(_) => {
+                    if !scan.unplaced.iter().any(|(n, _)| *n == name) {
+                        let held = held_as_of(root, v, &top);
+                        scan.unplaced.push((name, held));
+                    }
+                }
+            }
+        }
+    }
+    scan.missing.sort();
+    scan.unplaced.sort();
     let asked = only.map(|paths| asked_keys(root, paths));
     let mut only_old: Vec<(&String, &PathBuf)> = v
         .swap
@@ -473,18 +569,21 @@ fn scan_as_of(
         if in_app_folder(inner) {
             continue;
         }
-        let remote = remote_for(&scan.renamed, top, remote_root, inner);
         let Some(local) = v.file(root, key) else {
             continue;
         };
-        if validate_restore_destination(remote_root, &remote).is_err() {
-            scan.left.push(Left {
-                local,
-                remote,
-                why: Why::Unsafe,
-            });
-            continue;
-        }
+        let remote =
+            match restore_destination(&scan.renamed, &scan.card_names, top, remote_root, inner) {
+                Ok(remote) => remote,
+                Err(remote) => {
+                    scan.left.push(Left {
+                        local,
+                        remote,
+                        why: Why::Unsafe,
+                    });
+                    continue;
+                }
+            };
         match taken.look(&remote) {
             Take::New => {}
             take => {
@@ -509,7 +608,45 @@ fn scan_as_of(
         }
     }
     scan.jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
+    let by_name = only.is_some_and(|paths| !asked_keys(root, paths).is_empty());
+    if empty_latest
+        && scan.jobs.is_empty()
+        && scan.left.is_empty()
+        && scan.missing.is_empty()
+        && scan.unplaced.is_empty()
+        && !by_name
+    {
+        return Err(format!(
+            "{NO_FILES} Choose the phone's backup folder, the one that holds the files folder."
+        ));
+    }
     Ok(scan)
+}
+
+/// How many files of `v` lie in the backup folder `top`, app folders aside: those still in the
+/// latest copy and those kept in history.
+fn held_as_of(root: &Path, v: &AsOf, top: &str) -> usize {
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for key in v.swap.keys() {
+        if let Some(inner) = key.strip_prefix(&format!("{top}/"))
+            && !in_app_folder(inner)
+        {
+            keys.insert(plain_rel(key).to_string());
+        }
+    }
+    if let Some(dir) = BackupRel::new(top).map(|rel| root.at(&rel))
+        && dir.is_dir()
+    {
+        for f in walk(&dir, app_folder).files {
+            let key = format!("{top}/{}", f.rel);
+            if !in_app_folder(&f.rel) && v.file(root, &key).is_some() {
+                keys.insert(plain_rel(&key).to_string());
+            }
+        }
+    }
+    keys.into_iter()
+        .filter(|key| v.file(root, key).is_some())
+        .count()
 }
 
 /// The restore of an older copy kept in history at `local`, which goes back to `remote`. None
@@ -543,12 +680,16 @@ fn remote_of(root: &Path, scan: &Scan, local: &Path) -> Option<String> {
                 None => format!("/storage/{}", top.strip_prefix("storage_").unwrap_or(&top)),
             },
         });
-    Some(remote_for(
-        &scan.renamed,
-        &top,
-        &remote_root,
-        plain_rel(&inner),
-    ))
+    Some(
+        remote_for(
+            &scan.renamed,
+            &scan.card_names,
+            &top,
+            &remote_root,
+            plain_rel(&inner),
+        )
+        .unwrap_or_else(|entry| entry),
+    )
 }
 
 /// The phone paths `only` asked for that are neither jobs nor named by `scan.left`, skipping
@@ -2388,6 +2529,289 @@ mod tests {
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         assert_eq!(remotes(&jobs), ["/sdcard/Docs/CON.txt"]);
         assert!(alone(&jobs[0]));
+    }
+
+    #[test]
+    fn card_names_restore_real_names_including_numbered_ones() {
+        let dir = backup(&[
+            "storage_SD card/CardDocs/_CON.txt",
+            "storage_SD card/CardDocs/_CON (2).txt",
+            "storage_SD card/CardDocs/plain.txt",
+        ]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            "storage_SD card/CardDocs/_CON.txt\tstorage_SD card/CardDocs/CON.txt\n\
+             storage_SD card/CardDocs/_CON (2).txt\tstorage_SD card/CardDocs/CON (2).txt\n",
+        )
+        .unwrap();
+
+        let (jobs, missing) = saved_files(dir.path(), Some("emulated self 1234-AB")).unwrap();
+
+        assert_eq!(
+            remotes(&jobs),
+            [
+                "/storage/1234-AB/CardDocs/CON (2).txt",
+                "/storage/1234-AB/CardDocs/CON.txt",
+                "/storage/1234-AB/CardDocs/plain.txt",
+            ]
+        );
+        assert_eq!(
+            jobs[0].local,
+            dir.path().join("storage_SD card/CardDocs/_CON (2).txt")
+        );
+        assert_eq!(
+            jobs[1].local,
+            dir.path().join("storage_SD card/CardDocs/_CON.txt")
+        );
+        assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn card_names_outside_the_card_are_named_unsafe() {
+        let dir = backup(&[
+            "storage_SD card/Docs/a.txt",
+            "storage_SD card/Docs/b.txt",
+            "storage_SD card/Docs/c.txt",
+            "storage_SD card/Docs/d.txt",
+            "storage_SD card/Docs/safe.txt",
+        ]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            concat!(
+                "storage_SD card/Docs/a.txt\tstorage_SD card/../a.txt\n",
+                "storage_SD card/Docs/b.txt\tstorage_Other/b.txt\n",
+                "storage_SD card/Docs/c.txt\t/storage/1234-AB/Docs/c.txt\n",
+                "storage_SD card/Docs/d.txt\tfiles/Docs/d.txt\n",
+                "storage_SD card/Docs/safe.txt\tstorage_SD card/Docs/real.txt\n",
+            ),
+        )
+        .unwrap();
+
+        let scan = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/storage/1234-AB/Docs/real.txt"]);
+        assert_eq!(
+            left_names(&scan, Why::Unsafe),
+            [
+                "/storage/1234-AB/../a.txt",
+                "storage_Other/b.txt",
+                "/storage/1234-AB/Docs/c.txt",
+                "files/Docs/d.txt",
+            ]
+        );
+    }
+
+    #[test]
+    fn card_names_do_not_rename_the_phones_own_storage() {
+        let dir = backup(&["files/Docs/_CON.txt"]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            "files/Docs/_CON.txt\tfiles/Docs/CON.txt\n",
+        )
+        .unwrap();
+
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+
+        assert_eq!(remotes(&jobs), ["/sdcard/Docs/_CON.txt"]);
+    }
+
+    #[test]
+    fn damaged_card_names_lines_are_left_out() {
+        let dir = backup(&["storage_SD/_CON.txt"]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            "not a line\nstorage_SD/_CON.txt\tstorage_SD/CON.txt\n",
+        )
+        .unwrap();
+
+        let (jobs, _) = saved_files(dir.path(), None).unwrap();
+
+        assert_eq!(remotes(&jobs), ["/storage/SD/CON.txt"]);
+    }
+
+    #[test]
+    fn an_unreadable_card_names_list_stops_the_listing() {
+        let dir = backup(&["storage_SD/_CON.txt"]);
+        fs::write(dir.path().join("card-names.txt"), [0xff]).unwrap();
+
+        let e = saved_files(dir.path(), None).unwrap_err();
+
+        assert!(
+            e.starts_with("Cannot read") && e.contains("card-names.txt"),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_twin_in_capitals_after_a_card_names_real_name_is_named() {
+        let dir = backup(&[
+            "storage_SD card/Docs/_CON.txt",
+            "storage_SD card/Docs/con.txt",
+        ]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            "storage_SD card/Docs/_CON.txt\tstorage_SD card/Docs/CON.txt\n",
+        )
+        .unwrap();
+
+        let scan = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/storage/1234-AB/Docs/CON.txt"]);
+        assert_eq!(
+            left_names(&scan, Why::Twin),
+            ["/storage/1234-AB/Docs/con.txt"]
+        );
+        assert_eq!(
+            name_lines(&[], &[], &left_names(&scan, Why::Twin), "not put back"),
+            [
+                "1 file is not put back because another file in the backup has the same name apart from capital letters, and the phone cannot keep both, for example /storage/1234-AB/Docs/con.txt."
+            ]
+        );
+    }
+
+    #[test]
+    fn two_card_names_for_one_phone_file_use_the_same_rules() {
+        let dir = backup(&[
+            "storage_SD card/Docs/_CON.txt",
+            "storage_Other/Docs/CON.txt",
+        ]);
+        fs::write(
+            dir.path().join("card-names.txt"),
+            "storage_SD card/Docs/_CON.txt\tstorage_SD card/Docs/CON.txt\n",
+        )
+        .unwrap();
+
+        let scan = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/storage/1234-AB/Docs/CON.txt"]);
+        assert_eq!(
+            left_names(&scan, Why::Same),
+            ["/storage/1234-AB/Docs/CON.txt"]
+        );
+        assert_eq!(
+            left_out_lines(&scan, &[]),
+            [
+                "1 file is not put back because another copy of the same file on the phone goes back instead, for example /storage/1234-AB/Docs/CON.txt."
+            ]
+        );
+    }
+
+    /// A backup whose run r1 saved `top/DCIM/a.jpg`, run r2 kept its old copy in history, and
+    /// the whole `top` folder is gone from the latest copy. `files/keep.txt` stays in the latest.
+    fn card_only_in_history(top: &str) -> tempfile::TempDir {
+        let dir = backup(&["files/keep.txt", &format!("{top}/DCIM/a.jpg")]);
+        let root = dir.path();
+        let rec = crate::library::Recorder::named(root, "r1", 1);
+        rec.added(&root.join("files/keep.txt"), 3);
+        rec.added(&root.join(format!("{top}/DCIM/a.jpg")), 3);
+        rec.finish();
+        let rec = crate::library::Recorder::named(root, "r2", 2);
+        rec.keep_old(&root.join(format!("{top}/DCIM/a.jpg")))
+            .unwrap();
+        rec.finish();
+        fs::remove_dir_all(root.join(top)).unwrap();
+        dir
+    }
+
+    #[test]
+    fn a_card_folder_only_in_history_is_shown_for_an_older_version() {
+        for (top, card_path) in [
+            ("sdcard_1234-AB", "/storage/1234-AB/DCIM/a.jpg"),
+            ("storage_SD card", "/storage/SD card/DCIM/a.jpg"),
+        ] {
+            let dir = card_only_in_history(top);
+            let first = as_of(dir.path(), "r1").unwrap();
+            let old = dir.path().join("history/r2").join(top).join("DCIM/a.jpg");
+
+            let latest = backup_files(dir.path(), None).unwrap();
+            assert_eq!(latest.len(), 1, "{top}: latest");
+            let shown = backup_files(dir.path(), Some("r1")).unwrap();
+            assert_eq!(shown.len(), 2, "{top}: older picker list");
+            assert!(
+                shown.iter().any(|(p, ..)| p == &old),
+                "{top}: older version did not show {old:?}: {shown:?}"
+            );
+
+            let scan = scan_as_of(dir.path(), None, Some(&first), None).unwrap();
+            assert_eq!(
+                remotes(&scan.jobs),
+                ["/sdcard/keep.txt", card_path],
+                "{top}: picker"
+            );
+        }
+    }
+
+    #[test]
+    fn a_card_folder_only_in_history_follows_the_phones_cards() {
+        let dir = card_only_in_history("sdcard_1234-AB");
+        let first = as_of(dir.path(), "r1").unwrap();
+        for (volumes, jobs, missing) in [
+            (
+                "emulated self 1234-AB",
+                vec!["/sdcard/keep.txt", "/storage/1234-AB/DCIM/a.jpg"],
+                vec![],
+            ),
+            (
+                "emulated self",
+                vec!["/sdcard/keep.txt"],
+                vec![("1234-AB".to_string(), 1)],
+            ),
+            (
+                "emulated self 1234-AB 5678-CD",
+                vec!["/sdcard/keep.txt", "/storage/1234-AB/DCIM/a.jpg"],
+                vec![],
+            ),
+        ] {
+            let scan = scan_as_of(dir.path(), Some(volumes), Some(&first), None).unwrap();
+            assert_eq!(remotes(&scan.jobs), jobs, "sdcard {volumes}");
+            assert_eq!(scan.missing, missing, "sdcard {volumes}");
+            if missing.is_empty() {
+                assert!(left_out_lines(&scan, &[]).is_empty(), "sdcard {volumes}");
+            } else {
+                assert_eq!(
+                    left_out_lines(&scan, &[]),
+                    [
+                        "This phone has no SD card named 1234-AB, so the 1 file saved from it cannot be restored."
+                    ],
+                    "sdcard {volumes}"
+                );
+            }
+        }
+
+        let dir = card_only_in_history("storage_SD card");
+        let first = as_of(dir.path(), "r1").unwrap();
+        for (volumes, jobs, unplaced, line) in [
+            (
+                "emulated self 1234-AB",
+                vec!["/sdcard/keep.txt", "/storage/1234-AB/DCIM/a.jpg"],
+                vec![],
+                None,
+            ),
+            (
+                "emulated self",
+                vec!["/sdcard/keep.txt"],
+                vec![("SD card".to_string(), 1)],
+                Some(
+                    "This phone has no SD card, so the 1 file saved from SD card in File transfer mode cannot be restored.",
+                ),
+            ),
+            (
+                "emulated self 1234-AB 5678-CD",
+                vec!["/sdcard/keep.txt"],
+                vec![("SD card".to_string(), 1)],
+                Some(
+                    "This phone has more than one SD card, and File transfer mode does not say which one SD card was, so the 1 file saved from it cannot be restored.",
+                ),
+            ),
+        ] {
+            let scan = scan_as_of(dir.path(), Some(volumes), Some(&first), None).unwrap();
+            assert_eq!(remotes(&scan.jobs), jobs, "storage {volumes}");
+            assert_eq!(scan.unplaced, unplaced, "storage {volumes}");
+            match line {
+                Some(line) => assert_eq!(left_out_lines(&scan, &[]), [line], "storage {volumes}"),
+                None => assert!(left_out_lines(&scan, &[]).is_empty(), "storage {volumes}"),
+            }
+        }
     }
 
     #[test]

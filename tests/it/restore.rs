@@ -147,6 +147,78 @@ fn a_picked_file_wins_over_one_saved_another_way() {
 }
 
 #[test]
+fn a_picked_file_of_a_file_transfer_card_keeps_its_real_name() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("storage_SD card/CardDocs/_CON.txt", "card console file"),
+            ("storage_SD card/CardDocs/other.txt", "other file"),
+        ],
+    );
+    fs::write(
+        root.join("card-names.txt"),
+        "storage_SD card/CardDocs/_CON.txt\tstorage_SD card/CardDocs/CON.txt\n",
+    )
+    .unwrap();
+    let picked = [root.join("storage_SD card/CardDocs/_CON.txt")];
+    update_sums(root, &[], &picked, &quiet).unwrap();
+    let only: std::collections::HashSet<_> = picked.into_iter().collect();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 1 file back"), "{said}");
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/CardDocs/CON.txt").as_deref(),
+        Some(&b"card console file"[..]),
+        "{said}"
+    );
+    assert!(phone.file("/storage/1234-ABCD/CardDocs/_CON.txt").is_none());
+    assert!(
+        phone
+            .file("/storage/1234-ABCD/CardDocs/other.txt")
+            .is_none()
+    );
+}
+
+#[test]
+fn an_older_version_restores_a_card_folder_only_in_history() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/DCIM/a.jpg", "old card");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/storage/1234-ABCD/DCIM/a.jpg", "new card", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    fs::remove_dir_all(root.join("sdcard_1234-ABCD")).unwrap();
+    let new = FakePhone::new();
+    new.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        None,
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/storage/1234-ABCD/DCIM/a.jpg").as_deref(),
+        Some(&b"old card"[..]),
+        "{said}"
+    );
+}
+
+#[test]
 fn a_picked_file_of_an_older_version_wins_over_one_saved_another_way() {
     let dest = folder();
     let phone = FakePhone::new();

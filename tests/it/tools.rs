@@ -2,6 +2,7 @@
 //! what the backup holds whole.
 
 use crate::common::{FakePhone, ID_FILE, back_up, folder, put};
+use phone_backup::backup::update_sums;
 use phone_backup::job::Cancel;
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::restore::backup_files;
@@ -10,6 +11,7 @@ use phone_backup::tools::{
     heic_to_jpg, match_on_phone,
 };
 use std::collections::HashSet;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// A backed-up phone with three photos, its backup folder, and every file of that backup, as Free up space is
@@ -49,6 +51,40 @@ fn free_up_space_deletes_only_files_whose_checksum_matches() {
     assert_eq!(phone.paths(), ["/sdcard/DCIM/c.jpg"]);
     // Phone Backup's ID file is not a backed-up file, so it stays.
     assert!(phone.file(ID_FILE).is_some());
+}
+
+#[test]
+fn free_up_space_leaves_file_transfer_card_files_on_the_phone() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[("storage_SD card/CardDocs/_CON.txt", "card console file")],
+    );
+    fs::write(
+        root.join("card-names.txt"),
+        "storage_SD card/CardDocs/_CON.txt\tstorage_SD card/CardDocs/CON.txt\n",
+    )
+    .unwrap();
+    let saved = [root.join("storage_SD card/CardDocs/_CON.txt")];
+    update_sums(root, &[], &saved, &|_| {}).unwrap();
+    let chosen: HashSet<PathBuf> = backup_files(root, None)
+        .unwrap()
+        .into_iter()
+        .map(|f| f.0)
+        .collect();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/CardDocs/CON.txt", "card console file");
+
+    let wanted = chosen_on_phone(root, &chosen).unwrap();
+    let (matched, left) = match_on_phone(&phone, root, &wanted).unwrap();
+
+    assert_eq!(matched.len(), 0);
+    assert_eq!(left, 1);
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/CardDocs/CON.txt").as_deref(),
+        Some(&b"card console file"[..])
+    );
 }
 
 #[test]
