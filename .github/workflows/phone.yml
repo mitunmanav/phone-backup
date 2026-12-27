@@ -47,7 +47,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          cache: gradle
+          # Keeps Gradle and its downloads on main and dev/* only, matching ci.yml.
+          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       # The helper tests install it. Signed with the debug key, as in CI.
       - name: Build companion app
