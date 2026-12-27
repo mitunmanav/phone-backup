@@ -312,9 +312,7 @@ jobs:
           retention-days: 14
 
   # The delete-safety race tests (a file changed after the check stays, links are never followed)
-  # are #[cfg(unix)], so only this job runs them. The Linux version is still being built, so its
-  # window program is checked here with the same rules as on Windows. build.rs builds without the
-  # helper APK.
+  # are #[cfg(unix)], so only this job runs them. build.rs builds without the helper APK.
   linux-tests:
     name: Linux tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
@@ -328,15 +326,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
           toolchain: 1.100.0
-          components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-
-      # The window program and the library, with every test, as the Windows job checks them.
-      - name: Run Clippy
-        run: cargo clippy --locked --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -390,8 +383,51 @@ jobs:
           path: ${{ runner.temp }}/window.png
           retention-days: 7
 
+  # Clippy on Linux, beside the tests and not before them. The Linux version is still being built,
+  # so its window program is checked here with the same rules as on Windows. build.rs builds
+  # without the helper APK.
+  linux-lint:
+    name: Linux lint
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+          components: clippy
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+  linux-coverage:
+    name: Linux coverage
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       # How many of the library's lines the tests reach, on this run's page. A report, never a
-      # gate: the tests above decide, so a problem here leaves the job green. A run of its own,
+      # gate: the `linux-tests` job decides, so a problem here leaves the job green. A run of its own,
       # as it needs a build that counts lines. Without the gui feature the window program is not
       # built, and src/app/ is left out by name in case it ever is; src/disk/odd.rs only makes
       # names for tests.
