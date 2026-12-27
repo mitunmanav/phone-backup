@@ -236,12 +236,9 @@ impl Staged {
     /// Syncs the staging file, opening it first when an outside tool wrote it by path.
     fn sync(&mut self) -> io::Result<()> {
         match self.file.take() {
-            Some(file) => file.sync_all(),
+            Some(file) => sync(&file),
             // Writing access is needed to flush on Windows.
-            None => fs::OpenOptions::new()
-                .write(true)
-                .open(&self.part)?
-                .sync_all(),
+            None => sync(&fs::OpenOptions::new().write(true).open(&self.part)?),
         }
     }
 }
@@ -352,7 +349,7 @@ pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<
                 mine.push((
                     i,
                     match open {
-                        Some(file) => file.sync_all(),
+                        Some(file) => sync(&file),
                         None => flush(path),
                     },
                 ));
@@ -386,7 +383,27 @@ pub fn flush_all_open(files: Vec<(&Path, Option<File>)>, threads: usize) -> Vec<
 /// Flushes the file at `path` to the drive. Writing access is needed to flush on Windows.
 fn flush(path: &Path) -> io::Result<()> {
     count_open(path);
-    fs::OpenOptions::new().write(true).open(path)?.sync_all()
+    sync(&fs::OpenOptions::new().write(true).open(path)?)
+}
+
+/// Flushes `file` to the drive: its contents and what the drive keeps about it.
+pub(super) fn sync(file: &File) -> io::Result<()> {
+    if test_files_stay_in_memory() {
+        return Ok(());
+    }
+    file.sync_all()
+}
+
+/// True only in a debug build of the tests that cargo started on a developer's own computer, where
+/// `.cargo/config.toml` sets `PB_TEST_FLUSH` to "no". A run of the tests makes and deletes
+/// thousands of small files, and flushing each one wore the drive for nothing: no test can cut
+/// the power, so none can tell. The app is never built with this, and timing runs, CI and
+/// Release flush every file.
+fn test_files_stay_in_memory() -> bool {
+    cfg!(all(
+        debug_assertions,
+        any(test, feature = "cheap-test-passwords")
+    )) && std::env::var_os("PB_TEST_FLUSH").is_some_and(|v| v == "no")
 }
 
 /// Makes the drive that holds `path` write out every change it still keeps in memory. Linux
@@ -407,6 +424,9 @@ pub fn flush_drive(path: &Path) -> io::Result<()> {
         .ancestors()
         .find_map(|p| File::open(p).ok())
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no folder of it is there"))?;
+    if test_files_stay_in_memory() {
+        return Ok(());
+    }
     rustix::fs::syncfs(&at).map_err(io::Error::from)
 }
 
@@ -429,7 +449,7 @@ pub fn write_in_unfinished<T>(
     let mut file = File::create_new(path)?;
     let done = write(&mut file).and_then(|out| {
         reach(Step::Sync)?;
-        file.sync_all()?;
+        sync(&file)?;
         Ok(out)
     });
     if done.is_err() {
@@ -456,6 +476,9 @@ pub fn append_synced(file: &mut File, text: &str) -> io::Result<()> {
     reach(Step::Write)?;
     file.write_all(rest)?;
     reach(Step::Sync)?;
+    if test_files_stay_in_memory() {
+        return Ok(());
+    }
     file.sync_data()
 }
 

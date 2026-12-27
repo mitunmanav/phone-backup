@@ -4,7 +4,7 @@
 //! that names the process and computer holding it. Its staging name keeps it out of every walk,
 //! list and archive of the backup.
 
-use super::staging::{patiently, reserve, reserve_beside, staging_path};
+use super::staging::{patiently, reserve, reserve_beside, staging_path, sync};
 use std::fs::{self, File};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -242,9 +242,7 @@ pub fn lock_backup(root: &Path) -> Result<BackupLock, String> {
 /// empty by a crash.
 fn make_whole(path: &Path, text: &str) -> io::Result<()> {
     let (aside, mut file) = reserve_beside(path)?;
-    let written = file
-        .write_all(text.as_bytes())
-        .and_then(|()| file.sync_all());
+    let written = file.write_all(text.as_bytes()).and_then(|()| sync(&file));
     drop(file);
     let linked = written.and_then(|()| fs::hard_link(&aside, path));
     // A virus scanner may hold the new file for a moment while it looks at it.
@@ -252,9 +250,7 @@ fn make_whole(path: &Path, text: &str) -> io::Result<()> {
     match linked {
         Err(e) if e.kind() != io::ErrorKind::AlreadyExists && !path.exists() => {
             let mut file = File::create_new(path)?;
-            let written = file
-                .write_all(text.as_bytes())
-                .and_then(|()| file.sync_all());
+            let written = file.write_all(text.as_bytes()).and_then(|()| sync(&file));
             if written.is_err() {
                 drop(file);
                 let _ = fs::remove_file(path);
