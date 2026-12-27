@@ -138,6 +138,16 @@ codegen-units = 1
 strip = true
 overflow-checks = true
 
+# For trying out a timing idea (`cargo try-speed`): optimised as the released exe is, but without
+# whole-program optimization, so a small change builds in seconds, not minutes. Never shipped, and
+# numbers to keep still come from `cargo speed`.
+[profile.timing]
+inherits = "release"
+lto = "off"
+codegen-units = 256
+incremental = true
+strip = false
+
 # Hashing and image decoding are slow unoptimized; tests and debug runs use optimized
 # dependencies while the app's own code still builds quickly.
 [profile.dev.package."*"]
