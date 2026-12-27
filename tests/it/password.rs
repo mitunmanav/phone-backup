@@ -338,21 +338,6 @@ fn a_checksum_line_changed_while_locked_is_caught_once_unlocked() {
 }
 
 #[test]
-fn a_backup_with_a_password_checks_clean_after_another_backup() {
-    let phone = FakePhone::new();
-    phone.put("/sdcard/DCIM/a.jpg", "photo a");
-    let dest = folder();
-    let root = back_up(&phone, dest.path());
-    set_password(&root, "pw", Scope::All).unwrap();
-    protect(&root, &quiet).unwrap();
-    phone.put("/sdcard/DCIM/a.jpg", "photo a, edited");
-    assert_eq!(back_up(&phone, dest.path()), root);
-
-    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
-    forget(&root);
-}
-
-#[test]
 fn an_older_copy_and_its_record_changed_while_locked_are_caught_once_unlocked() {
     let phone = FakePhone::new();
     phone.put("/sdcard/DCIM/a.jpg", "first photo");

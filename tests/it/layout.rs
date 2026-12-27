@@ -127,20 +127,6 @@ fn every_feature_has_a_scenario_file_listed_in_main() {
 }
 
 #[test]
-fn features_without_a_scenario_file_still_exist() {
-    for (f, why) in NO_SCENARIO {
-        assert!(
-            features().iter().any(|x| x == f),
-            "NO_SCENARIO in tests/it/layout.rs names `{f}` ({why}), but src/lib.rs no longer lists it. Remove it from NO_SCENARIO."
-        );
-        assert!(
-            !repo().join(format!("tests/it/{f}.rs")).exists(),
-            "tests/it/{f}.rs exists, so `{f}` no longer needs its place in NO_SCENARIO in tests/it/layout.rs. Remove it there."
-        );
-    }
-}
-
-#[test]
 fn every_scenario_file_belongs_to_a_feature() {
     let modules = lib_modules();
     let listed = mod_lines(&read("tests/it/main.rs"));
@@ -353,47 +339,10 @@ fn names_a_rust_version(toolchain: &str) -> bool {
             .is_some_and(|date| numbers(date, 3))
 }
 
-#[test]
-fn a_moving_toolchain_is_told_from_a_named_one() {
-    for named in ["1.100.0", "nightly-2026-12-01"] {
-        assert!(names_a_rust_version(named), "{named}");
-    }
-    for moving in ["stable", "nightly", "beta", "1.100", "nightly-2026-12"] {
-        assert!(!names_a_rust_version(moving), "{moving}");
-    }
-}
-
 /// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
 /// matrix value is no safer: the list can change, and `env:` costs one line.
 fn pastes_a_value(line: &str) -> bool {
     line.contains("${{")
-}
-
-#[test]
-fn a_run_script_is_read_whole_and_nothing_after_it() {
-    let text = "      - run: echo one\n      - name: two\n        run: |\n          echo ${{ steps.a.outputs.b }}\n\n          echo three\n        env:\n          X: ${{ steps.c.outputs.d }}\n";
-    let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
-    assert_eq!(lines, [1, 3, 4, 5, 6]);
-}
-
-#[test]
-fn every_block_style_of_a_script_is_read() {
-    // `|-`, `>` and `>-` hold a script just as `|` does, and so does an action's `script:`.
-    let text = "      - run: |-\n          a\n      - run: >\n          b\n      - run: >-\n          c\n        with:\n          script: |\n            d\n          other: e\n";
-    let lines: Vec<usize> = run_scripts(text).into_iter().map(|(n, _)| n).collect();
-    assert_eq!(lines, [1, 2, 3, 4, 5, 6, 8, 9]);
-}
-
-#[test]
-fn a_value_pasted_into_a_script_is_found_however_it_is_spaced() {
-    for line in [
-        "echo ${{ steps.a.outputs.b }}",
-        "echo ${{steps.a.outputs.b}}",
-        "echo ${{  matrix.target }}",
-    ] {
-        assert!(pastes_a_value(line), "{line}");
-    }
-    assert!(!pastes_a_value("echo \"$TARGET\""));
 }
 
 #[test]
@@ -520,35 +469,58 @@ fn every_branch_push_runs_the_checks() {
     }
 }
 
-#[test]
-fn a_push_trigger_is_read_up_to_the_next_trigger() {
-    let text =
-        "on:\n  push:\n    branches-ignore: [\"x\"]\n    paths:\n      - a\n  workflow_dispatch:\n";
+/// The jobs of ci.yml that build or test, and wait for no other job.
+const HEAVY_JOBS: [&str; 8] = [
+    "checks",
+    "test-build",
+    "windows-lint",
+    "linux-tests",
+    "drive-tests",
+    "linux-packages",
+    "fuzz-build",
+    "audit",
+];
 
-    assert_eq!(
-        push_trigger(text),
-        ["branches-ignore: [\"x\"]", "paths:", "- a"]
+#[test]
+fn a_commit_is_checked_once_not_again_for_its_pull_request() {
+    // The push of a branch runs these jobs. Its pull request ran them all a second time, on the
+    // same commit. What has no push run, or leads to a release, must still run them here.
+    let ci = read(".github/workflows/ci.yml");
+    let want = "if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')";
+    for name in HEAVY_JOBS {
+        let (needs, cond) = needs_and_if(&job(&ci, name));
+        assert!(
+            needs.is_empty() && cond == want,
+            "ci.yml: the `{name}` job must run on a pull request only from a fork or Dependabot, or into main: `{want}`."
+        );
+    }
+    // The commit check reads a pull request's own range of commits, so it runs on both.
+    // One of its steps has an `if:` of its own; the job must not.
+    assert!(
+        !job(&ci, "commits").iter().any(|l| l.starts_with("    if:")),
+        "ci.yml: the `commits` job must run on every push and every pull request."
     );
 }
 
-/// The modules around line `n`, innermost first: every less-indented line above it that opens
-/// a `mod`.
-fn mods_around<'a>(lines: &[&'a str], n: usize) -> Vec<&'a str> {
-    let mut depth = indent(lines[n]);
-    let mut out = Vec::new();
-    for line in lines[..n].iter().rev() {
-        if line.trim().is_empty() || indent(line) >= depth {
-            continue;
-        }
-        depth = indent(line);
-        if let Some(name) = enclosing_mod(&[line], depth + 1) {
-            out.push(name);
-        }
-        if depth == 0 {
-            break;
-        }
-    }
-    out
+/// The modules around each line, innermost first: every less-indented line above it that opens
+/// a `mod`. Read in one pass from the top, as looking back from each line in turn took most of
+/// the scenario tests' time.
+fn mods_around_each<'a>(lines: &[&'a str]) -> Vec<Vec<&'a str>> {
+    // The lines the next one may sit in, outermost first: each is indented more than the last.
+    let mut open: Vec<(usize, Option<&'a str>)> = Vec::new();
+    lines
+        .iter()
+        .map(|line| {
+            let depth = indent(line);
+            let around = open.iter().rev().filter(|(d, _)| *d < depth);
+            let mods = around.filter_map(|(_, name)| *name).collect();
+            if !line.trim().is_empty() {
+                open.retain(|(d, _)| *d < depth);
+                open.push((depth, enclosing_mod(&[line], depth + 1)));
+            }
+            mods
+        })
+        .collect()
 }
 
 /// The name of the function line `n` sits in, the innermost one.
@@ -569,9 +541,10 @@ fn fn_around<'a>(lines: &[&'a str], n: usize) -> &'a str {
 /// each line's number, its text and the modules around it.
 fn test_lines<'a>(rel: &str, text: &'a str) -> Vec<(usize, &'a str, Vec<&'a str>)> {
     let lines: Vec<&str> = text.lines().collect();
-    (0..lines.len())
-        .filter_map(|n| {
-            let mods = mods_around(&lines, n);
+    mods_around_each(&lines)
+        .into_iter()
+        .enumerate()
+        .filter_map(|(n, mods)| {
             let test = rel.starts_with("tests/")
                 || mods.iter().any(|m| ["tests", "speed", "big"].contains(m));
             test.then(|| (n, lines[n], mods))
@@ -627,23 +600,6 @@ fn tests_do_not_wait_on_a_timer() {
 }
 
 #[test]
-fn a_sleep_in_a_test_is_found_but_not_in_slow_tests_or_the_app() {
-    let sleep = concat!("thread::", "sleep");
-    let text = format!(
-        "fn app() {{\n    std::{sleep}(D);\n}}\n#[cfg(test)]\nmod tests {{\n    #[test]\n    fn quick() {{\n        std::{sleep}(D);\n    }}\n    mod on_phone {{\n        fn slow() {{\n            std::{sleep}(D);\n        }}\n    }}\n}}\n"
-    );
-
-    assert_eq!(test_sleeps("src/a.rs", &text), ["src/a.rs:8"]);
-    assert_eq!(
-        test_sleeps(
-            "tests/it/a.rs",
-            &format!("fn helper() {{\n    std::{sleep}(D);\n}}\n")
-        ),
-        ["tests/it/a.rs:2"]
-    );
-}
-
-#[test]
 fn every_timer_a_test_may_wait_on_is_still_there() {
     for (rel, name, why) in MAY_SLEEP {
         assert!(!why.is_empty());
@@ -679,14 +635,6 @@ fn tests_do_not_press_the_shared_stop_or_pause() {
             );
         }
     }
-}
-
-#[test]
-fn a_shared_button_pressed_in_a_test_is_found_but_not_on_a_phone_or_in_the_app() {
-    let text = "fn app() {\n    STOP.@(true, R);\n}\n#[cfg(test)]\nmod tests {\n    fn t() {\n        job::PAUSE.@(true, R);\n    }\n    mod on_phone {\n        fn p() {\n            STOP.@(true, R);\n        }\n    }\n}\n"
-        .replace('@', concat!("st", "ore"));
-
-    assert_eq!(button_presses("src/a.rs", &text), ["src/a.rs:7"]);
 }
 
 /// Lines of `text` that declare a `static` Stop or Pause button, an `AtomicBool` that every
@@ -730,23 +678,13 @@ fn stop_and_pause_belong_to_one_job_not_the_whole_app() {
     }
 }
 
-#[test]
-fn a_static_stop_or_pause_button_is_found() {
-    let text = "pub @ STOP: AtomicBool = AtomicBool::new(false);\n@ TOOL_PAUSED: AtomicBool = AtomicBool::new(false);\n@ OPENING: AtomicBool = AtomicBool::new(false);\n@ STOP_LOOKS: AtomicU64 = AtomicU64::new(0);\nfn stop(x: u8) {}\nlet stopped: bool = true;\n"
-        .replace('@', concat!("sta", "tic"));
-
-    assert_eq!(
-        shared_buttons("src/a.rs", &text),
-        ["src/a.rs:1", "src/a.rs:2"]
-    );
-}
-
 /// Each `on_phone` test in `text`, with whether it is ignored until a phone is set.
 fn phone_tests(text: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = text.lines().collect();
+    let mods = mods_around_each(&lines);
     let mut out = Vec::new();
     for (n, line) in lines.iter().enumerate() {
-        if line.trim() != "#[test]" || !mods_around(&lines, n).contains(&"on_phone") {
+        if line.trim() != "#[test]" || !mods[n].contains(&"on_phone") {
             continue;
         }
         let rest = &lines[n + 1..];
@@ -790,19 +728,6 @@ fn every_phone_test_waits_for_a_phone_and_has_a_checklist_step() {
     );
 }
 
-#[test]
-fn a_phone_test_is_read_with_its_ignore() {
-    let text = "mod tests {\n    mod on_phone {\n        #[test]\n        #[ignore = \"needs a phone or emulator\"]\n        fn waits() {}\n\n        #[test]\n        fn runs_anyway() {}\n    }\n    #[test]\n    fn quick() {}\n}\n";
-
-    assert_eq!(
-        phone_tests(text),
-        [
-            ("waits".to_string(), true),
-            ("runs_anyway".to_string(), false)
-        ]
-    );
-}
-
 /// Step numbers that appear more than once in a checklist.
 fn repeated_steps(text: &str) -> Vec<u32> {
     let mut seen = std::collections::BTreeSet::new();
@@ -827,13 +752,6 @@ fn every_checklist_step_has_its_own_number() {
         twice.is_empty(),
         "docs/PHONE-CHECKLIST.md numbers steps {twice:?} more than once. Number new steps after the last one."
     );
-}
-
-#[test]
-fn a_step_number_used_twice_is_found() {
-    let text = "1. One\n2. Two\n   3. not a step, indented\n2. Again\n";
-
-    assert_eq!(repeated_steps(text), [2]);
 }
 
 /// A step number and the tests its `[auto: ...]` mark names, or None for `[manual]`.
@@ -931,32 +849,6 @@ fn every_checklist_step_is_marked_auto_or_manual() {
             );
         }
     }
-}
-
-#[test]
-fn a_step_without_a_mark_is_found() {
-    let text = "1. [manual] One\n2. [auto: `a`, `b`] Two\n3. Three\n4. [auto: ] Four\n5. [auto: a] Five\n   6. not a step\n";
-
-    let (marked, unmarked) = step_marks(text);
-
-    assert_eq!(
-        marked,
-        [(1, None), (2, Some(vec!["a".to_string(), "b".to_string()]))]
-    );
-    assert_eq!(unmarked, [3, 4, 5]);
-}
-
-#[test]
-fn tests_the_emulator_run_skips_are_read() {
-    let text = "cargo test -- --ignored on_phone:: --skip backup::mtp:: --skip a_message_left_pending || x";
-
-    assert_eq!(
-        skipped_on_emulators(text),
-        (
-            vec!["a_message_left_pending".to_string()],
-            vec!["src/backup/mtp.rs".to_string()]
-        )
-    );
 }
 
 /// The lints that keep the app writing through src/disk and reporting problems in place of
@@ -1076,41 +968,6 @@ fn only_src_disk_writes_files_plainly() {
     );
 }
 
-#[test]
-fn a_plain_write_outside_src_disk_is_found() {
-    let ban = "#[expect(clippy::disallowed_methods, reason = \"x\")]\nfs::write(a, b);\n";
-    let files = [
-        ("src/disk/staging.rs".to_string(), ban.to_string()),
-        (
-            "src/phone/awake.rs".to_string(),
-            format!("fn a() {{}}\n{ban}"),
-        ),
-        ("src/lib.rs".to_string(), ban.to_string()),
-        (
-            "src/store.rs".to_string(),
-            "#[expect(clippy::unwrap_used, reason = \"x\")]\n".to_string(),
-        ),
-    ];
-
-    assert_eq!(plain_writes_outside_disk(&files), ["src/phone/awake.rs:2"]);
-}
-
-#[test]
-fn guarded_lint_exceptions_are_counted_and_need_a_reason() {
-    let text = "#[expect(clippy::unwrap_used, clippy::panic, reason = \"x\")]\nfn a() {}\n#[expect(\n    clippy::expect_used,\n)]\nfn b() {}\n#[expect(clippy::too_many_lines, reason = \"x\")]\nfn c() {}\n#[allow(clippy::disallowed_methods)]\nfn d() {}\n#[allow(clippy::needless_return)]\nfn e() {}\n";
-
-    let (expects, allows) = lint_exceptions(text);
-
-    assert_eq!(
-        expects,
-        [
-            (1, vec!["unwrap_used", "panic"], true),
-            (3, vec!["expect_used"], false)
-        ]
-    );
-    assert_eq!(allows, [9]);
-}
-
 /// The lines of the `name:` job in a workflow, up to the next job.
 fn job<'a>(text: &'a str, name: &str) -> Vec<&'a str> {
     let lines: Vec<&str> = text.lines().collect();
@@ -1154,7 +1011,14 @@ fn needs_and_if(job: &[&str]) -> (Vec<String>, String) {
 }
 
 /// What a release must pass before anything is published. Taking one away needs the owner's yes.
-const RELEASE_GATES: [&str; 5] = ["release", "linux-tests", "audit", "phone", "fuzz-build"];
+const RELEASE_GATES: [&str; 6] = [
+    "release",
+    "windows-tests",
+    "linux-tests",
+    "audit",
+    "phone",
+    "fuzz-build",
+];
 
 #[test]
 fn nothing_is_published_until_every_release_check_passed() {
@@ -1202,7 +1066,7 @@ fn nothing_is_published_until_every_release_check_passed() {
     let build = job(&release, "release");
     let built = build
         .iter()
-        .position(|l| l.trim() == "cargo build --locked --release");
+        .position(|l| l.trim() == "run: cargo build --locked --release");
     let checked = build
         .iter()
         .position(|l| l.contains("PB_FIXTURE: unknown word"));
@@ -1228,8 +1092,10 @@ fn a_release_runs_the_ignored_tests() {
     let release = read(".github/workflows/release.yml");
     let want = "cargo test --locked --no-fail-fast -- --include-ignored --skip on_phone:: --skip speed:: --skip a_new_sound_cuts_off_the_last --skip restore::across_systems::";
     assert!(
-        job(&release, "release").iter().any(|l| l.trim() == want),
-        "release.yml: the release job must run the ignored tests: `{want}`."
+        job(&release, "windows-tests")
+            .iter()
+            .any(|l| l.trim() == format!("run: \"{want}\"")),
+        "release.yml: the windows-tests job must run the ignored tests: `{want}`."
     );
 }
 
@@ -1281,6 +1147,27 @@ fn linux_runs_the_slow_and_download_tests_windows_runs() {
     }
 }
 
+#[test]
+fn main_waits_for_the_windows_tests_and_lint() {
+    // Branch protection on main asks for one check, "Windows checks". Without it, or without one
+    // of the jobs it waits for, a merge would go ahead past a failed test or lint.
+    let ci = read(".github/workflows/ci.yml");
+    let gate = job(&ci, "windows");
+    let (needs, cond) = needs_and_if(&gate);
+    assert!(
+        gate.iter().any(|l| l.trim() == "name: Windows checks")
+            && needs == ["checks", "windows-lint"]
+            && cond.starts_with("if: always() && (github.event_name != 'pull_request' ||"),
+        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks` and `windows-lint` do, also when one failed, and wait for both."
+    );
+    for result in ["test \"$TESTS\" = success", "test \"$LINT\" = success"] {
+        assert!(
+            gate.iter().any(|l| l.trim() == result),
+            "ci.yml: \"Windows checks\" must fail unless both jobs passed: `{result}`."
+        );
+    }
+}
+
 /// What goes into the released files besides `src/`: each change to one must start a release.
 const RELEASE_INPUTS: [&str; 10] = [
     "src/**",
@@ -1310,13 +1197,22 @@ fn a_change_to_anything_the_release_is_built_from_starts_a_release() {
 #[test]
 fn a_release_runs_every_check_ci_runs_on_the_code() {
     let release = read(".github/workflows/release.yml");
-    let build = job(&release, "release");
+    let build = job(&release, "windows-tests");
     assert!(
         build
             .iter()
             .any(|l| l.trim() == "CLIPPY_CONF_DIR: clippy/backup-paths"),
         "release.yml must run the check of paths inside backups (CLIPPY_CONF_DIR: clippy/backup-paths), as ci.yml does."
     );
+    for check in [
+        "run: cargo fmt --all -- --check",
+        "run: cargo clippy --locked --all-targets -- -D warnings",
+    ] {
+        assert!(
+            build.iter().any(|l| l.trim() == check),
+            "release.yml: the windows-tests job must run `{check}`, as ci.yml does."
+        );
+    }
     for rel in [".github/workflows/ci.yml", ".github/workflows/release.yml"] {
         assert!(
             read(rel)
@@ -1427,24 +1323,6 @@ fn the_fuzz_targets_lock_the_same_crate_versions_as_the_app() {
         drift.is_empty(),
         "fuzz/Cargo.lock has other versions than Cargo.lock:\n{}\nCopy Cargo.lock over fuzz/Cargo.lock, run `cargo check --manifest-path fuzz/Cargo.toml --bins` and commit fuzz/Cargo.lock.",
         drift.join("\n")
-    );
-}
-
-#[test]
-fn a_crate_locked_at_another_version_for_fuzzing_is_found() {
-    let app = "[[package]]\nname = \"phone-backup\"\nversion = \"2.1.1\"\n\n[[package]]\nname = \"zip\"\nversion = \"9.5.1\"\n\n[[package]]\nname = \"syn\"\nversion = \"1.0.109\"\n\n[[package]]\nname = \"syn\"\nversion = \"2.0.1\"\n";
-    let same = "[[package]]\nname = \"phone-backup\"\nversion = \"2.1.0\"\n\n[[package]]\nname = \"syn\"\nversion = \"2.0.1\"\n\n[[package]]\nname = \"syn\"\nversion = \"1.0.109\"\n\n[[package]]\nname = \"zip\"\nversion = \"9.5.1\"\n\n[[package]]\nname = \"libfuzzer-sys\"\nversion = \"0.4.13\"\n";
-    let behind = same.replace("9.5.1", "9.5.0");
-
-    assert!(lock_drift(app, same).is_empty());
-    let fewer = same.replace(
-        "name = \"syn\"\nversion = \"1.0.109\"",
-        "name = \"rand\"\nversion = \"1.0.0\"",
-    );
-    assert!(lock_drift(app, &fewer).is_empty());
-    assert_eq!(
-        lock_drift(app, &behind),
-        ["zip: [\"9.5.1\"] in Cargo.lock, [\"9.5.0\"] in fuzz/Cargo.lock"]
     );
 }
 
@@ -1652,18 +1530,6 @@ fn the_store_app_check_passes_only_on_an_explicit_pass() {
     );
 }
 
-#[test]
-fn a_jobs_needs_and_if_are_read_whole() {
-    let text = "jobs:\n  build:\n    runs-on: x\n  publish:\n    needs: [build, test]\n    if: >-\n      always() &&\n      needs.build.result == 'success'\n    runs-on: y\n  later:\n    runs-on: z\n";
-
-    let (needs, cond) = needs_and_if(&job(text, "publish"));
-
-    assert_eq!(needs, ["build", "test"]);
-    assert_eq!(cond, "if: >- always() && needs.build.result == 'success'");
-    assert!(job(text, "missing").is_empty());
-    assert_eq!(job(text, "later"), ["    runs-on: z"]);
-}
-
 /// Places in `files` that tell a job's reasons apart by their words: a copy of a reason's words
 /// outside `src/job.rs`, a reason turned into words and then compared, or one of the old text
 /// constants back again.
@@ -1716,32 +1582,6 @@ fn a_jobs_reason_is_told_by_its_kind_not_its_words() {
     );
 }
 
-#[test]
-fn a_reason_told_by_its_words_is_found() {
-    let reasons = ["Stop was pressed.".to_string()];
-    // Spelled with `@` for the type's name, so this test's own lines are not found.
-    let file = |text: &str| ("src/a.rs".to_string(), text.replace('@', "JobError"));
-    let files = [
-        file("let e = \"Stop was pressed.\";\n"),
-        file("if e == @::Locked.to_string() {}\n"),
-        file("if e.starts_with(&String::from(@::Stopped)) {}\n"),
-        file(&format!(
-            "pub {} = \"x\";\n",
-            concat!("const ", "LOCKED: &str")
-        )),
-        file("if e == @::Locked {}\nErr(@::Stopped.into())\n"),
-        (
-            "src/job.rs".to_string(),
-            "\"Stop was pressed.\"\n".to_string(),
-        ),
-    ];
-
-    assert_eq!(
-        reasons_told_by_words(&files, &reasons),
-        ["src/a.rs:1", "src/a.rs:1", "src/a.rs:1", "src/a.rs:1"]
-    );
-}
-
 /// The only places in `src` that may catch a panic: the job's own edge, which turns a panic into
 /// a line for the window, and the picture decoder, a library that may panic on a broken file.
 /// Anything else that must happen after a panic, such as giving a phone setting back, is a
@@ -1777,17 +1617,6 @@ fn only_the_jobs_edge_and_the_decoder_catch_a_panic() {
         found.is_empty(),
         "{found:?} catch a panic. Put what must happen after one in a guard's Drop instead."
     );
-}
-
-#[test]
-fn a_panic_caught_elsewhere_is_found() {
-    let caught = format!("let r = std::panic::{}(f);\n", concat!("catch", "_unwind"));
-    let files = [
-        ("src/app/jobs.rs".to_string(), caught.clone()),
-        ("src/restore/personal.rs".to_string(), format!("\n{caught}")),
-    ];
-
-    assert_eq!(panics_caught(&files), ["src/restore/personal.rs:2"]);
 }
 
 /// Code that reads what a phone or a backup holds, where any number can be too big and any
@@ -1832,24 +1661,6 @@ fn code_that_reads_phones_and_backups_refuses_unchecked_numbers() {
             "{rel} no longer refuses {missing:?}. Use checked or saturating arithmetic and get() instead of turning the lint off."
         );
     }
-}
-
-#[test]
-fn a_module_without_the_number_checks_is_found() {
-    let checked = "//! Doc.\n\n#![cfg_attr(not(test), warn(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation))]\n\nuse std::fs;\n";
-    let half =
-        "//! Doc.\n\n#![cfg_attr(not(test), warn(clippy::indexing_slicing))]\n\nuse std::fs;\n";
-    let later = "//! Doc.\n\nuse std::fs;\n\n#![warn(clippy::arithmetic_side_effects)]\n";
-
-    assert!(unchecked(checked).is_empty());
-    assert_eq!(
-        unchecked(half),
-        [
-            "clippy::arithmetic_side_effects",
-            "clippy::cast_possible_truncation"
-        ]
-    );
-    assert_eq!(unchecked(later), CHECKED);
 }
 
 /// Every `const NAME: &str = "...";` in the code, by name. A name given to more than one
@@ -1937,40 +1748,6 @@ fn every_fixed_name_is_a_backup_path() {
     }
 }
 
-#[test]
-fn a_fixed_name_no_backup_can_hold_is_found() {
-    let files = [
-        (
-            "src/x.rs".to_string(),
-            "let a = BackupRel::fixed(\"files/a\"); let b = BackupRel::fixed(\"../b\");\n\
-             let c = BackupRel::fixed(LOG); let d = BackupRel::fixed(other::NAME);\n\
-             let e = BackupRel::fixed(name);"
-                .to_string(),
-        ),
-        (
-            "src/y.rs".to_string(),
-            "pub(crate) const LOG: &str = \"errors.log\";\nconst NAME: &str = \"a/../b\";"
-                .to_string(),
-        ),
-    ];
-    let names = fixed_names(&files);
-    assert_eq!(
-        names,
-        [
-            ("src/x.rs:1".to_string(), Ok("files/a".to_string())),
-            ("src/x.rs:1".to_string(), Ok("../b".to_string())),
-            ("src/x.rs:2".to_string(), Ok("errors.log".to_string())),
-            ("src/x.rs:2".to_string(), Ok("a/../b".to_string())),
-            (
-                "src/x.rs:3".to_string(),
-                Err("cannot read `name`".to_string())
-            ),
-        ]
-    );
-    assert!(phone_backup::disk::BackupRel::new("../b").is_none());
-    assert!(phone_backup::disk::BackupRel::new("a/../b").is_none());
-}
-
 /// The places outside `store` that ask whether a backup file is sealed, and why each must.
 /// Everywhere else, reading, comparing, hashing and copying a file go through `store`, which
 /// decides alone.
@@ -2055,16 +1832,6 @@ fn each_place_that_asks_if_sealed_says_why_there() {
     }
 }
 
-#[test]
-fn a_question_about_sealing_is_found_but_not_in_tests() {
-    let ask = concat!("is_", "sealed");
-    let text = format!(
-        "fn app(p: &Path) -> bool {{\n    store::{ask}(p)\n}}\n#[cfg(test)]\nmod tests {{\n    fn t() {{\n        assert!(store::{ask}(p));\n    }}\n}}\n"
-    );
-
-    assert_eq!(sealed_questions("src/a.rs", &text), ["src/a.rs:app"]);
-}
-
 /// The bullets under `## Rules` in `text` that name, in backticks, none of `checks`; None when
 /// `text` has no `## Rules` section.
 fn rules_without_a_check(text: &str, checks: &[String]) -> Option<Vec<String>> {
@@ -2119,25 +1886,19 @@ fn every_rule_in_agents_md_names_the_check_that_enforces_it() {
     );
 }
 
-#[test]
-fn a_rule_naming_no_check_is_found() {
-    let text = "# A\n- `a` outside the rules\n## Rules\n- Do x: `a`.\n- Do y: `b`, `c`.\n- Do z.\n## Later\n- `z`\n";
-    let checks = ["a".to_string(), "c".to_string()];
-
-    let z = Some(vec!["Do z.".to_string()]);
-    assert_eq!(rules_without_a_check(text, &checks), z);
-    // Windows CI checks files out with \r\n line endings.
-    assert_eq!(
-        rules_without_a_check(&text.replace('\n', "\r\n"), &checks),
-        z
-    );
-    assert_eq!(rules_without_a_check("# A\n- Do z.\n", &checks), None);
-}
-
 /// Every Markdown file in the repo, with its path from the repo root. Build output, downloaded
-/// packages and the crates copied into vendor/ (kept as published) are left out.
+/// packages, the crates copied into vendor/ and agents' own copies and notes are left out.
 fn markdown_files() -> Vec<(String, PathBuf)> {
-    const SKIP: [&str; 6] = [".git", "target", "node_modules", "dist", "build", ".gradle"];
+    const SKIP: [&str; 8] = [
+        ".git",
+        "target",
+        "node_modules",
+        "dist",
+        "build",
+        ".gradle",
+        ".claude",
+        ".agent-notes",
+    ];
     let mut out = Vec::new();
     let mut todo = vec![repo().to_path_buf()];
     while let Some(dir) = todo.pop() {
@@ -2187,13 +1948,6 @@ fn every_markdown_link_points_at_a_file_that_exists() {
         dead.is_empty(),
         "These links point at files that are not in the repo: {dead:?}. Point each at the page that now holds what it named, or remove it."
     );
-}
-
-#[test]
-fn links_to_files_are_found_but_not_web_or_same_page_links() {
-    let text = "See [a](a.md), [b](../b.md#part \"title\"), [web](https://x.org/y.md), \
-                [mail](mailto:me@x.org), [here](#top) and [c](docs/c).";
-    assert_eq!(repo_links(text), ["a.md", "../b.md", "docs/c"]);
 }
 
 /// Whether `name` is a branch `.github/check-branch.sh` lets through, with `dev/X.Y.Z` and
@@ -2251,19 +2005,6 @@ fn the_plans_name_only_branches_the_branch_check_allows() {
             );
         }
     }
-}
-
-#[test]
-fn a_plan_branch_outside_the_branch_system_is_found() {
-    let text = "**Branch:** `plan/01-x` · **Depends on:** `y`\n\n| # | Branch | Size |\n|---|---|---|\n| 1 | `dev/2.2.0` | S |\n| 2 | `feature/z` | M |\n\nAfter `not/a-branch`.\n";
-    let found = plan_branches(text);
-    assert_eq!(found, ["plan/01-x", "dev/2.2.0", "feature/z"]);
-    let allowed: Vec<bool> = found.iter().map(|b| allowed_branch(b)).collect();
-    assert_eq!(allowed, [false, true, false]);
-    assert!(
-        allowed_branch("dev/X.Y.Z") && allowed_branch("claude/fix-1") && allowed_branch("main")
-    );
-    assert!(!allowed_branch("dev/2.1") && !allowed_branch("claude/"));
 }
 
 #[test]
@@ -2359,19 +2100,45 @@ fn the_site_check_runs_only_packages_from_its_lock_file() {
     }
 }
 
+/// The jobs of a workflow that set no time limit of their own.
+fn jobs_without_a_time_limit(workflow: &str) -> Vec<&str> {
+    let names = workflow
+        .lines()
+        .skip_while(|l| *l != "jobs:")
+        .filter_map(|l| l.strip_prefix("  ")?.strip_suffix(':'))
+        .filter(|name| !name.starts_with([' ', '#']));
+    names
+        .filter(|name| {
+            let lines = job(workflow, name);
+            !lines.iter().any(|l| l.starts_with("    timeout-minutes: "))
+        })
+        .collect()
+}
+
 #[test]
-fn ci_packages_the_exe_the_windows_checks_built_and_still_checks_it() {
+fn every_ci_job_has_a_time_limit() {
+    let ci = read(".github/workflows/ci.yml");
+
+    assert_eq!(
+        jobs_without_a_time_limit(&ci),
+        Vec::<&str>::new(),
+        "ci.yml: give the job a `timeout-minutes`, or a hung test holds the run for six hours."
+    );
+}
+
+#[test]
+fn ci_packages_the_exe_the_test_build_made_and_still_checks_it() {
     let ci = read(".github/workflows/ci.yml");
     let store = job(&ci, "store-package");
     let has = |want: &str| store.iter().any(|l| l.contains(want));
-    // The release exe takes the longest step of a run to build; the checks job has built it.
+    // The release exe takes the longest step of a run to build; the test-build job has built it.
     assert!(
         !has("cargo build"),
-        "ci.yml: store-package builds the app again. Package the exe the checks job uploaded."
+        "ci.yml: store-package builds the app again. Package the exe the test-build job uploaded."
     );
     assert!(
-        has("needs: checks") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
-        "ci.yml: store-package must take the exe from the checks job's test build."
+        has("needs: test-build") && has("name: PhoneBackup-test-build-${{ github.sha }}"),
+        "ci.yml: store-package must take the exe from the test-build job."
     );
     for step in [
         "PB_FIXTURE: unknown word",

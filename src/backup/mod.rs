@@ -387,7 +387,6 @@ mod tests {
         assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
         assert!(is_junk("/storage/emulated/0/.phone-backup-id"));
         assert!(!is_junk("/sdcard/Documents/Sent/letter.pdf"));
-        assert!(is_junk("/sdcard/DCIM/Camera/.pending-1700000000-IMG_3.jpg"));
     }
 
     #[test]

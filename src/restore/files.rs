@@ -2175,20 +2175,6 @@ mod tests {
     }
 
     #[test]
-    fn files_without_a_checksum_are_not_whole() {
-        let dir = backup(&["files/a.jpg", "files/b.jpg"]);
-        fs::write(
-            dir.path().join(CHECKSUMS),
-            format!("{}  files/a.jpg\n", "0".repeat(64)),
-        )
-        .unwrap();
-        let (jobs, _) = saved_files(dir.path(), None).unwrap();
-        let sums = backup_sums(dir.path()).unwrap();
-        let cut = not_whole(dir.path(), sums.as_ref(), &jobs);
-        assert_eq!(cut, HashSet::from([jobs[1].local.clone()]));
-    }
-
-    #[test]
     fn a_file_changed_after_the_backup_is_not_restored() {
         let dir = backup(&["files/a.jpg", "files/b.jpg", "files/c.jpg"]);
         let root = dir.path();

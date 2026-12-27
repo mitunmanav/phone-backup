@@ -467,13 +467,6 @@ pub fn fuzz_heif(head: &[u8]) {
     }
 }
 
-/// `sort_photos` for tests in other modules.
-#[cfg(test)]
-pub(crate) fn sort_photos_for_test(root: &Path, to: &Path) {
-    let done = sort_photos(root, to, &|_| {}, &|| false).unwrap();
-    assert!(done.failed.is_empty(), "{:?}", done.failed);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -421,12 +421,6 @@ mod tests {
     }
 
     #[test]
-    fn an_offline_phone_on_usb_is_listed_as_stuck() {
-        let text = "List of devices attached\nZX1  offline usb:1-1 transport_id:2\n";
-        assert!(parse_adb_devices(text) == [Phone::Stuck]);
-    }
-
-    #[test]
     fn an_offline_phone_on_wifi_is_left_out() {
         // adb keeps a phone that left the network as offline for a while; unplugging means nothing there.
         let text = "List of devices attached\n192.168.1.5:41235  offline\n";

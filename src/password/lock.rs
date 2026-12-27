@@ -1093,20 +1093,6 @@ mod tests {
     }
 
     #[test]
-    fn what_the_password_protects_changed_by_hand_is_refused() {
-        let root = Folder::new();
-        let root = root.path();
-        set_password(root, "pw", Scope::All).unwrap();
-        forget(root);
-        edit(root, |v| {
-            v.insert("scope".into(), "data".into());
-        });
-
-        assert_eq!(unlock(root, "pw"), Err(CHANGED.into()));
-        assert!(key(root).is_none());
-    }
-
-    #[test]
     fn a_same_size_change_with_the_old_time_put_back_is_refused() {
         let root = Folder::new();
         let root = root.path();

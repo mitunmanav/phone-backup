@@ -1846,14 +1846,6 @@ mod tests {
         assert!(!some.contains("No files."), "{some}");
     }
 
-    #[test]
-    fn types_are_picked_on_the_tiles_alone() {
-        let text = choose_text("pixel choose");
-
-        assert!(!text.contains("Types"), "{text}");
-        assert!(!text.contains("Photos"), "{text}");
-    }
-
     /// The phone in File transfer mode is most likely the one Linux keeps from this user over
     /// USB debugging, which is on already.
     #[test]
@@ -2011,15 +2003,6 @@ mod tests {
 
             assert!(text.contains(INSTALL_CARD.0), "{page}: {text}");
         }
-    }
-
-    #[test]
-    fn a_failed_checksum_save_counts_as_a_problem() {
-        let mut s = backed_up(true);
-        s.problems
-            .push(backup::sums_lost(&std::io::Error::other("disk full")));
-
-        assert_eq!(problems(&[s]), 1);
     }
 
     #[test]

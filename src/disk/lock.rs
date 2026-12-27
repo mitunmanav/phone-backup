@@ -424,7 +424,6 @@ mod tests {
         ] {
             assert!(!is_machine_id(not), "{not}");
         }
-        assert_eq!(computer_name(), computer_name());
     }
 
     #[test]

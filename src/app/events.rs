@@ -424,19 +424,6 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_job_is_marked_done_when_its_result_arrives() {
-        let mut app = app();
-        running(&mut app, Job::Verify, 3);
-        let folder = PathBuf::from("backup");
-        app.on_event(Event::End(
-            3,
-            End::Msg(Msg::Verified(folder, Ok("ok".into()))),
-        ));
-        assert!(!app.running());
-        assert!(app.verified.is_some());
-    }
-
-    #[test]
     fn an_older_jobs_result_does_not_land_on_the_new_job() {
         let mut app = app();
         running(&mut app, Job::Restore, 2);

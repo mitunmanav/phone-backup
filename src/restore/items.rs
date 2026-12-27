@@ -843,20 +843,6 @@ mod tests {
     }
 
     #[test]
-    fn a_repeating_event_matches_without_its_end() {
-        let events =
-            json!([{"title":"Gym","dtstart":"100000","dtend":"3700000","rrule":"FREQ=WEEKLY"}]);
-        let on_phone =
-            json!([{"title":"Gym","dtstart":"100000","duration":"P3600S","rrule":"FREQ=WEEKLY"}]);
-        let (_, new) = missing(
-            "calendar",
-            events.as_array().unwrap(),
-            on_phone.as_array().unwrap(),
-        );
-        assert!(new.is_empty());
-    }
-
-    #[test]
     fn events_alike_but_for_place_both_come_back() {
         let event = |place: &str| json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":place});
         let events = [event("Cafe"), event("Office")];

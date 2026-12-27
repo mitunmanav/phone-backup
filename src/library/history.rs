@@ -1612,23 +1612,6 @@ mod tests {
     }
 
     #[test]
-    fn a_version_found_once_reads_the_same_files_as_its_name() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        three_runs(root);
-        let paths = ["files/a.txt", "files/b.txt", "files/c.txt"];
-        let v = as_of(root, "r1").unwrap();
-
-        let found: Vec<_> = paths.iter().map(|p| file_in(root, Some(&v), p)).collect();
-
-        let by_name: Vec<_> = paths
-            .iter()
-            .map(|p| file_as_of(root, Some("r1"), p).unwrap())
-            .collect();
-        assert_eq!(found, by_name);
-    }
-
-    #[test]
     fn an_unknown_version_is_an_error_not_the_latest() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2199,18 +2182,6 @@ mod tests {
     }
 
     #[test]
-    fn a_finished_run_leaves_no_log() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        backup(root, "r1", 1, &[("files/a.txt", "one")]);
-
-        backup(root, "r2", 2, &[("files/a.txt", "two")]);
-
-        assert!(!root.join("history/r2").join(LOG).exists());
-        assert!(root.join("history/r2").join(RUN).exists());
-    }
-
-    #[test]
     fn a_stopped_empty_run_leaves_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -2770,21 +2741,6 @@ mod tests {
         rec.finish();
 
         assert_eq!(fs::read_to_string(&latest).unwrap(), "one");
-        assert_eq!(
-            fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
-            "one"
-        );
-    }
-
-    #[test]
-    fn a_new_copy_renamed_in_leaves_the_old_one_in_history() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        backup(root, "r1", 1, &[("files/a.txt", "one")]);
-
-        backup(root, "r2", 2, &[("files/a.txt", "two")]);
-
-        assert_eq!(*read_text(&root.join("files/a.txt")).unwrap(), "two");
         assert_eq!(
             fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
             "one"

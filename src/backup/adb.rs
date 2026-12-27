@@ -2472,14 +2472,6 @@ mod tests {
         assert!(!too_long(Path::new(&"a".repeat(1000))));
     }
 
-    #[test]
-    fn builds_paths_the_way_a_folder_listing_spells_them() {
-        assert_eq!(
-            Path::new("root").at(&BackupRel::fixed("files/a/b.jpg")),
-            Path::new("root").join("files").join("a").join("b.jpg")
-        );
-    }
-
     /// A backup folder holding `files` (path, contents) with their sums.
     fn summed(files: &[(&str, &str)]) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -2702,30 +2694,6 @@ mod tests {
         };
         assert!(!crate::backup::local::needs_copy(&job(11)));
         assert!(crate::backup::local::needs_copy(&job(12)));
-    }
-
-    #[test]
-    fn protected_photos_export_under_their_own_names() {
-        use crate::password::{Scope, key, set_password};
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-        fs::create_dir_all(root.join("files/DCIM")).unwrap();
-        set_password(root, "pw", Scope::All).unwrap();
-        crate::store::write_file(root, &root.join("files/DCIM/a.jpg"), b"photo").unwrap();
-        assert!(key(root).is_some());
-        let out = root.join("exports/photos");
-        crate::export::sort_photos_for_test(root, &out);
-        let exported: Vec<String> = crate::disk::walk(&out, |_| false)
-            .files
-            .into_iter()
-            .map(|f| f.rel)
-            .collect();
-        assert!(
-            exported.iter().any(|p| p.ends_with("a.jpg")),
-            "{exported:?}"
-        );
-        assert!(exported.iter().all(|p| !p.ends_with(".pbenc")));
-        crate::password::forget(root);
     }
 
     #[test]

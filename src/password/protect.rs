@@ -1132,7 +1132,10 @@ mod tests {
 
     /// The phone's files in the backup under any name, the older copies too: all but its own lists.
     fn saved(root: &Path) -> Vec<PathBuf> {
-        let mut files = backup_files_all(root).unwrap();
+        // NTFS-3G keeps a deleted file open as .fuse_hidden for a moment: list again once.
+        let mut files = backup_files_all(root)
+            .or_else(|_| backup_files_all(root))
+            .unwrap();
         files.retain(|f| !f.ends_with("run.json") && !f.ends_with("run.log"));
         files
     }
