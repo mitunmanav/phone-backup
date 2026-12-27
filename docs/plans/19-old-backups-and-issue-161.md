@@ -189,8 +189,12 @@ Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes
 tried yet: a real download by "Get adb", the display settings button and the changed command for the
 list of folders on a real phone, and the Linux part of A6, which the checks on GitHub build.
 
-Next, before Part B: tests of Transfer from an old backup's phone, of a backup by itself that
-goes on in an old folder, of 2.1.2 opening a 2.2 backup, and File transfer samples of 2.0.0 to 2.1.0.
+Also there: tests of Transfer, of a backup by itself and of File transfer mode for all five releases
+(2.0.0 to 2.1.0 written by hand). 2.1.2 was run once on backups that today's code went on with: it lists,
+verifies, unlocks, restores and goes on with them, and loses nothing. File transfer backups of 2.0.0 to
+2.1.0 get one more copy of a card file whose name Windows refuses, as B2 says.
+
+Next: the last points of A6, then Part B.
 
 ## Order
 

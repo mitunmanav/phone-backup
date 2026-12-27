@@ -14,6 +14,7 @@ worth something as that release left it. `.gitattributes` keeps their bytes as t
 | `archive.zip`, `archive-password.zip` | Made by One file; the second with password `pw` |
 | `cut-off` | The second run was stopped half way |
 | `file-transfer`, `card-only` | File transfer mode, 2.1.1 and 2.1.2 only: earlier releases have no made-up phone for it |
+| `file-transfer-by-hand` | File transfer mode of 2.0.0, 2.0.1 and 2.1.0, written by hand from what each release's code saves (`mtp_backup`, `walk`, `Names::claim`, `Recorder::start`, `update_sums`, `write_report`), because those releases have no made-up phone for it: 2.0.x has no phone tag, 2.1.0 has a phone tag but no card names |
 | `settings.txt` | The settings as that release saves them |
 
 To make them again: unpack the release (`git archive <tag>`), put its `make_sample.rs.txt` in
@@ -26,3 +27,6 @@ then passwords are made with the settings the shipped program uses.
 `settings.txt` is made on its own: put the commented-out test at the end of `make_sample.rs.txt`
 into `src/app/prefs.rs` of that release, set `PB_SAMPLE_OUT` to the folder and run
 `cargo test --bin phone-backup -- prefs::make_settings_sample --ignored --exact`.
+
+For going back: set `PB_GOING_BACK_OUT` to an empty folder and run `cargo test --test it -- --ignored make_going_back_samples`,
+then run `going_back` in `target/old-releases/v2.1.2` with the same `PB_GOING_BACK_OUT`.

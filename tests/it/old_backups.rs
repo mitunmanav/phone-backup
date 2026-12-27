@@ -5,6 +5,7 @@
 use crate::common::{
     FakeMtp, FakePhone, ID_FILE, TIME, back_up, files_only, folder, personal_only,
 };
+use phone_backup::auto::look;
 use phone_backup::backup::{PHONE_TAG, Pick, adb_backup, mtp_backup, update_sums, verify};
 use phone_backup::disk::walk;
 use phone_backup::drill::drill;
@@ -21,7 +22,7 @@ use phone_backup::password::{
     LOCK, LOCK_COPY, Scope, change_password, forget, has_password, lock_of, make_recovery, protect,
     set_password, set_scope, unlock, unlock_with_recovery, unprotect,
 };
-use phone_backup::restore::{backup_files, restore_version};
+use phone_backup::restore::{backup_files, restore_version, transfer_check, transfer_now};
 use phone_backup::store::{plain_path, read_file, stored};
 use phone_backup::tools::{
     chosen_on_phone, delete_copies, delete_from_phone, duplicates, heic_to_jpg, match_on_phone,
@@ -41,6 +42,13 @@ fn say(_: String) {}
 const RELEASES: [&str; 5] = ["v2.0.0", "v2.0.1", "v2.1.0", "v2.1.1", "v2.1.2"];
 const MTP_RELEASES: [&str; 2] = ["v2.1.1", "v2.1.2"];
 const OLD_UNSIGNED_RELEASES: [&str; 3] = ["v2.0.0", "v2.0.1", "v2.1.0"];
+const FILE_TRANSFER_SAMPLES: [(&str, &str); 5] = [
+    ("v2.0.0", "file-transfer-by-hand"),
+    ("v2.0.1", "file-transfer-by-hand"),
+    ("v2.1.0", "file-transfer-by-hand"),
+    ("v2.1.1", "file-transfer"),
+    ("v2.1.2", "file-transfer"),
+];
 const TWO_COLORS: &[u8] = include_bytes!("data/two-colors.heic");
 
 fn data_dir() -> PathBuf {
@@ -369,6 +377,63 @@ fn plain_backup_files() -> Vec<(String, Vec<u8>)> {
         .collect()
 }
 
+/// The files the maker's phone still holds in the plain sample, with their bytes, on the phone.
+fn plain_phone_files() -> Vec<(String, Vec<u8>)> {
+    let files: Vec<(&str, &[u8])> = vec![
+        ("/sdcard/DCIM/Case.jpg", b"upper case photo"),
+        ("/sdcard/DCIM/case.jpg", b"lower case photo"),
+        ("/sdcard/DCIM/photo.jpg", b"photo one edited"),
+        ("/sdcard/DCIM/tiny.heic", TWO_COLORS),
+        ("/sdcard/Documents/a:b.txt", b"colon name"),
+        ("/sdcard/Documents/added.txt", b"added in run two"),
+        ("/sdcard/Documents/note.txt", b"a note"),
+        ("/sdcard/Documents/same-two.bin", b"duplicate bytes"),
+        ("/sdcard/Download/data.bin", b"download data"),
+        ("/sdcard/Download/same-one.bin", b"duplicate bytes"),
+        ("/storage/1234-ABCD/Pictures/card.jpg", b"card photo"),
+    ];
+    files
+        .into_iter()
+        .map(|(path, bytes)| (path.to_string(), bytes.to_vec()))
+        .collect()
+}
+
+/// Adds the files and personal data of a second phone to `phone`, for the transfer tests.
+fn add_source_data(phone: &FakePhone) {
+    phone.put("/sdcard/DCIM/source.jpg", "source photo");
+    phone.put("/sdcard/Documents/source.txt", "source note");
+    phone.add_contact("Zoe Ng", &[("phone_v2", "+1 555 0199")]);
+    phone.add_call("+15550199", TIME + 600, 45, 2);
+    phone.add_event("Source event", TIME + 600, TIME + 4200, "");
+    phone.add_text("+15550199", TIME + 600, 1, "From the source");
+    phone.add_picture_message(
+        "+15550199",
+        TIME + 600,
+        "Source picture",
+        "source.jpg",
+        b"sourcejpg",
+    );
+}
+
+fn source_phone() -> FakePhone {
+    let phone = FakePhone::with_helper();
+    add_source_data(&phone);
+    phone
+}
+
+fn phone_files(phone: &FakePhone) -> Vec<(String, Vec<u8>)> {
+    phone
+        .paths()
+        .into_iter()
+        .map(|path| {
+            let bytes = phone
+                .file(&path)
+                .unwrap_or_else(|| panic!("{path} has no bytes"));
+            (path, bytes)
+        })
+        .collect()
+}
+
 fn expected_after(
     before: &[(String, Vec<u8>)],
     changes: &[(&str, &[u8])],
@@ -441,23 +506,17 @@ fn found_lists_every_old_backup_with_its_password_state() {
             assert!(found[0].files, "{at}: files");
             assert!(found[0].apps, "{at}: apps");
         }
-        for sample in ["file-transfer", "card-only"] {
-            if !MTP_RELEASES.contains(&release) {
-                continue;
-            }
-            if sample == "card-only" {
-                continue;
-            }
-            let at = format!("{release} {sample}");
-            let (_dir, parent, root) = copy_sample(release, sample);
-            let found = saved_backups(&parent);
-            assert_eq!(found.len(), 1, "{at}: listed {:?}", listed_paths(&parent));
-            assert_eq!(found[0].path, root, "{at}");
-            assert_eq!(found[0].name, "Pixel MTP", "{at}");
-            assert!(!found[0].password, "{at}");
-            assert!(found[0].files, "{at}: files");
-            assert!(!found[0].apps, "{at}: no apps");
-        }
+    }
+    for (release, sample) in FILE_TRANSFER_SAMPLES {
+        let at = format!("{release} {sample}");
+        let (_dir, parent, root) = copy_sample(release, sample);
+        let found = saved_backups(&parent);
+        assert_eq!(found.len(), 1, "{at}: listed {:?}", listed_paths(&parent));
+        assert_eq!(found[0].path, root, "{at}");
+        assert_eq!(found[0].name, "Pixel MTP", "{at}");
+        assert!(!found[0].password, "{at}");
+        assert!(found[0].files, "{at}: files");
+        assert!(!found[0].apps, "{at}: no apps");
     }
 }
 
@@ -496,14 +555,11 @@ fn verify_and_history_are_whole_for_old_backups() {
                 assert_verify_clean(&root, &at);
             }
         }
-        for sample in ["file-transfer"] {
-            if !MTP_RELEASES.contains(&release) {
-                continue;
-            }
-            let at = format!("{release} {sample}");
-            let (_dir, _parent, root) = copy_sample(release, sample);
-            assert_verify_clean(&root, &at);
-        }
+    }
+    for (release, sample) in FILE_TRANSFER_SAMPLES {
+        let at = format!("{release} {sample}");
+        let (_dir, _parent, root) = copy_sample(release, sample);
+        assert_verify_clean(&root, &at);
     }
 }
 
@@ -753,6 +809,58 @@ fn next_usb_backup_goes_on_in_old_plain_password_and_cut_off() {
             );
             assert_verify_clean(&root, &at);
         }
+    }
+}
+
+#[test]
+fn a_backup_by_itself_finds_an_old_folder_asks_for_sizes_and_goes_on_there() {
+    for release in RELEASES {
+        let at = format!("{release} plain");
+        let (_dir, parent, root) = copy_sample(release, "plain");
+        let phone = maker_phone(&root, "plain");
+        set_phone_tag(&phone, &root);
+        change_note_on_phone(&phone, &root);
+        let asked = std::cell::Cell::new(None);
+
+        let found = look(
+            &phone,
+            "Pixel",
+            std::slice::from_ref(&parent),
+            |folder| (folder == root).then(Pick::default),
+            |files| {
+                asked.set(Some(files));
+                Ok((vec![("DCIM/photo.jpg".into(), 16)], 0))
+            },
+        )
+        .unwrap_or_else(|e| panic!("{at}: look: {e}"))
+        .unwrap_or_else(|| panic!("{at}: the old folder was not found"));
+
+        assert_eq!(found.root, root, "{at}: found another folder");
+        assert_eq!(found.dest(), parent, "{at}");
+        assert_eq!(asked.get(), Some(true), "{at}: sizes asked for");
+        let before = user_files(&root);
+        let before_runs = runs(&root);
+        let dest = found.dest().to_path_buf();
+        let pick = found.pick.clone();
+        let summary = adb_backup(&phone, "Pixel", &dest, pick, &quiet)
+            .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
+        assert_eq!(summary.root, root, "{at}: backup started another folder");
+        assert!(
+            summary.errors.is_empty(),
+            "{at}: errors {:?}",
+            summary.errors
+        );
+        assert_eq!(summary.copied, 1, "{at}: copied");
+        let after_runs = runs(&root);
+        assert_eq!(after_runs.len(), before_runs.len() + 1, "{at}: runs");
+        assert!(after_runs.last().unwrap().finished, "{at}: not finished");
+        let changes: &[(&str, &[u8])] = &[("files/Documents/note.txt", b"note, edited again")];
+        assert_eq!(
+            user_files(&root),
+            expected_after(&before, changes, &[]),
+            "{at}: files after the backup"
+        );
+        assert_verify_clean(&root, &at);
     }
 }
 
@@ -1044,6 +1152,63 @@ impl Drop for MatchingMtp {
 }
 
 #[test]
+fn next_mtp_backup_goes_on_in_by_hand_file_transfer_samples() {
+    let hand_releases: [&str; 3] = ["v2.0.0", "v2.0.1", "v2.1.0"];
+    for release in hand_releases {
+        let sample = "file-transfer-by-hand";
+        let at = format!("{release} {sample}");
+        let (_dir, parent, root) = copy_sample(release, sample);
+        let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
+        if let Some(tag) = sample_phone_tag(&root) {
+            phone.put(0, &[(".phone-backup-id", &tag)]);
+        }
+        let files: &[(usize, &str, &str)] = &[
+            (0, "DCIM/phone.jpg", "files/DCIM/phone.jpg"),
+            (0, "Documents/note.txt", "files/Documents/note.txt"),
+            (1, "CardDocs/card.txt", "storage_SD card/CardDocs/card.txt"),
+            (
+                1,
+                "CardDocs/added.txt",
+                "storage_SD card/CardDocs/added.txt",
+            ),
+            (1, "CardDocs/CON.txt", "storage_SD card/CardDocs/_CON.txt"),
+        ];
+        let contents = [
+            ("DCIM/phone.jpg", "phone photo"),
+            ("Documents/note.txt", "phone note"),
+            ("CardDocs/card.txt", "card note edited"),
+            ("CardDocs/added.txt", "added on the card"),
+            ("CardDocs/CON.txt", "card console file"),
+        ];
+        for &(storage, remote, local) in files {
+            let bytes = contents.iter().find(|(p, _)| *p == remote).unwrap().1;
+            phone.put(storage, &[(remote, bytes)]);
+            let backing = phone.storage(storage).join(remote);
+            if let Some(mtime) = stored_mtime(&root, local) {
+                set_mtime(&backing, mtime);
+            }
+        }
+        let mut expected = user_files(&root);
+        // These releases did not write down which card file `_CON.txt` is, and nothing is guessed:
+        // `CON.txt` is saved once more, and the old copy stays.
+        expected.push((
+            "storage_SD card/CardDocs/_CON (2).txt".to_string(),
+            b"card console file".to_vec(),
+        ));
+        expected.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let s = mtp_backup(&parent, &files_only(), &quiet)
+            .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
+
+        assert_eq!(s.root, root, "{at}: started another folder");
+        assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
+        assert_eq!(s.copied, 1, "{at}: copied");
+        assert_eq!(user_files(&root), expected, "{at}: files in the backup");
+        assert_verify_clean(&root, &at);
+    }
+}
+
+#[test]
 fn next_mtp_backup_goes_on_in_plain_made_over_usb_debugging() {
     let phone_guard = MatchingMtp::new();
     for release in RELEASES {
@@ -1084,81 +1249,334 @@ fn next_mtp_backup_goes_on_in_plain_made_over_usb_debugging() {
     }
 }
 
+fn usb_backup_after_file_transfer(release: &str, sample: &str) {
+    let at = format!("{release} {sample}");
+    let (_dir, parent, old_root) = copy_sample(release, sample);
+    // A phone gives the same serial number in both modes; the two made-up ones do not. Only a
+    // backup with no phone ID is found by it.
+    let root = match sample_phone_tag(&old_root) {
+        Some(_) => old_root,
+        None => {
+            let root = parent.join("Pixel MTP_FAKE0001");
+            fs::rename(&old_root, &root).unwrap();
+            root
+        }
+    };
+    let expected: Vec<(String, Vec<u8>)> = vec![
+        ("files/DCIM/phone.jpg".to_string(), b"phone photo".to_vec()),
+        (
+            "files/Documents/note.txt".to_string(),
+            b"phone note".to_vec(),
+        ),
+        (
+            "storage_SD card/CardDocs/_CON.txt".to_string(),
+            b"card console file".to_vec(),
+        ),
+        (
+            "storage_SD card/CardDocs/added.txt".to_string(),
+            b"added on the card".to_vec(),
+        ),
+        (
+            "storage_SD card/CardDocs/card.txt".to_string(),
+            b"card note edited".to_vec(),
+        ),
+    ];
+    assert_eq!(user_files(&root), expected, "{at}: before");
+    let phone = FakePhone::new();
+    if let Some(tag) = sample_phone_tag(&root) {
+        phone.put(ID_FILE, format!("{tag}\n"));
+    }
+    let files: &[(&str, &str, &str)] = &[
+        (
+            "/sdcard/DCIM/phone.jpg",
+            "files/DCIM/phone.jpg",
+            "phone photo",
+        ),
+        (
+            "/sdcard/Documents/note.txt",
+            "files/Documents/note.txt",
+            "phone note",
+        ),
+        (
+            "/storage/1234-ABCD/CardDocs/CON.txt",
+            "storage_SD card/CardDocs/_CON.txt",
+            "card console file",
+        ),
+        (
+            "/storage/1234-ABCD/CardDocs/card.txt",
+            "storage_SD card/CardDocs/card.txt",
+            "card note edited",
+        ),
+        (
+            "/storage/1234-ABCD/CardDocs/added.txt",
+            "storage_SD card/CardDocs/added.txt",
+            "added on the card",
+        ),
+    ];
+    for &(remote, local, bytes) in files {
+        let at_time = stored_mtime(&root, local).unwrap_or(TIME);
+        phone.put_at(remote, bytes, at_time);
+    }
+    let s = adb_backup(&phone, "Pixel MTP", &parent, files_only(), &quiet)
+        .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
+    assert_eq!(s.root, root, "{at}: started {} instead", s.root.display());
+    assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
+    // Each mode names the card's folder its own way, so the card's files are saved once more.
+    let mut after = expected.clone();
+    for (path, bytes) in &expected {
+        if let Some(rest) = path.strip_prefix("storage_SD card/") {
+            after.push((format!("sdcard_1234-ABCD/{rest}"), bytes.clone()));
+        }
+    }
+    after.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(user_files(&root), after, "{at}: after");
+    assert_eq!(s.copied, 3, "{at}: copied");
+    assert_verify_clean(&root, &at);
+}
+
 #[test]
 fn next_usb_backup_after_old_file_transfer_goes_on_in_its_folder() {
     for release in MTP_RELEASES {
-        let at = format!("{release} file-transfer");
-        let (_dir, parent, old_root) = copy_sample(release, "file-transfer");
-        let root = old_root.clone();
-        let expected: Vec<(String, Vec<u8>)> = vec![
-            ("files/DCIM/phone.jpg".to_string(), b"phone photo".to_vec()),
-            (
-                "files/Documents/note.txt".to_string(),
-                b"phone note".to_vec(),
-            ),
-            (
-                "storage_SD card/CardDocs/_CON.txt".to_string(),
-                b"card console file".to_vec(),
-            ),
-            (
-                "storage_SD card/CardDocs/added.txt".to_string(),
-                b"added on the card".to_vec(),
-            ),
-            (
-                "storage_SD card/CardDocs/card.txt".to_string(),
-                b"card note edited".to_vec(),
-            ),
-        ];
-        assert_eq!(user_files(&root), expected, "{at}: before");
-        let tag = sample_phone_tag(&root).unwrap();
-        let phone = FakePhone::new();
-        phone.put(ID_FILE, format!("{tag}\n"));
-        let files: &[(&str, &str, &str)] = &[
-            (
-                "/sdcard/DCIM/phone.jpg",
-                "files/DCIM/phone.jpg",
-                "phone photo",
-            ),
-            (
-                "/sdcard/Documents/note.txt",
-                "files/Documents/note.txt",
-                "phone note",
-            ),
-            (
-                "/storage/1234-ABCD/CardDocs/CON.txt",
-                "storage_SD card/CardDocs/_CON.txt",
-                "card console file",
-            ),
-            (
-                "/storage/1234-ABCD/CardDocs/card.txt",
-                "storage_SD card/CardDocs/card.txt",
-                "card note edited",
-            ),
-            (
-                "/storage/1234-ABCD/CardDocs/added.txt",
-                "storage_SD card/CardDocs/added.txt",
-                "added on the card",
-            ),
-        ];
-        for &(remote, local, bytes) in files {
-            let at_time = stored_mtime(&root, local).unwrap_or(TIME);
-            phone.put_at(remote, bytes, at_time);
-        }
-        let s = adb_backup(&phone, "Pixel MTP", &parent, files_only(), &quiet)
-            .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
-        assert_eq!(s.root, root, "{at}: started another folder");
-        assert!(s.errors.is_empty(), "{at}: errors {:?}", s.errors);
-        // Each mode names the card's folder its own way, so the card's files are saved once more.
-        let mut after = expected.clone();
-        for (path, bytes) in &expected {
-            if let Some(rest) = path.strip_prefix("storage_SD card/") {
-                after.push((format!("sdcard_1234-ABCD/{rest}"), bytes.clone()));
-            }
-        }
-        after.sort_by(|a, b| a.0.cmp(&b.0));
-        assert_eq!(user_files(&root), after, "{at}: after");
-        assert_eq!(s.copied, 3, "{at}: copied");
+        usb_backup_after_file_transfer(release, "file-transfer");
+    }
+}
+
+#[test]
+fn next_usb_backup_after_old_by_hand_file_transfer_goes_on_in_its_folder() {
+    for release in ["v2.0.0", "v2.0.1", "v2.1.0"] {
+        usb_backup_after_file_transfer(release, "file-transfer-by-hand");
+    }
+}
+
+#[test]
+fn transfer_from_the_phone_of_an_old_backup_goes_on_in_its_folder() {
+    for release in RELEASES {
+        let at = format!("{release} plain as the source");
+        let (_dir, parent, root) = copy_sample(release, "plain");
+        let old_phone = maker_phone(&root, "plain");
+        let target = FakePhone::with_helper();
+        target.put("/storage/1234-ABCD/.on-phone", "");
+        let before = user_files(&root);
+        let before_runs = runs(&root);
+
+        let (made, checked) = transfer_check(
+            (&old_phone, "Pixel"),
+            (&target, "New"),
+            &parent,
+            Pick::default(),
+            &quiet,
+        );
+        let (source_root, ran) = made.unwrap_or_else(|| panic!("{at}: no backup for {checked:?}"));
+        assert_eq!(source_root, root, "{at}: started another folder");
+        assert!(checked.is_ok(), "{at}: check: {checked:?}");
+        let after_checks = runs(&root);
+        assert_eq!(
+            after_checks.len(),
+            before_runs.len() + 1,
+            "{at}: runs after the check backup"
+        );
+        let checked_run = after_checks.last().unwrap();
+        assert!(checked_run.finished, "{at}: check backup not finished");
+        assert!(
+            checked_run.added.is_empty(),
+            "{at}: added {:?}",
+            checked_run.added
+        );
+        assert!(
+            checked_run.replaced.is_empty(),
+            "{at}: replaced {:?}",
+            checked_run.replaced
+        );
+        assert!(
+            checked_run.gone.is_empty(),
+            "{at}: gone {:?}",
+            checked_run.gone
+        );
+        assert_eq!(
+            user_files(&root),
+            before,
+            "{at}: old backup changed by check"
+        );
         assert_verify_clean(&root, &at);
+
+        let (said, failed) = transfer_now(
+            (&target, "New"),
+            &parent,
+            &source_root,
+            &ran,
+            Pick::default(),
+            false,
+            &quiet,
+        )
+        .unwrap_or_else(|e| panic!("{at}: transfer: {e}"));
+        assert_eq!(failed, 0, "{at}: transfer reported a failure: {said}");
+        assert_eq!(
+            user_files(&root),
+            before,
+            "{at}: old backup changed by transfer"
+        );
+        assert_eq!(
+            runs(&root).len(),
+            before_runs.len() + 1,
+            "{at}: runs after transfer"
+        );
+        assert_verify_clean(&root, &at);
+
+        let mut expected_files: Vec<(String, Vec<u8>)> = plain_phone_files()
+            .into_iter()
+            .filter(|(path, _)| path != "/sdcard/DCIM/case.jpg")
+            .collect();
+        expected_files.push(("/storage/1234-ABCD/.on-phone".to_string(), Vec::new()));
+        expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            phone_files(&target),
+            expected_files,
+            "{at}: files on the new phone"
+        );
+        assert_eq!(
+            target.installed(),
+            vec![vec!["base.apk".to_string()]],
+            "{at}: installed apps"
+        );
+        assert_eq!(
+            target.installed_bytes(),
+            [[b"tiny apk".to_vec()]],
+            "{at}: the app's bytes"
+        );
+        let personal = maker_personal(false);
+        assert_eq!(
+            target.contacts(),
+            ["Ann Lee: +1 555 0100", "Bob Ray: bob@example.com"],
+            "{at}: contacts"
+        );
+        assert_eq!(target.calls(), personal.calls(), "{at}: calls");
+        assert_eq!(target.events(), personal.events(), "{at}: events");
+        assert_eq!(target.texts(), personal.texts(), "{at}: texts");
+        assert_eq!(
+            target.picture_messages(),
+            personal.picture_messages(),
+            "{at}: picture messages"
+        );
+    }
+}
+
+#[test]
+fn transfer_to_the_phone_of_an_old_backup_uses_its_old_folder_for_the_safety_backup() {
+    for release in RELEASES {
+        let at = format!("{release} plain as the target");
+        let (_dir, parent, root) = copy_sample(release, "plain");
+        let target = maker_phone(&root, "plain");
+        let source = source_phone();
+        let before = user_files(&root);
+        let before_runs = runs(&root);
+
+        let (made, checked) = transfer_check(
+            (&source, "Source"),
+            (&target, "Pixel"),
+            &parent,
+            Pick::default(),
+            &quiet,
+        );
+        let (source_root, ran) = made.unwrap_or_else(|| panic!("{at}: no backup for {checked:?}"));
+        assert_eq!(
+            source_root,
+            parent.join("Source_FAKE0001"),
+            "{at}: source folder"
+        );
+        assert!(checked.is_ok(), "{at}: check: {checked:?}");
+
+        let (said, failed) = transfer_now(
+            (&target, "Pixel"),
+            &parent,
+            &source_root,
+            &ran,
+            Pick::default(),
+            true,
+            &quiet,
+        )
+        .unwrap_or_else(|e| panic!("{at}: transfer: {e}"));
+        assert_eq!(failed, 0, "{at}: {said}");
+        assert!(
+            said.starts_with(&format!(
+                "Safety backup of Pixel saved in {}.",
+                root.display()
+            )),
+            "{at}: safety backup went elsewhere: {said}"
+        );
+        let after_safety = runs(&root);
+        assert_eq!(
+            after_safety.len(),
+            before_runs.len() + 1,
+            "{at}: runs after the safety backup"
+        );
+        let safety_run = after_safety.last().unwrap();
+        assert!(safety_run.finished, "{at}: safety backup not finished");
+        assert!(
+            safety_run.added.is_empty(),
+            "{at}: added {:?}",
+            safety_run.added
+        );
+        assert!(
+            safety_run.replaced.is_empty(),
+            "{at}: replaced {:?}",
+            safety_run.replaced
+        );
+        assert!(
+            safety_run.gone.is_empty(),
+            "{at}: gone {:?}",
+            safety_run.gone
+        );
+        assert_eq!(
+            user_files(&root),
+            before,
+            "{at}: old backup changed by safety backup"
+        );
+        assert_verify_clean(&root, &at);
+
+        let mut folders: Vec<String> = fs::read_dir(&parent)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        folders.sort();
+        assert_eq!(
+            folders,
+            ["Pixel_FAKE0001", "Source_FAKE0001"],
+            "{at}: backup folders"
+        );
+
+        let mut expected_files = plain_phone_files();
+        expected_files.push((
+            "/data/app/com.example.tiny/base.apk".to_string(),
+            b"tiny apk".to_vec(),
+        ));
+        expected_files.extend([
+            (
+                "/sdcard/DCIM/source.jpg".to_string(),
+                b"source photo".to_vec(),
+            ),
+            (
+                "/sdcard/Documents/source.txt".to_string(),
+                b"source note".to_vec(),
+            ),
+        ]);
+        expected_files.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            phone_files(&target),
+            expected_files,
+            "{at}: files on the new phone"
+        );
+        let personal = maker_personal(false);
+        add_source_data(&personal);
+        assert_eq!(target.contacts(), personal.contacts(), "{at}: contacts");
+        assert_eq!(target.calls(), personal.calls(), "{at}: calls");
+        assert_eq!(target.events(), personal.events(), "{at}: events");
+        assert_eq!(target.texts(), personal.texts(), "{at}: texts");
+        assert_eq!(
+            target.picture_messages(),
+            personal.picture_messages(),
+            "{at}: picture messages"
+        );
     }
 }
 
@@ -1498,58 +1916,114 @@ fn restore_sd_card_files_of_both_modes_from_old_backups() {
             "{at}: USB card file"
         );
     }
+    for (release, sample) in FILE_TRANSFER_SAMPLES {
+        let at = format!("{release} {sample}");
+        let (_dir, _parent, root) = copy_sample(release, sample);
+        let phone = FakePhone::new();
+        phone.put("/storage/1234-ABCD/.on-phone", "");
+        let (said, failed) = restore_version(
+            &phone,
+            "Pixel",
+            &root,
+            files_only(),
+            None,
+            None,
+            false,
+            &quiet,
+        )
+        .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
+        assert_eq!(failed, 0, "{at}: {said}");
+        assert_eq!(
+            phone.file("/sdcard/DCIM/phone.jpg").as_deref(),
+            Some(&b"phone photo"[..]),
+            "{at}: phone file"
+        );
+        assert_eq!(
+            phone
+                .file("/storage/1234-ABCD/CardDocs/card.txt")
+                .as_deref(),
+            Some(&b"card note edited"[..]),
+            "{at}: card note"
+        );
+        assert_eq!(
+            phone
+                .file("/storage/1234-ABCD/CardDocs/added.txt")
+                .as_deref(),
+            Some(&b"added on the card"[..]),
+            "{at}: added card file"
+        );
+    }
     for release in MTP_RELEASES {
-        for sample in ["file-transfer", "card-only"] {
-            let at = format!("{release} {sample}");
-            let (_dir, _parent, root) = copy_sample(release, sample);
-            let phone = FakePhone::new();
-            phone.put("/storage/1234-ABCD/.on-phone", "");
-            let (said, failed) = restore_version(
-                &phone,
-                "Pixel",
-                &root,
-                files_only(),
-                None,
-                None,
-                false,
-                &quiet,
-            )
-            .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
-            assert_eq!(failed, 0, "{at}: {said}");
-            if sample == "file-transfer" {
-                assert_eq!(
-                    phone.file("/sdcard/DCIM/phone.jpg").as_deref(),
-                    Some(&b"phone photo"[..]),
-                    "{at}: phone file"
-                );
-                assert_eq!(
-                    phone
-                        .file("/storage/1234-ABCD/CardDocs/card.txt")
-                        .as_deref(),
-                    Some(&b"card note edited"[..]),
-                    "{at}: card note"
-                );
-                assert_eq!(
-                    phone
-                        .file("/storage/1234-ABCD/CardDocs/added.txt")
-                        .as_deref(),
-                    Some(&b"added on the card"[..]),
-                    "{at}: added card file"
-                );
-            } else {
-                assert_eq!(
-                    phone
-                        .file("/storage/1234-ABCD/CardOnly/card.txt")
-                        .as_deref(),
-                    Some(&b"card note"[..]),
-                    "{at}: card note"
-                );
-                assert!(
-                    phone.file("/sdcard/DCIM/phone.jpg").is_none(),
-                    "{at}: card-only restored a phone file"
-                );
-            }
-        }
+        let at = format!("{release} card-only");
+        let (_dir, _parent, root) = copy_sample(release, "card-only");
+        let phone = FakePhone::new();
+        phone.put("/storage/1234-ABCD/.on-phone", "");
+        let (said, failed) = restore_version(
+            &phone,
+            "Pixel",
+            &root,
+            files_only(),
+            None,
+            None,
+            false,
+            &quiet,
+        )
+        .unwrap_or_else(|e| panic!("{at}: restore: {e}"));
+        assert_eq!(failed, 0, "{at}: {said}");
+        assert_eq!(
+            phone
+                .file("/storage/1234-ABCD/CardOnly/card.txt")
+                .as_deref(),
+            Some(&b"card note"[..]),
+            "{at}: card note"
+        );
+        assert!(
+            phone.file("/sdcard/DCIM/phone.jpg").is_none(),
+            "{at}: card-only restored a phone file"
+        );
+    }
+}
+
+#[test]
+fn restore_an_older_file_transfer_version_brings_back_the_earlier_card_note() {
+    for (release, sample) in FILE_TRANSFER_SAMPLES {
+        let at = format!("{release} {sample}");
+        let (_dir, _parent, root) = copy_sample(release, sample);
+        let first = runs(&root)[0].name.clone();
+        let phone = FakePhone::new();
+        phone.put("/storage/1234-ABCD/.on-phone", "");
+
+        let (said, failed) = restore_version(
+            &phone,
+            "Pixel",
+            &root,
+            files_only(),
+            None,
+            Some(&first),
+            false,
+            &quiet,
+        )
+        .unwrap_or_else(|e| panic!("{at}: older restore: {e}"));
+
+        assert_eq!(failed, 0, "{at}: {said}");
+        assert_eq!(
+            phone.file("/sdcard/DCIM/phone.jpg").as_deref(),
+            Some(&b"phone photo"[..]),
+            "{at}: phone file"
+        );
+        assert_eq!(
+            phone
+                .file("/storage/1234-ABCD/CardDocs/card.txt")
+                .as_deref(),
+            Some(&b"card note"[..]),
+            "{at}: earlier card note"
+        );
+        assert!(
+            phone
+                .file("/storage/1234-ABCD/CardDocs/added.txt")
+                .is_none(),
+            "{at}: a file added in the second run was in the first"
+        );
     }
 }
 
@@ -1813,18 +2287,15 @@ fn old_backups_are_accepted_for_deleting() {
                 }
             }
         }
-        for sample in ["file-transfer", "card-only"] {
-            if !MTP_RELEASES.contains(&release) || sample == "card-only" {
-                continue;
-            }
-            let at = format!("{release} {sample}");
-            let (_dir, parent, _root) = copy_sample(release, sample);
-            assert_eq!(
-                saved_backups(&parent).len(),
-                1,
-                "{at}: not accepted as a backup"
-            );
-        }
+    }
+    for (release, sample) in FILE_TRANSFER_SAMPLES {
+        let at = format!("{release} {sample}");
+        let (_dir, parent, _root) = copy_sample(release, sample);
+        assert_eq!(
+            saved_backups(&parent).len(),
+            1,
+            "{at}: not accepted as a backup"
+        );
     }
 }
 
@@ -2322,6 +2793,91 @@ fn password_file_crash_cases_from_old_backups() {
         assert!(
             matches!(&warning, Err(e) if e.contains("The checksum file was changed")),
             "{at}: the already signed password file with unsigned lists must still warn, said {warning:?}"
+        );
+    }
+}
+
+/// Copies 2.1.2's `plain`, `used`, `password-all` and `file-transfer` samples into the folder
+/// named by `PB_GOING_BACK_OUT` and has today's code go on with each, for 2.1.2 to read them.
+#[test]
+#[ignore = "makes the going-back samples: set PB_GOING_BACK_OUT"]
+fn make_going_back_samples() {
+    let Some(out) = std::env::var_os("PB_GOING_BACK_OUT") else {
+        return;
+    };
+    let out = PathBuf::from(out);
+    fs::create_dir_all(&out).unwrap();
+    for sample in ["plain", "used", "password-all"] {
+        let dest = out.join(sample);
+        assert!(!dest.exists(), "{} is there already", dest.display());
+        fs::create_dir_all(&dest).unwrap();
+        copy_tree(&data_dir().join("v2.1.2").join(sample), &dest);
+        let root = only_dir(&dest);
+        let phone = maker_phone(&root, sample);
+        set_phone_tag(&phone, &root);
+        change_note_on_phone(&phone, &root);
+        if sample == "password-all" {
+            unlock(&root, "pw").unwrap();
+        }
+        let _keys = Unlocked(root.clone());
+        let summary = adb_backup(&phone, "Pixel", &dest, Pick::default(), &quiet)
+            .unwrap_or_else(|e| panic!("{sample}: backup: {e}"));
+        assert_eq!(summary.root, root, "{sample}: started another folder");
+        assert!(
+            summary.errors.is_empty(),
+            "{sample}: errors {:?}",
+            summary.errors
+        );
+    }
+    {
+        let dest = out.join("file-transfer");
+        assert!(!dest.exists(), "{} is there already", dest.display());
+        fs::create_dir_all(&dest).unwrap();
+        copy_tree(&data_dir().join("v2.1.2").join("file-transfer"), &dest);
+        let root = only_dir(&dest);
+        let tag = sample_phone_tag(&root).unwrap();
+        let phone = FakeMtp::new(&["Internal shared storage", "SD card"]);
+        phone.put(
+            0,
+            &[
+                (".phone-backup-id", &tag),
+                ("DCIM/phone.jpg", "phone photo"),
+                ("Documents/note.txt", "phone note"),
+            ],
+        );
+        phone.put(
+            1,
+            &[
+                ("CardDocs/CON.txt", "card console file"),
+                ("CardDocs/card.txt", "card note edited today"),
+                ("CardDocs/added.txt", "added on the card"),
+                ("CardDocs/today.txt", "new on the card"),
+            ],
+        );
+        for (storage, remote, local) in [
+            (0, "DCIM/phone.jpg", "files/DCIM/phone.jpg"),
+            (0, "Documents/note.txt", "files/Documents/note.txt"),
+            (1, "CardDocs/CON.txt", "storage_SD card/CardDocs/_CON.txt"),
+            (
+                1,
+                "CardDocs/added.txt",
+                "storage_SD card/CardDocs/added.txt",
+            ),
+        ] {
+            if let Some(mtime) = stored_mtime(&root, local) {
+                set_mtime(&phone.storage(storage).join(remote), mtime);
+            }
+        }
+        if let Some(mtime) = stored_mtime(&root, "storage_SD card/CardDocs/card.txt") {
+            set_mtime(&phone.storage(1).join("CardDocs/card.txt"), mtime + 60);
+        }
+        let summary = mtp_backup(&dest, &files_only(), &quiet)
+            .unwrap_or_else(|e| panic!("file-transfer: backup: {e}"));
+        assert_eq!(summary.root, root, "file-transfer: started another folder");
+        assert!(
+            summary.errors.is_empty(),
+            "file-transfer: errors {:?}",
+            summary.errors
         );
     }
 }
