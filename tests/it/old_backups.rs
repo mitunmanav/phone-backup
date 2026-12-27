@@ -1560,6 +1560,11 @@ fn transfer_names_a_file_the_new_phone_cannot_hold() {
             && said.contains("same name apart from capital letters"),
         "{at}: the transfer did not name case.jpg: {said}"
     );
+    assert_eq!(
+        said.matches("/sdcard/DCIM/case.jpg").count(),
+        1,
+        "{at}: the transfer named case.jpg more than once: {said}"
+    );
     assert_eq!(failed, 1, "{at}: {said}");
 }
 

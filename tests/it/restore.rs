@@ -7,7 +7,7 @@ use crate::common::{
 use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
 use phone_backup::job::Msg;
-use phone_backup::library::runs;
+use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::{Device, LINE};
 use phone_backup::restore::{
@@ -106,6 +106,516 @@ fn a_restore_of_picked_files_speaks_only_of_them() {
     assert_eq!(failed, 1, "{said}");
     assert!(
         said.contains("1 file is not put back because their names"),
+        "{said}"
+    );
+    assert_eq!(said.matches("not put back").count(), 1, "{said}");
+    assert_eq!(said.matches("a\\b.txt").count(), 1, "{said}");
+}
+
+#[test]
+fn a_picked_file_wins_over_one_saved_another_way() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("storage_SD card/DCIM/a.jpg", "picked"),
+            ("sdcard_1234-ABCD/DCIM/a.jpg", "other"),
+        ],
+    );
+    let saved = [
+        root.join("storage_SD card/DCIM/a.jpg"),
+        root.join("sdcard_1234-ABCD/DCIM/a.jpg"),
+    ];
+    update_sums(root, &[], &saved, &quiet).unwrap();
+    let only: std::collections::HashSet<_> = [saved[0].clone()].into_iter().collect();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.starts_with("Copied 1 file back to the phone. 0 files were already there."),
+        "{said}"
+    );
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/DCIM/a.jpg").as_deref(),
+        Some(&b"picked"[..])
+    );
+    assert!(!said.contains("not put back"), "{said}");
+}
+
+#[test]
+fn a_picked_file_of_an_older_version_wins_over_one_saved_another_way() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/DCIM/a.jpg", "old card");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/storage/1234-ABCD/DCIM/a.jpg", "new card", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    put(&root, &[("storage_SD card/DCIM/a.jpg", "old card")]);
+    let storage = root.join("storage_SD card/DCIM/a.jpg");
+    update_sums(&root, &[], std::slice::from_ref(&storage), &quiet).unwrap();
+    let only: std::collections::HashSet<_> = [storage].into_iter().collect();
+    let new = FakePhone::new();
+    new.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        Some(&only),
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.starts_with("Copied 1 file back to the phone. 0 files were already there."),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/storage/1234-ABCD/DCIM/a.jpg").as_deref(),
+        Some(&b"old card"[..])
+    );
+}
+
+#[test]
+fn picked_twins_with_the_same_phone_name_keep_their_own_paths() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("files/DCIM/a.jpg", "winner"),
+            ("files/DCIM/b.jpg", "twin b"),
+            ("files/DCIM/c.jpg", "twin c"),
+        ],
+    );
+    fs::write(
+        root.join("renamed.txt"),
+        "files/DCIM/b.jpg\t/sdcard/DCIM/A.jpg\nfiles/DCIM/c.jpg\t/sdcard/DCIM/A.jpg\n",
+    )
+    .unwrap();
+    let every =
+        ["files/DCIM/a.jpg", "files/DCIM/b.jpg", "files/DCIM/c.jpg"].map(|rel| root.join(rel));
+    update_sums(root, &[], &every, &quiet).unwrap();
+    let only = |rels: &[&str]| -> std::collections::HashSet<_> {
+        rels.iter().map(|rel| root.join(rel)).collect()
+    };
+
+    for (rels, want) in [
+        (&["files/DCIM/b.jpg"][..], "twin b"),
+        (&["files/DCIM/c.jpg"][..], "twin c"),
+    ] {
+        let phone = FakePhone::new();
+        let (said, failed) =
+            restore_files(&phone, root, Some(&only(rels)), None, false, &quiet).unwrap();
+
+        assert_eq!(failed, 0, "{rels:?}: {said}");
+        assert!(
+            said.starts_with("Copied 1 file back to the phone. 0 files were already there."),
+            "{rels:?}: {said}"
+        );
+        assert_eq!(
+            phone.file("/sdcard/DCIM/A.jpg").as_deref(),
+            Some(want.as_bytes()),
+            "{rels:?}"
+        );
+    }
+
+    let phone = FakePhone::new();
+    let both = only(&["files/DCIM/b.jpg", "files/DCIM/c.jpg"]);
+    let (said, failed) = restore_files(&phone, root, Some(&both), None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.contains("1 file is not put back because another copy of the same file on the phone goes back instead, for example /sdcard/DCIM/A.jpg."),
+        "{said}"
+    );
+    assert_eq!(
+        phone.file("/sdcard/DCIM/A.jpg").as_deref(),
+        Some(&b"twin b"[..])
+    );
+
+    for (rels, failed_want) in [
+        (&["files/DCIM/a.jpg", "files/DCIM/b.jpg"][..], 1),
+        (&["files/DCIM/a.jpg", "files/DCIM/c.jpg"][..], 1),
+        (
+            &["files/DCIM/a.jpg", "files/DCIM/b.jpg", "files/DCIM/c.jpg"][..],
+            2,
+        ),
+    ] {
+        let phone = FakePhone::new();
+        let (said, failed) =
+            restore_files(&phone, root, Some(&only(rels)), None, false, &quiet).unwrap();
+
+        assert_eq!(failed, failed_want, "{rels:?}: {said}");
+        assert_eq!(
+            phone.file("/sdcard/DCIM/a.jpg").as_deref(),
+            Some(&b"winner"[..]),
+            "{rels:?}"
+        );
+        assert_eq!(
+            said.matches("apart from capital letters").count(),
+            1,
+            "{rels:?}: {said}"
+        );
+        assert!(
+            said.contains(&format!(
+                "{failed_want} {} not put back because another file in the backup has the same name apart from capital letters",
+                if failed_want == 1 { "file is" } else { "files are" }
+            )),
+            "{rels:?}: {said}"
+        );
+    }
+}
+
+#[test]
+fn picked_twins_of_an_older_version_keep_their_own_paths() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "winner");
+    phone.put("/sdcard/DCIM/one.jpg", "old one");
+    phone.put("/sdcard/DCIM/two.jpg", "old two");
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/sdcard/DCIM/one.jpg", "new one", TIME + 60);
+    phone.put_at("/sdcard/DCIM/two.jpg", "new two", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    let second = runs(&root)[1].name.clone();
+    fs::write(
+        root.join("renamed.txt"),
+        "files/DCIM/one.jpg\t/sdcard/DCIM/A.jpg\nfiles/DCIM/two.jpg\t/sdcard/DCIM/A.jpg\n",
+    )
+    .unwrap();
+    let old = |rel: &str| root.join("history").join(&second).join(rel);
+    let only = |rels: &[&str]| -> std::collections::HashSet<_> {
+        rels.iter()
+            .map(|rel| root.join("history").join(&second).join(rel))
+            .collect()
+    };
+
+    for (rels, want) in [
+        (&["files/DCIM/one.jpg"][..], "old one"),
+        (&["files/DCIM/two.jpg"][..], "old two"),
+    ] {
+        let new = FakePhone::new();
+        let (said, failed) = restore_version(
+            &new,
+            "Pixel",
+            &root,
+            files_only(),
+            Some(&only(rels)),
+            Some(&first),
+            false,
+            &quiet,
+        )
+        .unwrap();
+
+        assert_eq!(failed, 0, "{rels:?}: {said}");
+        assert_eq!(
+            new.file("/sdcard/DCIM/A.jpg").as_deref(),
+            Some(want.as_bytes()),
+            "{rels:?}"
+        );
+    }
+
+    let new = FakePhone::new();
+    let both = only(&["files/DCIM/one.jpg", "files/DCIM/two.jpg"]);
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        Some(&both),
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.contains("1 file is not put back because another copy of the same file on the phone goes back instead, for example /sdcard/DCIM/A.jpg."),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/sdcard/DCIM/A.jpg").as_deref(),
+        Some(&b"old one"[..])
+    );
+    assert!(old("files/DCIM/one.jpg").exists());
+}
+
+#[test]
+fn a_picked_file_on_a_missing_card_is_counted_for_an_older_version() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put_at("/storage/1234-ABCD/DCIM/a.jpg", "old card", TIME);
+    let root = back_up(&phone, dest.path());
+    phone.put_at("/storage/1234-ABCD/DCIM/a.jpg", "new card", TIME + 60);
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    let second = runs(&root)[1].name.clone();
+    let old = root
+        .join("history")
+        .join(&second)
+        .join("sdcard_1234-ABCD/DCIM/a.jpg");
+    let only: std::collections::HashSet<_> = [old].into_iter().collect();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        Some(&only),
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+    assert!(
+        said.contains("This phone has no SD card named 1234-ABCD, so the 1 file saved from it cannot be restored."),
+        "{said}"
+    );
+    assert!(
+        !said.contains("could not be read in the backup or is no longer there"),
+        "{said}"
+    );
+}
+
+#[test]
+fn two_picked_copies_of_one_file_go_back_once_and_that_is_no_failure() {
+    let dest = folder();
+    let root = dest.path();
+    let rels = ["sdcard_1234-ABCD/DCIM/a.jpg", "storage_SD card/DCIM/a.jpg"];
+    put(root, &[(rels[0], "photo"), (rels[1], "photo")]);
+    let both = rels.map(|rel| root.join(rel));
+    update_sums(root, &[], &both, &quiet).unwrap();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let only = both.into_iter().collect();
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 1 file back"), "{said}");
+    assert!(said.contains("1 file is not put back because another copy of the same file on the phone goes back instead, for example /storage/1234-ABCD/DCIM/a.jpg."), "{said}");
+
+    // Of everything, as ever, not a word.
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert!(!said.contains("not put back"), "{said}");
+}
+
+/// `b.jpg` differs from `a.jpg` only in capital letters on the phone, but in the first version
+/// `a.jpg` was not there yet: then nothing is in its way, whether it changed since or not.
+#[test]
+fn a_file_goes_back_in_a_version_from_before_the_one_with_the_same_name_in_capitals() {
+    for changed in [false, true] {
+        let dest = folder();
+        let phone = FakePhone::new();
+        phone.put("/sdcard/DCIM/b.jpg", "first");
+        let root = back_up(&phone, dest.path());
+        phone.put("/sdcard/DCIM/a.jpg", "later");
+        if changed {
+            phone.put_at("/sdcard/DCIM/b.jpg", "second", TIME + 60);
+        }
+        back_up(&phone, dest.path());
+        let first = runs(&root)[0].name.clone();
+        let renamed = "files/DCIM/b.jpg\t/sdcard/DCIM/A.jpg\n";
+        fs::write(root.join("renamed.txt"), renamed).unwrap();
+        let saved = file_as_of(&root, Some(&first), "files/DCIM/b.jpg")
+            .unwrap()
+            .unwrap();
+        let picked: std::collections::HashSet<_> = [saved].into_iter().collect();
+
+        for only in [None, Some(&picked)] {
+            let new = FakePhone::new();
+            let (said, failed) = restore_version(
+                &new,
+                "Pixel",
+                &root,
+                files_only(),
+                only,
+                Some(&first),
+                false,
+                &quiet,
+            )
+            .unwrap();
+
+            let at = format!("changed {changed}, picked {}", only.is_some());
+            assert_eq!(new.paths(), ["/sdcard/DCIM/A.jpg"], "{at}: {said}");
+            let bytes = new.file("/sdcard/DCIM/A.jpg");
+            assert_eq!(bytes.as_deref(), Some(&b"first"[..]), "{at}");
+            assert_eq!(failed, 0, "{at}: {said}");
+        }
+    }
+}
+
+#[test]
+fn a_picked_file_that_is_gone_is_named_and_counted() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("files/DCIM/a.jpg", "photo a"),
+            ("files/DCIM/b.jpg", "photo b"),
+        ],
+    );
+    let saved = ["files/DCIM/a.jpg", "files/DCIM/b.jpg"].map(|rel| root.join(rel));
+    update_sums(root, &[], &saved, &quiet).unwrap();
+    fs::remove_file(&saved[0]).unwrap();
+    let only: std::collections::HashSet<_> = [saved[0].clone()].into_iter().collect();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+    assert!(
+        said.contains("1 file is not put back because it could not be read in the backup or is no longer there, for example /sdcard/DCIM/a.jpg."),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_picked_file_of_an_older_version_that_was_added_later_is_named_and_counted() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo a");
+    let root = back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    phone.put_at("/sdcard/DCIM/b.jpg", "photo b", TIME + 60);
+    back_up(&phone, dest.path());
+    let only: std::collections::HashSet<_> = [root.join("files/DCIM/b.jpg")].into_iter().collect();
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        files_only(),
+        Some(&only),
+        Some(&first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+    assert!(
+        said.contains("1 file is not put back because it could not be read in the backup or is no longer there, for example /sdcard/DCIM/b.jpg."),
+        "{said}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_picked_file_that_is_a_link_now_is_named_and_counted() {
+    let dest = folder();
+    let root = dest.path();
+    let outside = folder();
+    put(
+        root,
+        &[
+            ("files/DCIM/a.jpg", "photo a"),
+            ("files/DCIM/b.jpg", "photo b"),
+        ],
+    );
+    put(outside.path(), &[("secret.txt", "secret")]);
+    let saved = ["files/DCIM/a.jpg", "files/DCIM/b.jpg"].map(|rel| root.join(rel));
+    update_sums(root, &[], &saved, &quiet).unwrap();
+    fs::remove_file(&saved[0]).unwrap();
+    std::os::unix::fs::symlink(outside.path().join("secret.txt"), &saved[0]).unwrap();
+    let only: std::collections::HashSet<_> = [saved[0].clone()].into_iter().collect();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+    assert!(
+        said.contains("1 file is not put back because it could not be read in the backup or is no longer there, for example /sdcard/DCIM/a.jpg."),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_picked_sealed_file_with_no_size_is_named_and_counted() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("files/DCIM/a.jpg", "photo a"),
+            ("files/DCIM/b.jpg.pbenc", "x"),
+        ],
+    );
+    let sealed = root.join("files/DCIM/b.jpg.pbenc");
+    let only: std::collections::HashSet<_> = [sealed].into_iter().collect();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+    assert!(
+        said.contains("1 file is not put back because it could not be read in the backup or is no longer there, for example /sdcard/DCIM/b.jpg."),
+        "{said}"
+    );
+    assert!(!said.contains("1 file or folder"), "{said}");
+}
+
+#[test]
+fn a_restore_of_everything_says_and_counts_what_it_did_before() {
+    let dest = folder();
+    let root = dest.path();
+    put(
+        root,
+        &[
+            ("files/DCIM/a.jpg", "photo a"),
+            ("files/DCIM/b.jpg", "photo b"),
+            ("files/DCIM/c.jpg.pbenc", "x"),
+        ],
+    );
+    fs::write(
+        root.join("renamed.txt"),
+        "files/DCIM/b.jpg\t/sdcard/DCIM/A.jpg\n",
+    )
+    .unwrap();
+    let phone = FakePhone::new();
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 2, "{said}");
+    assert!(
+        said.starts_with("Copied 1 file back to the phone. 0 files were already there."),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 file is not put back because another file in the backup has the same name apart from capital letters, and the phone cannot keep both, for example /sdcard/DCIM/A.jpg."),
+        "{said}"
+    );
+    assert!(
+        said.contains(
+            "1 file or folder in the backup could not be read, so what it holds is not put back."
+        ),
+        "{said}"
+    );
+    assert!(
+        !said.contains("could not be read in the backup or is no longer there"),
         "{said}"
     );
 }

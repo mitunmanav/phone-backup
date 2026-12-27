@@ -140,10 +140,11 @@ make it again, so Verify does not count it among the files without a checksum, p
 has one, as after "Copy files into another backup", it is checked like any other file.
 `verify_of_old_used_says_what_the_old_release_said` expects today's complaint and changes with it.
 
-**B12. Transfer leaves a file out without a word** when its name differs from another's only in capital
-letters, or is not safe to write to on the phone: a restore of picked files says nothing of what it leaves
-out, and Transfer uses the same way. So by their code in 2.1.1 and 2.1.2 too. What was asked for
-and is left out is named, in the check and at the end, and counts as not put back.
+**B12. Every file asked for is put back or named.** (Done.) A restore of picked files, and Transfer, which
+uses the same way, said nothing of a file they left out: a name that differs from another's only in
+capital letters or is not safe on the phone, a card the phone lacks for an older version, a file gone from
+the backup. So by their code in 2.1.1 and 2.1.2 too. What was asked for is now compared with what goes
+back, and the rest is named and counted.
 
 **B11. A backup renamed in 2.0.x** is not found again: those releases save no phone ID in the folder,
 only Android's, and only the folder with the phone's own name is asked for that. The next backup then
