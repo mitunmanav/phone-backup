@@ -269,6 +269,15 @@ fn scan(
                 .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
                 .unwrap_or(&f.rel);
             let remote = remote_for(&out.renamed, &top, &remote_root, plain_rel);
+            // First of all: an older copy of a damaged file goes back under this name too.
+            if validate_restore_destination(&remote_root, &remote).is_err() {
+                out.left.push(Left {
+                    local: f.path,
+                    remote,
+                    why: Why::Unsafe,
+                });
+                continue;
+            }
             // A sealed file goes back under its own name and size.
             let Some(len) = plain_size(&f.path, f.len) else {
                 out.unreadable += 1;
@@ -279,14 +288,6 @@ fn scan(
                 });
                 continue;
             };
-            if validate_restore_destination(&remote_root, &remote).is_err() {
-                out.left.push(Left {
-                    local: f.path,
-                    remote,
-                    why: Why::Unsafe,
-                });
-                continue;
-            }
             match taken.take(&remote) {
                 Take::New => {}
                 take => {
@@ -421,6 +422,8 @@ fn scan_as_of(
             match taken.take(&l.remote) {
                 Take::New => match old_copy(root, l.local.clone(), l.remote.clone()) {
                     Some(job) => {
+                        // The version has the file whole: its damaged latest copy is no loss.
+                        scan.unreadable -= usize::from(l.why == Why::NoSize);
                         jobs.push(job);
                         continue;
                     }
@@ -1188,10 +1191,14 @@ fn restore_files_as(
         scan.leftovers = leftovers(root, &scan, only, &jobs);
         scan.left.retain(|l| l.why != Why::NoSize);
     }
-    if let Some(root) = first_locked(jobs.iter().map(|j| j.local.as_path())) {
-        report(Msg::Locked(root));
-        return Err(JobError::Locked.into());
-    }
+    let unlocked = |jobs: &[Job]| match first_locked(jobs.iter().map(|j| j.local.as_path())) {
+        Some(root) => {
+            report(Msg::Locked(root));
+            Err(String::from(JobError::Locked))
+        }
+        None => Ok(()),
+    };
+    unlocked(&jobs)?;
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
     let sums = backup_sums(backup_root(folder))?;
     let cut = not_whole(backup_root(folder), sums.as_ref(), &jobs);
@@ -1217,6 +1224,8 @@ fn restore_files_as(
         }
     }
     jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
+    // A copy that goes back in place of another may be locked where that one was not.
+    unlocked(&jobs)?;
     let left_out: Vec<&Job> = left_out.iter().collect();
     let left_out_said = left_out_lines(&scan, &left_out);
     let want = if pick.check_before_restore && !check {

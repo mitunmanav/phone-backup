@@ -481,7 +481,7 @@ fn an_older_version_goes_back_though_the_latest_copy_is_damaged() {
     for only in [None, Some(&picked)] {
         let new = FakePhone::new();
         let version = Some(first.as_str());
-        let (said, _) = restore_version(
+        let (said, failed) = restore_version(
             &new,
             "Pixel",
             &root,
@@ -495,6 +495,30 @@ fn an_older_version_goes_back_though_the_latest_copy_is_damaged() {
 
         let bytes = new.file("/sdcard/DCIM/a.jpg");
         assert_eq!(bytes.as_deref(), Some(&b"first"[..]), "{said}");
+        assert_eq!(failed, 0, "the damaged copy is not asked for: {said}");
+    }
+
+    // Its name on the phone is checked beside a damaged copy too.
+    let renamed = "files/DCIM/a.jpg\t/sdcard/../../data/a.jpg\n";
+    fs::write(root.join("renamed.txt"), renamed).unwrap();
+    for only in [None, Some(&picked)] {
+        let new = FakePhone::new();
+        let version = Some(first.as_str());
+        let (said, failed) = restore_version(
+            &new,
+            "Pixel",
+            &root,
+            files_only(),
+            only,
+            version,
+            false,
+            &quiet,
+        )
+        .unwrap();
+
+        assert!(!new.paths().iter().any(|p| p.contains("a.jpg")), "{said}");
+        assert!(said.contains("not safe to write to"), "{said}");
+        assert_eq!(failed, 1, "{said}");
     }
 }
 
@@ -604,6 +628,31 @@ fn the_other_copy_of_a_file_goes_back_when_the_first_has_no_checksum() {
         );
         assert!(!said.contains("goes back instead"), "{at}: {said}");
     }
+}
+
+#[test]
+fn the_password_is_asked_for_when_only_the_locked_one_of_two_copies_can_go_back() {
+    let dest = folder();
+    let root = dest.path();
+    put(root, &[("storage_SD card/a.jpg", "whole")]);
+    set_password(root, "pw", Scope::All).unwrap();
+    protect(root, &quiet).unwrap();
+    let sealed = root.join("storage_SD card/a.jpg.pbenc");
+    update_sums(root, &[], &[sealed], &quiet).unwrap();
+    forget(root);
+    // Plain and with no checksum: it may not be whole, so the locked copy has to go.
+    put(root, &[("sdcard_1234-ABCD/a.jpg", "cut")]);
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    for check in [true, false] {
+        let asked = std::cell::Cell::new(false);
+        let report = |m: Msg| asked.set(asked.get() || matches!(m, Msg::Locked(_)));
+        let ended = restore_files(&phone, root, None, None, check, &report);
+
+        assert!(ended.is_err() && asked.get(), "check {check}: {ended:?}");
+    }
+    assert_eq!(phone.paths(), ["/storage/1234-ABCD/.on-phone"]);
 }
 
 #[test]
