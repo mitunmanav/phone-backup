@@ -101,7 +101,7 @@ fn read_if_there(path: &Path) -> Result<Option<String>, String> {
 }
 
 /// The ID and model in the [`PHONE_TAG`] of `dir`, if it has one that reads as such.
-fn tag_of(dir: &Path) -> Result<Option<(String, String)>, String> {
+pub(crate) fn tag_of(dir: &Path) -> Result<Option<(String, String)>, String> {
     Ok(
         read_if_there(&dir.at(&BackupRel::fixed(PHONE_TAG)))?.and_then(|text| {
             let mut lines = text.lines();

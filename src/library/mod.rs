@@ -28,7 +28,8 @@ pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, delete_for_good, has_no_trash, merge_backups, rename_backup};
 pub use prune::prune;
 
-use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT};
+use crate::backup::tag::tag_of;
+use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, load_sums};
 use crate::disk::{self, BackupRel, BackupRoot, is_staging};
 use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
@@ -86,15 +87,30 @@ pub(crate) fn is_ours(path: &Path) -> bool {
     }
     own.iter()
         .any(|name| BackupRel::new(name).is_some_and(|name| disk::is_plain_file(&path.at(&name))))
-        || (disk::is_plain_dir(&path.at(&BackupRel::fixed(HISTORY)))
-            && fs::read_dir(path.at(&BackupRel::fixed(HISTORY)))
-                .into_iter()
-                .flatten()
-                .flatten()
-                .any(|run| {
-                    disk::is_plain_dir(&run.path())
-                        && disk::is_plain_file(&run.path().at(&BackupRel::fixed(history::RUN)))
-                }))
+        || has_run(path)
+}
+
+/// True when the history of the folder `path` holds a run's record.
+fn has_run(path: &Path) -> bool {
+    let history = path.at(&BackupRel::fixed(HISTORY));
+    disk::is_plain_dir(&history)
+        && fs::read_dir(history)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|run| {
+                disk::is_plain_dir(&run.path())
+                    && disk::is_plain_file(&run.path().at(&BackupRel::fixed(history::RUN)))
+            })
+}
+
+/// True when `path`, which has a `storage_…` folder, is a backup of a card in File transfer mode
+/// alone. The user's own folder may have that name, and even a `report.txt` beside it: a phone's
+/// ID, a run's record or a checksum of a file on that card says it is a backup.
+fn is_card_backup(path: &Path) -> bool {
+    tag_of(path).is_ok_and(|tag| tag.is_some())
+        || has_run(path)
+        || load_sums(path).is_ok_and(|sums| sums.keys().any(|k| k.as_str().starts_with("storage_")))
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
@@ -114,7 +130,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         .collect();
     let files = dirs
         .iter()
-        .any(|n| n == "files" || n.starts_with("sdcard_"));
+        .any(|n| n == "files" || n.starts_with("sdcard_"))
+        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path);
     let apps = dirs.iter().any(|n| n == "apps");
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
@@ -213,6 +230,33 @@ mod tests {
         assert!(!is_ours(&linked));
         assert!(!is_ours(&faked));
         assert!(saved(&linked).is_none());
+    }
+
+    /// `storage_…` could be the name of a folder of the user's own, unlike `sdcard_1234-ABCD`.
+    #[test]
+    fn a_folder_with_only_a_card_is_a_backup_when_something_of_ours_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let sum = "a".repeat(64);
+        let files: [(&str, String, bool); 7] = [
+            ("report.txt", "Phone Backup".into(), false),
+            ("errors.log", "x".into(), false),
+            (CHECKSUMS, format!("{sum}  files/a.jpg\n"), false),
+            (PHONE_TAG, "not an ID\nPixel\n".into(), false),
+            (CHECKSUMS, format!("{sum}  storage_SD card/a.jpg\n"), true),
+            (PHONE_TAG, format!("{}\nPixel\n", "b".repeat(32)), true),
+            ("history/r1/run.json", "{}".into(), true),
+        ];
+        for (n, (name, text, listed)) in files.into_iter().enumerate() {
+            let root = dir.path().join(format!("Pixel_{n}"));
+            fs::create_dir_all(root.join("storage_SD card")).unwrap();
+            fs::create_dir_all(root.join(name).parent().unwrap()).unwrap();
+            fs::write(root.join(name), text).unwrap();
+
+            let found = saved(&root);
+
+            assert_eq!(found.is_some(), listed, "{n}: {name}");
+            assert!(found.is_none_or(|f| f.files && !f.apps), "{n}: {name}");
+        }
     }
 
     #[test]

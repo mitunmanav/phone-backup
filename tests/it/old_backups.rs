@@ -521,7 +521,6 @@ fn found_lists_every_old_backup_with_its_password_state() {
 }
 
 #[test]
-#[ignore = "fails today: B1, a backup with only storage_* folders is not listed"]
 fn found_lists_card_only_old_backups() {
     for release in MTP_RELEASES {
         for sample in ["card-only", "file-transfer"] {
