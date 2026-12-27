@@ -194,6 +194,4 @@ jobs:
             sleep 15
             adb connect 127.0.0.1:5555
             adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; grep /storage /proc/mounts; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
-            adb -s emulator-5554 shell 'echo "TRIAL before"; pm list packages -d; find /sdcard/Android/data/com.google.android.googlequicksearchbox -type f -exec stat -c "TRIALFILE %s %Y %n" {} +; echo "TRIAL before end"'
             ./test-programs/phone_backup --ignored --exact --test-threads=1 $(cat half.txt) || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }
-            adb -s emulator-5554 shell 'echo "TRIAL after"; pm list packages -d; find /sdcard/Android/data/com.google.android.googlequicksearchbox -type f -exec stat -c "TRIALFILE %s %Y %n" {} +; echo "TRIAL after end"'
