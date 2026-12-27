@@ -81,6 +81,13 @@ impl App {
     /// Backs up the connected phones into `dest` with the choices `pick`.
     fn start_with(&mut self, dest: PathBuf, pick: Pick) {
         let phones = self.phones.clone().unwrap_or_default();
+        // File transfer mode can save only files. A backup of nothing would end well and let
+        // older versions go.
+        let only_mtp = phones.iter().any(|p| matches!(p, Phone::Mtp { .. }))
+            && !phones.iter().any(|p| matches!(p, Phone::Adb { .. }));
+        if pick.saves_nothing() || only_mtp && !pick.saves_files() {
+            return;
+        }
         let (_, keep, months) = KEEP[self.keep];
         if !self.begin(Job::Backup) {
             return;
@@ -343,7 +350,10 @@ impl App {
             &look.room,
         )
         .and_then(|()| auto::tries_left(tries))
-        {
+        .and_then(|()| match look.pick.saves_nothing() {
+            true => Err(auto::Wait::NothingPicked),
+            false => Ok(()),
+        }) {
             Ok(()) => {
                 self.go(Tab::Backup);
                 self.start_with(look.dest().to_path_buf(), look.pick.clone());
@@ -1226,6 +1236,114 @@ mod tests {
             }
         };
         app.on_event(ended);
+    }
+
+    #[test]
+    fn a_backup_that_saves_nothing_never_starts() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let dest = file.path().join("backups");
+        let root = dest.join("Galaxy A14_R58M");
+        for pick in [
+            Pick {
+                files: false,
+                apps: false,
+                data: false,
+                ..Pick::default()
+            },
+            Pick {
+                files: true,
+                apps: false,
+                data: false,
+                kinds: [false; 5],
+                ..Pick::default()
+            },
+        ] {
+            let mut app = plugged(None, &root, 0);
+            let before = app.job_id;
+
+            app.start_with(dest.clone(), pick);
+
+            let started = app.running();
+            if started {
+                let id = app.job_id;
+                wait_for_end(&mut app, id);
+            }
+            assert!(!started, "nothing chosen starts no job");
+            assert_eq!(app.job_id, before, "no job is numbered");
+        }
+
+        let mut app = plugged(None, &root, 0);
+        app.phones = Some(vec![Phone::Mtp {
+            name: "Pixel".into(),
+        }]);
+        let before = app.job_id;
+        let pick = Pick {
+            files: false,
+            apps: true,
+            data: true,
+            ..Pick::default()
+        };
+
+        app.start_with(dest, pick);
+
+        let started = app.running();
+        if started {
+            let id = app.job_id;
+            wait_for_end(&mut app, id);
+        }
+        assert!(
+            !started,
+            "File transfer mode saves no apps or personal data"
+        );
+        assert_eq!(app.job_id, before, "no job is numbered");
+        assert_eq!(app.auto_said, None, "it was not a backup by itself");
+    }
+
+    #[test]
+    fn a_backup_by_itself_that_saves_nothing_changes_nothing_and_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Galaxy A14_R58M");
+        let history = root.join("history");
+        for i in 1..=6 {
+            let run = history.join(format!("r{i}"));
+            fs::create_dir_all(&run).unwrap();
+            fs::write(
+                run.join("run.json"),
+                format!(r#"{{"seq":{i},"started":{i},"finished":true}}"#),
+            )
+            .unwrap();
+        }
+        assert_eq!(library::runs(&root).len(), 6);
+        let mut app = plugged(None, &root, 0);
+        app.keep = 1;
+        let plugged_at = app.job_id;
+        let mut own = look(&root);
+        own.pick = Pick {
+            files: true,
+            apps: false,
+            data: false,
+            kinds: [false; 5],
+            ..Pick::default()
+        };
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &own);
+
+        let started = app.running();
+        if started {
+            let id = app.job_id;
+            wait_for_end(&mut app, id);
+        }
+        assert!(!started, "nothing starts");
+        assert_eq!(app.job_id, plugged_at, "no job is numbered");
+        assert_eq!(app.auto[&root], 0, "not counted as today's backup");
+        assert!(app.auto_tries.is_empty(), "no try is used");
+        assert!(app.auto_running.is_none());
+        assert_eq!(library::runs(&root).len(), 6, "no older version is removed");
+        let said = app.auto_said.clone().unwrap_or_default();
+        assert!(
+            said.to_lowercase().contains("nothing") && said.contains("ticked"),
+            "{said}"
+        );
     }
 
     #[test]

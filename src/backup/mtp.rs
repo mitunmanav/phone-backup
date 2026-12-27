@@ -235,6 +235,8 @@ pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summ
 }
 
 async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+    let mut pick = pick.clone();
+    pick.files = pick.saves_files();
     let devices = listed().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
@@ -326,7 +328,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let walked = walk(
         &device,
         &root,
-        pick,
+        &pick,
         &disk,
         exact,
         &rec,
@@ -387,7 +389,8 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     };
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
-    let everything = pick.limits().is_empty() && w.errors.is_empty() && w.left_out.is_empty();
+    let everything =
+        pick.files && pick.limits().is_empty() && w.errors.is_empty() && w.left_out.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
         rec.gone(gone_from(&root, sums, &w.tops, &listed));
@@ -408,7 +411,6 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
         problems,
         full: false,
         pick: Pick {
-            files: true,
             apps: false,
             data: false,
             ..pick.clone()
@@ -635,6 +637,9 @@ async fn walk(
     w: &mut Walked,
     report: &dyn Fn(Msg),
 ) -> Result<(), String> {
+    if !pick.files {
+        return Ok(());
+    }
     let mut seen = HashSet::new();
     let tops = walked_tops(pick);
     let count = name_count(root);

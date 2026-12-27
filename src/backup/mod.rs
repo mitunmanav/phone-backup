@@ -163,6 +163,16 @@ impl Pick {
         self.data && self.personal.contains(&true)
     }
 
+    /// True when files are to be saved: single files are picked, or files are on with a type ticked.
+    pub fn saves_files(&self) -> bool {
+        !self.only.is_empty() || (self.files && self.kinds.contains(&true))
+    }
+
+    /// True when nothing is picked to save: no files, apps or personal data.
+    pub fn saves_nothing(&self) -> bool {
+        !self.saves_files() && !self.apps && !self.saves_personal()
+    }
+
     /// The top-level folders of the phone's storage that can hold a file to copy, or None when
     /// any can. "" stands for files that are not in any folder.
     pub(crate) fn wanted_tops(&self) -> Option<BTreeSet<&str>> {
@@ -324,6 +334,33 @@ pub(crate) fn is_junk(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saves_files_when_single_files_or_a_ticked_type_are_picked() {
+        let mut pick = Pick::default();
+        assert!(pick.saves_files() && !pick.saves_nothing());
+
+        pick.kinds = [false; 5];
+        assert!(!pick.saves_files());
+        assert!(
+            !pick.saves_nothing(),
+            "apps and personal data are still picked"
+        );
+        pick.apps = false;
+        pick.data = false;
+        assert!(pick.saves_nothing());
+
+        pick.only.insert("DCIM/a.jpg".into());
+        assert!(pick.saves_files() && !pick.saves_nothing());
+
+        let pick = Pick {
+            files: false,
+            apps: false,
+            data: false,
+            ..Pick::default()
+        };
+        assert!(pick.saves_nothing());
+    }
 
     #[test]
     fn every_file_the_pick_wants_is_in_one_of_its_wanted_top_folders() {

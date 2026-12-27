@@ -151,6 +151,80 @@ fn a_pick_of_two_single_files_backs_up_only_those_two() {
 }
 
 #[test]
+fn a_pick_of_single_files_copies_only_them_with_every_type_off_or_files_off() {
+    for (files, kinds) in [(true, [false; 5]), (false, [true; 5]), (false, [false; 5])] {
+        let phone = phone_with_photos();
+        let dest = folder();
+        let pick = Pick {
+            files,
+            apps: false,
+            data: false,
+            kinds,
+            only: ["DCIM/Camera/a.jpg".into()].into(),
+            ..Pick::default()
+        };
+
+        let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+        assert_eq!(
+            (s.copied, s.files),
+            (1, 1),
+            "files {files}, kinds {kinds:?}: {:?}",
+            s.errors
+        );
+        assert_eq!(text(&s.root, "files/DCIM/Camera/a.jpg"), "photo a");
+        assert!(!s.root.join("files/DCIM/Camera/b.jpg").exists());
+        assert!(!s.root.join("files/Documents/notes.txt").exists());
+        assert!(s.pick.files);
+    }
+}
+
+#[test]
+fn one_ticked_type_copies_only_that_type() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/DCIM/b.mp4", "video");
+    phone.put("/sdcard/Music/c.mp3", "song");
+    phone.put("/sdcard/Documents/d.pdf", "document");
+    let dest = folder();
+    let pick = Pick {
+        files: true,
+        apps: false,
+        data: false,
+        kinds: [false, true, false, false, false],
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick.clone(), &quiet).unwrap();
+
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    assert!(s.root.join("files/DCIM/b.mp4").exists());
+    assert!(!s.root.join("files/DCIM/a.jpg").exists());
+    assert!(!s.root.join("files/Music/c.mp3").exists());
+    assert!(!s.root.join("files/Documents/d.pdf").exists());
+
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(
+        0,
+        &[
+            ("DCIM/a.jpg", "photo"),
+            ("DCIM/b.mp4", "video"),
+            ("Music/c.mp3", "song"),
+            ("Documents/d.pdf", "document"),
+        ],
+    );
+    let dest = folder();
+
+    let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+
+    assert_eq!(s.copied, 1, "{:?}", s.errors);
+    assert!(s.root.join("files/DCIM/b.mp4").exists());
+    assert!(!s.root.join("files/DCIM/a.jpg").exists());
+    assert!(!s.root.join("files/Music/c.mp3").exists());
+    assert!(!s.root.join("files/Documents/d.pdf").exists());
+}
+
+#[test]
 fn a_second_backup_copies_only_changed_files_and_keeps_the_old_copy_in_history() {
     let phone = phone_with_photos();
     let dest = folder();
@@ -1196,6 +1270,87 @@ fn a_backup_of_personal_data_alone_leaves_the_files_outside_data_unread() {
 }
 
 #[test]
+fn a_backup_of_contacts_alone_lists_no_files_and_leaves_the_files_alone() {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), all_but_apps(), &quiet)
+        .unwrap()
+        .root;
+    let lines = phone.shell_lines().len();
+    let pulls = phone.pulls();
+    let pick = Pick {
+        files: true,
+        apps: false,
+        kinds: [false; 5],
+        personal: [true, false, false, false],
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let new_lines = &phone.shell_lines()[lines..];
+    assert!(
+        !new_lines
+            .iter()
+            .any(|l| l.contains("find /sdcard") || l.contains("-type f")),
+        "{new_lines:?}"
+    );
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    assert!(text(&root, "data/contacts.vcf").contains("Asha Rao"));
+    assert_eq!((s.files, s.copied), (0, 0), "{:?}", s.errors);
+    assert_eq!(phone.pulls(), pulls, "no file is copied");
+    assert!(!s.pick.files, "{:?}", s.pick);
+    let last = runs(&root).pop().unwrap();
+    assert!(last.added.is_empty(), "{:?}", last.added);
+    assert!(last.replaced.is_empty(), "{:?}", last.replaced);
+    assert!(last.gone.is_empty(), "{:?}", last.gone);
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+    let again = adb_backup(&phone, "Pixel", dest.path(), all_but_apps(), &quiet).unwrap();
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    assert_eq!(again.copied, 0, "{:?}", again.errors);
+}
+
+#[test]
+fn a_backup_of_contacts_alone_saves_them_when_storage_cannot_be_read() {
+    let phone = FakePhone::with_helper();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.add_contact("Asha Rao", &[("phone_v2", "+91 98450 12345")]);
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), all_but_apps(), &quiet)
+        .unwrap()
+        .root;
+    phone.unreadable("/sdcard");
+    let lines = phone.shell_lines().len();
+    let pick = Pick {
+        files: true,
+        apps: false,
+        kinds: [false; 5],
+        personal: [true, false, false, false],
+        ..Pick::default()
+    };
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), pick, &quiet).unwrap();
+
+    let new_lines = &phone.shell_lines()[lines..];
+    assert!(
+        !new_lines
+            .iter()
+            .any(|l| l.contains("find /sdcard") || l.contains("-type f")),
+        "{new_lines:?}"
+    );
+    assert!(s.data.contains(&("Contacts", Kept::Saved)), "{:?}", s.data);
+    assert!(text(&root, "data/contacts.vcf").contains("Asha Rao"));
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert!(s.problems.is_empty(), "{:?}", s.problems);
+    assert_eq!((s.files, s.copied), (0, 0));
+    assert!(!s.pick.files, "{:?}", s.pick);
+    assert!(verify(&root, &quiet).unwrap().starts_with("All "));
+}
+
+#[test]
 fn contacts_vcf_holds_every_saved_contact_and_detail() {
     let phone = FakePhone::with_helper();
     phone.add_contact_rows(&[json!({
@@ -2030,6 +2185,73 @@ fn a_backup_in_file_transfer_mode_copies_every_file_and_checks_out() {
     // Nothing changed on the phone, so the next run copies nothing.
     let again = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
     assert_eq!((again.root, again.files, again.copied), (s.root, 2, 0));
+}
+
+#[test]
+fn a_file_transfer_backup_of_single_files_copies_only_them() {
+    for (files, kinds) in [(true, [false; 5]), (false, [true; 5]), (false, [false; 5])] {
+        let phone = FakeMtp::new(&["Internal shared storage"]);
+        phone.put(
+            0,
+            &[
+                ("DCIM/a.jpg", "photo"),
+                ("Documents/b.txt", "notes"),
+                ("DCIM/c.jpg", "other"),
+            ],
+        );
+        let dest = folder();
+        let pick = Pick {
+            files,
+            apps: false,
+            data: false,
+            kinds,
+            only: ["DCIM/c.jpg".into()].into(),
+            ..Pick::default()
+        };
+
+        let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+
+        assert_eq!(
+            (s.copied, s.files),
+            (1, 1),
+            "files {files}, kinds {kinds:?}: {:?}",
+            s.errors
+        );
+        assert_eq!(text(&s.root, "files/DCIM/c.jpg"), "other");
+        assert!(!s.root.join("files/DCIM/a.jpg").exists());
+        assert!(!s.root.join("files/Documents/b.txt").exists());
+        assert!(s.pick.files);
+    }
+}
+
+#[test]
+fn a_file_transfer_backup_with_no_files_chosen_saves_no_files() {
+    for pick in [
+        Pick {
+            files: true,
+            apps: false,
+            data: false,
+            kinds: [false; 5],
+            ..Pick::default()
+        },
+        Pick {
+            files: false,
+            apps: false,
+            data: false,
+            ..Pick::default()
+        },
+    ] {
+        let phone = FakeMtp::new(&["Internal shared storage"]);
+        phone.put(0, &[("DCIM/a.jpg", "photo")]);
+        let dest = folder();
+
+        let s = mtp_backup(dest.path(), &pick, &quiet).unwrap();
+
+        assert_eq!((s.copied, s.files), (0, 0), "{:?}", s.errors);
+        assert!(!s.pick.files, "{:?}", s.pick);
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        assert!(!s.root.join("files").exists());
+    }
 }
 
 #[test]

@@ -208,6 +208,33 @@ fn what_goes(bytes: Option<String>, kinds: &[String]) -> Option<String> {
     Some(first.to_uppercase().chain(letters).collect())
 }
 
+/// What a backup of personal data alone saved, such as "Contacts saved", or "Nothing saved" when
+/// every picked kind was refused. None when files or apps were also asked for.
+fn personal_saved_note(done: &[Summary]) -> Option<String> {
+    if done.is_empty()
+        || !done
+            .iter()
+            .all(|s| !s.pick.files && !s.pick.apps && s.pick.saves_personal())
+    {
+        return None;
+    }
+    let mut saved: Vec<String> = Vec::new();
+    for (what, kept) in done.iter().flat_map(|s| &s.data) {
+        let label = what.to_lowercase();
+        if matches!(kept, Kept::Saved | Kept::Partly) && !saved.contains(&label) {
+            saved.push(label);
+        }
+    }
+    if saved.is_empty() {
+        return Some("Nothing saved".into());
+    }
+    let list = words::and_list(&saved);
+    let mut letters = list.chars();
+    let first = letters.next()?;
+    let list: String = first.to_uppercase().chain(letters).collect();
+    Some(format!("{list} saved"))
+}
+
 /// Where a backup keeps its contacts, written with this system's folder sign, and what the file
 /// holds of their photos.
 fn contacts_note() -> String {
@@ -656,10 +683,14 @@ impl App {
                     Some(Ok(done)) => done.iter().map(|s| s.copied).sum(),
                     _ => 0,
                 };
-                let note = if copied == 0 && n == 0 {
-                    "Nothing new to copy".to_string()
-                } else {
-                    format!("{} copied", files(copied))
+                let personal = match &self.result {
+                    Some(Ok(done)) => personal_saved_note(done),
+                    _ => None,
+                };
+                let note = match personal {
+                    Some(note) => note,
+                    None if copied == 0 && n == 0 => "Nothing new to copy".to_string(),
+                    None => format!("{} copied", files(copied)),
                 };
                 if n == 0 {
                     (Some("Backed up".to_string()), t.accent, note)
@@ -817,7 +848,7 @@ impl App {
         // What the next backup copies, how long that takes and the room after it, for one phone.
         let estimate = if adb.len() == 1 && !busy {
             self.read_held();
-            let files_on = self.pick.files && self.pick.kinds.contains(&true);
+            let files_on = self.pick.saves_files();
             self.estimate(files_on, self.pick.apps)
         } else {
             None
@@ -1021,7 +1052,7 @@ impl App {
             self.connect_help(ui, t, true);
         }
 
-        let files_on = self.pick.files && self.pick.kinds.contains(&true);
+        let files_on = self.pick.saves_files();
         let apps_on = !mtp_only && self.pick.apps;
         let picked = files_on || apps_on || (!mtp_only && self.pick.saves_personal());
         let name = match (adb.as_slice(), mtp) {
@@ -2711,6 +2742,91 @@ mod tests {
 
         assert!(cmd.note.starts_with("About "), "{}", cmd.note);
         assert!(cmd.note.contains(" and contacts."), "{}", cmd.note);
+    }
+
+    /// Every line of text the Backup page draws after the backup `s` ended.
+    fn end_text(s: Summary) -> String {
+        let mut app = after(s);
+        drawn_text(&mut app, |app, ui, t| {
+            let _ = app.backup_tab(ui, t);
+            app.backup_result(ui, t);
+        })
+    }
+
+    fn personal_only_summary(data: Vec<(&'static str, Kept)>) -> Summary {
+        let mut s = backed_up(true);
+        s.files = 0;
+        s.copied = 0;
+        s.data = data;
+        s.pick = Pick {
+            files: false,
+            apps: false,
+            data: true,
+            ..Pick::default()
+        };
+        s
+    }
+
+    #[test]
+    fn a_backup_of_contacts_alone_says_contacts_saved() {
+        let text = end_text(personal_only_summary(vec![("Contacts", Kept::Saved)]));
+
+        assert!(text.contains("Contacts saved"), "{text}");
+        assert!(!text.contains("Nothing new to copy"), "{text}");
+        assert!(!text.contains("No files were found on the phone"), "{text}");
+    }
+
+    #[test]
+    fn a_backup_of_contacts_and_messages_says_both_saved() {
+        let text = end_text(personal_only_summary(vec![
+            ("Contacts", Kept::Saved),
+            ("Messages", Kept::Saved),
+        ]));
+
+        assert!(text.contains("Contacts and messages saved"), "{text}");
+        assert!(!text.contains("Nothing new to copy"), "{text}");
+        assert!(!text.contains("No files were found on the phone"), "{text}");
+    }
+
+    #[test]
+    fn a_backup_whose_contacts_were_refused_does_not_call_them_saved() {
+        let text = end_text(personal_only_summary(vec![("Contacts", Kept::Refused)]));
+
+        assert!(text.contains("Nothing saved"), "{text}");
+        assert!(!text.contains("Contacts saved"), "{text}");
+        assert!(!text.contains("Nothing new to copy"), "{text}");
+        assert!(!text.contains("No files were found on the phone"), "{text}");
+        assert!(
+            text.contains("Your phone did not allow reading contacts."),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn single_files_picked_keep_back_up_now_on_with_every_type_off_or_files_off() {
+        for (files, kinds) in [(true, [false; 5]), (false, [true; 5])] {
+            let (cmd, _) = bar(|p| {
+                p.files = files;
+                p.kinds = kinds;
+                p.apps = false;
+                p.data = false;
+                p.only = ["DCIM/Camera/a.jpg".into()].into();
+            });
+
+            assert!(cmd.enabled, "files {files}, kinds {kinds:?}");
+            assert_eq!(cmd.title, "Ready to back up");
+        }
+    }
+
+    #[test]
+    fn a_backup_of_files_with_nothing_new_says_nothing_new_to_copy() {
+        let mut s = backed_up(true);
+        s.files = 3;
+        s.copied = 0;
+        let text = end_text(s);
+
+        assert!(text.contains("Nothing new to copy"), "{text}");
+        assert!(!text.contains("Nothing saved"), "{text}");
     }
 
     #[test]

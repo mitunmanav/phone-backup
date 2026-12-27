@@ -567,9 +567,12 @@ pub fn adb_backup_run(
     phone: &dyn Device,
     model: &str,
     dest: &Path,
-    pick: Pick,
+    mut pick: Pick,
     report: &dyn Fn(Msg),
 ) -> Result<(Summary, HashSet<PathBuf>), String> {
+    // With no type ticked no file is wanted, so none is looked for. Only for this run: the user's
+    // own choices stay as they are.
+    pick.files = pick.saves_files();
     if !phone.connected() {
         return Err(JobError::Disconnected.into());
     }

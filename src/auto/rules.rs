@@ -34,6 +34,8 @@ pub enum Wait {
     MorePhones,
     /// The phone that asked for its password is not connected now.
     Gone,
+    /// Nothing is picked to back up.
+    NothingPicked,
 }
 
 impl Wait {
@@ -84,6 +86,9 @@ impl Wait {
             }
             Wait::Gone => format!(
                 "{model} is not connected now, so its backup did not start. Plug it in again to start it."
+            ),
+            Wait::NothingPicked => format!(
+                "{model} did not back up by itself: nothing is ticked to back up. Tick at least one tile above, then plug the phone in again."
             ),
         }
     }
@@ -349,6 +354,18 @@ mod tests {
             Wait::Gone.words("Galaxy A14"),
             "Galaxy A14 is not connected now, so its backup did not start. Plug it in again to start it."
         );
+    }
+
+    #[test]
+    fn nothing_picked_says_what_to_do() {
+        let said = Wait::NothingPicked.words("Galaxy A14");
+
+        assert!(
+            said.starts_with("Galaxy A14 did not back up by itself:"),
+            "{said}"
+        );
+        assert!(said.contains("nothing is ticked to back up"), "{said}");
+        assert!(said.contains("Tick at least one tile above"), "{said}");
     }
 
     #[test]
