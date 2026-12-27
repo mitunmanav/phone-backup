@@ -2027,6 +2027,86 @@ fn without_the_helper_picture_message_senders_are_read_by_the_ids_listed() {
     assert_eq!(alone.mms_programs(), 2 + 3);
 }
 
+/// What the backup said while it read who sent the picture messages: (done, total, line).
+fn senders_steps(phone: &FakePhone) -> Vec<(usize, usize, String)> {
+    let dest = folder();
+    let steps = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| match m {
+        Msg::Step { done, total, line } if line.contains("who sent") => {
+            steps.borrow_mut().push((done, total, line));
+        }
+        _ => {}
+    };
+    let _ = adb_backup(phone, "Pixel", dest.path(), personal_only(), &report);
+    steps.into_inner()
+}
+
+#[test]
+fn the_slow_read_of_picture_message_senders_says_how_far_it_is() {
+    let alone = with_picture_messages(FakePhone::new(), 59);
+
+    let steps = senders_steps(&alone);
+
+    let counts: Vec<(usize, usize)> = steps.iter().map(|(d, t, _)| (*d, *t)).collect();
+    assert_eq!(counts, [(0, 60), (25, 60), (50, 60), (60, 60)]);
+    assert_eq!(steps[1].2, "Reading who sent picture messages: 25 of 60");
+
+    // Those the helper gave are done already, and with all of them there is nothing slow to say.
+    let helped = with_picture_messages(FakePhone::with_helper(), 3);
+    assert_eq!(senders_steps(&helped), []);
+    helped.hide_picture_message_from_helper(3);
+    let counts: Vec<(usize, usize)> = senders_steps(&helped).iter().map(|s| (s.0, s.1)).collect();
+    assert_eq!(counts, [(3, 4), (4, 4)]);
+}
+
+#[test]
+fn stop_ends_the_read_of_picture_message_senders_at_the_next_batch_and_keeps_the_last_copy() {
+    let phone = with_picture_messages(FakePhone::new(), 59);
+    let dest = folder();
+    let root = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet)
+        .unwrap()
+        .root;
+    let before = text(&root, "data/mms.txt");
+    let asked = phone.mms_programs();
+    let cancel = Cancel::new();
+    let _job = cancel.enter();
+    phone.stop_after_line("/addr", &cancel);
+
+    let ended = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &quiet);
+
+    assert!(ended.is_err());
+    assert_eq!(phone.mms_programs() - asked, 2 + 25, "one batch, no more");
+    assert_eq!(text(&root, "data/mms.txt"), before);
+}
+
+#[test]
+fn pause_holds_the_read_of_picture_message_senders_after_the_batch() {
+    let phone = with_picture_messages(FakePhone::new(), 59);
+    let dest = folder();
+    let cancel = Cancel::new();
+    let _job = cancel.enter();
+    let (went_on, heard) = std::sync::mpsc::channel();
+    let heard = std::cell::RefCell::new(Some(heard));
+    let report = |m: Msg| match m {
+        Msg::Step { done: 25, .. } => {
+            cancel.pause(true);
+            let (paused, heard) = (cancel.clone(), heard.take().unwrap());
+            // Stop ends the pause, once the next batch was read or had its time to be.
+            std::thread::spawn(move || {
+                let _ = heard.recv_timeout(std::time::Duration::from_millis(300));
+                paused.stop();
+            });
+        }
+        Msg::Step { done: 50, .. } => _ = went_on.send(()),
+        _ => {}
+    };
+
+    let ended = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &report);
+
+    assert!(ended.is_err());
+    assert_eq!(phone.mms_programs(), 2 + 25, "nothing is read while paused");
+}
+
 #[test]
 fn picture_messages_whose_senders_cannot_be_read_are_not_saved_as_whole() {
     let helped = with_picture_messages(FakePhone::with_helper(), 2);

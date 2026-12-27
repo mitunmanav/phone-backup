@@ -23,7 +23,7 @@ use crate::disk::{
     safe_name, stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
-use crate::job::{JobError, Msg, par_map, stopped};
+use crate::job::{JobError, Msg, hold, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
@@ -1499,6 +1499,10 @@ const QUERIES: [(&str, &str, &str); 5] = [
     ),
 ];
 
+/// Picture messages whose senders one line reads: each takes a program of its own, up to a second
+/// on a slow phone, and only a whole line shows progress or sees Pause and Stop.
+const SENDERS_AT_ONCE: usize = 25;
+
 /// The line that reads the senders of the picture messages `ids`, one `content query` for each
 /// message: `content` is a program of its own, started again each time, so this runs only for
 /// the messages the helper does not give. Any query that fails ends the line badly.
@@ -1514,9 +1518,15 @@ fn senders_line(ids: &[&str]) -> String {
 /// `Addresses:`, followed by each message's senders as one `content query` of
 /// `content://mms/<id>/addr` for each message prints them. The helper reads those in its own
 /// process, not one phone program a message; the messages it did not give, all of them when it
-/// did not start, are read on the phone, in batches, by the ids `listed` holds. None when that
-/// read failed or was cut short.
-fn with_senders(phone: &dyn Device, helper: Option<&Helper>, listed: String) -> Option<String> {
+/// did not start, are read on the phone, in batches, by the ids `listed` holds. That can take
+/// many minutes, so `report` hears how far it is after each batch. None when that read failed,
+/// was cut short or was stopped.
+fn with_senders(
+    phone: &dyn Device,
+    helper: Option<&Helper>,
+    listed: String,
+    report: &dyn Fn(Msg),
+) -> Option<String> {
     let ids: Vec<String> = mms_tables(&listed)
         .map(|(list, ..)| list.into_iter().map(|[id, ..]| id).collect())
         .unwrap_or_default();
@@ -1544,12 +1554,34 @@ fn with_senders(phone: &dyn Device, helper: Option<&Helper>, listed: String) -> 
     if left.is_empty() {
         return Some(text);
     }
-    for line in batches(&ended(&senders_line(&[])), &left, LINE)
-        .into_iter()
-        .map(senders_line)
+    let total = ids.len();
+    let mut done = total.saturating_sub(left.len());
+    let say = |done: usize| {
+        report(Msg::Step {
+            done,
+            total,
+            line: format!(
+                "Reading who sent picture messages: {} of {}",
+                words::count(done),
+                words::count(total)
+            ),
+        })
+    };
+    say(done);
+    let cmd = ended(&senders_line(&[]));
+    for batch in left
+        .chunks(SENDERS_AT_ONCE)
+        .flat_map(|c| batches(&cmd, c, LINE))
     {
-        let said = phone.shell(&ended(&line)).unwrap_or_default();
+        if hold() || phone.interrupted().is_some() {
+            return None;
+        }
+        let said = phone
+            .shell(&ended(&senders_line(batch)))
+            .unwrap_or_default();
         text += complete(&said)?;
+        done = done.saturating_add(batch.len());
+        say(done);
     }
     Some(text)
 }
@@ -1730,7 +1762,7 @@ fn save_personal(
         // copy: it is read as no answer.
         let mut old = complete(&said).unwrap_or_default().to_string();
         if file == "mms.txt" && !old.is_empty() {
-            old = with_senders(phone, helper.as_ref(), old).unwrap_or_default();
+            old = with_senders(phone, helper.as_ref(), old, report).unwrap_or_default();
         }
         let keys = helper::kind_of(file).map_or(&[][..], |(_, keys)| keys);
         let fuller = helper::fuller(

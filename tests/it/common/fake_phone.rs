@@ -1349,7 +1349,7 @@ impl Device for FakePhone {
 
     fn interrupted(&self) -> Option<JobError> {
         let s = self.state();
-        if s.stopped {
+        if s.stopped || phone_backup::job::stopped() {
             Some(JobError::Stopped)
         } else if s.gone {
             Some(JobError::Disconnected)
