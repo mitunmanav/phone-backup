@@ -171,7 +171,11 @@ jobs:
           # Only main and dev/* runs save it: branch pushes read main's or their own; PRs also read their base.
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
+      # Test builds skip full LTO so CI finishes faster; Release keeps Cargo.toml's full LTO.
       - name: Build release binary
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: cargo build --locked --release
 
       # The made-up phones and backups for layout checks are built into test builds only.
@@ -784,7 +788,11 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
+      # Test packages skip full LTO so CI finishes faster; Release keeps Cargo.toml's full LTO.
       - name: Build the program
+        env:
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends rpm librsvg2-bin
