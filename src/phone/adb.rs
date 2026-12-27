@@ -12,23 +12,141 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant, SystemTime};
 
+/// How adb is: missing, ready to run, there but unable to start (with the system's reason), or
+/// too slow to answer `adb version`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AdbState {
+    Missing,
+    Ready,
+    CannotStart(String),
+    TooSlow,
+}
+
+/// An adb and when its files last changed.
+type FoundAdb = Mutex<Option<(PathBuf, Vec<SystemTime>)>>;
+
+/// The kept adb, shared by [`adb_path`] and [`adb_state`].
+static FOUND: FoundAdb = Mutex::new(None);
+
+/// The longest `adb version` may take before adb counts as too slow.
+const VERSION_LIMIT: Duration = Duration::from_secs(10);
+
+/// The words adb prints for `adb version`; anything else is not taken for adb.
+const VERSION_WORDS: &str = "Android Debug Bridge version";
+
 /// adb (adb.exe on Windows) in this app's tools folders (see `disk::tool_dirs`), then on PATH,
 /// then in the Android SDK folders (see [`sdk_dirs`]). Most people never install the SDK, so the
 /// adb this app downloads is the normal case. On Windows only an adb folder signed by Google
 /// counts, adb.exe and the DLLs it starts with: this app's folder or PATH may hold any program of
-/// that name.
+/// that name. Never starts adb: the kept path while its files are unchanged, else the first
+/// candidate.
 pub fn adb_path() -> Option<PathBuf> {
     // Every adb command asks, so the last answer is kept while adb and its DLLs are unchanged.
-    static FOUND: Mutex<Option<(PathBuf, Vec<SystemTime>)>> = Mutex::new(None);
-    cached_adb(&FOUND, find_adb)
+    cached_adb(&FOUND, || candidate_adbs().next())
+}
+
+/// How adb is now: `adb version` is asked of the kept adb, then of each other candidate, and the
+/// first that starts is kept. An answer is not remembered: an antivirus can block or free an adb
+/// without changing it. Never call it on the window's thread: it starts no server, but may take
+/// ten seconds for each candidate. Calls run one after another, so the later one decides.
+pub fn adb_state() -> AdbState {
+    static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+    let _held = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    adb_state_from(&FOUND, candidate_adbs(), &trusted_once, state_at)
+}
+
+/// The state of the adb at `adb`, asked now: the same check as [`adb_state`].
+pub(crate) fn state_at(adb: &Path) -> AdbState {
+    version_state(version_command(adb), VERSION_LIMIT)
+}
+
+/// `adb version` on `adb`, with no console window on Windows.
+fn version_command(adb: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
+    let mut c = Command::new(adb);
+    c.arg("version");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut c, 0x0800_0000); // CREATE_NO_WINDOW
+    c
+}
+
+/// What running `c` (adb version) said: ready only on a zero exit code and adb's own words. The
+/// command is ended after `limit`.
+fn version_state(mut c: Command, limit: Duration) -> AdbState {
+    match logged_for(&mut c, limit) {
+        Ok(out) if out.status.success() => {
+            let said = String::from_utf8_lossy(&out.stdout);
+            if said.contains(VERSION_WORDS) {
+                AdbState::Ready
+            } else {
+                let said = said.trim();
+                let why = match said.is_empty() {
+                    true => "it did not say it is adb".to_string(),
+                    false => format!("it did not say it is adb: {said}"),
+                };
+                AdbState::CannotStart(why)
+            }
+        }
+        Ok(out) => {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+            let why = if !err.is_empty() {
+                err
+            } else if !said.is_empty() {
+                said
+            } else {
+                match out.status.code() {
+                    Some(code) => format!("adb version ended with code {code}"),
+                    None => "adb version was ended".to_string(),
+                }
+            };
+            AdbState::CannotStart(why)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::TimedOut => AdbState::TooSlow,
+        Err(e) => AdbState::CannotStart(e.to_string()),
+    }
+}
+
+/// The state of the kept adb or, when that does not start, of the first of `candidates` that
+/// does, which is then kept. When none starts, the first asked is kept and its state is the
+/// answer. Only an adb that is `trusted` at that moment is asked or kept.
+fn adb_state_from(
+    kept: &FoundAdb,
+    candidates: impl Iterator<Item = PathBuf>,
+    trusted: &dyn Fn(&Path) -> bool,
+    ask: impl Fn(&Path) -> AdbState,
+) -> AdbState {
+    let last = kept.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let mut asked = BTreeSet::new();
+    let mut answer = None;
+    for adb in last.map(|(p, _)| p).into_iter().chain(candidates) {
+        if !asked.insert(adb.clone()) || !adb_files(&adb).iter().all(|f| trusted(f)) {
+            continue;
+        }
+        // Read before asking: files that change meanwhile no longer match, and are looked at anew.
+        let Some(times) = adb_file_times(&adb) else {
+            continue;
+        };
+        let state = ask(&adb);
+        let ready = state == AdbState::Ready;
+        if ready || answer.is_none() {
+            answer = Some(((adb, times), state));
+        }
+        if ready {
+            break;
+        }
+    }
+    let (found, state) = match answer {
+        Some((adb, state)) => (Some(adb), state),
+        None => (None, AdbState::Missing),
+    };
+    *kept.lock().unwrap_or_else(|e| e.into_inner()) = found;
+    state
 }
 
 /// The last adb found, while adb and, on Windows, the DLLs beside it are all there and
 /// unchanged; another search otherwise.
-fn cached_adb(
-    cache: &Mutex<Option<(PathBuf, Vec<SystemTime>)>>,
-    find: impl FnOnce() -> Option<PathBuf>,
-) -> Option<PathBuf> {
+fn cached_adb(cache: &FoundAdb, find: impl FnOnce() -> Option<PathBuf>) -> Option<PathBuf> {
     let mut found = cache.lock().unwrap_or_else(|e| e.into_inner());
     if found
         .as_ref()
@@ -91,22 +209,28 @@ fn trusted(path: &Path) -> bool {
     }
 }
 
-fn find_adb() -> Option<PathBuf> {
-    let on_path = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-        .unwrap_or_default();
-    let sdk = sdk_dirs(|key| std::env::var_os(key));
-    let found = find_adb_in(&crate::disk::tool_dirs(), on_path, sdk, &trusted_once);
+/// Every candidate adb in order, each looked for only when it is asked for. On Linux the adb
+/// whose server already runs is the only one.
+fn candidate_adbs() -> Box<dyn Iterator<Item = PathBuf>> {
     #[cfg(target_os = "linux")]
     {
         let running = running_server_adb(std::path::Path::new("/proc"), &server_port());
         // Only the first look can tell: this app has started no server before it.
         let _ = SHARED_SERVER.set(running.is_some());
-        if running.is_some() {
-            return running;
+        if let Some(running) = running {
+            return Box::new(std::iter::once(running));
         }
     }
-    found
+    let on_path = std::env::var_os("PATH")
+        .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .unwrap_or_default();
+    let sdk = sdk_dirs(|key| std::env::var_os(key));
+    Box::new(adb_candidates(
+        crate::disk::tool_dirs(),
+        on_path,
+        sdk,
+        trusted_once,
+    ))
 }
 
 /// True when another program's adb server was already running the first time this app looked
@@ -189,26 +313,37 @@ fn sdk_dirs(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
     sdks.into_iter().map(|s| s.join("platform-tools")).collect()
 }
 
-/// adb in each of `tools` (or its `platform-tools` folder), then in `on_path`, then in `sdk`:
-/// the first folder whose adb and, on Windows, DLLs all exist and `trusted` vouches for. On Linux,
-/// where no signature is checked, a relative entry on PATH (an empty one is the folder the app
-/// was started in) is skipped: it would find an adb wherever the app happens to start.
-fn find_adb_in(
-    tools: &[PathBuf],
+/// Every candidate adb in order: in each of `tools`, the folder itself, then `platform-tools-9`
+/// down to `platform-tools-2`, then `platform-tools`, so the newest of the app's own comes first;
+/// then `on_path`, then `sdk`. Only an adb whose files all exist and `trusted` vouches for is
+/// named. On Linux, where no signature is checked, a relative entry on PATH (an empty one
+/// is the folder the app was started in) is skipped: it would find an adb wherever the app
+/// happens to start.
+fn adb_candidates(
+    tools: Vec<PathBuf>,
     on_path: Vec<PathBuf>,
     sdk: Vec<PathBuf>,
-    trusted: &dyn Fn(&Path) -> bool,
-) -> Option<PathBuf> {
+    trusted: impl Fn(&Path) -> bool,
+) -> impl Iterator<Item = PathBuf> {
+    let own = |d: PathBuf| {
+        let numbered = (2..=crate::phone::setup::PLATFORM_TOOLS_MOST).rev();
+        let mut dirs: Vec<PathBuf> = numbered
+            .map(|n| d.join(format!("platform-tools-{n}")))
+            .collect();
+        dirs.push(d.join("platform-tools"));
+        dirs.insert(0, d);
+        dirs
+    };
     let on_path = on_path
         .into_iter()
         .filter(|d| !cfg!(target_os = "linux") || d.is_absolute());
     tools
-        .iter()
-        .flat_map(|d| [d.clone(), d.join("platform-tools")])
+        .into_iter()
+        .flat_map(own)
         .chain(on_path)
         .chain(sdk)
         .map(|d| d.join(if cfg!(windows) { "adb.exe" } else { "adb" }))
-        .find(|p| adb_files(p).iter().all(|f| f.is_file() && trusted(f)))
+        .filter(move |p| adb_files(p).iter().all(|f| f.is_file() && trusted(f)))
 }
 
 /// The program `adb()` starts. With no adb found it is an empty name, which fails to start
@@ -1028,7 +1163,274 @@ mod tests {
         let adb_exe = fake_adb_in(&tools.path().join("platform-tools"));
 
         let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(find_adb_in(&dirs, vec![], vec![], &|_| true), Some(adb_exe));
+        assert_eq!(candidates_in(&dirs, vec![], vec![], &|_| true), [adb_exe]);
+    }
+
+    #[test]
+    fn candidates_are_the_newest_own_adb_first_then_path_then_sdk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let tools = tmp.path().join("tools");
+        let other = tmp.path().join("other");
+        let path = tmp.path().join("path");
+        let sdk = tmp.path().join("sdk/platform-tools");
+        let in_tools = fake_adb_in(&tools);
+        let in_9 = fake_adb_in(&tools.join("platform-tools-9"));
+        let in_8 = fake_adb_in(&tools.join("platform-tools-8"));
+        let in_2 = fake_adb_in(&tools.join("platform-tools-2"));
+        let in_oldest = fake_adb_in(&tools.join("platform-tools"));
+        let in_path = fake_adb_in(&path);
+        let in_sdk = fake_adb_in(&sdk);
+
+        let found = candidates_in(&[tools, other], vec![path], vec![sdk], &|_| true);
+
+        assert_eq!(
+            found,
+            [in_tools, in_9, in_8, in_2, in_oldest, in_path, in_sdk]
+        );
+    }
+
+    #[test]
+    fn adb_state_is_missing_when_no_candidate_is_found() {
+        let kept = Mutex::new(None);
+        let asked = std::cell::Cell::new(0);
+
+        let state = adb_state_from(&kept, std::iter::empty(), &|_| true, |_| {
+            asked.set(asked.get() + 1);
+            AdbState::Ready
+        });
+
+        assert_eq!(state, AdbState::Missing);
+        assert_eq!(asked.get(), 0);
+        assert!(kept.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn adb_state_is_ready_when_version_prints_adbs_words() {
+        let cmd = saying("Android Debug Bridge version 1.0.41");
+
+        assert_eq!(version_state(cmd, Duration::from_secs(10)), AdbState::Ready);
+    }
+
+    #[test]
+    fn a_nonzero_exit_is_cannot_start_with_its_error() {
+        let state = version_state(failing(), Duration::from_secs(10));
+
+        let AdbState::CannotStart(why) = state else {
+            panic!("{state:?}");
+        };
+        assert!(why.contains("oops"), "{why}");
+    }
+
+    #[test]
+    fn words_that_are_not_adbs_are_cannot_start() {
+        let cmd = saying("hello");
+
+        let state = version_state(cmd, Duration::from_secs(10));
+
+        assert!(matches!(state, AdbState::CannotStart(_)), "{state:?}");
+    }
+
+    #[test]
+    fn a_program_that_does_not_start_is_cannot_start() {
+        let cmd = Command::new("no-adb-here-for-tests");
+
+        let state = version_state(cmd, Duration::from_secs(10));
+
+        assert!(matches!(state, AdbState::CannotStart(_)), "{state:?}");
+    }
+
+    #[test]
+    fn an_adb_that_does_not_answer_in_time_is_too_slow() {
+        let started = Instant::now();
+
+        let state = version_state(slow(), Duration::from_millis(300));
+
+        assert_eq!(state, AdbState::TooSlow);
+        assert!(started.elapsed() < Duration::from_secs(4));
+    }
+
+    /// Every candidate of these folders, all looked for.
+    fn candidates_in(
+        tools: &[PathBuf],
+        on_path: Vec<PathBuf>,
+        sdk: Vec<PathBuf>,
+        trusted: &dyn Fn(&Path) -> bool,
+    ) -> Vec<PathBuf> {
+        adb_candidates(tools.to_vec(), on_path, sdk, trusted).collect()
+    }
+
+    /// True for a path that is a file named adb, so a stand-in for it starting may answer ready.
+    fn named_adb(adb: &Path) -> bool {
+        let name = if cfg!(windows) { "adb.exe" } else { "adb" };
+        adb.is_file() && adb.file_name().is_some_and(|n| n == name)
+    }
+
+    #[test]
+    fn an_adb_blocked_after_it_worked_is_passed_over_though_its_files_are_unchanged() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = fake_adb_in(&tmp.path().join("first"));
+        let second = fake_adb_in(&tmp.path().join("second"));
+        let kept = Mutex::new(None);
+        let list = || vec![first.clone(), second.clone()].into_iter();
+        let only = |good: &Path, p: &Path| match p == good && named_adb(p) {
+            true => AdbState::Ready,
+            false => AdbState::CannotStart("blocked".into()),
+        };
+        let state = |good: &Path| adb_state_from(&kept, list(), &|_| true, |p| only(good, p));
+        assert_eq!(state(&first), AdbState::Ready);
+
+        assert_eq!(state(&second), AdbState::Ready);
+
+        assert_eq!(cached_adb(&kept, || panic!("searched")), Some(second));
+    }
+
+    #[test]
+    fn a_kept_adb_that_still_starts_is_asked_alone_and_stays() {
+        let tmp = tempfile::tempdir().unwrap();
+        let newer = fake_adb_in(&tmp.path().join("newer"));
+        let used = fake_adb_in(&tmp.path().join("used"));
+        let kept = Mutex::new(None);
+        cached_adb(&kept, || Some(used.clone()));
+        let asked = std::cell::RefCell::new(Vec::new());
+
+        let state = adb_state_from(&kept, [newer, used.clone()].into_iter(), &|_| true, |p| {
+            asked.borrow_mut().push(p.to_path_buf());
+            AdbState::Ready
+        });
+
+        assert_eq!(state, AdbState::Ready);
+        assert_eq!(asked.into_inner(), [used]);
+    }
+
+    #[test]
+    fn an_adb_that_is_no_longer_trusted_is_neither_asked_nor_kept() {
+        let tmp = tempfile::tempdir().unwrap();
+        let swapped = fake_adb_in(&tmp.path().join("swapped"));
+        let good = fake_adb_in(&tmp.path().join("good"));
+        let kept = Mutex::new(None);
+        cached_adb(&kept, || Some(swapped.clone()));
+        let trusted = |p: &Path| p.parent() != swapped.parent();
+
+        let state = adb_state_from(
+            &kept,
+            [swapped.clone(), good.clone()].into_iter(),
+            &trusted,
+            |p| {
+                assert_ne!(p, swapped, "not started");
+                AdbState::TooSlow
+            },
+        );
+
+        assert_eq!(state, AdbState::TooSlow);
+        assert_eq!(cached_adb(&kept, || panic!("searched")), Some(good));
+    }
+
+    #[test]
+    fn a_file_changed_while_adb_was_asked_is_looked_at_anew() {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = fake_adb_in(dir.path());
+        let kept = Mutex::new(None);
+
+        adb_state_from(&kept, std::iter::once(adb.clone()), &|_| true, |p| {
+            let file = fs::File::options().write(true).open(p).unwrap();
+            file.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800))
+                .unwrap();
+            AdbState::Ready
+        });
+
+        assert_eq!(cached_adb(&kept, || None), None, "searched again");
+    }
+
+    #[test]
+    fn candidates_after_the_first_good_one_are_not_looked_at() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = fake_adb_in(&tmp.path().join("platform-tools"));
+        let later = tmp.path().join("later");
+        fake_adb_in(&later);
+        let trusted = |p: &Path| {
+            assert!(!p.starts_with(&later), "looked at {}", p.display());
+            true
+        };
+
+        let mut found = adb_candidates(
+            vec![tmp.path().into()],
+            vec![later.clone()],
+            vec![],
+            trusted,
+        );
+
+        assert_eq!(found.next(), Some(first));
+    }
+
+    #[test]
+    fn a_bad_answer_is_asked_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let adb = fake_adb_in(dir.path());
+        let kept = Mutex::new(None);
+        let asked = std::cell::Cell::new(0);
+        let ask = |_: &Path| {
+            asked.set(asked.get() + 1);
+            AdbState::CannotStart("blocked".into())
+        };
+        let list = || std::iter::once(adb.clone());
+
+        assert_eq!(
+            adb_state_from(&kept, list(), &|_| true, ask),
+            AdbState::CannotStart("blocked".into())
+        );
+        assert_eq!(
+            adb_state_from(&kept, list(), &|_| true, ask),
+            AdbState::CannotStart("blocked".into())
+        );
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_blocked_first_adb_is_passed_over_and_adb_path_then_gives_the_working_one() {
+        let tmp = tempfile::tempdir().unwrap();
+        let blocked = fake_adb_in(&tmp.path().join("blocked"));
+        let working = fake_adb_in(&tmp.path().join("working"));
+        let kept = Mutex::new(None);
+        let list = || vec![blocked.clone(), working.clone()].into_iter();
+        let ask = |p: &Path| {
+            if p == working.as_path() && named_adb(p) {
+                AdbState::Ready
+            } else {
+                AdbState::CannotStart("blocked".into())
+            }
+        };
+        assert_eq!(cached_adb(&kept, || list().next()), Some(blocked.clone()));
+
+        assert_eq!(
+            adb_state_from(&kept, list(), &|_| true, ask),
+            AdbState::Ready
+        );
+
+        assert_eq!(cached_adb(&kept, || list().next()), Some(working));
+    }
+
+    #[test]
+    fn when_none_is_ready_the_first_candidates_reason_is_answered() {
+        let tmp = tempfile::tempdir().unwrap();
+        let first = fake_adb_in(&tmp.path().join("first"));
+        let second = fake_adb_in(&tmp.path().join("second"));
+        let kept = Mutex::new(None);
+        let asked = std::cell::RefCell::new(Vec::new());
+        let ask = |p: &Path| {
+            asked.borrow_mut().push(p.to_path_buf());
+            if p == first.as_path() {
+                AdbState::CannotStart("first says no".into())
+            } else {
+                AdbState::TooSlow
+            }
+        };
+        let list = || vec![first.clone(), second.clone()].into_iter();
+
+        let state = adb_state_from(&kept, list(), &|_| true, ask);
+
+        assert_eq!(state, AdbState::CannotStart("first says no".into()));
+        assert_eq!(asked.into_inner(), [first.clone(), second]);
+        assert_eq!(cached_adb(&kept, || panic!("searched")), Some(first));
     }
 
     #[test]
@@ -1042,10 +1444,10 @@ mod tests {
         let good_dir = good.parent().unwrap();
         let only_good = |p: &Path| p.parent() == Some(good_dir);
         assert_eq!(
-            find_adb_in(&dirs, vec![], vec![], &only_good),
-            Some(good.clone())
+            candidates_in(&dirs, vec![], vec![], &only_good),
+            vec![good.clone()]
         );
-        assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &only_good), None);
+        assert!(candidates_in(&dirs[..1], vec![], vec![], &only_good).is_empty());
     }
 
     #[cfg(target_os = "linux")]
@@ -1060,7 +1462,7 @@ mod tests {
         let on_path = std::env::split_paths(&path).collect();
 
         assert!(Path::new(&relative).join("adb").is_file());
-        assert_eq!(find_adb_in(&[], on_path, vec![], &|_| true), None);
+        assert!(candidates_in(&[], on_path, vec![], &|_| true).is_empty());
     }
 
     /// The settings `set`, as `std::env::var_os` would give them.
@@ -1107,13 +1509,10 @@ mod tests {
         let only_bad_dll_untrusted = |p: &Path| p != bad_dll;
         let dirs = [app.path().into(), tools.path().into()];
         assert_eq!(
-            find_adb_in(&dirs, vec![], vec![], &only_bad_dll_untrusted),
-            Some(good)
+            candidates_in(&dirs, vec![], vec![], &only_bad_dll_untrusted),
+            [good]
         );
-        assert_eq!(
-            find_adb_in(&dirs[..1], vec![], vec![], &only_bad_dll_untrusted),
-            None
-        );
+        assert!(candidates_in(&dirs[..1], vec![], vec![], &only_bad_dll_untrusted).is_empty());
     }
 
     #[cfg(windows)]
@@ -1127,8 +1526,8 @@ mod tests {
 
         let dirs = [app.path().into(), tools.path().into()];
         let all = |_: &Path| true;
-        assert_eq!(find_adb_in(&dirs, vec![], vec![], &all), Some(good));
-        assert_eq!(find_adb_in(&dirs[..1], vec![], vec![], &all), None);
+        assert_eq!(candidates_in(&dirs, vec![], vec![], &all), [good]);
+        assert!(candidates_in(&dirs[..1], vec![], vec![], &all).is_empty());
     }
 
     #[cfg(windows)]
@@ -1334,6 +1733,20 @@ mod tests {
         } else {
             let mut c = Command::new("echo");
             c.arg("hi");
+            c
+        }
+    }
+
+    /// A command that prints `text` and exits at once.
+    fn saying(text: &str) -> Command {
+        if cfg!(windows) {
+            let mut c = Command::new("cmd");
+            let line = format!("echo {text}");
+            c.args(["/c", line.as_str()]);
+            c
+        } else {
+            let mut c = Command::new("echo");
+            c.arg(text);
             c
         }
     }

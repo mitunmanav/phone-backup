@@ -18,9 +18,9 @@ pub(crate) mod wire;
 #[cfg(test)]
 pub(crate) use adb::adb_started;
 pub use adb::{
-    LINE, STORAGES, adb, adb_installed, adb_path, batches, connected, each, forget_stalled,
-    interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines, stop_server,
-    storage_names,
+    AdbState, LINE, STORAGES, adb, adb_installed, adb_path, adb_state, batches, connected, each,
+    forget_stalled, interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines,
+    stop_server, storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{

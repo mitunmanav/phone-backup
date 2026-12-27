@@ -1,5 +1,6 @@
 //! Getting adb onto this computer and checking for a newer app release.
 
+use crate::phone::adb::AdbState;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -155,7 +156,15 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
             .arg(PLATFORM_TOOLS),
     )
     .map_err(|e| no_download(&e))
-    .and_then(|()| install_adb(&zip, &part, dir, &signed_by_google));
+    .and_then(|()| {
+        install_adb(
+            &zip,
+            &part,
+            dir,
+            &signed_by_google,
+            &crate::phone::adb::state_at,
+        )
+    });
     let _ = fs::remove_dir_all(&part);
     result
 }
@@ -288,7 +297,11 @@ fn download_linux_adb(dir: &Path, part: &Path) -> Result<(), String> {
     let address = format!("{}{}", linux::SDK_FILES, archive.file);
     run_tool(&mut fetch(&address, &zip, 200_000_000)).map_err(|e| no_download(&e))?;
     linux::install(&zip, part, &archive)?;
-    move_into_place(&part.join("platform-tools"), dir)
+    install_unpacked(
+        &part.join("platform-tools"),
+        dir,
+        &crate::phone::adb::state_at,
+    )
 }
 
 /// curl, from the system's own folder, saving `address` to `to`: HTTPS only, at most `most`
@@ -523,25 +536,28 @@ fn newer_release(address: &str, current: &str) -> Result<Option<String>, String>
     Ok((new > numbers(current).unwrap_or_default()).then(|| latest.to_string()))
 }
 
-/// Unpacks the download into `part`, a folder of its own, and moves it into place only once
-/// adb.exe is there and `signed` vouches for it and its DLLs, so a broken or changed download
-/// never leaves a tool behind.
+/// Unpacks the download into a folder of its own inside `part` and moves only the checked files,
+/// which `signed` vouches for and which start, into `dir`, so nothing else from the download can
+/// come along and nothing is installed unless adb starts.
 #[cfg(windows)]
 fn install_adb(
     zip: &Path,
     part: &Path,
     dir: &Path,
     signed: &dyn Fn(&Path) -> bool,
+    starts: &dyn Fn(&Path) -> AdbState,
 ) -> Result<(), String> {
+    let download = part.join("unpacked");
+    fs::create_dir(&download).map_err(|e| cannot_save(dir, &e))?;
     run_tool(
         windows_tool("tar.exe")
             .arg("-xf")
             .arg(zip)
             .arg("-C")
-            .arg(part),
+            .arg(&download),
     )
     .map_err(|e| format!("Could not unpack adb ({e}). Try again."))?;
-    let unpacked = part.join("platform-tools");
+    let unpacked = download.join("platform-tools");
     if !["adb.exe"]
         .iter()
         .chain(&ADB_DLLS)
@@ -560,28 +576,73 @@ fn install_adb(
         );
     }
     // Only the checked files go into place: the download holds other programs and DLLs, and
-    // a DLL beside adb.exe would be loaded by it.
+    // a DLL beside adb.exe would be loaded by it. `checked` is made anew, so nothing unpacked
+    // can already lie in it.
     let checked = part.join("checked");
+    fs::create_dir(&checked).map_err(|e| cannot_save(dir, &e))?;
     let kept = checked.join("platform-tools");
-    fs::create_dir_all(&kept).map_err(|e| cannot_save(dir, &e))?;
+    fs::create_dir(&kept).map_err(|e| cannot_save(dir, &e))?;
     for f in ["adb.exe"].iter().chain(&ADB_DLLS) {
         crate::disk::rename_patiently(&unpacked.join(f), &kept.join(f))
             .map_err(|e| format!("Cannot save to {}: {e}. Try again.", dir.display()))?;
     }
-    move_into_place(&kept, dir)
+    install_unpacked(&kept, dir, starts)
 }
 
-/// Moves the checked `platform-tools` folder `unpacked` into the tools folder `dir`, where
-/// `adb_path` looks.
-fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
-    let target = dir.join("platform-tools");
-    if target.exists() {
-        return Err(format!(
-            "{} already exists without {} in it. Move or rename that folder, then try again.",
-            target.display(),
-            ADB
-        ));
+/// Checks that the unpacked adb starts, then puts the folder in the first free
+/// `platform-tools` or `platform-tools-N` in `dir`.
+fn install_unpacked(
+    unpacked: &Path,
+    dir: &Path,
+    starts: &dyn Fn(&Path) -> AdbState,
+) -> Result<(), String> {
+    check_start(starts, unpacked)?;
+    move_into_place(unpacked, dir)
+}
+
+/// True when the unpacked adb answers `adb version`; anything else says why and what to do, and
+/// installs nothing.
+fn check_start(starts: &dyn Fn(&Path) -> AdbState, unpacked: &Path) -> Result<(), String> {
+    match starts(&unpacked.join(ADB)) {
+        AdbState::Ready => Ok(()),
+        AdbState::CannotStart(why) => Err(format!(
+            "The downloaded adb cannot start on this computer ({why}), so it was not installed. An antivirus or a company rule may block it; check that, then try again."
+        )),
+        AdbState::TooSlow => Err(
+            "The downloaded adb did not answer in time, so it was not installed. Try again.".into(),
+        ),
+        AdbState::Missing => Err(
+            "The downloaded adb could not be found to check, so it was not installed. Try again."
+                .into(),
+        ),
     }
+}
+
+/// The app's own adb folder name and the most numbered folders it may use beside it.
+const PLATFORM_TOOLS_FOLDER: &str = "platform-tools";
+pub(crate) const PLATFORM_TOOLS_MOST: usize = 9;
+
+/// The `n`th of the app's own adb folder names: `platform-tools`, `platform-tools-2`, ...
+fn platform_tools_folder(dir: &Path, n: usize) -> PathBuf {
+    match n {
+        1 => dir.join(PLATFORM_TOOLS_FOLDER),
+        n => dir.join(format!("{PLATFORM_TOOLS_FOLDER}-{n}")),
+    }
+}
+
+/// Moves the checked `platform-tools` folder `unpacked` into the first free name in `dir`.
+/// Nothing already there is moved, changed or deleted.
+fn move_into_place(unpacked: &Path, dir: &Path) -> Result<(), String> {
+    let free = (1..=PLATFORM_TOOLS_MOST)
+        .map(|n| platform_tools_folder(dir, n))
+        .find(|p| fs::symlink_metadata(p).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
+    let Some(target) = free else {
+        return Err(format!(
+            "Could not install adb: platform-tools to platform-tools-{PLATFORM_TOOLS_MOST} are all in {}. Delete the old platform-tools folders in {}, then try again.",
+            dir.display(),
+            dir.display()
+        ));
+    };
     // A virus scanner may hold the new files for a moment while it looks at them.
     // On the same drive, a folder rename is all or nothing.
     let moved = retried(5, Duration::from_millis(500), || {
@@ -655,18 +716,69 @@ mod tests {
         assert_eq!(text.contains("Move this app"), moving_helps, "{text}");
     }
 
-    /// Zips the `platform-tools` folder inside `src` into `zip`, as Google ships it.
+    /// Makes an adb folder at `dir` with adb and, on Windows, the DLLs beside it, holding `body`.
+    fn fake_adb_folder(dir: &Path, body: &str) {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(ADB), body).unwrap();
+        if cfg!(windows) {
+            for dll in ADB_DLLS {
+                fs::write(dir.join(dll), body).unwrap();
+            }
+        }
+    }
+
+    /// Stands in for `adb::state_at`: `state` only for a file named `ADB`, as the real check
+    /// runs that file as a program.
+    fn starts_with(state: AdbState) -> impl Fn(&Path) -> AdbState {
+        move |adb: &Path| {
+            if adb.is_file() && adb.file_name().is_some_and(|n| n == ADB) {
+                state.clone()
+            } else {
+                AdbState::Missing
+            }
+        }
+    }
+
+    /// The files directly in `dir`, by name, with what each holds.
+    fn files_in(dir: &Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                assert!(entry.file_type().unwrap().is_file());
+                (
+                    entry.file_name().to_string_lossy().into_owned(),
+                    fs::read(entry.path()).unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[cfg(windows)]
+    fn install_ok(
+        zip: &Path,
+        part: &Path,
+        dir: &Path,
+        signed: &dyn Fn(&Path) -> bool,
+    ) -> Result<(), String> {
+        install_adb(zip, part, dir, signed, &starts_with(AdbState::Ready))
+    }
+
+    /// Zips the `platform-tools` folder inside `src` into `zip`, as Google ships it, and a
+    /// `checked` folder there too when the test puts one in.
     #[cfg(windows)]
     fn zip_platform_tools(src: &Path, zip: &Path) -> PathBuf {
-        let status = windows_tool("tar.exe")
-            .arg("-a")
+        let mut c = windows_tool("tar.exe");
+        c.arg("-a")
             .arg("-cf")
             .arg(zip)
             .arg("-C")
             .arg(src)
-            .arg("platform-tools")
-            .status()
-            .unwrap();
+            .arg("platform-tools");
+        if src.join("checked").exists() {
+            c.arg("checked");
+        }
+        let status = c.status().unwrap();
         assert!(status.success());
         zip.to_path_buf()
     }
@@ -690,7 +802,7 @@ mod tests {
         make_tools_dir(&tools).unwrap();
         let part = tools.join("platform-tools.part");
         fs::create_dir(&part).unwrap();
-        install_adb(&zip, &part, &tools, &|_| true).unwrap();
+        install_ok(&zip, &part, &tools, &|_| true).unwrap();
         assert!(tools.join("platform-tools/adb.exe").is_file());
     }
 
@@ -699,10 +811,9 @@ mod tests {
     fn installs_adb_only_when_the_download_is_whole() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        let (src, dir) = (root.join("src"), root.join("app"));
         let tools = src.join("platform-tools");
         fs::create_dir_all(&tools).unwrap();
-        fs::create_dir_all(&part).unwrap();
         fs::create_dir_all(&dir).unwrap();
         let zip_of = |name: &str| zip_platform_tools(&src, &root.join(name));
         fs::write(tools.join("readme.txt"), "").unwrap();
@@ -713,19 +824,24 @@ mod tests {
         }
         let whole = zip_of("whole.zip");
 
-        assert!(install_adb(&broken, &part, &dir, &|_| true).is_err());
+        let part = root.join("part-broken");
+        fs::create_dir(&part).unwrap();
+        assert!(install_ok(&broken, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
 
-        fs::remove_dir_all(part.join("platform-tools")).unwrap();
-        install_adb(&whole, &part, &dir, &|_| true).unwrap();
+        let part = root.join("part-whole");
+        fs::create_dir(&part).unwrap();
+        install_ok(&whole, &part, &dir, &|_| true).unwrap();
         assert!(dir.join("platform-tools/adb.exe").is_file());
 
-        // A folder already there is the user's: refuse, and leave it alone.
-        fs::remove_file(dir.join("platform-tools/adb.exe")).unwrap();
+        // A folder already there is left as it was: the new adb goes beside it.
         fs::write(dir.join("platform-tools/mine.txt"), "").unwrap();
-        fs::remove_dir_all(part.join("platform-tools")).ok();
-        assert!(install_adb(&whole, &part, &dir, &|_| true).is_err());
-        assert!(dir.join("platform-tools/mine.txt").is_file());
+        let before = files_in(&dir.join("platform-tools"));
+        let part = root.join("part-again");
+        fs::create_dir(&part).unwrap();
+        install_ok(&whole, &part, &dir, &|_| true).unwrap();
+        assert_eq!(files_in(&dir.join("platform-tools")), before);
+        assert!(dir.join("platform-tools-2/adb.exe").is_file());
     }
 
     #[cfg(windows)]
@@ -740,7 +856,7 @@ mod tests {
         fs::write(src.join("platform-tools").join(ADB_DLLS[0]), "").unwrap();
         let zip = zip_platform_tools(&src, &root.join("pt.zip"));
 
-        assert!(install_adb(&zip, &part, &dir, &|_| true).is_err());
+        assert!(install_ok(&zip, &part, &dir, &|_| true).is_err());
         assert!(!dir.join("platform-tools").exists());
     }
 
@@ -758,10 +874,15 @@ mod tests {
         }
         let zip = zip_platform_tools(&src, &root.join("pt.zip"));
         let unsigned_dll = |f: &Path| f.extension().is_none_or(|e| e != "dll");
+        let old = dir.join("platform-tools");
+        fake_adb_folder(&old, "old");
+        let before = files_in(&old);
 
-        let refused = install_adb(&zip, &part, &dir, &unsigned_dll).unwrap_err();
+        let refused = install_ok(&zip, &part, &dir, &unsigned_dll).unwrap_err();
         assert!(refused.contains("not signed by Google"), "{refused}");
-        assert!(!dir.join("platform-tools").exists());
+        assert!(refused.contains("Try again"), "{refused}");
+        assert_eq!(files_in(&old), before);
+        assert!(!dir.join("platform-tools-2").exists());
     }
 
     #[cfg(windows)]
@@ -783,12 +904,37 @@ mod tests {
         let zip = zip_platform_tools(&src, &root.join("pt.zip"));
         let not_planted = |f: &Path| f.file_name().is_none_or(|n| n != "planted.dll");
 
-        install_adb(&zip, &part, &dir, &not_planted).unwrap();
+        install_ok(&zip, &part, &dir, &not_planted).unwrap();
         let installed = dir.join("platform-tools");
         assert!(installed.join("adb.exe").is_file());
         assert!(ADB_DLLS.iter().all(|f| installed.join(f).is_file()));
         assert!(!installed.join("planted.dll").exists());
         assert!(!installed.join("fastboot.exe").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_archive_cannot_put_an_extra_file_in_checked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let (src, part, dir) = (root.join("src"), root.join("part"), root.join("app"));
+        let tools = src.join("platform-tools");
+        fs::create_dir_all(&tools).unwrap();
+        fs::create_dir_all(&part).unwrap();
+        fs::create_dir_all(&dir).unwrap();
+        for file in ["adb.exe"].iter().chain(&ADB_DLLS) {
+            fs::write(tools.join(file), "").unwrap();
+        }
+        fs::create_dir_all(src.join("checked/platform-tools")).unwrap();
+        fs::write(src.join("checked/platform-tools/extra.dll"), "").unwrap();
+        let zip = zip_platform_tools(&src, &root.join("pt.zip"));
+
+        install_ok(&zip, &part, &dir, &|_| true).unwrap();
+
+        let installed = dir.join("platform-tools");
+        assert!(installed.join("adb.exe").is_file());
+        assert!(!installed.join("extra.dll").exists());
+        assert!(!installed.join("checked").exists());
     }
 
     #[cfg(windows)]
@@ -829,6 +975,128 @@ mod tests {
             Err("in use")
         });
         assert_eq!((moved, tries), (Err("in use"), 5));
+    }
+
+    #[test]
+    fn a_new_adb_goes_in_the_first_free_platform_tools_folder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        let old = platform_tools_folder(&dir, 1);
+        fake_adb_folder(&old, "old");
+        fs::write(old.join("mine.txt"), "my notes").unwrap();
+        let before = files_in(&old);
+        let new = tmp.path().join("part/platform-tools");
+        fake_adb_folder(&new, "new");
+
+        install_unpacked(&new, &dir, &starts_with(AdbState::Ready)).unwrap();
+
+        assert_eq!(files_in(&old), before);
+        let second = platform_tools_folder(&dir, 2);
+        assert_eq!(fs::read_to_string(second.join(ADB)).unwrap(), "new");
+
+        let before_second = files_in(&second);
+        let newer = tmp.path().join("part-2/platform-tools");
+        fake_adb_folder(&newer, "newer");
+        install_unpacked(&newer, &dir, &starts_with(AdbState::Ready)).unwrap();
+
+        assert_eq!(files_in(&old), before);
+        assert_eq!(files_in(&second), before_second);
+        assert!(platform_tools_folder(&dir, 3).join(ADB).is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_old_platform_tools_folder_is_left_as_it_was() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        fs::create_dir(&dir).unwrap();
+        let target = tmp.path().join("old");
+        fake_adb_folder(&target, "old");
+        fs::write(target.join("mine.txt"), "my notes").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join("platform-tools")).unwrap();
+        let before = files_in(&target);
+        let new = tmp.path().join("part/platform-tools");
+        fake_adb_folder(&new, "new");
+
+        install_unpacked(&new, &dir, &starts_with(AdbState::Ready)).unwrap();
+
+        assert_eq!(files_in(&target), before);
+        assert!(
+            fs::symlink_metadata(dir.join("platform-tools"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(dir.join("platform-tools-2").join(ADB).is_file());
+    }
+
+    #[test]
+    fn when_all_platform_tools_names_are_taken_nothing_is_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        for n in 1..=PLATFORM_TOOLS_MOST {
+            fake_adb_folder(&platform_tools_folder(&dir, n), &format!("old {n}"));
+        }
+        let first = files_in(&platform_tools_folder(&dir, 1));
+        let last = files_in(&platform_tools_folder(&dir, PLATFORM_TOOLS_MOST));
+        let new = tmp.path().join("part/platform-tools");
+        fake_adb_folder(&new, "new");
+        let before_new = files_in(&new);
+
+        let err = install_unpacked(&new, &dir, &starts_with(AdbState::Ready)).unwrap_err();
+
+        assert!(err.contains(&dir.display().to_string()), "{err}");
+        assert!(
+            err.contains("Delete the old platform-tools folders"),
+            "{err}"
+        );
+        assert!(err.contains("try again"), "{err}");
+        assert_eq!(files_in(&platform_tools_folder(&dir, 1)), first);
+        assert_eq!(
+            files_in(&platform_tools_folder(&dir, PLATFORM_TOOLS_MOST)),
+            last
+        );
+        assert_eq!(files_in(&new), before_new);
+        assert!(!platform_tools_folder(&dir, PLATFORM_TOOLS_MOST + 1).exists());
+    }
+
+    #[test]
+    fn a_new_adb_that_does_not_start_installs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        fs::create_dir(&dir).unwrap();
+        let new = tmp.path().join("part/platform-tools");
+        fake_adb_folder(&new, "new");
+        let before = files_in(&new);
+
+        let err = install_unpacked(
+            &new,
+            &dir,
+            &starts_with(AdbState::CannotStart("blocked by antivirus".into())),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("cannot start"), "{err}");
+        assert!(err.contains("blocked by antivirus"), "{err}");
+        assert!(err.contains("antivirus"), "{err}");
+        assert!(err.contains("company rule"), "{err}");
+        assert!(err.contains("try again"), "{err}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        assert_eq!(files_in(&new), before);
+    }
+
+    #[test]
+    fn a_slow_new_adb_installs_nothing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("tools");
+        fs::create_dir(&dir).unwrap();
+        let new = tmp.path().join("part/platform-tools");
+        fake_adb_folder(&new, "new");
+
+        let err = install_unpacked(&new, &dir, &starts_with(AdbState::TooSlow)).unwrap_err();
+
+        assert!(err.contains("did not answer in time"), "{err}");
+        assert!(err.contains("Try again"), "{err}");
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[cfg(target_os = "linux")]
@@ -987,7 +1255,12 @@ mod tests {
             let listed = platform_tools_zip(&zip, true);
 
             install(&zip, &part, &listed).unwrap();
-            move_into_place(&part.join("platform-tools"), dir.path()).unwrap();
+            install_unpacked(
+                &part.join("platform-tools"),
+                dir.path(),
+                &starts_with(AdbState::Ready),
+            )
+            .unwrap();
 
             let adb = dir.path().join("platform-tools/adb");
             assert_eq!(fs::read_to_string(&adb).unwrap(), "adb");

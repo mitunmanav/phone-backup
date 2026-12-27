@@ -66,9 +66,11 @@ its display settings, on the phone the warning is about: the warning carries the
 the next phone starts. In File transfer mode the words say where to look. It changes no setting.
 
 **A6. adb.** Found and trusted but not able to start, too slow, and missing are told apart, off the
-window's thread. "Get adb" replaces the app's own `platform-tools`: the new one is checked first, the
-old folder is set aside, and put back when the move fails. Today it refuses when the folder is there,
-also when a virus scanner took `adb.exe` out of it. An adb on PATH or of the SDK is never changed.
+window's thread. "Get adb" works also when the app's own `platform-tools` is there already, as when a
+virus scanner took `adb.exe` out of it: the new one is checked, started once, and put in a folder of its
+own beside it, `platform-tools-2` and so on. The old folder is never moved, changed or deleted, so there
+is nothing to put back. The app uses the first adb that starts, its own newest one first. An adb on PATH
+or of the SDK is never changed.
 
 **A7. The end of a backup of personal data alone** says what was saved, not "Nothing new to copy"
 nor "No files were found on the phone".
