@@ -171,6 +171,7 @@ jobs:
 
       # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
       # again if the phone's shell was cut off before the seed's last line (it can be, early on),
+      # turns off the Google app, whose downloads changed its files in the middle of a backup,
       # adds the emulator over TCP too, prints what its shell tools can do (they differ by
       # Android version), then runs its half of the `cargo phone` tests, with the phone's
       # warnings when a test fails.
@@ -188,6 +189,7 @@ jobs:
           script: |
             adb -s emulator-5554 wait-for-device
             for try in 1 2 3; do adb -s emulator-5554 wait-for-device; adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh; adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh | tee seed.txt; grep -q '^Seeded:' seed.txt && break; echo "Seeding was cut short; trying again."; sleep 20; done; grep -q '^Seeded:' seed.txt
+            adb -s emulator-5554 shell pm disable-user --user 0 com.google.android.googlequicksearchbox
             adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
             sleep 15
             adb connect 127.0.0.1:5555
