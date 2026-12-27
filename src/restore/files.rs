@@ -154,15 +154,24 @@ enum Take {
 }
 
 impl Taken {
-    fn take(&mut self, remote: &str) -> Take {
+    /// Whether the path is free, without taking it.
+    fn look(&self, remote: &str) -> Take {
         if self.exact.contains(remote) {
             Take::Same
-        } else if !self.folded.insert(remote.to_lowercase()) {
+        } else if self.folded.contains(&remote.to_lowercase()) {
             Take::Twin
         } else {
-            self.exact.insert(remote.to_string());
             Take::New
         }
+    }
+
+    fn take(&mut self, remote: &str) -> Take {
+        let found = self.look(remote);
+        if found == Take::New {
+            self.folded.insert(remote.to_lowercase());
+            self.exact.insert(remote.to_string());
+        }
+        found
     }
 }
 
@@ -410,6 +419,9 @@ fn scan_as_of(
     for j in &jobs {
         let _ = taken.take(&j.remote);
     }
+    // A damaged latest copy counts below only where the version holds that very copy.
+    let damaged = |l: &&Left| l.why == Why::NoSize;
+    scan.unreadable -= scan.left.iter().filter(damaged).count();
     for mut l in std::mem::take(&mut scan.left) {
         let Some(local) = v.file(root, &rel(root, &l.local)) else {
             continue;
@@ -419,11 +431,11 @@ fn scan_as_of(
         l.local = local;
         // The file that was in its way may not be in this version.
         if matches!(l.why, Why::Twin | Why::Same) || l.why == Why::NoSize && older {
-            match taken.take(&l.remote) {
+            match taken.look(&l.remote) {
+                // The name is taken only by a copy that is there.
                 Take::New => match old_copy(root, l.local.clone(), l.remote.clone()) {
                     Some(job) => {
-                        // The version has the file whole: its damaged latest copy is no loss.
-                        scan.unreadable -= usize::from(l.why == Why::NoSize);
+                        let _ = taken.take(&l.remote);
                         jobs.push(job);
                         continue;
                     }
@@ -432,6 +444,7 @@ fn scan_as_of(
                 take => l.why = why_not(take),
             }
         }
+        scan.unreadable += usize::from(l.why == Why::NoSize);
         left.push(l);
     }
     scan.jobs = jobs;
@@ -472,7 +485,7 @@ fn scan_as_of(
             });
             continue;
         }
-        match taken.take(&remote) {
+        match taken.look(&remote) {
             Take::New => {}
             take => {
                 scan.left.push(Left {
@@ -484,7 +497,10 @@ fn scan_as_of(
             }
         }
         match old_copy(root, local.clone(), remote.clone()) {
-            Some(j) => scan.jobs.push(j),
+            Some(j) => {
+                let _ = taken.take(&remote);
+                scan.jobs.push(j);
+            }
             None => scan.left.push(Left {
                 local,
                 remote,

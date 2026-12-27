@@ -656,6 +656,72 @@ fn the_password_is_asked_for_when_only_the_locked_one_of_two_copies_can_go_back(
 }
 
 #[test]
+fn a_damaged_copy_counts_only_in_a_version_that_holds_it() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    phone.put("/sdcard/a.txt", "a one");
+    phone.put("/sdcard/b.txt", "b one");
+    let root = back_up(&phone, dest.path());
+    for (path, bytes) in [
+        ("a.txt", "a two"),
+        ("b.txt", "b two"),
+        ("later.txt", "later"),
+    ] {
+        phone.put_at(&format!("/sdcard/{path}"), bytes, TIME + 60);
+    }
+    back_up(&phone, dest.path());
+    let first = runs(&root)[0].name.clone();
+    let old = |rel: &str| file_as_of(&root, Some(&first), rel).unwrap().unwrap();
+    let (old_a, old_b) = (old("files/a.txt"), old("files/b.txt"));
+    for name in ["a.txt", "b.txt", "later.txt"] {
+        fs::remove_file(root.join("files").join(name)).unwrap();
+        fs::write(root.join("files").join(format!("{name}.pbenc")), "x").unwrap();
+    }
+    let restore = || {
+        let new = FakePhone::new();
+        let version = Some(first.as_str());
+        let (said, failed) = restore_version(
+            &new,
+            "Pixel",
+            &root,
+            files_only(),
+            None,
+            version,
+            false,
+            &quiet,
+        )
+        .unwrap();
+        (new, said, failed)
+    };
+
+    let (new, said, failed) = restore();
+    assert_eq!(
+        new.file("/sdcard/a.txt").as_deref(),
+        Some(&b"a one"[..]),
+        "{said}"
+    );
+    assert_eq!(
+        new.file("/sdcard/b.txt").as_deref(),
+        Some(&b"b one"[..]),
+        "{said}"
+    );
+    assert_eq!(failed, 0, "that version had no later.txt: {said}");
+
+    // Both go back under one name, and the first is gone from the history: the other is not.
+    let renamed = "files/a.txt\t/sdcard/one.txt\nfiles/b.txt\t/sdcard/one.txt\n";
+    fs::write(root.join("renamed.txt"), renamed).unwrap();
+    fs::remove_file(&old_a).unwrap();
+    assert!(old_b.exists());
+    let (new, said, failed) = restore();
+    assert_eq!(
+        new.file("/sdcard/one.txt").as_deref(),
+        Some(&b"b one"[..]),
+        "{said}"
+    );
+    assert_eq!(failed, 1, "the missing older copy, once: {said}");
+}
+
+#[test]
 fn a_picked_file_that_is_gone_is_named_and_counted() {
     let dest = folder();
     let root = dest.path();

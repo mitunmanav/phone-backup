@@ -5,8 +5,8 @@
 //! files that are already compressed are stored as they are; text is compressed.
 
 use crate::backup::{
-    CARD_NAMES, CHECKSUMS, RENAMED, load_names_counted, load_renamed, load_sums, rel, save_names,
-    write_sums,
+    CARD_NAMES, CHECKSUMS, PHONE_TAG, RENAMED, load_names_counted, load_renamed, load_sums, rel,
+    save_names, write_sums,
 };
 use crate::disk::{
     self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
@@ -466,6 +466,8 @@ pub fn open_archive(
     let survey = survey(&mut a)?;
     let ours = survey.names.iter().any(|n| {
         n == CHECKSUMS
+            || n == PHONE_TAG
+            || n.starts_with("history/") && n.ends_with("/run.json")
             || is_named(n, &[MARK])
             || ["files/", "apps/", "data/", "sdcard_"]
                 .iter()
@@ -2344,6 +2346,19 @@ mod tests {
             "This archive is damaged or uses a kind of zip this app cannot open."
         );
         assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_hand_made_zip_of_a_card_alone_opens_by_its_phone_id_or_a_runs_record() {
+        for mark in ["phone-tag.txt", "history/r1/run.json"] {
+            let out = tempfile::tempdir().unwrap();
+            let zip = out.path().join("card.zip");
+            zip_with(&zip, &[("storage_SD card/a.jpg", None), (mark, None)]);
+
+            let opened = open_archive(&zip, out.path(), None, &|_| {}, &|| false);
+
+            assert!(opened.is_ok(), "{mark}: {:?}", opened.err());
+        }
     }
 
     #[test]

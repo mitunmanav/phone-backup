@@ -36,7 +36,7 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
         )
         .into());
     }
-    if !is_ours(path) {
+    if saved(path).is_none() || !is_ours(path) {
         return Err(NOT_OURS.into());
     }
     if path.file_name().is_some_and(|n| n == name) {
@@ -327,7 +327,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     if a.starts_with(b) || b.starts_with(a) {
         return Err("One backup is inside the other. Choose two backups side by side.".into());
     }
-    if let Some(b) = [from, into].into_iter().find(|b| !is_ours(b)) {
+    let ours = |b: &Path| saved(b).is_some() && is_ours(b);
+    if let Some(b) = [from, into].into_iter().find(|b| !ours(b)) {
         return Err(format!(
             "{} has none of Phone Backup's own files, so nothing was merged.",
             b.display()
@@ -994,6 +995,20 @@ mod tests {
         assert_eq!(same.unwrap_err(), "Choose two different backups.");
         assert!(nested.unwrap_err().contains("inside the other"));
         assert!(inner.join("files/y.jpg").exists());
+    }
+
+    #[test]
+    fn a_folder_that_is_no_backup_any_more_is_neither_renamed_nor_merged() {
+        let dir = tempfile::tempdir().unwrap();
+        let (card, other) = (dir.path().join("Pixel_A"), dir.path().join("Pixel_B"));
+        // What told that it is one is gone since it was listed; a report alone tells nothing.
+        put(&card, &[("storage_SD card/a.jpg", "1")]);
+        put(&other, &[("files/b.jpg", "2")]);
+
+        assert_eq!(rename_backup(&card, "New"), Err(NOT_OURS.into()));
+        assert!(merge_backups(&card, &other, &|_| {}).is_err());
+        assert!(merge_backups(&other, &card, &|_| {}).is_err());
+        assert!(card.join("storage_SD card/a.jpg").exists());
     }
 
     #[test]

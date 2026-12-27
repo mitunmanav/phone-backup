@@ -106,11 +106,19 @@ fn has_run(path: &Path) -> bool {
 
 /// True when `path`, which has a `storage_…` folder, is a backup of a card in File transfer mode
 /// alone. The user's own folder may have that name, and even a `report.txt` beside it: a phone's
-/// ID, a run's record or a checksum of a file on that card says it is a backup.
-fn is_card_backup(path: &Path) -> bool {
-    tag_of(path).is_ok_and(|tag| tag.is_some())
+/// ID, a run's record or a checksum of a file in one of its folders `dirs` says it is a backup.
+/// Never through a link, which could lead to another backup's.
+fn is_card_backup(path: &Path, dirs: &[String]) -> bool {
+    let tag = path.at(&BackupRel::fixed(PHONE_TAG));
+    let sums = path.at(&BackupRel::fixed(CHECKSUMS));
+    let on_card = |file: &BackupRel| {
+        file.as_str()
+            .split_once('/')
+            .is_some_and(|(top, _)| top.starts_with("storage_") && dirs.iter().any(|d| d == top))
+    };
+    disk::is_plain_file(&tag) && tag_of(path).is_ok_and(|tag| tag.is_some())
         || has_run(path)
-        || load_sums(path).is_ok_and(|sums| sums.keys().any(|k| k.as_str().starts_with("storage_")))
+        || disk::is_plain_file(&sums) && load_sums(path).is_ok_and(|sums| sums.keys().any(on_card))
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
@@ -131,7 +139,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     let files = dirs
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"))
-        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path);
+        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs);
     let apps = dirs.iter().any(|n| n == "apps");
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
@@ -237,7 +245,10 @@ mod tests {
     fn a_folder_with_only_a_card_is_a_backup_when_something_of_ours_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let sum = "a".repeat(64);
-        let files: [(&str, String, bool); 7] = [
+        let files: [(&str, String, bool); 9] = [
+            // Sums of the user's own files, none of them in that folder.
+            (CHECKSUMS, format!("{sum}  storage_notes.txt\n"), false),
+            (CHECKSUMS, format!("{sum}  storage_other/a.jpg\n"), false),
             ("report.txt", "Phone Backup".into(), false),
             ("errors.log", "x".into(), false),
             (CHECKSUMS, format!("{sum}  files/a.jpg\n"), false),
@@ -257,6 +268,25 @@ mod tests {
             assert_eq!(found.is_some(), listed, "{n}: {name}");
             assert!(found.is_none_or(|f| f.files && !f.apps), "{n}: {name}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_backups_marks_makes_no_card_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (real, mine) = (dir.path().join("Pixel_A"), dir.path().join("Mine"));
+        for d in [&real, &mine] {
+            fs::create_dir_all(d.join("storage_photos")).unwrap();
+        }
+        fs::write(real.join(PHONE_TAG), format!("{}\nPixel\n", "b".repeat(32))).unwrap();
+        let sums = format!("{}  storage_photos/a.jpg\n", "a".repeat(64));
+        fs::write(real.join(CHECKSUMS), sums).unwrap();
+        fs::write(mine.join(REPORT), "my own").unwrap();
+        for name in [PHONE_TAG, CHECKSUMS] {
+            std::os::unix::fs::symlink(real.join(name), mine.join(name)).unwrap();
+        }
+
+        assert!(saved(&real).is_some() && saved(&mine).is_none());
     }
 
     #[test]
