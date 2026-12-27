@@ -45,15 +45,135 @@ fn uses_phone(job: Job) -> bool {
     matches!(job, Job::Backup | Job::Restore)
 }
 
-/// adb is ready when the look saw a phone through it; otherwise ask, which may take seconds.
-pub(crate) fn adb_after_look(
-    phones: &[Phone],
-    ask: impl FnOnce() -> phone::AdbState,
-) -> phone::AdbState {
-    if phones.iter().any(|p| matches!(p, Phone::Adb { .. })) {
-        phone::AdbState::Ready
-    } else {
-        ask()
+/// How long an adb answer that is not ready stands before adb is asked again on its own.
+const ASK_ADB_AGAIN: Duration = Duration::from_secs(60);
+
+/// What the phone watch knows of adb: the last answer, when it was asked, the adb found ready
+/// and the state last sent to the window. One rule decides when to ask.
+#[derive(Default)]
+pub(crate) struct AdbAsk {
+    state: Option<phone::AdbState>,
+    at: Option<Instant>,
+    /// The adb `adb_path()` gave when it was last found ready, with its files' times.
+    ready: Option<(PathBuf, Vec<std::time::SystemTime>)>,
+    sent: Option<phone::AdbState>,
+}
+
+impl AdbAsk {
+    /// The state to send for a look at `now`, if any. `seen` says a phone is listed over adb,
+    /// `moved` that a device came or went, and `forced` that the window asked for an answer in
+    /// any case. `adb_now` gives the adb `adb_path()` gives now and the times of its files;
+    /// `ask` asks how adb is. A phone seen over adb does not prove our adb starts: Ready is
+    /// said without asking only while the adb `adb_path()` gives is the one found ready here
+    /// and unchanged. The first TooSlow is asked a second time before it is believed. An answer
+    /// that is not ready is asked again only when forced, when a device came or went, or a
+    /// minute later.
+    pub(crate) fn look(
+        &mut self,
+        now: Instant,
+        seen: bool,
+        moved: bool,
+        forced: bool,
+        adb_now: impl Fn() -> Option<(PathBuf, Vec<std::time::SystemTime>)>,
+        mut ask: impl FnMut() -> phone::AdbState,
+    ) -> Option<phone::AdbState> {
+        let current = adb_now();
+        if seen && !forced && self.ready.is_some() && self.ready == current {
+            return self.say(phone::AdbState::Ready, forced);
+        }
+        let due = forced
+            || moved
+            || match &self.state {
+                None => true,
+                Some(phone::AdbState::Ready) => true,
+                Some(_) => self
+                    .at
+                    .is_none_or(|at| now.saturating_duration_since(at) >= ASK_ADB_AGAIN),
+            };
+        if !due {
+            return None;
+        }
+        let mut answer = || caught(&mut ask).unwrap_or_else(phone::AdbState::CannotStart);
+        let mut state = answer();
+        if state == phone::AdbState::TooSlow {
+            state = answer();
+        }
+        self.ready = (state == phone::AdbState::Ready).then(adb_now).flatten();
+        self.state = Some(state.clone());
+        self.at = Some(now);
+        self.say(state, forced)
+    }
+
+    fn say(&mut self, state: phone::AdbState, forced: bool) -> Option<phone::AdbState> {
+        let changed = self.sent.as_ref() != Some(&state);
+        if !changed && !forced {
+            return None;
+        }
+        self.sent = Some(state.clone());
+        Some(state)
+    }
+}
+
+/// The phone watch's memory across looks: the phones last sent and the rule for adb. Kept apart from `watch_phones` so tests can feed it answers without adb.
+#[derive(Default)]
+pub(crate) struct Looker {
+    /// None after a look that was not made or failed: the next is sent whatever it finds.
+    phones: Option<Vec<Phone>>,
+    adb: AdbAsk,
+}
+
+/// What tells the devices in `phones` apart for one coming or going: not a battery level.
+fn device_ids(phones: &[Phone]) -> Vec<(u8, String, Option<String>)> {
+    let mut ids: Vec<_> = phones
+        .iter()
+        .map(|p| match p {
+            Phone::Adb { serial, .. } => (0, serial.clone(), None),
+            Phone::Unauthorized => (1, String::new(), None),
+            Phone::Stuck => (2, String::new(), None),
+            Phone::NoPermission => (3, String::new(), None),
+            Phone::Mtp { name, serial } => (4, name.clone(), serial.clone()),
+            Phone::UsbFailed => (5, String::new(), None),
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+impl Looker {
+    /// One look for phones: sends the phones as soon as they are found, then decides about adb.
+    /// `forced` asks for an adb answer in any case, also when the look for phones fails: the
+    /// window waits for it. While `busy` a job uses the phone, and may change what the list
+    /// shows, such as the battery, so nothing is looked at. Returns whether a phone over adb is
+    /// there, for how often its battery is read again.
+    pub(crate) fn look(
+        &mut self,
+        busy: bool,
+        forced: bool,
+        find: impl FnOnce() -> Vec<Phone>,
+        adb_now: impl Fn() -> Option<(PathBuf, Vec<std::time::SystemTime>)>,
+        ask: impl FnMut() -> phone::AdbState,
+        send: &mut dyn FnMut(Msg),
+    ) -> bool {
+        let found = if busy { None } else { caught(find).ok() };
+        let moved = self.phones.as_deref().map(device_ids) != found.as_deref().map(device_ids);
+        if let Some(phones) = &found
+            && self.phones != found
+        {
+            send(Msg::Phones(phones.clone()));
+        }
+        let seen = found
+            .iter()
+            .flatten()
+            .any(|p| matches!(p, Phone::Adb { .. }));
+        if (found.is_some() || forced)
+            && let Some(state) = self
+                .adb
+                .look(Instant::now(), seen, moved, forced, adb_now, ask)
+        {
+            send(Msg::Adb(state, forced));
+        }
+        self.phones = found;
+        seen
     }
 }
 
@@ -1011,8 +1131,8 @@ pub(crate) fn space_unknown_lines(said: &str) -> Vec<String> {
 }
 
 /// A warning about the ADB phone `serial` of `model`: with more than one phone its model goes
-/// first, and the end of its serial when another of `models` is the same, so the user knows
-/// which phone it is about.
+/// first, and its whole serial when another of `models` is the same, so the user knows which
+/// phone it is about (Wi-Fi serials end in the port, the same for both).
 pub(crate) fn named_warning(words: &str, serial: &str, model: &str, models: &[&str]) -> String {
     if models.len() < 2 {
         return words.to_string();
@@ -1020,9 +1140,7 @@ pub(crate) fn named_warning(words: &str, serial: &str, model: &str, models: &[&s
     if models.iter().filter(|m| **m == model).count() < 2 {
         return format!("{model}: {words}");
     }
-    let skip = serial.chars().count().saturating_sub(4);
-    let end: String = serial.chars().skip(skip).collect();
-    format!("{model} (…{end}): {words}")
+    format!("{model} ({serial}): {words}")
 }
 
 /// Adds the note a finished backup keeps when the phone refused to stay awake: as before,
@@ -1204,30 +1322,6 @@ impl Paced {
     }
 }
 
-/// One look for phones, by `look`, each time something may have changed: what it found when
-/// that differs from `last`.
-/// While `busy` a job uses the phone, and may change what the list shows, such as the battery,
-/// so nothing is looked at and the next look is sent whatever it finds. A look that fails inside
-/// counts the same, so a bad answer from one phone never ends the looking.
-pub(crate) fn new_look<T: PartialEq + Clone>(
-    busy: bool,
-    last: &mut Option<T>,
-    look: impl FnOnce() -> T,
-) -> Option<T> {
-    let seen = if busy { None } else { caught(look).ok() };
-    match seen {
-        Some(seen) if last.as_ref() != Some(&seen) => {
-            *last = Some(seen.clone());
-            Some(seen)
-        }
-        Some(_) => None,
-        None => {
-            *last = None;
-            None
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1319,6 +1413,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.phones.as_mut().unwrap().push(Phone::Mtp {
             name: "Pixel".into(),
+            serial: None,
         });
         let pick = Pick {
             files: false,
@@ -1379,6 +1474,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![Phone::Mtp {
             name: "Pixel".into(),
+            serial: None,
         }]);
         let before = app.job_id;
         let pick = Pick {
@@ -2267,7 +2363,7 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.auto_said = Some("Galaxy A14 already backed up by itself today.".into());
 
-        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(Vec::new()));
 
         assert_eq!(app.auto_said, None);
     }
@@ -2770,13 +2866,13 @@ mod tests {
         app.auto.clear();
         app.phones = Some(vec![first.clone()]);
         app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
-        app.on_msg(Msg::Phones(vec![second.clone()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![second.clone()]));
         assert_eq!(app.auto_said, None, "a swap clears the old phone's words");
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some("Still about R58M.".into());
-        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![first.clone()]));
         assert_eq!(
             app.auto_said.as_deref(),
             Some("Still about R58M."),
@@ -2787,7 +2883,7 @@ mod tests {
         app.auto.clear();
         app.phones = Some(Vec::new());
         app.auto_said = Some(auto::Wait::Gone.words("Galaxy A14"));
-        app.on_msg(Msg::Phones(vec![first], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![first]));
         assert_eq!(app.auto_said, None, "Gone goes once a phone is plugged in");
     }
 
@@ -2800,19 +2896,19 @@ mod tests {
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some(auto::Wait::MorePhones.words(""));
-        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![first.clone()]));
         assert_eq!(app.auto_said, None, "the more-phones word goes");
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some("Another word.".into());
-        app.on_msg(Msg::Phones(vec![first.clone()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![first.clone()]));
         assert_eq!(app.auto_said.as_deref(), Some("Another word."));
 
         let mut app = plugged(None, &root, 0);
         app.phones = Some(vec![first.clone(), second.clone()]);
         app.auto_said = Some(auto::Wait::MorePhones.words(""));
-        app.on_msg(Msg::Phones(vec![first, second], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![first, second]));
         assert_eq!(app.auto_said, Some(auto::Wait::MorePhones.words("")));
     }
 
@@ -2945,57 +3041,365 @@ mod tests {
         assert_eq!(counts(&paced.pass(folder(4), at(110))), [4]);
     }
 
+    type Stamp = (PathBuf, Vec<std::time::SystemTime>);
+
+    fn stamp(name: &str, secs: u64) -> Option<Stamp> {
+        Some((
+            PathBuf::from(name),
+            vec![std::time::UNIX_EPOCH + Duration::from_secs(secs)],
+        ))
+    }
+
+    fn tag(m: &Msg) -> &'static str {
+        match m {
+            Msg::Phones(..) => "phones",
+            Msg::Adb(..) => "adb",
+            _ => "other",
+        }
+    }
+
+    #[test]
+    fn the_phones_are_sent_before_adb_is_asked_and_answered() {
+        let order = std::rc::Rc::new(std::cell::RefCell::new(Vec::<&'static str>::new()));
+        let mut looker = Looker::default();
+        let mut send = |m: Msg| order.borrow_mut().push(tag(&m));
+        let seen = order.clone();
+
+        let there = looker.look(
+            false,
+            false,
+            || {
+                vec![Phone::Mtp {
+                    name: "Jo".into(),
+                    serial: None,
+                }]
+            },
+            || None,
+            || {
+                seen.borrow_mut().push("ask");
+                phone::AdbState::Missing
+            },
+            &mut send,
+        );
+
+        assert!(!there);
+        assert_eq!(*order.borrow(), ["phones", "ask", "adb"]);
+    }
+
+    #[test]
+    fn a_forced_answer_is_sent_even_when_phones_and_adb_did_not_change() {
+        let mut looker = Looker::default();
+        let msgs = std::cell::RefCell::new(Vec::new());
+        let mut send = |m: Msg| msgs.borrow_mut().push(tag(&m));
+        let find = || {
+            vec![Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            }]
+        };
+        let asked = std::cell::Cell::new(0);
+        let mut ask = || {
+            asked.set(asked.get() + 1);
+            phone::AdbState::Missing
+        };
+        looker.look(false, false, find, || None, &mut ask, &mut send);
+        assert_eq!(*msgs.borrow(), ["phones", "adb"]);
+        msgs.borrow_mut().clear();
+
+        looker.look(false, false, find, || None, &mut ask, &mut send);
+        assert!(msgs.borrow().is_empty());
+        assert_eq!(asked.get(), 1, "a broken adb is not asked at every look");
+
+        looker.look(false, true, find, || None, &mut ask, &mut send);
+        assert_eq!(
+            *msgs.borrow(),
+            ["adb"],
+            "an answer in any case, though nothing changed"
+        );
+        assert_eq!(asked.get(), 2);
+    }
+
+    #[test]
+    fn a_forced_look_answers_for_adb_even_when_it_fails() {
+        let mut looker = Looker::default();
+        let mut said = Vec::new();
+
+        looker.look(
+            false,
+            true,
+            || panic!("bad list"),
+            || None,
+            || phone::AdbState::Missing,
+            &mut |m| said.push(m),
+        );
+        looker.look(
+            false,
+            true,
+            Vec::new,
+            || None,
+            || panic!("bad answer"),
+            &mut |m| said.push(m),
+        );
+
+        assert!(
+            matches!(
+                &said[..],
+                [
+                    Msg::Adb(phone::AdbState::Missing, true),
+                    Msg::Phones(_),
+                    Msg::Adb(phone::AdbState::CannotStart(why), true)
+                ] if why.contains("bad answer")
+            ),
+            "the window waits for an answer: {:?}",
+            said.iter().map(tag).collect::<Vec<_>>()
+        );
+    }
+
     #[test]
     fn looking_for_phones_goes_on_after_a_look_fails() {
-        let mut last = None;
-
-        assert_eq!(new_look(false, &mut last, || 1), Some(1));
-        assert_eq!(new_look(false, &mut last, || 1), None);
-        assert_eq!(
-            new_look(false, &mut last, || -> u8 { panic!("bad answer") }),
-            None
+        let mut looker = Looker::default();
+        let msgs = std::cell::RefCell::new(Vec::new());
+        let mut send = |m: Msg| msgs.borrow_mut().push(tag(&m));
+        let mtp = || {
+            vec![Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            }]
+        };
+        looker.look(
+            false,
+            false,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
         );
-        assert_eq!(new_look(false, &mut last, || 1), Some(1));
-        assert_eq!(new_look(true, &mut last, || 2), None);
-        assert_eq!(new_look(false, &mut last, || 1), Some(1));
+        assert_eq!(*msgs.borrow(), ["phones", "adb"]);
+        msgs.borrow_mut().clear();
+        looker.look(
+            false,
+            false,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert!(msgs.borrow().is_empty());
+
+        looker.look(
+            false,
+            false,
+            || -> Vec<Phone> { panic!("bad answer") },
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert!(msgs.borrow().is_empty());
+        looker.look(
+            false,
+            false,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert_eq!(
+            *msgs.borrow(),
+            ["phones"],
+            "phones come again after a failed look"
+        );
+        msgs.borrow_mut().clear();
+
+        looker.look(
+            false,
+            true,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert_eq!(*msgs.borrow(), ["adb"]);
+        msgs.borrow_mut().clear();
+        looker.look(
+            true,
+            false,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert!(msgs.borrow().is_empty());
+        looker.look(
+            false,
+            false,
+            mtp,
+            || None,
+            || phone::AdbState::Missing,
+            &mut send,
+        );
+        assert_eq!(*msgs.borrow(), ["phones"], "phones come again after busy");
     }
 
     #[test]
-    fn a_look_that_found_a_phone_over_adb_asks_nothing_about_adb() {
-        let asked = std::cell::Cell::new(false);
-        let state = adb_after_look(&[adb_phone("S1", "Pixel 8")], || {
-            asked.set(true);
-            phone::AdbState::Missing
-        });
-        assert_eq!(state, phone::AdbState::Ready);
-        assert!(!asked.get(), "a phone over adb already shows it works");
+    fn a_phone_over_adb_does_not_prove_our_adb_starts() {
+        let mut adb = AdbAsk::default();
+        let mut asked = 0;
+        let state = adb.look(
+            Instant::now(),
+            true,
+            true,
+            false,
+            || stamp("ours", 1),
+            || {
+                asked += 1;
+                phone::AdbState::CannotStart("blocked".into())
+            },
+        );
 
-        let state = adb_after_look(&[Phone::Mtp { name: "Jo".into() }], || {
-            asked.set(true);
-            phone::AdbState::Missing
-        });
-        assert_eq!(state, phone::AdbState::Missing);
-        assert!(asked.get(), "without a phone over adb it asks");
+        assert_eq!(asked, 1, "a phone listed by another server still asks ours");
+        assert_eq!(state, Some(phone::AdbState::CannotStart("blocked".into())));
     }
 
     #[test]
-    fn a_look_reaches_the_window_when_only_adb_changed() {
-        let mut last = None;
-        let phone = adb_phone("S1", "Pixel 8");
-        let seen = |state| (vec![phone.clone()], state);
-
-        let adb = |found: Option<(Vec<Phone>, phone::AdbState)>| found.map(|p| p.1);
-        assert_eq!(
-            adb(new_look(false, &mut last, || seen(phone::AdbState::Ready))),
-            Some(phone::AdbState::Ready)
+    fn a_phone_over_adb_is_ready_without_asking_only_when_our_adb_was_found_ready_unchanged() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let ready = adb.look(
+            now,
+            false,
+            true,
+            false,
+            || stamp("ours", 1),
+            || {
+                asked += 1;
+                phone::AdbState::Ready
+            },
         );
-        assert!(new_look(false, &mut last, || seen(phone::AdbState::Ready)).is_none());
+        assert_eq!(ready, Some(phone::AdbState::Ready));
+        assert_eq!(asked, 1);
+
+        let same = adb.look(
+            now + Duration::from_secs(2),
+            true,
+            false,
+            false,
+            || stamp("ours", 1),
+            || panic!("known ready and unchanged, not asked"),
+        );
+        assert_eq!(same, None);
+        assert_eq!(asked, 1);
+
+        let changed = adb.look(
+            now + Duration::from_secs(4),
+            true,
+            false,
+            false,
+            || stamp("ours", 2),
+            || {
+                asked += 1;
+                phone::AdbState::CannotStart("blocked".into())
+            },
+        );
         assert_eq!(
-            adb(new_look(false, &mut last, || seen(
+            changed,
+            Some(phone::AdbState::CannotStart("blocked".into()))
+        );
+        assert_eq!(asked, 2, "changed files are asked again");
+    }
+
+    #[test]
+    fn a_state_that_goes_ready_too_slow_ready_ends_ready() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let answers = std::cell::RefCell::new(
+            [
+                phone::AdbState::Ready,
+                phone::AdbState::TooSlow,
+                phone::AdbState::Ready,
+            ]
+            .into_iter(),
+        );
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            answers.borrow_mut().next().unwrap()
+        };
+
+        let first = adb.look(now, false, true, false, || stamp("ours", 1), &mut ask);
+        let second = adb.look(
+            now + Duration::from_secs(2),
+            false,
+            false,
+            false,
+            || stamp("ours", 1),
+            &mut ask,
+        );
+
+        assert_eq!(first, Some(phone::AdbState::Ready));
+        assert_eq!(second, None, "Ready is unchanged, so no new message");
+        assert_eq!(asked, 3, "the first TooSlow was asked a second time");
+        assert_eq!(adb.state, Some(phone::AdbState::Ready));
+    }
+
+    #[test]
+    fn a_too_slow_asked_twice_is_believed() {
+        let mut adb = AdbAsk::default();
+        let mut asked = 0;
+        let state = adb.look(
+            Instant::now(),
+            false,
+            true,
+            false,
+            || None,
+            || {
+                asked += 1;
                 phone::AdbState::TooSlow
-            ))),
-            Some(phone::AdbState::TooSlow)
+            },
         );
+
+        assert_eq!(asked, 2);
+        assert_eq!(state, Some(phone::AdbState::TooSlow));
+    }
+
+    #[test]
+    fn a_broken_adb_is_asked_at_most_once_a_minute_without_a_reason() {
+        let mut adb = AdbAsk::default();
+        let start = Instant::now();
+        let asked = std::cell::Cell::new(0);
+        let mut ask = || {
+            asked.set(asked.get() + 1);
+            phone::AdbState::Missing
+        };
+        let mut look = |at: u64, moved: bool, forced: bool| {
+            adb.look(
+                start + Duration::from_secs(at),
+                false,
+                moved,
+                forced,
+                || None,
+                &mut ask,
+            )
+        };
+
+        assert_eq!(look(0, true, false), Some(phone::AdbState::Missing));
+        assert_eq!(asked.get(), 1);
+        for secs in [2, 4, 6, 8] {
+            assert_eq!(look(secs, false, false), None);
+        }
+        assert_eq!(asked.get(), 1, "not asked again at every look");
+
+        assert_eq!(look(10, true, false), None);
+        assert_eq!(asked.get(), 2, "a device came or went");
+        for secs in [12, 14, 16, 18] {
+            assert_eq!(look(secs, false, false), None);
+        }
+        assert_eq!(look(20, false, true), Some(phone::AdbState::Missing));
+        assert_eq!(asked.get(), 3, "Check again or Get adb asks in any case");
+        assert_eq!(look(60, false, false), None);
+        assert_eq!(asked.get(), 3, "less than a minute after it was asked");
+        assert_eq!(look(80, false, false), None);
+        assert_eq!(asked.get(), 4, "a minute later");
     }
 
     fn summary(name: &str) -> Summary {
@@ -3139,7 +3543,27 @@ mod tests {
         let name = |models: &[&str]| named_warning("warn", "R58M1234", "Pixel 8", models);
         assert_eq!(name(&["Pixel 8"]), "warn");
         assert_eq!(name(&["Pixel 8", "Galaxy S23"]), "Pixel 8: warn");
-        assert_eq!(name(&["Pixel 8", "Pixel 8"]), "Pixel 8 (…1234): warn");
+        assert_eq!(name(&["Pixel 8", "Pixel 8"]), "Pixel 8 (R58M1234): warn");
+    }
+
+    #[test]
+    fn two_phones_of_one_model_on_wifi_get_their_whole_serial_in_a_warning() {
+        let a = named_warning(
+            "warn",
+            "192.168.1.5:5555",
+            "Pixel 8",
+            &["Pixel 8", "Pixel 8"],
+        );
+        let b = named_warning(
+            "warn",
+            "192.168.1.6:5555",
+            "Pixel 8",
+            &["Pixel 8", "Pixel 8"],
+        );
+
+        assert_ne!(a, b);
+        assert!(a.contains("192.168.1.5:5555"), "{a}");
+        assert!(b.contains("192.168.1.6:5555"), "{b}");
     }
 
     #[test]

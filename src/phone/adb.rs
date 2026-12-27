@@ -62,7 +62,6 @@ pub(crate) fn state_at(adb: &Path) -> AdbState {
 
 /// `adb version` on `adb`, with no console window on Windows.
 fn version_command(adb: &Path) -> Command {
-    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut c = Command::new(adb);
     c.arg("version");
     #[cfg(windows)]
@@ -163,6 +162,13 @@ fn file_time(path: &Path) -> Option<SystemTime> {
         .ok()
         .filter(std::fs::Metadata::is_file)
         .and_then(|m| m.modified().ok())
+}
+
+/// The adb [`adb_path`] gives now, with when its files last changed; None when none is found.
+pub fn adb_now() -> Option<(PathBuf, Vec<SystemTime>)> {
+    let adb = adb_path()?;
+    let times = adb_file_times(&adb)?;
+    Some((adb, times))
 }
 
 /// The files an adb folder must hold: adb itself and, on Windows, the DLLs it loads from its

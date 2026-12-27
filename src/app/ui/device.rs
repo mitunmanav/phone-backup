@@ -40,7 +40,7 @@ pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
 ];
 
 /// After "Check again" with no usable adb in the folders looked in.
-const NOT_FOUND_YET: &str = "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it.";
+pub(crate) const NOT_FOUND_YET: &str = "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it.";
 
 /// Says a check of adb is under way, in place of "Check again".
 pub(crate) const CHECKING_ADB: &str = "Checking adb…";
@@ -88,71 +88,39 @@ impl App {
         adb_trouble(&self.adb)
     }
 
-    /// Takes adb's state from a worker. Why a download failed stays until adb is ready: with one
+    /// Takes adb's state from the look. Why a download failed stays until adb is ready: with one
     /// there that does not start, nothing else would say it.
     pub(crate) fn set_adb(&mut self, adb: phone::AdbState) {
         let missing = adb == phone::AdbState::Missing;
         let not_there = self.adb_err.as_deref() == Some(NOT_FOUND_YET);
         self.adb = adb;
-        self.adb_gen += 1;
         if self.adb_ok() || not_there && !missing {
             self.adb_err = None;
         }
     }
 
-    /// "Check again": asks adb off the window's thread, then looks for phones again.
+    /// "Check again": tells the look to look now and answer about adb in any case. Never while
+    /// a job, a tool or "Get adb" holds the look, so the answer cannot wait for ever.
     pub(crate) fn check_adb_again(&mut self) {
-        self.check_adb_with(phone::adb_state);
-    }
-
-    /// [`App::check_adb_again`] with `look` standing in for [`phone::adb_state`]. One check runs
-    /// at a time; its answer is dropped if a newer state arrived meanwhile.
-    pub(crate) fn check_adb_with(
-        &mut self,
-        look: impl FnOnce() -> phone::AdbState + Send + 'static,
-    ) {
-        if self.adb_checking || self.adb_working {
+        if self.adb_checking || self.lookout.is_busy() {
             return;
         }
         self.adb_checking = true;
-        self.adb_check += 1;
-        let (asked, version) = (self.adb_check, self.adb_gen);
-        self.later(look, move |app, r| app.adb_checked(asked, version, r));
-        self.lookout.look_again();
+        self.adb_check_pressed = true;
+        self.lookout.ask_adb();
     }
 
-    fn adb_checked(&mut self, asked: u64, version: u64, r: Result<phone::AdbState, String>) {
-        if asked != self.adb_check {
-            return;
-        }
-        self.adb_checking = false;
-        if version != self.adb_gen {
-            return;
-        }
-        match r {
-            Ok(adb) => {
-                self.set_adb(adb);
-                if self.adb_err.is_some() {
-                    let missing = self.adb == phone::AdbState::Missing;
-                    self.adb_err = missing.then(|| NOT_FOUND_YET.into());
-                }
-            }
-            Err(e) => self.adb_err = Some(e),
-        }
-    }
-
-    /// "Get adb": downloads it off the window's thread, then asks how adb is now.
+    /// "Get adb": downloads it off the window's thread. The look then answers about adb.
     fn get_adb(&mut self) {
-        self.get_adb_with(phone::get_adb, phone::adb_state);
+        self.get_adb_with(phone::get_adb);
     }
 
-    /// [`App::get_adb`] with stand-ins for the download and for asking how adb is afterwards.
+    /// [`App::get_adb`] with a stand-in for the download.
     pub(crate) fn get_adb_with(
         &mut self,
         download: impl FnOnce() -> Result<(), String> + Send + 'static,
-        state: impl FnOnce() -> phone::AdbState + Send + 'static,
     ) {
-        if self.adb_working {
+        if self.adb_working || self.adb_checking {
             return;
         }
         self.adb_working = true;
@@ -161,10 +129,22 @@ impl App {
         let (tx, ctx) = (self.tx.clone(), self.ctx.clone());
         thread::spawn(move || {
             let got = crate::jobs::caught(download).and_then(|r| r);
-            let adb = crate::jobs::caught(state).unwrap_or_else(phone::AdbState::CannotStart);
-            let _ = tx.send(Event::Msg(0, Msg::GotAdb(got, adb)));
+            let _ = tx.send(Event::Msg(0, Msg::GotAdb(got)));
             ctx.request_repaint();
         });
+    }
+
+    /// "Check again", or "Checking adb…" while the look answers. Off, with what the other
+    /// buttons say, while a job, a tool or "Get adb" holds the look.
+    pub(crate) fn check_adb_button(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        if self.adb_checking {
+            checking_adb(ui);
+        } else if quiet(ui, t, "Check again", !self.lookout.is_busy())
+            .on_disabled_hover_text("Wait for the job to finish.")
+            .clicked()
+        {
+            self.check_adb_again();
+        }
     }
 
     /// (model, Wi-Fi?) of each ADB phone, and the name of a phone in File transfer mode.
@@ -178,10 +158,19 @@ impl App {
             })
             .collect();
         let mtp = phones.clone().find_map(|p| match p {
-            Phone::Mtp { name } => Some(name.clone()),
+            Phone::Mtp { name, .. } => Some(name.clone()),
             _ => None,
         });
         (adb, mtp)
+    }
+
+    /// The phone in File transfer mode, by its name and the serial that tells two of that name
+    /// apart.
+    pub(crate) fn mtp_phone(&self) -> Option<(String, Option<String>)> {
+        self.phones.iter().flatten().find_map(|p| match p {
+            Phone::Mtp { name, serial } => Some((name.clone(), serial.clone())),
+            _ => None,
+        })
     }
 
     /// True when more than one phone is in File transfer mode: a backup refuses to guess one.
@@ -266,11 +255,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             // Only while adb is not ready: once found, checking again would show no change.
             if !self.adb_ok() && !self.adb_working {
-                if self.adb_checking {
-                    checking_adb(ui);
-                } else if quiet(ui, t, "Check again", true).clicked() {
-                    self.check_adb_again();
-                }
+                self.check_adb_button(ui, t);
             }
             if quiet(ui, t, "Connect over Wi-Fi…", !busy)
                 .on_disabled_hover_text("Wait for the job to finish.")
@@ -364,13 +349,17 @@ impl App {
         });
         let get = ui
             .add_enabled(
-                self.adb_agreed,
+                self.adb_agreed && !self.adb_checking,
                 egui::Button::new(phone_backup::by_system!(
                     "Get adb (8 MB)",
                     "Get adb (10 MB)"
                 )),
             )
-            .on_disabled_hover_text("Agree to Google's terms first");
+            .on_disabled_hover_text(if self.adb_checking {
+                CHECKING_ADB
+            } else {
+                "Agree to Google's terms first"
+            });
         if get.clicked() {
             self.get_adb();
         }
@@ -387,11 +376,6 @@ impl App {
             steps(ui, t, &by_hand(beside));
             if !beside && let Some(dir) = disk::tools_dir() {
                 ui.add(egui::Label::new(dir.display().to_string()).selectable(true));
-            }
-            if self.adb_checking {
-                checking_adb(ui);
-            } else if quiet(ui, t, "Check again", true).clicked() {
-                self.check_adb_again();
             }
         }
     }
@@ -434,7 +418,10 @@ mod tests {
 
     #[test]
     fn two_phones_in_file_transfer_mode_are_seen_as_two() {
-        let mtp = |name: &str| Phone::Mtp { name: name.into() };
+        let mtp = |name: &str| Phone::Mtp {
+            name: name.into(),
+            serial: None,
+        };
 
         let two = app_with(vec![mtp("A"), mtp("B")]);
         let one = app_with(vec![mtp("A")]);
@@ -452,91 +439,127 @@ mod tests {
     }
 
     #[test]
-    fn check_again_answers_even_when_adb_is_still_missing() {
+    fn check_again_asks_the_look_to_answer_in_any_case_twice() {
         let mut app = app_with(vec![]);
         app.adb = phone::AdbState::Missing;
         app.adb_err = Some("Cannot save".into());
 
-        app.check_adb_with(|| phone::AdbState::Missing);
-        assert!(app.adb_checking, "it shows that it is checking");
-        apply_next(&mut app);
+        for _ in 0..2 {
+            app.check_adb_again();
+            assert!(app.adb_checking, "it shows that it is checking");
+            assert!(app.lookout.take_ask_adb(), "the look is told to answer");
+            app.on_msg(Msg::Adb(phone::AdbState::Missing, true));
 
-        assert!(!app.adb_checking);
-        assert_eq!(app.adb, phone::AdbState::Missing);
-        assert_eq!(app.adb_err.as_deref(), Some(NOT_FOUND_YET));
+            assert!(!app.adb_checking);
+            assert_eq!(app.adb, phone::AdbState::Missing);
+            assert_eq!(app.adb_err.as_deref(), Some(NOT_FOUND_YET));
+        }
     }
 
     #[test]
-    fn check_again_runs_one_at_a_time() {
+    fn check_again_while_the_look_is_answering_asks_no_second_time() {
         let mut app = app_with(vec![]);
         app.adb = phone::AdbState::Missing;
-        let (started_tx, started_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.check_adb_with(move || {
-            started_tx.send(()).unwrap();
-            go_rx.recv().unwrap();
-            phone::AdbState::Ready
-        });
-        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-        let asked = app.adb_check;
 
-        app.check_adb_with(|| panic!("a second check must not run"));
-        assert_eq!(app.adb_check, asked);
+        app.check_adb_again();
+        assert!(app.lookout.take_ask_adb());
+        app.check_adb_again();
+
         assert!(app.adb_checking);
-
-        go_tx.send(()).unwrap();
-        apply_next(&mut app);
-        assert!(!app.adb_checking);
-        assert_eq!(app.adb, phone::AdbState::Ready);
-    }
-
-    #[test]
-    fn a_late_check_answer_does_not_undo_a_newer_state() {
-        let mut app = app_with(vec![]);
-        app.adb = phone::AdbState::Missing;
-        let (started_tx, started_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.check_adb_with(move || {
-            started_tx.send(()).unwrap();
-            go_rx.recv().unwrap();
-            phone::AdbState::Missing
-        });
-        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
-
-        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::TooSlow));
-        go_tx.send(()).unwrap();
-        apply_next(&mut app);
-
-        assert_eq!(app.adb, phone::AdbState::TooSlow);
-        assert!(!app.adb_checking);
-    }
-
-    #[test]
-    fn getting_adb_succeeded_says_adb_is_ready_and_frees_the_lookout() {
-        let mut app = app_with(vec![]);
-        app.adb = phone::AdbState::Missing;
-        let order = Arc::new(std::sync::Mutex::new(Vec::<&str>::new()));
-        let (a, b) = (order.clone(), order.clone());
-
-        app.get_adb_with(
-            move || {
-                a.lock().unwrap().push("get");
-                Ok(())
-            },
-            move || {
-                b.lock().unwrap().push("state");
-                phone::AdbState::Ready
-            },
+        assert!(
+            !app.lookout.take_ask_adb(),
+            "one check waits for one answer"
         );
+        app.on_msg(Msg::Adb(phone::AdbState::TooSlow, true));
+        assert!(!app.adb_checking);
+        assert_eq!(app.adb, phone::AdbState::TooSlow);
+    }
+
+    #[test]
+    fn an_answer_of_a_look_begun_before_does_not_end_a_check() {
+        let mut app = app_with(vec![]);
+        app.adb = phone::AdbState::TooSlow;
+        app.get_adb_with(|| Ok(()));
+        apply_next(&mut app);
+
+        app.on_msg(Msg::Adb(phone::AdbState::Missing, false));
+        assert!(app.adb_checking, "the look has not told of the new adb yet");
+
+        app.on_msg(Msg::Adb(phone::AdbState::Ready, true));
+        assert!(!app.adb_checking && app.adb_ok());
+    }
+
+    #[test]
+    fn check_again_does_nothing_while_a_job_a_tool_or_get_adb_holds_the_look() {
+        for busy in 0..3 {
+            let mut app = app_with(vec![]);
+            app.adb = phone::AdbState::Missing;
+            match busy {
+                0 => {
+                    assert!(app.begin(Job::Backup));
+                }
+                1 => {
+                    app.tool_busy = Some("phone");
+                    app.sync_lookout();
+                }
+                _ => {
+                    app.adb_working = true;
+                    app.sync_lookout();
+                }
+            }
+            assert!(app.lookout.is_busy());
+
+            app.check_adb_again();
+
+            assert!(!app.adb_checking, "{busy}");
+            assert!(!app.lookout.take_ask_adb(), "{busy}");
+            match busy {
+                0 => app.busy.store(false, Ordering::Relaxed),
+                1 => app.tool_busy = None,
+                _ => app.adb_working = false,
+            }
+        }
+    }
+
+    #[test]
+    fn get_adb_refuses_while_adb_is_being_checked() {
+        let mut app = app_with(vec![]);
+        app.adb = phone::AdbState::Missing;
+        app.check_adb_again();
+
+        app.get_adb_with(|| panic!("must not download while adb is being checked"));
+
+        assert!(!app.adb_working);
+        assert!(app.rx.try_recv().is_err());
+        app.on_msg(Msg::Adb(phone::AdbState::Missing, true));
+        app.get_adb_with(|| Ok(()));
+        assert!(app.adb_working);
+        apply_next(&mut app);
+        assert!(!app.adb_working);
+    }
+
+    #[test]
+    fn getting_adb_succeeded_asks_the_look_to_answer_and_frees_it() {
+        let mut app = app_with(vec![]);
+        app.adb = phone::AdbState::Missing;
+        app.get_adb_with(|| Ok(()));
         assert!(app.adb_working);
         assert!(app.lookout.is_busy(), "phones wait while adb is got");
         apply_next(&mut app);
 
         assert!(!app.adb_working);
         assert!(!app.lookout.is_busy(), "looking for phones goes on");
+        assert_eq!(
+            app.adb,
+            phone::AdbState::Missing,
+            "the look has not answered"
+        );
+        assert!(app.adb_checking);
+        assert!(app.lookout.take_ask_adb(), "the look answers about adb");
+        app.on_msg(Msg::Adb(phone::AdbState::Ready, true));
         assert_eq!(app.adb, phone::AdbState::Ready);
         assert!(app.adb_err.is_none());
-        assert_eq!(*order.lock().unwrap(), ["get", "state"]);
+        assert!(!app.adb_checking);
     }
 
     #[test]
@@ -544,26 +567,27 @@ mod tests {
         for panicked in [false, true] {
             let mut app = app_with(vec![]);
             app.adb = phone::AdbState::Missing;
-            app.get_adb_with(
-                move || {
-                    if panicked {
-                        panic!("download boom");
-                    }
-                    Err("Cannot save".into())
-                },
-                || phone::AdbState::Missing,
-            );
+            app.get_adb_with(move || {
+                if panicked {
+                    panic!("download boom");
+                }
+                Err("Cannot save".into())
+            });
             assert!(app.lookout.is_busy());
             apply_next(&mut app);
 
             assert!(!app.adb_working);
             assert!(!app.lookout.is_busy());
-            assert_eq!(app.adb, phone::AdbState::Missing);
-            let err = app.adb_err.expect("the failure is said");
+            assert!(app.adb_checking, "the look answers for adb");
+            assert!(app.lookout.take_ask_adb());
+            let err = app.adb_err.clone().expect("the failure is said");
             assert!(
                 err.contains("Cannot save") || err.contains("download boom"),
                 "{err}"
             );
+            app.on_msg(Msg::Adb(phone::AdbState::Missing, true));
+            assert!(!app.adb_checking);
+            assert_eq!(app.adb_err.as_deref(), Some(err.as_str()));
         }
     }
 
@@ -572,15 +596,19 @@ mod tests {
         let blocked = || phone::AdbState::CannotStart("Access is denied.".into());
         let mut app = app_with(vec![]);
         app.adb = blocked();
-        app.get_adb_with(|| Err("Could not download adb".into()), blocked);
+        app.get_adb_with(|| Err("Could not download adb".into()));
         apply_next(&mut app);
         assert_eq!(app.adb_err.as_deref(), Some("Could not download adb"));
 
         // The look for phones that follows brings the same state.
-        app.set_adb(blocked());
-        assert!(app.adb_err.is_some());
-        app.check_adb_with(blocked);
-        apply_next(&mut app);
+        app.on_msg(Msg::Adb(blocked(), true));
+        assert_eq!(
+            app.adb_err.as_deref(),
+            Some("Could not download adb"),
+            "the download error stays"
+        );
+        app.check_adb_again();
+        app.on_msg(Msg::Adb(blocked(), true));
         assert!(app.adb_err.is_none(), "asked again, its state is the news");
         assert!(!app.adb_trouble().unwrap().contains(".."));
     }
@@ -590,11 +618,12 @@ mod tests {
         let mut app = app_with(vec![]);
         app.adb = phone::AdbState::Missing;
         app.adb_err = Some("old error".into());
-        app.get_adb_with(
-            || Ok(()),
-            || phone::AdbState::CannotStart("Access is denied. (os error 5)".into()),
-        );
+        app.get_adb_with(|| Ok(()));
         apply_next(&mut app);
+        app.on_msg(Msg::Adb(
+            phone::AdbState::CannotStart("Access is denied. (os error 5)".into()),
+            true,
+        ));
 
         assert!(!app.adb_working);
         assert!(!app.lookout.is_busy());
@@ -612,14 +641,11 @@ mod tests {
         let id = app.job_id;
         let (started_tx, started_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.get_adb_with(
-            move || {
-                started_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-                Ok(())
-            },
-            || phone::AdbState::Ready,
-        );
+        app.get_adb_with(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            Ok(())
+        });
         started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
 
         app.on_event(Event::End(id, End::Backup(Vec::new(), Vec::new())));
@@ -637,14 +663,11 @@ mod tests {
         let mut app = app_with(vec![]);
         let (started_tx, started_rx) = mpsc::channel();
         let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.get_adb_with(
-            move || {
-                started_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-                Ok(())
-            },
-            || phone::AdbState::Ready,
-        );
+        app.get_adb_with(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            Ok(())
+        });
         started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
         assert!(app.lookout.is_busy());
 
@@ -653,11 +676,56 @@ mod tests {
 
         go_tx.send(()).unwrap();
         apply_next(&mut app);
-        assert_eq!(app.adb, phone::AdbState::Ready);
         assert!(!app.adb_working);
         assert!(app.lookout.is_busy(), "the backup still uses the phone");
+        app.on_msg(Msg::Adb(phone::AdbState::Ready, true));
+        assert_eq!(app.adb, phone::AdbState::Ready);
 
         app.on_event(Event::End(id, End::Backup(Vec::new(), Vec::new())));
         assert!(!app.lookout.is_busy());
+    }
+
+    #[test]
+    fn a_tool_and_a_download_that_overlap_keep_the_lookout_busy_until_both_end() {
+        for download_first in [true, false] {
+            let mut app = app_with(vec![]);
+            let (started_tx, started_rx) = mpsc::channel();
+            let (go_tx, go_rx) = mpsc::channel::<()>();
+            app.get_adb_with(move || {
+                started_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                Ok(())
+            });
+            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let (tool_started_tx, tool_started_rx) = mpsc::channel();
+            let (tool_go_tx, tool_go_rx) = mpsc::channel::<()>();
+            app.run_tool("phone", move |_| {
+                tool_started_tx.send(()).unwrap();
+                tool_go_rx.recv().unwrap();
+                tools::Done::Text(Ok("done".into()))
+            });
+            tool_started_rx
+                .recv_timeout(Duration::from_secs(30))
+                .unwrap();
+            assert!(app.lookout.is_busy());
+
+            if download_first {
+                go_tx.send(()).unwrap();
+                apply_next(&mut app);
+                assert!(app.lookout.is_busy(), "the tool still works on the phone");
+                tool_go_tx.send(()).unwrap();
+                let done = app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                app.on_tool(done);
+                assert!(!app.lookout.is_busy());
+            } else {
+                tool_go_tx.send(()).unwrap();
+                let done = app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                app.on_tool(done);
+                assert!(app.lookout.is_busy(), "adb still downloads");
+                go_tx.send(()).unwrap();
+                apply_next(&mut app);
+                assert!(!app.lookout.is_busy());
+            }
+        }
     }
 }

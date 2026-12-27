@@ -41,6 +41,8 @@ pub struct Lookout {
     /// Taken by [`watch_phones`].
     rx: Arc<Mutex<Option<Receiver<Nudge>>>>,
     busy: Arc<AtomicBool>,
+    /// Asked to answer how adb is in any case, also when nothing changed.
+    ask_adb: Arc<AtomicBool>,
 }
 
 impl Default for Lookout {
@@ -50,6 +52,7 @@ impl Default for Lookout {
             tx,
             rx: Arc::new(Mutex::new(Some(rx))),
             busy: Arc::default(),
+            ask_adb: Arc::default(),
         }
     }
 }
@@ -71,6 +74,17 @@ impl Lookout {
     /// Looks at the list again now, as after adb was installed.
     pub fn look_again(&self) {
         let _ = self.tx.send(Nudge::Look);
+    }
+
+    /// Looks now and asks the watcher to answer how adb is in any case, also when nothing changed.
+    pub fn ask_adb(&self) {
+        self.ask_adb.store(true, Ordering::Relaxed);
+        self.look_again();
+    }
+
+    /// Takes whether the window asked for an adb answer in any case.
+    pub fn take_ask_adb(&self) -> bool {
+        self.ask_adb.swap(false, Ordering::Relaxed)
     }
 }
 

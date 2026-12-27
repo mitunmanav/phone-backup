@@ -353,7 +353,7 @@ enum RetryPlan {
     Nothing,
     AdbFolders(String),
     AdbFoldersAndSizes(String),
-    MtpFolders(String),
+    MtpFolders(String, Option<String>),
 }
 
 /// What the choose window shows for the folder list: its state, the folders with their sizes
@@ -918,21 +918,20 @@ impl App {
         let files_on = self.pick.saves_files();
         let apps_wanted = self.pick.apps;
         // Sizes are of the first phone: with more, they would say the wrong thing.
-        let measured = if adb.len() == 1 {
-            self.measured().map(|(apps, t)| {
-                (
-                    apps,
-                    t.map(|t| t.kinds.map(u64::from)),
-                    t.map_or(0, |t| u64::from(t.total)),
-                )
-            })
+        let (measured, file_count) = if adb.len() == 1 {
+            match self.measured() {
+                Some((apps, t)) => (
+                    Some((
+                        apps,
+                        t.map(|t| t.kinds.map(u64::from)),
+                        t.map_or(0, |t| u64::from(t.total)),
+                    )),
+                    t.map(|t| t.count),
+                ),
+                None => (None, None),
+            }
         } else {
-            None
-        };
-        let file_count = if adb.len() == 1 {
-            self.measured().and_then(|(_, t)| t.map(|t| t.count))
-        } else {
-            None
+            (None, None)
         };
         let drive_failing = self.drive_failing();
         let sizes_known = measured
@@ -2037,7 +2036,7 @@ impl App {
     fn folder_view(
         &self,
         serial: Option<&str>,
-        mtp: Option<&str>,
+        mtp: Option<(&str, Option<&str>)>,
         tally: Option<&BTreeMap<String, u64>>,
     ) -> FolderView {
         // Beside a phone with USB debugging, one in File transfer mode is not backed up: it can be
@@ -2116,9 +2115,9 @@ impl App {
                 sizes_error,
             };
         }
-        if let Some(name) = mtp {
+        if let Some((name, serial)) = mtp {
             let entry = match &self.mtp_folders {
-                Some((n, slot)) if n == name => Some(slot),
+                Some((n, s, slot)) if n == name && s.as_deref() == serial => Some(slot),
                 _ => None,
             };
             let (state, partial) = match entry {
@@ -2176,14 +2175,14 @@ impl App {
                 RetryPlan::AdbFolders(serial)
             };
         }
-        let Some(name) = self.connected().1 else {
+        let Some((name, serial)) = self.mtp_phone() else {
             return RetryPlan::Nothing;
         };
-        let busy = self.mtp_reading || matches!(&self.mtp_folders, Some((_, None)));
+        let busy = self.mtp_reading || matches!(&self.mtp_folders, Some((_, _, None)));
         if busy {
             return RetryPlan::Nothing;
         }
-        RetryPlan::MtpFolders(name)
+        RetryPlan::MtpFolders(name, serial)
     }
 
     /// Reads the phone's folders again after a failure, and over USB debugging the sizes too
@@ -2203,9 +2202,9 @@ impl App {
                 self.measure();
                 self.read_adb_folders(&serial);
             }
-            RetryPlan::MtpFolders(name) => {
+            RetryPlan::MtpFolders(name, serial) => {
                 self.mtp_folders = None;
-                self.read_mtp_folders(&name);
+                self.read_mtp_folders(&name, serial.as_deref());
             }
         }
     }
@@ -2214,11 +2213,11 @@ impl App {
     pub(crate) fn choose_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
         let serial = self.adb_phone().map(|p| p.0);
         let mtp = match self.connected() {
-            (adb, Some(name)) if adb.is_empty() => Some(name),
+            (adb, Some(_)) if adb.is_empty() => self.mtp_phone(),
             _ => None,
         };
-        if let Some(name) = &mtp {
-            self.read_mtp_folders(name);
+        if let Some((name, serial)) = &mtp {
+            self.read_mtp_folders(name, serial.as_deref());
         }
         let tally = self.measured().and_then(|(_, t)| {
             t.map(|t| {
@@ -2239,14 +2238,20 @@ impl App {
                 .map(|(name, bytes)| (name.clone(), bytes.0))
                 .collect()
         });
-        let view = self.folder_view(serial.as_deref(), mtp.as_deref(), tally_folders.as_ref());
+        let view = self.folder_view(
+            serial.as_deref(),
+            mtp.as_ref()
+                .map(|(name, serial)| (name.as_str(), serial.as_deref())),
+            tally_folders.as_ref(),
+        );
         let read_busy = match (&serial, &mtp) {
             (Some(serial), _) => {
                 matches!(&self.adb_folders, Some((s, None)) if s == serial)
                     || matches!(&self.sizes, Some((s, None)) if s == serial)
             }
-            (None, Some(name)) => {
-                self.mtp_reading || matches!(&self.mtp_folders, Some((n, None)) if n == name)
+            (None, Some((name, serial))) => {
+                self.mtp_reading
+                    || matches!(&self.mtp_folders, Some((n, s, None)) if n == name && s == serial)
             }
             _ => false,
         };
@@ -2499,27 +2504,39 @@ impl App {
         }
     }
 
-    /// Reads the top folders of the phone `name` in File transfer mode, unless they are read or
-    /// being read. Not on test data, and not while a job runs: the phone takes one session.
-    fn read_mtp_folders(&mut self, name: &str) {
-        let have = self.mtp_folders.as_ref().is_some_and(|(n, _)| n == name);
+    /// Reads the top folders of the phone `name` in File transfer mode with `serial`, unless
+    /// they are read or being read. Not on test data, and not while a job runs: the phone takes
+    /// one session.
+    fn read_mtp_folders(&mut self, name: &str, serial: Option<&str>) {
+        let serial = serial.map(str::to_string);
+        let have = self
+            .mtp_folders
+            .as_ref()
+            .is_some_and(|(n, s, _)| n == name && *s == serial);
         if have || self.mtp_reading || self.running() || self.fixture != Fixture::Real {
             return;
         }
-        self.mtp_folders = Some((name.to_string(), None));
+        self.mtp_folders = Some((name.to_string(), serial.clone(), None));
         self.mtp_reading = true;
         let name = name.to_string();
         self.later(backup::mtp_folders, move |app, r| {
-            app.take_mtp_folders_answer(&name, r);
+            app.take_mtp_folders_answer(&name, serial.as_deref(), r);
         });
     }
 
-    /// Takes the answer of a File transfer folder reading for `name`. The phone being open ends
-    /// either way; a dropped list has no slot, so a late answer is not taken.
-    pub(crate) fn take_mtp_folders_answer(&mut self, name: &str, r: Result<TopFolders, String>) {
+    /// Takes the answer of a File transfer folder reading for `name` and `serial`. The phone
+    /// being open ends either way; a dropped list has no slot, and a late answer of another
+    /// phone is not taken.
+    pub(crate) fn take_mtp_folders_answer(
+        &mut self,
+        name: &str,
+        serial: Option<&str>,
+        r: Result<TopFolders, String>,
+    ) {
         self.mtp_reading = false;
-        if let Some((stored, list @ None)) = &mut self.mtp_folders
+        if let Some((stored, stored_serial, list @ None)) = &mut self.mtp_folders
             && stored == name
+            && stored_serial.as_deref() == serial
         {
             *list = Some(r.and_then(|r| r));
         }
@@ -3701,11 +3718,62 @@ mod tests {
     }
 
     #[test]
+    fn settings_draws_one_check_again_and_one_checking_adb_even_after_a_failed_download() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.fixture = Fixture::Pixel;
+        app.phones = Some(Vec::new());
+        app.adb = phone::AdbState::Missing;
+        app.adb_err = Some("Could not download adb".into());
+
+        let text = drawn_text(&mut app, |app, ui, t| app.settings_page(ui, t));
+        let buttons = text.lines().filter(|l| *l == "Check again").count();
+        assert_eq!(buttons, 1, "{text}");
+
+        app.adb_checking = true;
+        let text = drawn_text(&mut app, |app, ui, t| app.settings_page(ui, t));
+        let buttons = text.lines().filter(|l| *l == "Checking adb…").count();
+        assert_eq!(buttons, 1, "{text}");
+    }
+
+    #[test]
+    fn get_adb_is_off_while_adb_is_being_checked() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.fixture = Fixture::Pixel;
+        app.phones = Some(Vec::new());
+        app.adb = phone::AdbState::Missing;
+        app.adb_agreed = true;
+        app.adb_checking = true;
+        let ctx = app.ctx.clone();
+        ctx.enable_accesskit();
+        let t = tokens(false);
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(Default::default(), |ui| app.settings_page(ui, &t));
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                nodes = update.nodes;
+            }
+        }
+        let get = nodes
+            .iter()
+            .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Get adb")))
+            .map(|(_, n)| n)
+            .expect("Get adb is drawn");
+
+        assert!(get.is_disabled());
+    }
+
+    #[test]
     fn a_phone_in_file_transfer_mode_says_adb_cannot_start_instead_of_usb_debugging() {
         let reason = "Access is denied. (os error 5)";
         let (_, page, _) = state_pages(
             phone::AdbState::CannotStart(reason.into()),
-            vec![Phone::Mtp { name: "Jo".into() }],
+            vec![Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            }],
         );
 
         assert!(
@@ -3957,7 +4025,13 @@ mod tests {
         let mut app = after(backed_up(true));
         app.result = None;
         app.adb = phone::AdbState::Ready;
-        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }, Phone::NoPermission]);
+        app.phones = Some(vec![
+            Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            },
+            Phone::NoPermission,
+        ]);
 
         let text = drawn_text(&mut app, |app, ui, t| {
             app.backup_tab(ui, t);
@@ -4020,7 +4094,10 @@ mod tests {
         samsung.result = None;
         samsung.adb = phone::AdbState::Ready;
         let mut with_phone = |name: &str| {
-            samsung.phones = Some(vec![Phone::Mtp { name: name.into() }]);
+            samsung.phones = Some(vec![Phone::Mtp {
+                name: name.into(),
+                serial: None,
+            }]);
             drawn_text(&mut samsung, |app, ui, t| {
                 app.backup_tab(ui, t);
             })
@@ -4040,7 +4117,10 @@ mod tests {
         let mut app = after(backed_up(true));
         app.result = None;
         app.pick.files = true;
-        let mtp = |name: &str| Phone::Mtp { name: name.into() };
+        let mtp = |name: &str| Phone::Mtp {
+            name: name.into(),
+            serial: None,
+        };
         let mut cmd = None;
 
         app.phones = Some(vec![mtp("Jo"), mtp("Sam")]);
@@ -4351,7 +4431,10 @@ mod tests {
     fn file_transfer_mode_says_where_to_look_without_a_display_settings_button() {
         let mut app = estimating(&[], 0, None);
         app.fixture = Fixture::Pixel;
-        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
+        app.phones = Some(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: None,
+        }]);
 
         let text = drawn_text(&mut app, |app, ui, t| _ = app.backup_tab(ui, t));
 
@@ -4570,7 +4653,7 @@ mod tests {
         press_display_settings(&mut gone, true);
         assert!(shown_page(&mut gone).contains(SETTINGS_OPEN));
         gone.fixture = Fixture::Real;
-        gone.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
+        gone.on_msg(Msg::Phones(Vec::new()));
         assert!(gone.settings_press.said.is_none());
         assert!(!shown_page(&mut gone).contains(SETTINGS_OPEN));
     }
@@ -4589,7 +4672,7 @@ mod tests {
         heard.recv_timeout(Duration::from_secs(30)).unwrap();
 
         app.fixture = Fixture::Real;
-        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(Vec::new()));
         go.send(()).unwrap();
         let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         app.on_event(ev);
@@ -4831,7 +4914,13 @@ mod tests {
 
         app.adb_folders = Some(("R58M".into(), Some(Ok(list(false)))));
         assert!(!holes(&app), "a whole list of the one phone");
-        app.phones = Some(vec![one_adb(), Phone::Mtp { name: "Jo".into() }]);
+        app.phones = Some(vec![
+            one_adb(),
+            Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            },
+        ]);
         assert!(
             !holes(&app),
             "maybe the same phone, over Wi-Fi: not backed up"
@@ -4935,12 +5024,15 @@ mod tests {
         let base = || {
             let mut app = after(backed_up(true));
             app.fixture = Fixture::Pixel;
-            app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
+            app.phones = Some(vec![Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            }]);
             app
         };
 
         let mut app = base();
-        app.mtp_folders = Some(("Jo".into(), None));
+        app.mtp_folders = Some(("Jo".into(), None, None));
         app.mtp_reading = true;
         let text = drawn_choose(&mut app);
         assert!(text.contains("Reading the phone…"), "{text}");
@@ -4949,6 +5041,7 @@ mod tests {
         let mut app = base();
         app.mtp_folders = Some((
             "Jo".into(),
+            None,
             Some(Ok(FolderList {
                 names: vec!["DCIM".into()],
                 partial: false,
@@ -4962,6 +5055,7 @@ mod tests {
         let mut app = base();
         app.mtp_folders = Some((
             "Jo".into(),
+            None,
             Some(Ok(FolderList {
                 names: Vec::new(),
                 partial: false,
@@ -4976,7 +5070,7 @@ mod tests {
         assert!(!text.contains("Try again"), "{text}");
 
         let mut app = base();
-        app.mtp_folders = Some(("Jo".into(), Some(Err("The phone is locked.".into()))));
+        app.mtp_folders = Some(("Jo".into(), None, Some(Err("The phone is locked.".into()))));
         let text = drawn_choose(&mut app);
         assert!(text.contains("The phone is locked."), "{text}");
         assert!(text.contains("Try again"), "{text}");
@@ -4985,6 +5079,7 @@ mod tests {
         let mut app = base();
         app.mtp_folders = Some((
             "Jo".into(),
+            None,
             Some(Ok(FolderList {
                 names: vec!["DCIM".into()],
                 partial: true,
@@ -5071,8 +5166,15 @@ mod tests {
     fn a_failed_file_transfer_read_says_why_and_offers_try_again() {
         let mut app = after(backed_up(true));
         app.fixture = Fixture::Pixel;
-        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
-        app.mtp_folders = Some(("Jo".into(), Some(Err("The phone was unplugged.".into()))));
+        app.phones = Some(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: None,
+        }]);
+        app.mtp_folders = Some((
+            "Jo".into(),
+            None,
+            Some(Err("The phone was unplugged.".into())),
+        ));
 
         let text = drawn_choose(&mut app);
 
@@ -5084,9 +5186,13 @@ mod tests {
     fn in_file_transfer_mode_an_empty_folder_list_is_said() {
         let mut app = after(backed_up(true));
         app.fixture = Fixture::Pixel;
-        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
+        app.phones = Some(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: None,
+        }]);
         app.mtp_folders = Some((
             "Jo".into(),
+            None,
             Some(Ok(FolderList {
                 names: Vec::new(),
                 partial: false,
@@ -5103,10 +5209,14 @@ mod tests {
 
     #[test]
     fn a_file_transfer_folder_list_goes_when_another_set_of_phones_is_connected() {
-        let jo = || Phone::Mtp { name: "Jo".into() };
+        let jo = || Phone::Mtp {
+            name: "Jo".into(),
+            serial: Some("S1".into()),
+        };
         let list = || {
             Some((
                 "Jo".into(),
+                Some("S1".into()),
                 Some(Ok(FolderList {
                     names: vec!["DCIM".into()],
                     partial: false,
@@ -5118,37 +5228,54 @@ mod tests {
         app.phones = Some(vec![jo()]);
         app.mtp_folders = list();
 
-        app.on_msg(Msg::Phones(vec![jo()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![jo()]));
         assert!(app.mtp_folders.is_some(), "the same phone keeps its list");
 
-        app.on_msg(Msg::Phones(vec![jo(), jo()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![jo(), jo()]));
         assert!(app.mtp_folders.is_none(), "two phones are not the one read");
 
         app.mtp_folders = list();
-        app.on_msg(Msg::Phones(vec![jo()], phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(vec![jo()]));
         assert!(app.mtp_folders.is_none(), "one of two is not the same set");
+
+        // A second phone of the same name, swapped in with no empty list in between.
+        app.mtp_folders = list();
+        app.on_msg(Msg::Phones(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: Some("S2".into()),
+        }]));
+        assert!(
+            app.mtp_folders.is_none(),
+            "another phone is not the one read"
+        );
     }
 
     #[test]
     fn a_file_transfer_folder_list_goes_when_the_phone_does_and_its_late_answer_is_dropped() {
         let mut app = after(backed_up(true));
         app.fixture = Fixture::Real;
-        app.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
-        app.mtp_folders = Some(("Jo".into(), None));
+        let first = Phone::Mtp {
+            name: "Jo".into(),
+            serial: Some("S1".into()),
+        };
+        let second = Phone::Mtp {
+            name: "Jo".into(),
+            serial: Some("S2".into()),
+        };
+        app.phones = Some(vec![first.clone()]);
+        app.mtp_folders = Some(("Jo".into(), Some("S1".into()), None));
         app.mtp_reading = true;
 
-        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(Vec::new()));
         assert!(app.mtp_folders.is_none(), "gone with its phone");
         assert!(app.mtp_reading, "the old read is still under way");
 
-        app.on_msg(Msg::Phones(
-            vec![Phone::Mtp { name: "Jo".into() }],
-            phone::AdbState::Ready,
-        ));
+        app.on_msg(Msg::Phones(vec![second.clone()]));
         assert!(app.mtp_folders.is_none(), "a same-name phone starts clean");
 
         app.take_mtp_folders_answer(
             "Jo",
+            Some("S1"),
             Ok(Ok(FolderList {
                 names: vec!["Old".into()],
                 partial: false,
@@ -5157,6 +5284,24 @@ mod tests {
         assert!(app.mtp_folders.is_none(), "the late answer is dropped");
         assert!(!app.mtp_reading, "the read is no longer under way");
 
+        // Its answer is not taken for the second phone either.
+        app.mtp_folders = Some(("Jo".into(), Some("S2".into()), None));
+        app.mtp_reading = true;
+        app.take_mtp_folders_answer(
+            "Jo",
+            Some("S1"),
+            Ok(Ok(FolderList {
+                names: vec!["Old".into()],
+                partial: false,
+            })),
+        );
+        assert!(
+            matches!(&app.mtp_folders, Some((_, _, None))),
+            "the first phone's late answer is not the second's list"
+        );
+        assert!(!app.mtp_reading, "the read is no longer under way");
+
+        app.mtp_folders = None;
         app.fixture = Fixture::Pixel;
         let text = drawn_choose(&mut app);
         assert!(text.contains("Reading the phone…"), "{text}");
@@ -5175,7 +5320,7 @@ mod tests {
             })),
         ));
 
-        app.on_msg(Msg::Phones(Vec::new(), phone::AdbState::Ready));
+        app.on_msg(Msg::Phones(Vec::new()));
 
         assert!(app.adb_folders.is_none());
     }
@@ -5358,10 +5503,13 @@ mod tests {
 
         let mut mtp = after(backed_up(true));
         mtp.fixture = Fixture::Pixel;
-        mtp.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
-        mtp.mtp_folders = Some(("Jo".into(), Some(Err("bad".into()))));
-        assert_eq!(mtp.retry_plan(), RetryPlan::MtpFolders("Jo".into()));
-        mtp.mtp_folders = Some(("Jo".into(), None));
+        mtp.phones = Some(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: None,
+        }]);
+        mtp.mtp_folders = Some(("Jo".into(), None, Some(Err("bad".into()))));
+        assert_eq!(mtp.retry_plan(), RetryPlan::MtpFolders("Jo".into(), None));
+        mtp.mtp_folders = Some(("Jo".into(), None, None));
         mtp.mtp_reading = true;
         assert_eq!(mtp.retry_plan(), RetryPlan::Nothing);
         mtp.mtp_reading = false;
@@ -5399,11 +5547,14 @@ mod tests {
 
         let mut mtp = after(backed_up(true));
         mtp.fixture = Fixture::Pixel;
-        mtp.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
-        mtp.mtp_folders = Some(("Jo".into(), None));
+        mtp.phones = Some(vec![Phone::Mtp {
+            name: "Jo".into(),
+            serial: None,
+        }]);
+        mtp.mtp_folders = Some(("Jo".into(), None, None));
         mtp.mtp_reading = true;
         mtp.retry_folders();
         assert!(mtp.mtp_reading);
-        assert!(matches!(&mtp.mtp_folders, Some((n, None)) if n == "Jo"));
+        assert!(matches!(&mtp.mtp_folders, Some((n, _, None)) if n == "Jo"));
     }
 }

@@ -1,4 +1,4 @@
-use super::device::{BRANDS, checking_adb};
+use super::device::BRANDS;
 use crate::*;
 
 impl App {
@@ -317,12 +317,8 @@ impl App {
                         ui.add(egui::Label::new(words).wrap());
                     }
                     self.adb_missing(ui, t);
-                    if self.adb_err.is_none() {
-                        if self.adb_checking {
-                            checking_adb(ui);
-                        } else if !self.adb_working && ui.button("Check again").clicked() {
-                            self.check_adb_again();
-                        }
+                    if !self.adb_working {
+                        self.check_adb_button(ui, t);
                     }
                 }
             }

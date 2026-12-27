@@ -1660,11 +1660,10 @@ fn personal_first(
         .collect();
     let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
     let mut held = Held::default();
-    let mut wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
+    drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
     // Lines that could not be used are in no sum taken out, yet may name a file about to change.
-    if damaged && !wrote {
+    if damaged {
         write_sums(root, &sums).map_err(cannot)?;
-        wrote = true;
     }
     let data = save_personal(phone, root, rec, picked, report);
     // Nothing was copied: only the personal data's sums change.
@@ -1675,7 +1674,7 @@ fn personal_first(
         errors: Vec::new(),
         ready: HashMap::new(),
         // Written again, the file has no damaged lines left.
-        sums: (sums, damaged && !wrote),
+        sums: (sums, false),
     };
     step.give_back_sums(held, &data.written);
     if let Some(why) = data.stop {

@@ -482,14 +482,13 @@ struct App {
     diag_err: Option<String>,
     /// None until the first check has finished.
     phones: Option<Vec<Phone>>,
-    /// How adb is, as the last look or check found it.
+    /// How adb is, as the last look found it.
     adb: phone::AdbState,
-    /// Bumped whenever a look or check sets `adb`, so a late check answer is dropped.
-    adb_gen: u64,
-    /// The number of the latest "Check again"; only its answer is taken.
-    adb_check: u64,
-    /// A "Check again" is running off the window's thread.
+    /// The look owes an answer about adb: "Check again" was pressed or "Get adb" ended, and
+    /// the `Msg::Adb` that answers it clears it.
     adb_checking: bool,
+    /// That answer is for a press of "Check again": Missing is told as "not there yet".
+    adb_check_pressed: bool,
     /// The user ticked Google's terms; the download stays locked until then.
     adb_agreed: bool,
     adb_working: bool,
@@ -527,8 +526,8 @@ struct App {
     /// The buttons of the quick folder read: any job that starts presses its Stop.
     adb_folders_cancel: job::Cancel,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
-    /// name, read each time the dialog opens; None inside while they are read.
-    mtp_folders: Option<(String, Option<TopFolders>)>,
+    /// name and serial, read each time the dialog opens; None inside while they are read.
+    mtp_folders: Option<(String, Option<String>, Option<TopFolders>)>,
     /// `backup::mtp_folders` has the phone open: a backup in File transfer mode waits for it.
     mtp_reading: bool,
     /// A backup by hand or by itself was unlocked while another job was running: it runs when
@@ -911,21 +910,27 @@ impl App {
             // job is using a phone or adb is being downloaded.
             let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
             // The window hears only of changes, so it stays asleep while nothing happens.
-            let mut last = None;
+            let mut looker = jobs::Looker::default();
             phone::watch_phones(&app.lookout, move |list| {
-                let look = || {
-                    let phones = phone::detect_in(list());
-                    let adb = jobs::adb_after_look(&phones, phone::adb_state);
-                    (phones, adb)
+                let busy = lookout.is_busy();
+                let forced = !busy && lookout.take_ask_adb();
+                let mut open = true;
+                let mut send = |msg| {
+                    if tx.send(Event::Msg(0, msg)).is_ok() {
+                        ctx.request_repaint();
+                    } else {
+                        open = false;
+                    }
                 };
-                if let Some((phones, adb)) = jobs::new_look(lookout.is_busy(), &mut last, look) {
-                    tx.send(Event::Msg(0, Msg::Phones(phones, adb))).ok()?;
-                    ctx.request_repaint();
-                }
-                // A phone's battery is read again in a while.
-                Some(last.as_ref().is_some_and(|(phones, _)| {
-                    phones.iter().any(|p| matches!(p, Phone::Adb { .. }))
-                }))
+                let there = looker.look(
+                    busy,
+                    forced,
+                    || phone::detect_in(list()),
+                    phone::adb_now,
+                    phone::adb_state,
+                    &mut send,
+                );
+                open.then_some(there)
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
@@ -1003,9 +1008,8 @@ impl App {
             diag_err: None,
             phones: None,
             adb: phone::AdbState::Ready,
-            adb_gen: 0,
-            adb_check: 0,
             adb_checking: false,
+            adb_check_pressed: false,
             adb_agreed: false,
             adb_working: false,
             adb_err: None,

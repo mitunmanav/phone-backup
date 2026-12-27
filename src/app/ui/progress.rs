@@ -185,7 +185,6 @@ impl Pace {
     }
 
     fn seconds(&self, now: Instant) -> Option<u64> {
-        self.by?;
         let started = self.started?;
         if self.moves < 2 {
             return None;

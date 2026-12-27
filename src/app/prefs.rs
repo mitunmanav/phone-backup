@@ -559,12 +559,14 @@ mod tests {
                 fs::read_to_string(&file).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
             let map: BTreeMap<String, String> =
                 serde_json::from_str(&text).unwrap_or_else(|e| panic!("{}: {e}", file.display()));
-            let p = Prefs::from_kv(|k| map.get(k).cloned(), env::temp_dir().join("default"));
-            assert_eq!(
-                p.dest,
-                PathBuf::from(r"C:\PhoneBackupSample\Backups"),
-                "{release}: dest"
-            );
+            let default = env::temp_dir().join("default");
+            let p = Prefs::from_kv(|k| map.get(k).cloned(), default.clone());
+            let expected = if cfg!(windows) {
+                PathBuf::from(r"C:\PhoneBackupSample\Backups")
+            } else {
+                default
+            };
+            assert_eq!(p.dest, expected, "{release}: dest");
             assert!(!p.first_run, "{release}: first_run");
             let folders: BTreeSet<String> = ["DCIM", "Documents", r"Work\Stuff"]
                 .into_iter()

@@ -178,11 +178,15 @@ impl App {
                 self.backups.clear();
             }
             Fixture::One => {
-                self.phones = Some(vec![Phone::Mtp { name: "Jo".into() }]);
+                self.phones = Some(vec![Phone::Mtp {
+                    name: "Jo".into(),
+                    serial: None,
+                }]);
                 self.backups = vec![saved("Jo", true, false, Some(1))];
                 let tops = ["", "DCIM", "Download", "Music", "WhatsApp"];
                 self.mtp_folders = Some((
                     "Jo".into(),
+                    None,
                     Some(Ok(FolderList {
                         names: tops.iter().map(|s| s.to_string()).collect(),
                         partial: false,

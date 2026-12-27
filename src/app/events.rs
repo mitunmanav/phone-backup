@@ -45,13 +45,13 @@ fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
     matches!(rerun, Some(Rerun::Job(Job::Backup) | Rerun::ByItself(_)))
 }
 
-/// The names of the phones in File transfer mode, sorted, so a list read for one phone is
-/// dropped when another set of phones is connected.
-fn mtp_names(phones: &[Phone]) -> Vec<String> {
-    let mut names: Vec<String> = phones
+/// The names and serials of the phones in File transfer mode, sorted, so a list read for one
+/// phone is dropped when another set of phones is connected, even one of the same name.
+fn mtp_names(phones: &[Phone]) -> Vec<(String, Option<String>)> {
+    let mut names: Vec<(String, Option<String>)> = phones
         .iter()
         .filter_map(|p| match p {
-            Phone::Mtp { name } => Some(name.clone()),
+            Phone::Mtp { name, serial } => Some((name.clone(), serial.clone())),
             _ => None,
         })
         .collect();
@@ -125,8 +125,8 @@ impl App {
 
     pub(crate) fn on_msg(&mut self, msg: Msg) {
         match msg {
-            Msg::Phones(..) if self.fixture != Fixture::Real => {}
-            Msg::Phones(p, adb) => {
+            Msg::Phones(..) | Msg::Adb(..) if self.fixture != Fixture::Real => {}
+            Msg::Phones(p) => {
                 let before = self.phones.as_deref().map(adb_serials);
                 let before_mtp = self.phones.as_deref().map(mtp_names);
                 let now = adb_serials(&p);
@@ -157,10 +157,19 @@ impl App {
                 if self.adb_phone().is_none() {
                     self.cable = None;
                 }
-                self.set_adb(adb);
                 self.airplane_left_on();
                 self.awake_left_on();
                 self.plugged_in(&plugged);
+            }
+            Msg::Adb(adb, asked) => {
+                let missing = adb == phone::AdbState::Missing;
+                self.set_adb(adb);
+                if asked {
+                    self.adb_checking = false;
+                    if std::mem::take(&mut self.adb_check_pressed) {
+                        self.adb_err = missing.then(|| ui::NOT_FOUND_YET.into());
+                    }
+                }
             }
             // Rows only come from the check now running; a restore check collects them.
             Msg::Preview(row) => {
@@ -230,11 +239,13 @@ impl App {
                 self.wifi_working = false;
                 self.wifi_msg = Some(r);
             }
-            Msg::GotAdb(r, adb) => {
+            Msg::GotAdb(r) => {
                 self.adb_working = false;
                 self.adb_err = r.err();
-                self.set_adb(adb);
+                self.adb_checking = true;
+                self.adb_check_pressed = false;
                 self.sync_lookout();
+                self.lookout.ask_adb();
             }
             Msg::Update(r) => {
                 self.update_working = false;

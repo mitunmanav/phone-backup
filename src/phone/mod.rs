@@ -18,9 +18,9 @@ pub(crate) mod wire;
 #[cfg(test)]
 pub(crate) use adb::adb_started;
 pub use adb::{
-    AdbState, LINE, STORAGES, adb, adb_installed, adb_path, adb_state, batches, connected, each,
-    forget_stalled, interrupted, logged, phone_id, run, sh_quote, shell, shell_each, step_lines,
-    stop_server, storage_names,
+    AdbState, LINE, STORAGES, adb, adb_installed, adb_now, adb_path, adb_state, batches, connected,
+    each, forget_stalled, interrupted, logged, phone_id, run, sh_quote, shell, shell_each,
+    step_lines, stop_server, storage_names,
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{
@@ -84,6 +84,9 @@ pub enum Phone {
     NoPermission,
     Mtp {
         name: String,
+        /// The serial number when the phone gives one: tells two of the same name apart and is
+        /// never shown or written down.
+        serial: Option<String>,
     },
     /// No phone found, and Windows could not use some USB device: maybe this phone on a bad cable.
     UsbFailed,

@@ -330,11 +330,14 @@ pub enum Msg {
     },
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
-    /// The phones connected, and how adb is.
-    Phones(Vec<Phone>, AdbState),
+    /// The phones connected.
+    Phones(Vec<Phone>),
+    /// How adb is, as the phone watch found it, and whether the window had asked for it: a look
+    /// begun before that may still tell of the adb there was.
+    Adb(AdbState, bool),
     Wifi(Result<String, String>),
-    /// The download of adb ended, and how adb is after it.
-    GotAdb(Result<(), String>, AdbState),
+    /// The download of adb ended.
+    GotAdb(Result<(), String>),
     /// What the update check found: a newer version, or None for up to date.
     Update(Result<Option<String>, String>),
     /// The phone report was saved and opened, or why it was not.

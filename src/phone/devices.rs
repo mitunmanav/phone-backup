@@ -85,7 +85,10 @@ fn with_mtp(mut phones: Vec<Phone>, mtp: Vec<Mtp>) -> Vec<Phone> {
     let mtp: Vec<Phone> = mtp
         .into_iter()
         .filter(|m| !m.serial.as_deref().is_some_and(|s| on_adb.contains(s)))
-        .map(|m| Phone::Mtp { name: m.name })
+        .map(|m| Phone::Mtp {
+            name: m.name,
+            serial: m.serial,
+        })
         .collect();
     phones.extend(mtp);
     let file_transfer_only = phones.iter().all(|p| matches!(p, Phone::Mtp { .. }));
@@ -497,7 +500,7 @@ mod tests {
         phones
             .iter()
             .filter_map(|p| match p {
-                Phone::Mtp { name } => Some(name.as_str()),
+                Phone::Mtp { name, .. } => Some(name.as_str()),
                 _ => None,
             })
             .collect()
