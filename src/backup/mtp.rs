@@ -450,7 +450,10 @@ async fn folders_mtp() -> Result<Vec<String>, String> {
 
 /// Adds to `tops` what one storage's top holds, as (name, is a folder): each folder the backup
 /// walks, and "" when a file there is backed up.
-fn add_tops<'a>(tops: &mut BTreeSet<String>, top: impl IntoIterator<Item = (&'a str, bool)>) {
+pub(super) fn add_tops<'a>(
+    tops: &mut BTreeSet<String>,
+    top: impl IntoIterator<Item = (&'a str, bool)>,
+) {
     for (name, folder) in top {
         if folder && !junk_folder(name) {
             tops.insert(name.to_string());

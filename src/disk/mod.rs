@@ -6,6 +6,7 @@
 )]
 
 mod bytes;
+mod health;
 mod lock;
 #[cfg(test)]
 pub(crate) mod odd;
@@ -17,6 +18,7 @@ mod trash;
 mod walk;
 
 pub use bytes::Bytes;
+pub use health::drive_failing;
 pub(crate) use lock::computer_name;
 pub use lock::{BackupLock, lock_backup};
 pub use package::{is_packaged, state_dir, tool_dirs, tools_dir};
@@ -488,43 +490,14 @@ const SSD_FLUSHES: usize = 16;
 #[cfg(windows)]
 fn internal_ssd(path: &Path) -> bool {
     use std::mem::offset_of;
-    use std::os::windows::ffi::OsStrExt;
-    use std::os::windows::fs::OpenOptionsExt;
     use windows_sys::Win32::Storage::FileSystem::{
-        BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata, FILE_SHARE_READ, FILE_SHARE_WRITE,
-        GetVolumePathNameW,
+        BusTypeNvme, BusTypeRAID, BusTypeSas, BusTypeSata,
     };
     use windows_sys::Win32::System::Ioctl::{
         DEVICE_SEEK_PENALTY_DESCRIPTOR, STORAGE_DEVICE_DESCRIPTOR, StorageDeviceProperty,
         StorageDeviceSeekPenaltyProperty,
     };
-    let Some(at) = path.ancestors().find(|p| p.exists()) else {
-        return false;
-    };
-    let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
-    let mut volume = [0u16; 1024];
-    // SAFETY: `wide` is NUL-terminated and `volume` is as long as the length given with it.
-    let found =
-        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
-    if found == 0 {
-        return false;
-    }
-    let end = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
-    let volume = String::from_utf16_lossy(volume.get(..end).unwrap_or_default());
-    // Only a drive letter names its device simply, as `\\.\C:`; a folder a drive is mounted on
-    // does not, and counts as a drive that does not say.
-    let Some(letter) = volume
-        .strip_suffix('\\')
-        .filter(|v| v.len() == 2 && v.ends_with(':'))
-    else {
-        return false;
-    };
-    // Asking a drive what it is needs no access to its data, nor an administrator.
-    let Ok(device) = fs::OpenOptions::new()
-        .access_mode(0)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-        .open(format!(r"\\.\{letter}"))
-    else {
+    let Some(device) = open_drive(path) else {
         return false;
     };
     let said = || -> Option<bool> {
@@ -544,6 +517,37 @@ fn internal_ssd(path: &Path) -> bool {
         )
     };
     said().unwrap_or(false)
+}
+
+/// The drive holding `path` (or the nearest folder of it that exists), opened only to ask what
+/// it is, which needs no access to its data, nor an administrator. None for a drive that is not
+/// named by a letter, such as one mounted on a folder, or a network share.
+#[cfg(windows)]
+fn open_drive(path: &Path) -> Option<fs::File> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetVolumePathNameW,
+    };
+    let at = path.ancestors().find(|p| p.exists())?;
+    let wide: Vec<u16> = at.as_os_str().encode_wide().chain([0]).collect();
+    let mut volume = [0u16; 1024];
+    // SAFETY: `wide` is NUL-terminated and `volume` is as long as the length given with it.
+    let found =
+        unsafe { GetVolumePathNameW(wide.as_ptr(), volume.as_mut_ptr(), volume.len() as u32) };
+    if found == 0 {
+        return None;
+    }
+    let end = volume.iter().position(|&c| c == 0).unwrap_or(volume.len());
+    let volume = String::from_utf16_lossy(volume.get(..end).unwrap_or_default());
+    let letter = volume
+        .strip_suffix('\\')
+        .filter(|v| v.len() == 2 && v.ends_with(':'))?;
+    fs::OpenOptions::new()
+        .access_mode(0)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .open(format!(r"\\.\{letter}"))
+        .ok()
 }
 
 /// What the drive `device` answers to a standard query for its property `id`, as bytes: the

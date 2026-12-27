@@ -99,6 +99,36 @@ fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
     }
 }
 
+/// Why adb could not be downloaded and what to do, from what curl said. curl puts its error
+/// number in front, such as "curl: (6)": the words after it differ between versions.
+fn no_download(said: &str) -> String {
+    let number = said
+        .split_once("curl: (")
+        .and_then(|(_, rest)| rest.split_once(')'))
+        .and_then(|(n, _)| n.parse::<u32>().ok());
+    let what_to_do = match number {
+        // No name, no connection, or one that went quiet.
+        Some(5..=7 | 28 | 52 | 55 | 56) => "Check the internet connection, then try again.",
+        // The secure connection was refused or opened by something in between.
+        Some(35 | 53 | 54 | 58..=60 | 77 | 80 | 82 | 83 | 90 | 91) => {
+            "Something on this network or computer is in the way, often a company or school filter or an antivirus. Try another network, such as your phone's hotspot."
+        }
+        // Google's server answered with a refusal.
+        Some(22) => {
+            "Google's site refused it, often because a company or school network blocks downloads. Try another network, such as your phone's hotspot."
+        }
+        // The computer ran out of room for it.
+        Some(23) => "Free up some space on this computer, then try again.",
+        Some(_) => "Check the internet connection, then try again.",
+        // curl itself did not start.
+        None => crate::by_system!(
+            "Windows' own download tool did not start: an antivirus or a company rule may block it.",
+            "The download tool curl did not start. Install the curl package, then try again."
+        ),
+    };
+    format!("Could not download adb ({said}). {what_to_do}")
+}
+
 #[cfg(windows)]
 fn get_adb_into(dir: &Path) -> Result<(), String> {
     let part = dir.join("platform-tools.part");
@@ -124,9 +154,7 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
             .arg(&zip)
             .arg(PLATFORM_TOOLS),
     )
-    .map_err(|e| {
-        format!("Could not download adb ({e}). Check the internet connection, then try again.")
-    })
+    .map_err(|e| no_download(&e))
     .and_then(|()| install_adb(&zip, &part, dir, &signed_by_google));
     let _ = fs::remove_dir_all(&part);
     result
@@ -249,19 +277,16 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
 
 #[cfg(target_os = "linux")]
 fn download_linux_adb(dir: &Path, part: &Path) -> Result<(), String> {
-    let no_net = |e: String| {
-        format!("Could not download adb ({e}). Check the internet connection, then try again.")
-    };
     let list = part.join("repository.xml");
     // The list is about half a megabyte.
-    run_tool(&mut fetch(linux::SDK_LIST, &list, 20_000_000)).map_err(no_net)?;
-    let list = fs::read_to_string(&list).map_err(|e| no_net(e.to_string()))?;
+    run_tool(&mut fetch(linux::SDK_LIST, &list, 20_000_000)).map_err(|e| no_download(&e))?;
+    let list = fs::read_to_string(&list).map_err(|e| no_download(&e.to_string()))?;
     let archive = linux::newest_stable(&list).ok_or(
         "Google's list of downloads does not name a Platform Tools for Linux. Try again later.",
     )?;
     let zip = part.join("platform-tools.zip");
     let address = format!("{}{}", linux::SDK_FILES, archive.file);
-    run_tool(&mut fetch(&address, &zip, 200_000_000)).map_err(no_net)?;
+    run_tool(&mut fetch(&address, &zip, 200_000_000)).map_err(|e| no_download(&e))?;
     linux::install(&zip, part, &archive)?;
     move_into_place(&part.join("platform-tools"), dir)
 }
@@ -591,6 +616,20 @@ fn retried<T, E>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_adb_download_says_what_is_in_the_way() {
+        let offline = no_download("curl: (6) Could not resolve host: dl.google.com");
+        let filtered = no_download("curl: (60) SSL certificate problem: self-signed certificate");
+        let refused = no_download("curl: (22) The requested URL returned error: 403");
+        let blocked = no_download("Access is denied. (os error 5)");
+
+        assert!(offline.contains("internet connection"), "{offline}");
+        assert!(filtered.contains("company or school filter"), "{filtered}");
+        assert!(refused.contains("Google's site refused it"), "{refused}");
+        assert!(blocked.contains("did not start"), "{blocked}");
+        assert!(blocked.contains("Access is denied"), "{blocked}");
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

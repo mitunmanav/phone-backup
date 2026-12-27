@@ -16,6 +16,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
+pub(crate) use backup_tab::DriveFailing;
 pub(crate) use picker::*;
 pub(crate) use progress::problems;
 pub(crate) use read_page::*;

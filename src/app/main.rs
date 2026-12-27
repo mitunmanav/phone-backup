@@ -427,6 +427,15 @@ struct App {
     /// The phone report is being read and saved.
     report_working: bool,
     report_err: Option<String>,
+    /// What slows the cable to the phone with this serial, read once each time it is plugged in.
+    cable: Option<(String, Option<phone::SlowCable>)>,
+    /// Whether the drive holding the backup folder says it may fail: the folder last asked
+    /// about, what it said and when, whether a question is under way, and whether it must be
+    /// asked again.
+    drive_failing: Option<DriveFailing>,
+    /// The number of the newest question whether the backup folder's drive says it is failing;
+    /// only its answer is taken.
+    drive_asked: u64,
     dest: PathBuf,
     pick: Pick,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs.
@@ -435,6 +444,9 @@ struct App {
     tally: Option<(Pick, Tally)>,
     /// The "Choose folders and files" dialog is open.
     choosing: bool,
+    /// The top folders `backup::read_folders` found on the phone with this serial, for the
+    /// folder choice while the sizes are still being read; None inside while they are read.
+    adb_folders: Option<(String, Option<Vec<String>>)>,
     /// The top folders `backup::mtp_folders` found on the phone in File transfer mode, by its
     /// name, read each time the dialog opens; None inside while they are read.
     mtp_folders: Option<(String, Option<TopFolders>)>,
@@ -874,11 +886,15 @@ impl App {
             update: None,
             report_working: false,
             report_err: None,
+            cable: None,
+            drive_failing: None,
+            drive_asked: 0,
             dest: prefs.dest,
             pick: prefs.pick,
             sizes: None,
             tally: None,
             choosing: false,
+            adb_folders: None,
             mtp_folders: None,
             mtp_reading: false,
             again: false,

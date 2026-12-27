@@ -26,7 +26,9 @@ mod pull;
 mod report;
 pub(crate) mod tag;
 
-pub use adb::{Job, PHONE_ID, adb_backup, adb_backup_run, pull_one, read_sizes, too_long};
+pub use adb::{
+    Job, PHONE_ID, adb_backup, adb_backup_run, pull_one, read_folders, read_sizes, too_long,
+};
 pub(crate) use adb::{PIECES, app_folder_denied};
 pub use checksums::{
     CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, RENAMED, RENAMED_JOURNAL,

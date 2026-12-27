@@ -2,6 +2,7 @@
 
 mod adb;
 mod awake;
+mod cable;
 pub(crate) mod changed;
 pub(crate) mod conn;
 mod device;
@@ -26,6 +27,7 @@ pub use awake::{
     AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_left_on, awake_marked, awake_marks, charging,
     stay_awake,
 };
+pub use cable::{SlowCable, slow_cable};
 pub use changed::{Changed, mark_of};
 pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 #[cfg(feature = "fuzzing")]
