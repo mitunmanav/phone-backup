@@ -1,4 +1,4 @@
-# 19 Old backups keep working, and the faults of issue #161
+# 19 Old backups keep working, and the faults of issues #161 and #191
 
 Goal: everyone on 2.0.0, 2.0.1, 2.1.0, 2.1.1 or 2.1.2 can move to 2.2 and go on with their
 backups, passwords and settings, whichever features they used. Every fault the tester of issue
@@ -187,6 +187,56 @@ Each sample then goes through every feature of 2.2:
 From then on the tests run on every push, each release adds its own sample, and the release
 checklist has a step for it.
 
+## Part D: issue #191, messages are not restored
+
+Reported on 2.1.2 (Jelly Max, LineageOS 24, the app on Linux). The messages restore sat at 0% for
+three minutes, then said the phone did not make the helper its messages app. The phone's own list
+(`cmd role get-role-holders android.app.role.SMS`) named the helper all the same, and Android logged
+once a second, at each `sms_role` the app asked: `SmsApplication: org.phonebackup.companion lost
+android:receive_wap_push: (no permission to fix)`.
+
+Cause, from that log and the code: the helper's manifest has no
+`android.permission.RECEIVE_WAP_PUSH`. Android then does not count the helper as a valid messages
+app, so `Telephony.Sms.getDefaultSmsPackage` names none, `sms_role` answers `default: false`, and
+`take_sms_role` (`src/restore/personal.rs`) waits its three minutes and gives up. Adding messages
+(`isMessagesApp`) would be refused too. The line is missing in every release from 2.0.0 to 2.1.2,
+in `dev/2.2.0` and in the version branches on GitHub up to 2.10.
+
+Why no test caught it: the phone tests on GitHub skip the step that makes the helper the messages
+app, as it needs a tap (`phone.yml`, checklist step 27), and the hand checklist was not run for
+2.1.1 or 2.1.2. Not known yet: whether plain Android 10 and later fail the same way, or only some
+builds such as LineageOS. D1 finds out.
+
+**D1. A phone test that fails today.** The emulator makes the helper its messages app without a tap
+(`cmd role add-role-holder android.app.role.SMS org.phonebackup.companion`, Android 10 and later),
+then a restore adds messages and the test finds them on the phone. If it passes today, stop: the
+cause is then only on some phones, and the plan is looked at again before any change.
+
+**D2. The fix.** `<uses-permission android:name="android.permission.RECEIVE_WAP_PUSH" />` in the
+helper's manifest, and its `versionCode` from 10 to 11. Nothing else in the helper changes.
+
+**D3. Helpers already on phones.** A helper of 10 or lower, kept between backups or left as the
+messages app by a restore that failed like this one, is installed over: `put_for` gives `Over` for an
+older version, also when its reading permissions are granted (a test says so). On the emulator: an
+install over keeps the helper as the messages app, and a restore then goes on. `reads_granted` stays
+as it is: it looks only at the four reading permissions. Android 6 to 9 choose the messages app the
+older way; the Android 6 phone test shows the extra permission does no harm there.
+
+**D4. Asking for the old messages app back.** `switch_back_to` trusts only the helper's answer. On a
+phone like this one it decides the helper is not the messages app, so the user is never asked to
+choose their own app again, and the helper stays as the messages app (the removal check reads the
+phone's list and keeps it, so no phone is left without one). From now on the phone's list (`SMS_APP`,
+which the removal check already reads) is asked as well: when either names the helper, the user is
+asked to switch back. A made-up phone test: the helper says no, the list names it, the user is asked.
+
+**D5. Old backups.** The messages of each release's sample (2.0.0 to 2.1.2) are restored on the
+emulator with the helper as the messages app, and found on the phone, as part of Part C.
+
+Must stay true: the helper asks the user before it becomes the messages app, and hands the role
+back at the end. When the version branches on GitHub join, each needs the manifest line, and its
+own helper `versionCode` must stay above every older one. Done when the tester of #191 says the
+messages came back; until then the reply says "should be fixed".
+
 ## Where it stands (28 December 2026)
 
 Done, with all tests passing: the samples, the tests that take them through 2.2, all of Part A,
@@ -200,7 +250,13 @@ Also there: tests of Transfer, of a backup by itself and of File transfer mode f
 verifies, unlocks, restores and goes on with them, and loses nothing. File transfer backups of 2.0.0 to
 2.1.0 get one more copy of a card file whose name Windows refuses, as B2 says.
 
-Next: B3 alone, then all tests, the phone tests on GitHub, and a review of everything.
+A review of `c0e7d1e8` found 7 faults, not fixed yet (pause and swapped phones in `src/job.rs`,
+Transfer's target phone, shared-serial marks, a locked Transfer that does not start again on unlock,
+Transfer changing phone settings before its folder question, Android names that differ only in
+capitals on Windows). Part D (#191) is added and not started.
+
+Next: the 7 faults, then Part D, then B3 alone, then all tests, the phone tests on GitHub, and a
+review of everything.
 
 ## Order
 
@@ -209,8 +265,10 @@ Next: B3 alone, then all tests, the phone tests on GitHub, and a review of every
 3. A8, A4, A5, A6 (the phone and its jobs), then the tests still to write.
 4. B5, B9, B10, B8, B1, B2, B7 (finding and reading backups).
 5. B6, then B4 with B11.
-6. B3 alone, with a test for a cut-off at every write.
-7. All tests, the phone tests on GitHub, then a review of everything.
+6. The 7 faults the review of `c0e7d1e8` found.
+7. D1 to D5 (#191), D1 first.
+8. B3 alone, with a test for a cut-off at every write.
+9. All tests, the phone tests on GitHub, then a review of everything.
 
 ## Looked at and left out
 
