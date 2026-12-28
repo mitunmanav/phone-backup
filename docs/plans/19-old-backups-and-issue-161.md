@@ -119,7 +119,7 @@ many phones share and no Android ID settles it, over USB debugging too:
   its place at Resume: before it goes on, the phone must be the one it began with. To be shown by a
   test first.
 
-**B5. `.part-download`:** the rule that moves such files to history goes. No release from 2.0.0 on
+**B5. `.part-download`** (done): the rule that moves such files to history goes. No release from 2.0.0 on
 makes them. Copies already in history stay.
 
 **B6. Airplane mode left on by a 2.1.0 restore that was cut off** (done) is turned off: its mark has another
@@ -134,7 +134,7 @@ restores those files too.
 **B9. A comment** (done) in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
 until 2.1.1.
 
-**B10. Verify after Fix contacts** says one file could not be checked, in every release, also after the
+**B10. Verify after Fix contacts** (done) said one file could not be checked, in every release, also after the
 next backup: `data/contacts-merged.vcf` has no checksum. The app made it from `contacts.vcf` and can
 make it again, so Verify does not count it among the files without a checksum, plain or locked. When it
 has one, as after "Copy files into another backup", it is checked like any other file.
@@ -191,7 +191,7 @@ checklist has a step for it.
 ## Where it stands (28 December 2026)
 
 Done, with all tests passing: the samples, the tests that take them through 2.2, and all of Part A.
-Four of those tests are marked "fails today": B1, B2, B3 and B10; each fix takes its mark away. Not
+One of those tests is still marked "fails today": B3; its fix takes the mark away. Not
 tried yet: a real download by "Get adb", the display settings button and the changed command for the
 list of folders on a real phone, and the Linux part of A6, which the checks on GitHub build.
 

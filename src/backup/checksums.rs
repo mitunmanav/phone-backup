@@ -5,7 +5,8 @@ use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
 use crate::password::{ListCheck, check_list};
-use crate::store::StoredFile;
+use crate::store::{StoredFile, plain_path};
+use crate::tools::MERGED;
 use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
@@ -843,6 +844,8 @@ fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
             .files
             .into_iter()
             .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(f.rel.as_str()))
+            // Fix contacts made it from contacts.vcf, and can make it again.
+            .filter(|f| plain_path(Path::new(&f.rel)) != Path::new("data").join(MERGED))
             .map(|f| f.rel)
             .collect(),
     }
@@ -1525,6 +1528,29 @@ mod tests {
             err.contains("1 file could not be checked because it has no checksum, for example data/mms/1_pic.jpg."),
             "{err}"
         );
+    }
+
+    #[test]
+    fn verify_leaves_out_the_merged_contacts_only_while_they_have_no_sum() {
+        for name in ["data/contacts-merged.vcf", "data/contacts-merged.vcf.pbenc"] {
+            let dir = backup(&[("files/a.jpg", "abc"), (name, "made by Fix contacts")]);
+            let root = dir.path();
+            update_sums(root, &[], &[root.join("files/a.jpg")], &quiet).unwrap();
+            assert!(
+                verify(root, &quiet)
+                    .unwrap()
+                    .starts_with("All 1 file match"),
+                "{name}"
+            );
+
+            update_sums(root, &[], &[root.join(name)], &quiet).unwrap();
+            fs::write(root.join(name), "changed since").unwrap();
+            let err = verify(root, &quiet).unwrap_err();
+            assert!(
+                err.contains(&format!("1 file is changed, for example {name}.")),
+                "{err}"
+            );
+        }
     }
 
     #[cfg(unix)]

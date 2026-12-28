@@ -563,38 +563,18 @@ fn verify_and_history_are_whole_for_old_backups() {
 }
 
 #[test]
-fn verify_of_old_used_says_what_the_old_release_said() {
+fn verify_of_old_used_no_longer_complains_of_the_file_fix_contacts_made() {
     for release in RELEASES {
         let at = format!("{release} used");
         let (_dir, _parent, root) = copy_sample(release, "used");
-        let said = verify(&root, &quiet).unwrap_err_or_else(&at);
-        assert!(
-            said.contains("contacts-merged.vcf"),
-            "{at}: the old release said contacts-merged.vcf has no checksum, today said {said}"
-        );
-        assert!(
-            said.contains("no checksum"),
-            "{at}: expected a missing checksum, said {said}"
-        );
+        assert!(root.join("data/contacts-merged.vcf").exists(), "{at}");
+        assert_verify_clean(&root, &at);
         let history = verify_history(&root, &quiet);
         assert!(
             history.lines.is_empty(),
             "{at}: history said {:?}",
             history.lines
         );
-    }
-}
-
-trait UnwrapErrOrElse<T> {
-    fn unwrap_err_or_else(self, at: &str) -> T;
-}
-
-impl<T, E: std::fmt::Display> UnwrapErrOrElse<E> for Result<T, E> {
-    fn unwrap_err_or_else(self, at: &str) -> E {
-        match self {
-            Ok(_) => panic!("{at}: expected an error"),
-            Err(e) => e,
-        }
     }
 }
 
@@ -909,16 +889,11 @@ fn next_usb_backup_goes_on_in_old_used() {
             expected_after(&before, changes, adds),
             "{at}: files besides the note and the copied duplicate changed"
         );
-        let said = verify(&root, &quiet);
-        match said {
-            Ok(s) => assert!(s.starts_with("All "), "{at}: verify said {s}"),
-            Err(e) => assert!(e.contains("contacts-merged.vcf"), "{at}: verify said {e}"),
-        }
+        assert_verify_clean(&root, &at);
     }
 }
 
 #[test]
-#[ignore = "fails today: B10, Verify complains of the file Fix contacts made"]
 fn next_usb_backup_into_used_leaves_verify_clean() {
     for release in RELEASES {
         let at = format!("{release} used");

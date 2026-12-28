@@ -92,16 +92,30 @@ pub(crate) fn is_ours(path: &Path) -> bool {
 
 /// True when the history of the folder `path` holds a run's record.
 fn has_run(path: &Path) -> bool {
+    recorded_runs(path).next().is_some()
+}
+
+/// The folders of the runs with a record in the history of the folder `path`.
+fn recorded_runs(path: &Path) -> impl Iterator<Item = PathBuf> {
     let history = path.at(&BackupRel::fixed(HISTORY));
-    disk::is_plain_dir(&history)
-        && fs::read_dir(history)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .any(|run| {
-                disk::is_plain_dir(&run.path())
-                    && disk::is_plain_file(&run.path().at(&BackupRel::fixed(history::RUN)))
-            })
+    let runs = disk::is_plain_dir(&history).then(|| fs::read_dir(history));
+    let runs = runs.into_iter().flatten().flatten().flatten();
+    runs.map(|run| run.path()).filter(|run| {
+        disk::is_plain_dir(run) && disk::is_plain_file(&run.at(&BackupRel::fixed(history::RUN)))
+    })
+}
+
+/// True when a run in the history of the folder `path` kept files of the phone or a card, which
+/// an older version still holds when the latest copy has no such folder any more.
+fn has_files_in_history(path: &Path) -> bool {
+    recorded_runs(path).any(|run| {
+        fs::read_dir(run).into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            let ours =
+                name == "files" || name.starts_with("sdcard_") || name.starts_with("storage_");
+            ours && disk::is_plain_dir(&e.path())
+        })
+    })
 }
 
 /// True when `path`, which has a `storage_…` folder, is a backup of a card in File transfer mode
@@ -139,7 +153,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     let files = dirs
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"))
-        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs);
+        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs)
+        || has_files_in_history(path);
     let apps = dirs.iter().any(|n| n == "apps");
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
@@ -311,6 +326,28 @@ mod tests {
         );
         assert_eq!(found[0].age_days, Some(0));
         assert_eq!(one.len(), 1);
+    }
+
+    /// All files were deleted on the phone, or the folder is gone: the older versions hold them.
+    #[test]
+    fn a_backup_with_files_only_in_its_history_is_listed_with_files() {
+        for top in ["files", "sdcard_1234-AB", "storage_SD card"] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().join("Pixel 8_A");
+            let photo = root.join(top).join("DCIM/a.jpg");
+            fs::create_dir_all(photo.parent().unwrap()).unwrap();
+            fs::write(&photo, "photo").unwrap();
+            let rec = Recorder::named(&root, "r1", 1);
+            rec.keep_old(&photo).unwrap();
+            rec.finish();
+            fs::remove_dir_all(root.join(top)).unwrap();
+
+            assert!(saved(&root).is_some_and(|s| s.files), "{top}");
+
+            // Without its record the folder is no version of a backup.
+            fs::remove_file(root.join("history/r1").join(history::RUN)).unwrap();
+            assert!(saved(&root).is_none(), "{top}");
+        }
     }
 
     #[test]

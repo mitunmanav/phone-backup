@@ -635,7 +635,7 @@ fn held_as_of(root: &Path, v: &AsOf, top: &str) -> usize {
         }
     }
     if let Some(dir) = BackupRel::new(top).map(|rel| root.at(&rel))
-        && dir.is_dir()
+        && crate::disk::is_plain_dir(&dir)
     {
         for f in walk(&dir, app_folder).files {
             let key = format!("{top}/{}", f.rel);
@@ -2711,6 +2711,19 @@ mod tests {
         rec.finish();
         fs::remove_dir_all(root.join(top)).unwrap();
         dir
+    }
+
+    /// A folder swapped for a link to one of the user's own: its files are none of the backup's.
+    #[test]
+    fn a_card_folder_that_became_a_link_adds_nothing_to_the_count_of_an_older_version() {
+        let dir = card_only_in_history("sdcard_1234-AB");
+        let mine = backup(&["b.jpg", "c.jpg"]);
+        crate::disk::link_folder(mine.path(), &dir.path().join("sdcard_1234-AB"));
+        let v = as_of(dir.path(), "r1").unwrap();
+
+        let scan = scan_as_of(dir.path(), Some("emulated self"), Some(&v), None).unwrap();
+
+        assert_eq!(scan.missing, [("1234-AB".to_string(), 1)]);
     }
 
     #[test]
