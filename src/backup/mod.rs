@@ -20,7 +20,7 @@ mod checksums;
 mod data;
 mod listing;
 mod local;
-mod mtp;
+pub(crate) mod mtp;
 mod names;
 mod pull;
 mod report;

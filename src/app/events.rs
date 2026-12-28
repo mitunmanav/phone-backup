@@ -133,6 +133,8 @@ impl App {
                 let before = self.phones.as_deref().map(adb_serials);
                 let before_mtp = self.phones.as_deref().map(mtp_phones);
                 let now = adb_serials(&p);
+                self.airplane_tried.retain(|serial| now.contains(serial));
+                self.awake_tried.retain(|serial| now.contains(serial));
                 let now_mtp = mtp_phones(&p);
                 let plugged = auto::arrived(before.as_deref(), &now);
                 // Words go once none of the phones listed before is still here; "More than one

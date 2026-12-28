@@ -33,6 +33,95 @@ pub fn mark_of(marks: &Path, key: &str) -> PathBuf {
     marks.join(name)
 }
 
+/// The phone a mark belongs to, as written in the lines after its first one.
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct MarkIdentity {
+    pub id: Option<String>,
+    pub android_id: Option<String>,
+    pub tag: Option<String>,
+}
+
+impl MarkIdentity {
+    /// Whether every identity field the mark holds is `device`'s. False when one differs or the
+    /// phone cannot answer for one it holds.
+    pub fn matches(&self, device: &dyn Device) -> bool {
+        if let Some(id) = &self.id
+            && device.id() != *id
+        {
+            return false;
+        }
+        if let Some(android_id) = &self.android_id
+            && device.android_id().as_deref() != Some(android_id.as_str())
+        {
+            return false;
+        }
+        if let Some(tag) = &self.tag
+            && device.tag().ok().flatten().as_deref() != Some(tag.as_str())
+        {
+            return false;
+        }
+        true
+    }
+
+    /// [`Self::matches`] against values already read from the phone.
+    pub fn matches_values(
+        &self,
+        id: Option<&str>,
+        android_id: Option<&str>,
+        tag: Option<&str>,
+    ) -> bool {
+        self.id.as_deref().is_none_or(|want| Some(want) == id)
+            && self
+                .android_id
+                .as_deref()
+                .is_none_or(|want| Some(want) == android_id)
+            && self.tag.as_deref().is_none_or(|want| Some(want) == tag)
+    }
+}
+
+/// A mark note whose first line is `first`, followed by the phone's identity lines. An empty or
+/// multi-line value is left out.
+pub fn mark_note(first: &str, id: &str, android_id: Option<&str>, tag: Option<&str>) -> String {
+    let one_line = |value: &str| !value.is_empty() && !value.contains(['\n', '\r']);
+    let mut note = first.to_string();
+    if one_line(id) {
+        note.push_str("\nid=");
+        note.push_str(id);
+    }
+    if let Some(android_id) = android_id.filter(|v| one_line(v)) {
+        note.push_str("\nandroid_id=");
+        note.push_str(android_id);
+    }
+    if let Some(tag) = tag.filter(|v| one_line(v)) {
+        note.push_str("\ntag=");
+        note.push_str(tag);
+    }
+    note
+}
+
+/// Splits a mark note into its first line and identity. A 1-line note is an old mark with no
+/// identity; any other line must be an identity line, once each. None when the note is cut off
+/// or holds anything else.
+pub fn parse_mark(note: &str) -> Option<(&str, MarkIdentity)> {
+    let mut lines = note.split('\n');
+    let first = lines.next()?;
+    let mut identity = MarkIdentity::default();
+    for line in lines {
+        let (field, value) = line.split_once('=')?;
+        let slot = match field {
+            "id" => &mut identity.id,
+            "android_id" => &mut identity.android_id,
+            "tag" => &mut identity.tag,
+            _ => return None,
+        };
+        if value.is_empty() || slot.is_some() {
+            return None;
+        }
+        *slot = Some(value.to_string());
+    }
+    Some((first, identity))
+}
+
 /// A setting changed on a phone for one job. Dropping it puts the setting back.
 #[must_use = "the setting is put back as soon as this is dropped"]
 pub struct Changed<'a> {
@@ -404,5 +493,74 @@ mod tests {
         drop(changed);
         assert!(!phone.on.load(Relaxed));
         assert!(!mark.exists());
+    }
+
+    #[test]
+    fn a_mark_note_lists_only_the_identity_fields_it_holds() {
+        let note = mark_note("was off", "PHONEA", Some("aaa111"), Some("tag-a"));
+        assert_eq!(note, "was off\nid=PHONEA\nandroid_id=aaa111\ntag=tag-a");
+        let (first, identity) = parse_mark(&note).unwrap();
+        assert_eq!(first, "was off");
+        assert_eq!(
+            identity,
+            MarkIdentity {
+                id: Some("PHONEA".into()),
+                android_id: Some("aaa111".into()),
+                tag: Some("tag-a".into()),
+            }
+        );
+
+        let only_id = mark_note("2", "PHONEA", None, None);
+        assert_eq!(only_id, "2\nid=PHONEA");
+        assert_eq!(
+            parse_mark(&only_id).unwrap().1,
+            MarkIdentity {
+                id: Some("PHONEA".into()),
+                ..MarkIdentity::default()
+            }
+        );
+        let no_lines = mark_note("2", "", Some("a\nb"), Some(""));
+        assert_eq!(no_lines, "2");
+        assert_eq!(
+            parse_mark(&no_lines).unwrap(),
+            ("2", MarkIdentity::default())
+        );
+    }
+
+    #[test]
+    fn old_one_line_marks_stay_valid_and_bad_identity_lines_are_rejected() {
+        assert_eq!(
+            parse_mark("R58M123"),
+            Some(("R58M123", MarkIdentity::default()))
+        );
+        for bad in [
+            "R58M123\n",
+            "R58M123\nid=",
+            "R58M123\nid=a\nid=b",
+            "R58M123\nandroid_id=a\nandroid_id=b",
+            "R58M123\ntag=a\ntag=b",
+            "R58M123\ngarbage",
+            "R58M123\nfoo=bar",
+            "R58M123\n\nid=a",
+        ] {
+            assert_eq!(parse_mark(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn a_mark_identity_matches_only_the_phone_it_names() {
+        let phone = SwapSwitch::new();
+        let identity = MarkIdentity {
+            id: Some("PHONEA".into()),
+            android_id: Some("aaa111".into()),
+            tag: Some("tag-a".into()),
+        };
+        assert!(identity.matches(&phone));
+        assert!(identity.matches_values(Some("PHONEA"), Some("aaa111"), Some("tag-a")));
+
+        phone.swap();
+        assert!(!identity.matches(&phone));
+        assert!(!identity.matches_values(Some("PHONEA"), Some("bbb222"), Some("tag-b")));
+        assert!(MarkIdentity::default().matches(&phone));
     }
 }

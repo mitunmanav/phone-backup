@@ -6,8 +6,9 @@
 
 use super::Device;
 use super::adb::{QUICK, adb, logged_for};
-use super::changed::{Changed, mark_of, put_back_left};
+use super::changed::{Changed, MarkIdentity, mark_note, mark_of, parse_mark, put_back_left};
 use super::devices::{is_wifi, on_charger};
+use crate::backup::mtp::shared_serial;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -61,50 +62,91 @@ fn set(device: &dyn Device, value: Option<u8>) -> bool {
 /// Puts the setting back to the value its mark holds. False when the phone did not answer, or
 /// the mark holds no value.
 fn put_back(device: &dyn Device, note: &str) -> bool {
-    read(note).is_some_and(|before| set(device, before))
-}
-
-/// What the phone's mark is named after: its own serial number, which stays the same over USB
-/// and Wi-Fi. A phone that gives none over Wi-Fi, where the adb serial is an address that changes
-/// with each connection, is named by Android's ID for it; None when it gives neither, as a mark
-/// under its address would never be found again.
-fn mark_key(device: &dyn Device) -> Option<String> {
-    mark_key_of(
-        device.serial(),
-        &device.id(),
-        device.android_id().as_deref(),
-    )
+    let Some((value, _)) = parse_mark(note) else {
+        return false;
+    };
+    read(value).is_some_and(|before| set(device, before))
 }
 
 /// The phone's mark name from its serial number, own serial number and Android ID.
 pub fn mark_key_of(serial: &str, id: &str, android_id: Option<&str>) -> Option<String> {
-    if id != serial || !is_wifi(id) {
-        return Some(id.to_string());
+    if shared_serial(id) || (id == serial && is_wifi(id)) {
+        return android_id.map(|a| format!("android_id {a}"));
     }
-    android_id.map(|a| format!("android_id {a}"))
+    Some(id.to_string())
+}
+
+/// What names a phone's stay-awake mark and the identity saved with it. A shared serial with no
+/// Android ID falls back to Phone Backup's ID file on the phone; None when that gives nothing.
+fn mark_for(
+    device: &dyn Device,
+    id: &str,
+    android_id: Option<&str>,
+) -> Option<(String, MarkIdentity)> {
+    let serial = device.serial();
+    let tag = if shared_serial(id) && android_id.is_none() {
+        device.tag().ok().flatten()
+    } else {
+        None
+    };
+    let key = mark_key_of(serial, id, android_id)
+        .or_else(|| tag.as_ref().map(|tag| format!("tag {tag}")))?;
+    // On Wi-Fi a phone with no serial number of its own gives the connection's address as `id`,
+    // which changes each time; Android's ID names it instead.
+    let recorded_id = (!(id == serial && is_wifi(serial))).then_some(id);
+    Some((
+        key,
+        MarkIdentity {
+            id: recorded_id.map(str::to_string),
+            android_id: android_id.map(str::to_string),
+            tag,
+        },
+    ))
+}
+
+/// [`mark_for`] with the phone's identity read now.
+fn mark_for_device(device: &dyn Device) -> Option<(String, MarkIdentity)> {
+    let id = device.id();
+    let android_id = device.android_id();
+    mark_for(device, &id, android_id.as_deref())
 }
 
 /// Turns on "stay awake while charging" for a job, keeping the chargers the user had picked,
 /// until the returned guard is dropped. Marked first, so no way out of the job leaves it changed
 /// unmarked. None, with nothing changed, when the phone cannot say what the setting is, the
-/// mark cannot be saved or the phone has nothing to name it after (see `mark_key`).
+/// mark cannot be saved or the phone has nothing to name it after (see `mark_key_of`).
 pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
-    stay_awake_with_key(device, marks, mark_key(device)?)
+    let (key, identity) = mark_for_device(device)?;
+    stay_awake_with_key(device, marks, key, identity)
 }
 
 fn stay_awake_with_key<'a>(
     device: &'a dyn Device,
     marks: &Path,
     key: String,
+    identity: MarkIdentity,
 ) -> Option<Changed<'a>> {
     let now = get(device)?;
     let mark = mark_of(marks, &key);
     // A mark left by a crash or an unplug holds the value from before that job.
-    let before = fs::read_to_string(&mark)
-        .ok()
-        .and_then(|s| read(&s))
-        .unwrap_or(now);
-    let note = before.map_or("null".into(), |v| v.to_string());
+    let before = match fs::read_to_string(&mark) {
+        Ok(note) => {
+            let (value, recorded) = parse_mark(&note)?;
+            if !recorded.matches(device) {
+                return None;
+            }
+            read(value)?
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => now,
+        Err(_) => return None,
+    };
+    let value = before.map_or_else(|| "null".to_string(), |v| v.to_string());
+    let note = mark_note(
+        &value,
+        identity.id.as_deref().unwrap_or(""),
+        identity.android_id.as_deref(),
+        identity.tag.as_deref(),
+    );
     Changed::change(device, mark, &note, put_back, || {
         set(device, Some(before.unwrap_or(0) | EVERY_CHARGER));
         // Not put back when the phone did not take it: the guard does that at the end.
@@ -168,7 +210,7 @@ pub fn awake_for_job<'a>(
     device: &'a dyn Device,
     marks: &Path,
 ) -> (Option<Changed<'a>>, Option<&'static str>) {
-    awake_for_job_with_key(device, marks, mark_key(device))
+    awake_for_job_with(device, marks, mark_for_device(device))
 }
 
 /// [`awake_for_job`] for a phone whose serial number and Android ID are already known.
@@ -178,15 +220,15 @@ pub fn awake_for_job_known<'a>(
     id: &str,
     android_id: Option<&str>,
 ) -> (Option<Changed<'a>>, Option<&'static str>) {
-    awake_for_job_with_key(device, marks, mark_key_of(device.serial(), id, android_id))
+    awake_for_job_with(device, marks, mark_for(device, id, android_id))
 }
 
-fn awake_for_job_with_key<'a>(
+fn awake_for_job_with<'a>(
     device: &'a dyn Device,
     marks: &Path,
-    key: Option<String>,
+    mark: Option<(String, MarkIdentity)>,
 ) -> (Option<Changed<'a>>, Option<&'static str>) {
-    let awake = key.and_then(|key| stay_awake_with_key(device, marks, key));
+    let awake = mark.and_then(|(key, identity)| stay_awake_with_key(device, marks, key, identity));
     let held = awake.is_some()
         && get(device).is_some_and(|v| v.unwrap_or(0) & EVERY_CHARGER == EVERY_CHARGER);
     let warning = if !held {
@@ -202,9 +244,15 @@ fn awake_for_job_with_key<'a>(
 /// When a job left the setting changed (see `stay_awake`), puts it back: Some(true) when it did,
 /// Some(false) when the phone did not answer, None when nothing was left changed.
 pub fn awake_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
-    let mark = mark_of(marks, &mark_key(device)?);
-    // A mark that holds no value is not a change left behind.
-    read(&fs::read_to_string(&mark).ok()?)?;
+    let (key, _) = mark_for_device(device)?;
+    let mark = mark_of(marks, &key);
+    let note = fs::read_to_string(&mark).ok()?;
+    let (value, recorded) = parse_mark(&note)?;
+    // A mark that holds no value or is another phone's is not a change left on this phone.
+    read(value)?;
+    if !recorded.matches(device) {
+        return None;
+    }
     put_back_left(device, &mark, put_back)
 }
 
@@ -351,6 +399,93 @@ mod tests {
         std::mem::forget(stay_awake(&phone, marks.path()).unwrap());
 
         assert!(mark_of(marks.path(), "R58M123").exists());
+    }
+
+    #[test]
+    fn two_phones_with_a_shared_serial_keep_separate_marks() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone_a = Settings {
+            android_id: Some("aaa111"),
+            ..Settings::new("0123456789abcdef", Some(2))
+        };
+        let phone_b = Settings {
+            android_id: Some("bbb222"),
+            ..Settings::new("0123456789abcdef", Some(3))
+        };
+
+        std::mem::forget(stay_awake(&phone_a, marks.path()).unwrap());
+        std::mem::forget(stay_awake(&phone_b, marks.path()).unwrap());
+
+        let mark_a = mark_of(marks.path(), "android_id aaa111");
+        let mark_b = mark_of(marks.path(), "android_id bbb222");
+        assert!(mark_a.exists());
+        assert!(mark_b.exists());
+        assert_eq!(*phone_a.value.lock().unwrap(), Some(2 | EVERY_CHARGER));
+        assert_eq!(*phone_b.value.lock().unwrap(), Some(3 | EVERY_CHARGER));
+
+        assert_eq!(awake_left_on(&phone_b, marks.path()), Some(true));
+        assert_eq!(*phone_b.value.lock().unwrap(), Some(3));
+        assert!(!mark_b.exists());
+        assert!(mark_a.exists());
+        assert_eq!(*phone_a.value.lock().unwrap(), Some(2 | EVERY_CHARGER));
+
+        assert_eq!(awake_left_on(&phone_a, marks.path()), Some(true));
+        assert_eq!(*phone_a.value.lock().unwrap(), Some(2));
+        assert!(!mark_a.exists());
+    }
+
+    #[test]
+    fn a_shared_serial_phone_with_nothing_to_name_it_is_not_kept_awake() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings::new("0123456789abcdef", Some(2));
+
+        assert!(stay_awake(&phone, marks.path()).is_none());
+
+        assert_eq!(*phone.value.lock().unwrap(), Some(2));
+        assert!(!awake_marked(marks.path()));
+    }
+
+    #[test]
+    fn two_phones_with_the_same_serial_and_id_do_not_clobber_each_others_marks() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone_a = Settings {
+            android_id: Some("aaa111"),
+            ..Settings::new("R58M123", Some(2))
+        };
+        let phone_b = Settings {
+            android_id: Some("bbb222"),
+            ..Settings::new("R58M123", Some(3))
+        };
+
+        std::mem::forget(stay_awake(&phone_a, marks.path()).unwrap());
+        let mark = mark_of(marks.path(), "R58M123");
+        assert!(mark.exists());
+        let before = fs::read_to_string(&mark).unwrap();
+
+        assert!(stay_awake(&phone_b, marks.path()).is_none());
+        assert_eq!(*phone_b.value.lock().unwrap(), Some(3));
+        assert_eq!(fs::read_to_string(&mark).unwrap(), before);
+
+        assert_eq!(awake_left_on(&phone_b, marks.path()), None);
+        assert_eq!(*phone_b.value.lock().unwrap(), Some(3));
+        assert!(mark.exists());
+
+        assert_eq!(awake_left_on(&phone_a, marks.path()), Some(true));
+        assert_eq!(*phone_a.value.lock().unwrap(), Some(2));
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn an_old_one_line_mark_still_recovers() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Settings::new("R58M123", Some(2 | EVERY_CHARGER));
+        let mark = mark_of(marks.path(), "R58M123");
+        fs::write(&mark, "2").unwrap();
+
+        assert_eq!(awake_left_on(&phone, marks.path()), Some(true));
+
+        assert_eq!(*phone.value.lock().unwrap(), Some(2));
+        assert!(!mark.exists());
     }
 
     #[test]
