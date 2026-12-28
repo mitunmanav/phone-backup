@@ -321,26 +321,6 @@ fn phone_path(rel: &str, names: &BTreeMap<BackupRel, String>) -> Option<String> 
     }
 }
 
-/// The lists `into` will hold after a merge: its own entries, the entries of copied files that
-/// kept their name, and the entries added for numbered copies whose path was reserved.
-fn carried_names(
-    into_map: &BTreeMap<BackupRel, String>,
-    from_map: &BTreeMap<BackupRel, String>,
-    kept_names: &HashSet<String>,
-    added: &BTreeMap<BackupRel, String>,
-) -> BTreeMap<BackupRel, String> {
-    let mut map = into_map.clone();
-    for (local, remote) in from_map {
-        if kept_names.contains(local.as_str()) {
-            map.entry(local.clone()).or_insert_with(|| remote.clone());
-        }
-    }
-    for (local, remote) in added {
-        map.insert(local.clone(), remote.clone());
-    }
-    map
-}
-
 /// Copies every file of backup `from` into backup `into`. A file already there with the same
 /// bytes is skipped; one with different bytes is never replaced: the copy gets " (2)", " (3)"...
 /// An app whose files differ keeps `into`'s copy, as two versions of one app cannot restore
@@ -410,18 +390,18 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             sums: into_file.sums,
         },
     );
-    let (from_names, map) = (
+    let (from_names, mut map) = (
         load_renamed(from).map_err(read)?,
         load_renamed(into).map_err(read)?,
     );
     let cards = |b: &Path| load_names_counted(b, CARD_NAMES).map(|(m, _)| m);
-    let (from_cards, card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
+    let (from_cards, mut card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
     let by_fold = |m: &BTreeMap<BackupRel, String>| -> HashMap<String, String> {
         m.iter()
             .map(|(local, remote)| (fold_case(local.as_str()), remote.clone()))
             .collect()
     };
-    let (renamed_fold, cards_fold) = (by_fold(&map), by_fold(&card_map));
+    let (mut renamed_fold, mut cards_fold) = (by_fold(&map), by_fold(&card_map));
     // What older versions of the target hold at each path, read once.
     let older: HashSet<String> = runs(into)
         .iter()
@@ -438,9 +418,6 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
-    let mut kept_names = HashSet::new();
-    let mut added_names: BTreeMap<BackupRel, String> = BTreeMap::new();
-    let mut added_cards: BTreeMap<BackupRel, String> = BTreeMap::new();
     let mut targets = Vec::new();
     // The sum of each copy, made while it was written, so no copy is read again for it.
     let mut made = HashMap::new();
@@ -448,22 +425,11 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     // only where the path does not mean the phone path by itself and the target holds none of
     // that phone file yet; with one, the copy restores as named, " (2)".
     let end = |targets: &[PathBuf],
-               kept_names: &HashSet<String>,
                made: &HashMap<PathBuf, String>,
-               added_names: &BTreeMap<BackupRel, String>,
-               added_cards: &BTreeMap<BackupRel, String>| {
-        let names = save_names(
-            into,
-            RENAMED,
-            &carried_names(&map, &from_names, kept_names, added_names),
-        )
-        .and_then(|()| {
-            save_names(
-                into,
-                CARD_NAMES,
-                &carried_names(&card_map, &from_cards, kept_names, added_cards),
-            )
-        });
+               names: &BTreeMap<BackupRel, String>,
+               cards: &BTreeMap<BackupRel, String>| {
+        let names =
+            save_names(into, RENAMED, names).and_then(|()| save_names(into, CARD_NAMES, cards));
         (
             names,
             update_sums_with(into, &[], targets, made.clone(), report),
@@ -471,7 +437,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
+            let _ = end(&targets, &made, &map, &card_map);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -490,7 +456,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             continue;
         }
         let Some(rel) = BackupRel::new(&plain_rel) else {
-            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
+            let _ = end(&targets, &made, &map, &card_map);
             return Err(format!(
                 "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -587,7 +553,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
+            let _ = end(&targets, &made, &map, &card_map);
             return Err(format!("Cannot write in {}: {e}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
@@ -599,7 +565,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 targets.push(c.at);
             }
             Err(e) => {
-                let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
+                let _ = end(&targets, &made, &map, &card_map);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
         }
@@ -614,18 +580,18 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 && !met_same
                 && let Some(key) = BackupRel::new(&here)
             {
-                if is_card {
-                    added_cards.insert(key, source.clone());
+                // The path is this file's for the rest of the merge too.
+                let (names, folded) = if is_card {
+                    (&mut card_map, &mut cards_fold)
                 } else {
-                    added_names.insert(key, source.clone());
-                }
+                    (&mut map, &mut renamed_fold)
+                };
+                folded.insert(fold_case(&here), source.clone());
+                names.insert(key, source.clone());
             }
         }
         if k == 1 {
             copied += 1;
-            if source_s.is_none() {
-                kept_names.insert(plain_rel);
-            }
         } else {
             renamed_n += 1;
             if plain_rel.starts_with("data/") {
@@ -633,7 +599,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    let (names, sums) = end(&targets, &kept_names, &made, &added_names, &added_cards);
+    let (names, sums) = end(&targets, &made, &map, &card_map);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),
@@ -883,6 +849,42 @@ mod tests {
                 .get("files/DCIM/a_b.jpg")
                 .map(String::as_str),
             Some("/sdcard/DCIM/a:b.jpg")
+        );
+    }
+
+    /// The first file takes the numbered path the second has in its own backup.
+    #[test]
+    fn a_path_filled_by_this_merge_belongs_to_the_file_it_got() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/a_b (2)", "same bytes"),
+                ("files/a_b", "same bytes"),
+                (RENAMED, "files/a_b\t/sdcard/a:b\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (RENAMED, "files/a_b\t/sdcard/a?b\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        let back: BTreeSet<String> = crate::restore::backup_listing(&b, None)
+            .unwrap()
+            .remotes
+            .into_iter()
+            .collect();
+        assert_eq!(
+            back,
+            ["/sdcard/a:b", "/sdcard/a_b (2)", "/sdcard/keep.txt"]
+                .map(String::from)
+                .into()
         );
     }
 

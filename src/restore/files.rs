@@ -690,9 +690,7 @@ fn scan_as_of(
         && scan.unplaced.is_empty()
         && !by_name
     {
-        return Err(format!(
-            "{NO_FILES} Choose the phone's backup folder, the one that holds the files folder."
-        ));
+        return Err(format!("{NO_FILES} Choose another version."));
     }
     Ok(scan)
 }

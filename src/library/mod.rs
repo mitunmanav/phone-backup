@@ -123,6 +123,17 @@ fn has_files_in_history(path: &Path) -> bool {
         })
 }
 
+/// True when the folder `dir` or one in it holds a file, or cannot be read: it may hold one. Stops
+/// at the first.
+fn holds_a_file(dir: &Path) -> bool {
+    fs::read_dir(dir).map_or(true, |entries| {
+        entries.into_iter().any(|e| {
+            let found = e.and_then(|e| Ok((e.file_type()?.is_dir(), e.path())));
+            found.map_or(true, |(is_dir, at)| !is_dir || holds_a_file(&at))
+        })
+    })
+}
+
 /// True when `path`, which has a `storage_…` folder, is a backup of a card in File transfer mode
 /// alone. The user's own folder may have that name, and even a `report.txt` beside it: a phone's
 /// ID, a run's record or a checksum of a file in one of its folders `dirs` says it is a backup.
@@ -159,7 +170,14 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"))
         || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs);
-    let older_files = !files && has_files_in_history(path);
+    // A backup that moved every file to the history leaves their folders.
+    let empty = !dirs
+        .iter()
+        .filter(|n| *n == "files" || n.starts_with("sdcard_") || n.starts_with("storage_"))
+        .filter_map(|n| BackupRel::new(n))
+        .any(|top| holds_a_file(&path.at(&top)));
+    let older_files = (!files || empty) && has_files_in_history(path);
+    let files = files && !older_files;
     let apps = dirs.iter().any(|n| n == "apps");
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
@@ -352,6 +370,15 @@ mod tests {
             let found = saved(&root).expect(top);
             assert!(!found.files, "{top}: latest files");
             assert!(found.older_files, "{top}: older files");
+
+            // A backup leaves the folders of the files it moves to the history.
+            fs::create_dir_all(root.join(top).join("DCIM/Camera")).unwrap();
+            let found = saved(&root).expect(top);
+            assert!(!found.files && found.older_files, "{top}: empty folders");
+            fs::write(root.join(top).join("DCIM/Camera/b.jpg"), "photo").unwrap();
+            let found = saved(&root).expect(top);
+            assert!(found.files && !found.older_files, "{top}: a file again");
+            fs::remove_dir_all(root.join(top)).unwrap();
 
             // Without a record of ours the folder may be the user's own, which could be deleted.
             let record = root.join("history/r1").join(history::RUN);

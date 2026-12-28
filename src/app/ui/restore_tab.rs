@@ -51,7 +51,7 @@ fn files_why(locked: bool, has_files: bool, older_only: bool) -> &'static str {
         "Wait for the job to finish."
     } else if !has_files {
         if older_only {
-            "This backup's files are in its older versions. Choose one with Version."
+            "This backup's files are in its older versions. Open Version to see them."
         } else {
             "This backup has no files to choose from."
         }
@@ -2501,7 +2501,7 @@ mod tests {
         assert!(choose.1, "Choose files is off with the latest chosen");
         assert_eq!(
             files_why(false, false, true),
-            "This backup's files are in its older versions. Choose one with Version."
+            "This backup's files are in its older versions. Open Version to see them."
         );
         assert_eq!(
             files_why(false, false, false),

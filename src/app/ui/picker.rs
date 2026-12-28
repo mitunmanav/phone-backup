@@ -303,6 +303,7 @@ fn files_in(folders: &[String], dir: Option<&str>) -> Vec<usize> {
 /// and the folder in it. One outside those is shown as it is.
 fn dir_name(folder: &str) -> String {
     let (top, inner) = folder.split_once('/').unwrap_or((folder, ""));
+    // The colon tells a card from a folder of the phone called "SD card".
     let storage = if top == "files" {
         String::new()
     } else if let Some(card) = top.strip_prefix("sdcard_") {
@@ -315,8 +316,8 @@ fn dir_name(folder: &str) -> String {
     let shown = match (storage.is_empty(), inner.is_empty()) {
         (true, true) => return "Not in a folder".into(),
         (true, false) => inner.to_string(),
-        (false, true) => storage,
-        (false, false) => format!("{storage}/{inner}"),
+        (false, true) => format!("{storage}: not in a folder"),
+        (false, false) => format!("{storage}: {inner}"),
     };
     shown.replace('/', std::path::MAIN_SEPARATOR_STR)
 }
@@ -576,10 +577,9 @@ const AFTER: &str = "\u{E76C}";
 fn neighbour(
     rows: &[usize],
     list: &[(PathBuf, u64, i64)],
-    at: &Path,
+    here: usize,
     forward: bool,
 ) -> Option<PathBuf> {
-    let here = rows.iter().position(|&i| list[i].0 == at)?;
     let photo = |i: &&usize| media(&list[**i].0) == Some(Media::Photo);
     let found = if forward {
         rows[here + 1..].iter().find(photo)
@@ -600,6 +600,8 @@ fn big_view(
 ) {
     let Some((path, read)) = &p.big else { return };
     let path = path.clone();
+    // Its place among the files shown, looked for once a frame.
+    let here = p.rows.iter().position(|&i| list[i].0 == path);
     let mut back = false;
     let unshown = matches!(read, Some(None));
     let bar = vec2(ui.available_width(), HIT);
@@ -607,12 +609,8 @@ fn big_view(
         back = ui.button("Back to the files").clicked();
         ui.add_space(8.0);
         let mut on = p.chosen.contains(&path);
-        let name = list
-            .iter()
-            .position(|(p, ..)| *p == path)
-            .and_then(|i| p.names.get(i))
-            .cloned()
-            .unwrap_or_default();
+        let name = here.and_then(|at| p.names.get(p.rows[at]));
+        let name = name.cloned().unwrap_or_default();
         if ui.checkbox(&mut on, name).changed() {
             if on {
                 p.chosen.insert(path.clone());
@@ -662,7 +660,7 @@ fn big_view(
     }
     let id = ui.scope_id().with("picker steps");
     let mut go = |forward: bool, key: egui::Key, c: egui::Pos2, glyph: &str, hint: &str| {
-        let to = neighbour(&p.rows, list, &path, forward)?;
+        let to = neighbour(&p.rows, list, here?, forward)?;
         let pressed = ui
             .ctx()
             .input_mut(|i| i.consume_key(egui::Modifiers::NONE, key));
@@ -1087,7 +1085,8 @@ impl App {
         let (ask, asks) = mpsc::channel::<Vec<PathBuf>>();
         let (tx, rx) = mpsc::channel();
         let (ctx, dir) = (ctx.clone(), folder.clone());
-        let version = self.version_of(&folder);
+        // Only the latest copies are compared with the phone before a delete.
+        let version = self.version_of(&folder).filter(|_| !delete);
         // The list's flags, folders and order are worked out here, off the window's thread.
         let sort = Sort::Name;
         thread::spawn(move || {
@@ -1181,6 +1180,7 @@ impl App {
             .collect();
         let mut rows = files_in(&folders, None);
         sort_rows(&mut rows, &list, &names, Sort::Name);
+        let dirs = folders_of(&folders);
         // No worker: there is no listing to read and no previews to make.
         let (ask, _) = mpsc::channel();
         let (_, rx) = mpsc::channel();
@@ -1188,7 +1188,7 @@ impl App {
             folder: PathBuf::new(),
             note: None,
             names,
-            folders: folders.clone(),
+            folders,
             flags: Vec::new(),
             chosen: chosen.into(),
             flagged: None,
@@ -1197,7 +1197,7 @@ impl App {
             ask,
             rx,
             delete: false,
-            dirs: folders_of(&folders),
+            dirs,
             dir: None,
             rows,
             big: None,
@@ -1232,14 +1232,18 @@ impl App {
                                 by,
                                 every,
                             } = made;
+                            // A file ticked earlier may be gone from the backup since.
+                            let there = |ticked: &HashSet<PathBuf>| {
+                                ticked.intersection(&every).cloned().collect()
+                            };
                             p.chosen.replace(match (&self.only, &self.free_pick) {
                                 // Nothing is chosen for deleting until the user ticks it.
                                 (_, Some((folder, chosen))) if p.delete && *folder == p.folder => {
-                                    chosen.clone()
+                                    there(chosen)
                                 }
                                 _ if p.delete => HashSet::new(),
                                 (Some((folder, chosen, _)), _) if *folder == p.folder => {
-                                    (**chosen).clone()
+                                    there(chosen)
                                 }
                                 _ => every,
                             });
@@ -2067,7 +2071,10 @@ mod tests {
             file("e.heic"),
         ];
         let rows = [0, 1, 2, 3, 4];
-        let step = |at: &str, forward| neighbour(&rows, &list, Path::new(at), forward);
+        let step = |at: &str, forward| {
+            let here = list.iter().position(|(p, ..)| p == Path::new(at)).unwrap();
+            neighbour(&rows, &list, here, forward)
+        };
 
         assert_eq!(step("a.jpg", true), Some("c.png".into()));
         assert_eq!(step("c.png", true), Some("e.heic".into()));
@@ -2075,10 +2082,7 @@ mod tests {
         assert_eq!(step("e.heic", true), None);
         assert_eq!(step("a.jpg", false), None);
         // Only among the files shown: one folder's, say.
-        assert_eq!(
-            neighbour(&[0, 4], &list, Path::new("a.jpg"), true),
-            Some("e.heic".into())
-        );
+        assert_eq!(neighbour(&[0, 4], &list, 0, true), Some("e.heic".into()));
     }
 
     #[test]
@@ -2345,9 +2349,9 @@ mod tests {
             [
                 ("Not in a folder".to_string(), 1),
                 (on_screen("DCIM/Camera"), 1),
-                (on_screen("SD card 1234-ABCD/DCIM"), 1),
-                ("SD card".to_string(), 1),
-                (on_screen("SD card/Pictures"), 1),
+                (on_screen("SD card 1234-ABCD: DCIM"), 1),
+                ("SD card: not in a folder".to_string(), 1),
+                (on_screen("SD card: Pictures"), 1),
             ]
         );
         assert_eq!(listing.files.len(), 5);
@@ -2384,7 +2388,7 @@ mod tests {
                 dirs,
                 [
                     (on_screen("DCIM/Camera"), 2),
-                    (on_screen("SD card 1234-ABCD/Music"), 1),
+                    (on_screen("SD card 1234-ABCD: Music"), 1),
                 ],
                 "{version:?}"
             );
@@ -2444,7 +2448,7 @@ mod tests {
             dirs,
             [
                 (on_screen("Docs/What:So"), 3),
-                (on_screen("SD card/Card:Docs"), 1),
+                (on_screen("SD card: Card:Docs"), 1),
             ]
         );
         assert_eq!(folder_names, ["a:b.txt", "CON.txt", "Zed.txt"]);
@@ -2454,6 +2458,69 @@ mod tests {
                 .iter()
                 .any(|(p, ..)| *p == root.join("files/Docs/What_So/_CON.txt"))
         );
+    }
+
+    /// What the picker holds ticked once the backup `root` is listed, opened as `delete` says.
+    fn ticked_once_listed(app: &mut App, root: &Path, delete: bool) -> HashSet<PathBuf> {
+        let ctx = app.ctx.clone();
+        app.open_picker(&ctx, root.to_path_buf(), delete);
+        let p = app.picker.as_mut().unwrap();
+        let found = p.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let (tx, rx) = mpsc::channel();
+        tx.send(found).unwrap();
+        p.rx = rx;
+        let t = tokens(false);
+        let mut out = ctx.run_ui(Default::default(), |ui| app.picker_dialog(ui.ctx(), &t));
+        out.textures_delta.clear();
+        let p = app.picker.as_mut().unwrap();
+        std::mem::take(&mut p.chosen).into_set()
+    }
+
+    #[test]
+    fn a_tick_of_a_file_no_longer_in_the_backup_is_forgotten() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/b.jpg", "b");
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        // Counted with the files there, it would make "all ticked", and b.jpg would go back.
+        let gone = HashSet::from([root.join("files/a.jpg")]);
+        app.only = Some((root.clone(), Arc::new(gone.clone()), 2));
+        assert!(ticked_once_listed(&mut app, &root, false).is_empty());
+
+        app.free_pick = Some((root.clone(), gone));
+        assert!(ticked_once_listed(&mut app, &root, true).is_empty());
+    }
+
+    /// Only the latest copies are compared with the phone.
+    #[test]
+    fn choosing_files_to_delete_from_the_phone_lists_the_latest_whatever_version_is_chosen() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/a.jpg", "new");
+        for (run, n) in [("r1", 1), ("r2", 2)] {
+            let record = format!(r#"{{"started": {n}, "seq": {n}, "finished": true}}"#);
+            write_at(&root, &format!("history/{run}/run.json"), &record);
+        }
+        write_at(&root, "history/r2/files/a.jpg", "old");
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.use_version(root.clone(), Some("r1".into()));
+
+        let ctx = app.ctx.clone();
+        for (delete, want) in [(true, "files/a.jpg"), (false, "history/r2/files/a.jpg")] {
+            app.open_picker(&ctx, root.clone(), delete);
+            let p = app.picker.as_mut().unwrap();
+            let Found::List(Ok(listed)) = p.rx.recv_timeout(Duration::from_secs(30)).unwrap()
+            else {
+                panic!("no list");
+            };
+            assert_eq!(listed.listing.files[0].0, root.join(want));
+        }
     }
 
     #[test]
