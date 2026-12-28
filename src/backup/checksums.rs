@@ -11,7 +11,7 @@ use crate::words::{count, files, were};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Display;
 use std::fs;
-use std::io::{self, Read};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// Lists files whose name was changed to be legal on Windows: "files/Docs/_CON.txt<TAB>/sdcard/Docs/CON.txt".
@@ -105,8 +105,6 @@ pub(crate) fn name_change_line(local: &str, remote: Option<&str>) -> String {
 /// A list's journal being added to.
 pub(crate) struct Journal {
     list: &'static str,
-    /// Its last line was cut short by a crash: the next one starts on a line of its own.
-    cut: bool,
 }
 
 impl Journal {
@@ -114,31 +112,36 @@ impl Journal {
     /// earlier run that did not end left in it. Err when it is there and cannot be read.
     pub(crate) fn open(root: &Path, list: &str) -> io::Result<Journal> {
         let list = journal_of(list);
-        let text = read_or_empty(&list_at(root, list)?)?;
-        Ok(Journal {
-            list,
-            cut: !text.is_empty() && !text.ends_with('\n'),
-        })
+        match fs::read(list_at(root, list)?) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        Ok(Journal { list })
     }
 
     /// Adds `lines`, each ending in a line break, to the journal, synced to the drive before
-    /// this returns.
+    /// this returns. A line a crash or failed write left cut short is removed first: it is not
+    /// a change, and a line break written after it must not turn it into one.
     pub(crate) fn add(&mut self, root: &Path, lines: &str) -> io::Result<()> {
-        let added = if self.cut {
-            format!("\n{lines}")
-        } else {
-            lines.to_string()
-        };
+        let path = list_at(root, self.list)?;
         let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
             .create(true)
-            .append(true)
-            .open(list_at(root, self.list)?)?;
-        // A write that fails part way leaves a line cut short, so the next one starts on a line
-        // of its own; only a whole write ends on a line break.
-        self.cut = true;
-        disk::append_synced(&mut file, &added)?;
-        self.cut = false;
-        Ok(())
+            .truncate(false)
+            .open(&path)?;
+        let mut old = Vec::new();
+        file.read_to_end(&mut old)?;
+        let keep = old
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(0, |at| at.saturating_add(1));
+        if keep < old.len() {
+            file.set_len(keep as u64)?;
+        }
+        file.seek(SeekFrom::Start(keep as u64))?;
+        disk::append_synced(&mut file, lines)
     }
 }
 
@@ -1378,6 +1381,48 @@ mod tests {
             update_sums_before(root, &[], &known, HashMap::new(), before, &quiet).unwrap();
 
         assert_eq!(saved.keys().collect::<Vec<_>>(), ["files/a.jpg"]);
+    }
+
+    #[test]
+    fn a_journal_cut_at_any_byte_of_a_line_is_dropped_before_the_next_line() {
+        let line = name_change_line("files/_B.txt", None);
+        for cut in 0..line.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            save_renamed(
+                root,
+                &BTreeMap::from([(
+                    BackupRel::fixed("files/_B.txt"),
+                    "/sdcard/B:.txt".to_string(),
+                )]),
+            )
+            .unwrap();
+            fs::write(
+                root.join(RENAMED_JOURNAL),
+                format!(
+                    "{}{}",
+                    name_change_line("files/_A.txt", Some("/sdcard/A:.txt")),
+                    &line[..cut]
+                ),
+            )
+            .unwrap();
+            let mut journal = Journal::open(root, RENAMED).unwrap();
+
+            journal
+                .add(
+                    root,
+                    &name_change_line("files/_C.txt", Some("/sdcard/C:.txt")),
+                )
+                .unwrap();
+
+            let (read, bad) = load_renamed_counted(root).unwrap();
+            assert_eq!(bad, 0, "cut {cut}");
+            assert_eq!(
+                read.keys().map(BackupRel::as_str).collect::<Vec<_>>(),
+                ["files/_A.txt", "files/_B.txt", "files/_C.txt"],
+                "cut {cut}"
+            );
+        }
     }
 
     #[test]

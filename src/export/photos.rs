@@ -672,6 +672,30 @@ mod tests {
     }
 
     #[test]
+    fn both_photos_saved_for_one_phone_path_are_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let one = root.path().join("files/DCIM/a_b.jpg");
+        let two = root.path().join("files/DCIM/a_b (2).jpg");
+        for (path, bytes, secs) in [(&one, "one", 1_768_478_400), (&two, "two!", 1_768_478_460)] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, bytes).unwrap();
+            set_time(path, secs);
+        }
+        fs::write(
+            root.path().join(crate::backup::RENAMED),
+            "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\nfiles/DCIM/a_b (2).jpg\t/sdcard/DCIM/a:b.jpg\n",
+        )
+        .unwrap();
+        crate::backup::update_sums(root.path(), &[], &[one, two], &|_| {}).unwrap();
+        let to = root.path().join("exports/photos");
+
+        let done = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert_eq!(done.sorted, 2, "{:?}", done.failed);
+        assert_eq!(names_in(&to.join("2026/01")), ["a_b (2).jpg", "a_b.jpg"]);
+    }
+
+    #[test]
     fn a_backup_without_phone_files_has_no_photos_to_sort() {
         let root = tempfile::tempdir().unwrap();
         fs::create_dir_all(root.path().join("data")).unwrap();

@@ -595,6 +595,115 @@ fn copies_with_the_same_file_are_restored_once_without_a_word() {
     }
 }
 
+#[test]
+fn among_three_copies_both_differing_from_the_one_going_back_are_named() {
+    let dest = folder();
+    let root = dest.path();
+    let files = [
+        written(root, "sdcard_1234-ABCD/DCIM/a.jpg", "photo", 100),
+        written(root, "storage_A card/DCIM/a.jpg", "photo", 200),
+        written(root, "storage_B card/DCIM/a.jpg", "newer", 300),
+    ];
+    update_sums(root, &[], &files, &quiet).unwrap();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/DCIM/a.jpg").as_deref(),
+        Some(&b"newer"[..]),
+        "{said}"
+    );
+    assert!(
+        said.contains("2 files are not put back because another copy of the same file on the phone goes back instead"),
+        "{said}"
+    );
+}
+
+#[test]
+fn the_latest_whole_other_copy_goes_back_when_the_chosen_one_may_not_be_whole() {
+    let dest = folder();
+    let root = dest.path();
+    let oldest = written(root, "sdcard_1234-ABCD/DCIM/a.jpg", "oldest", 100);
+    let middle = written(root, "storage_A card/DCIM/a.jpg", "middle", 200);
+    written(root, "storage_B card/DCIM/a.jpg", "latest", 300);
+    update_sums(root, &[], &[oldest, middle], &quiet).unwrap();
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert_eq!(
+        phone.file("/storage/1234-ABCD/DCIM/a.jpg").as_deref(),
+        Some(&b"middle"[..]),
+        "{said}"
+    );
+}
+
+#[test]
+fn plain_copies_with_the_same_time_and_no_sums_are_compared_by_contents() {
+    let dest = folder();
+    let root = dest.path();
+    let files = [
+        written(root, "sdcard_1234-ABCD/DCIM/a.jpg", "photo", 100),
+        written(root, "storage_SD card/DCIM/a.jpg", "phot0", 100),
+    ];
+    let _ = files;
+    let phone = FakePhone::new();
+    phone.put("/storage/1234-ABCD/.on-phone", "");
+
+    let (said, failed) = restore_files(&phone, root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(
+        said.contains("1 file is not put back because another copy of the same file on the phone goes back instead"),
+        "{said}"
+    );
+}
+
+#[test]
+fn a_listing_and_a_restore_of_everything_keep_both_copies_of_one_phone_path() {
+    let dest = folder();
+    let root = dest.path();
+    let older = written(root, "files/DCIM/a_b.jpg", "old", 100);
+    let newer = written(root, "files/DCIM/a_b (2).jpg", "newer", 200);
+    fs::write(
+        root.join("renamed.txt"),
+        "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\nfiles/DCIM/a_b (2).jpg\t/sdcard/DCIM/a:b.jpg\n",
+    )
+    .unwrap();
+    update_sums(root, &[], &[older, newer], &quiet).unwrap();
+
+    let listing = backup_listing(root, None).unwrap();
+
+    assert_eq!(listing.files.len(), 2);
+    assert_eq!(listing.remotes.len(), 2);
+    assert_eq!(
+        listing.remotes,
+        ["/sdcard/DCIM/a:b.jpg", "/sdcard/DCIM/a:b.jpg"]
+    );
+    let only: std::collections::HashSet<_> = backup_files(root, None)
+        .unwrap()
+        .into_iter()
+        .map(|(path, ..)| path)
+        .collect();
+    let phone = FakePhone::new();
+    let (said, failed) = restore_files(&phone, root, Some(&only), None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        phone.file("/sdcard/DCIM/a:b.jpg").as_deref(),
+        Some(&b"newer"[..]),
+        "{said}"
+    );
+    assert!(
+        said.contains("1 file is not put back because another copy of the same file on the phone goes back instead"),
+        "{said}"
+    );
+}
+
 /// `b.jpg` differs from `a.jpg` only in capital letters on the phone, but in the first version
 /// `a.jpg` was not there yet: then nothing is in its way, whether it changed since or not.
 #[test]

@@ -219,6 +219,23 @@ mod tests {
     }
 
     #[test]
+    fn held_files_counts_both_sizes_saved_for_one_phone_path() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("files/DCIM")).unwrap();
+        fs::write(dir.path().join("files/DCIM/a_b.jpg"), "one").unwrap();
+        fs::write(dir.path().join("files/DCIM/a_b (2).jpg"), "two!").unwrap();
+        fs::write(
+            dir.path().join(crate::backup::RENAMED),
+            "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\nfiles/DCIM/a_b (2).jpg\t/sdcard/DCIM/a:b.jpg\n",
+        )
+        .unwrap();
+
+        let held = held_files(dir.path()).unwrap();
+
+        assert_eq!(held.get("DCIM/a:b.jpg"), Some(&HashSet::from([3, 4])));
+    }
+
+    #[test]
     fn held_apps_sums_the_apps_folder_and_is_zero_when_there_is_none() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join("files")).unwrap();

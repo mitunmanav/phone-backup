@@ -93,9 +93,9 @@ pub(crate) fn is_ours(path: &Path) -> bool {
         || has_run(path)
 }
 
-/// True when the history of the folder `path` holds a run's record.
+/// True when the history of the folder `path` holds a run's record that this app wrote.
 fn has_run(path: &Path) -> bool {
-    recorded_runs(path).next().is_some()
+    recorded_runs(path).any(|run| history::is_record(&run))
 }
 
 /// The folders of the runs with a record in the history of the folder `path`.
@@ -266,7 +266,7 @@ mod tests {
     fn a_folder_with_only_a_card_is_a_backup_when_something_of_ours_says_so() {
         let dir = tempfile::tempdir().unwrap();
         let sum = "a".repeat(64);
-        let files: [(&str, String, bool); 9] = [
+        let files: [(&str, String, bool); 10] = [
             // Sums of the user's own files, none of them in that folder.
             (CHECKSUMS, format!("{sum}  storage_notes.txt\n"), false),
             (CHECKSUMS, format!("{sum}  storage_other/a.jpg\n"), false),
@@ -276,7 +276,8 @@ mod tests {
             (PHONE_TAG, "not an ID\nPixel\n".into(), false),
             (CHECKSUMS, format!("{sum}  storage_SD card/a.jpg\n"), true),
             (PHONE_TAG, format!("{}\nPixel\n", "b".repeat(32)), true),
-            ("history/r1/run.json", "{}".into(), true),
+            ("history/r1/run.json", "{}".into(), false),
+            ("history/r1/run.json", r#"{"started": 1}"#.into(), true),
         ];
         for (n, (name, text, listed)) in files.into_iter().enumerate() {
             let root = dir.path().join(format!("Pixel_{n}"));
@@ -361,6 +362,21 @@ mod tests {
             fs::remove_file(&record).unwrap();
             assert!(saved(&root).is_none(), "{top}");
         }
+    }
+
+    #[test]
+    fn a_history_folder_with_no_record_of_ours_is_not_ours() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::create_dir_all(root.join("history/r1")).unwrap();
+        let record = root.join("history/r1/run.json");
+        fs::write(&record, "{}").unwrap();
+
+        assert!(saved(&root).is_some());
+        assert!(!is_ours(&root));
+        fs::write(&record, r#"{"started": 1}"#).unwrap();
+        assert!(is_ours(&root));
     }
 
     #[test]

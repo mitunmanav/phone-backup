@@ -2656,3 +2656,53 @@ fn a_file_the_phone_lists_twice_keeps_both_names_and_the_next_backup_finds_its_c
     assert_eq!(text(&s.root, "files/Docs/C_.txt"), "cee");
     assert_eq!(text(&s.root, "files/Docs/C_ (2).txt"), "cee");
 }
+
+#[test]
+fn a_renamed_file_keeps_its_name_through_three_backups_in_both_modes() {
+    let texts = ["one", "two!", "three!!"];
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Docs/photo.pbenc", texts[0]);
+    let dest = folder();
+    let mut root = PathBuf::new();
+    for (n, contents) in texts.into_iter().enumerate() {
+        if n > 0 {
+            phone.put_at("/sdcard/Docs/photo.pbenc", contents, TIME + 60 * n as i64);
+        }
+        let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        root = s.root;
+        assert_eq!(text(&root, "files/Docs/photo.pbenc_"), contents);
+        assert_eq!(
+            load_renamed(&root).unwrap()["files/Docs/photo.pbenc_"],
+            "/sdcard/Docs/photo.pbenc"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(root.join("files/Docs")).unwrap().count(),
+        1,
+        "no extra copies"
+    );
+
+    let phone = FakeMtp::new(&["Internal shared storage"]);
+    phone.put(0, &[("Docs/photo.pbenc", texts[0])]);
+    let dest = folder();
+    let mut root = PathBuf::new();
+    for (n, contents) in texts.into_iter().enumerate() {
+        if n > 0 {
+            phone.put(0, &[("Docs/photo.pbenc", contents)]);
+        }
+        let s = mtp_backup(dest.path(), &files_only(), &quiet).unwrap();
+        assert!(s.errors.is_empty(), "{:?}", s.errors);
+        root = s.root;
+        assert_eq!(text(&root, "files/Docs/photo.pbenc_"), contents);
+        assert_eq!(
+            load_renamed(&root).unwrap()["files/Docs/photo.pbenc_"],
+            "/sdcard/Docs/photo.pbenc"
+        );
+    }
+    assert_eq!(
+        fs::read_dir(root.join("files/Docs")).unwrap().count(),
+        1,
+        "no extra copies"
+    );
+}

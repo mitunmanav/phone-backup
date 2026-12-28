@@ -7,7 +7,7 @@ use crate::backup::{
 };
 use crate::disk::{BackupRel, BackupRoot, Found, fold_case, safe_name, walk};
 use crate::job::{JobError, Msg, stopped};
-use crate::library::history::{HISTORY, run_records};
+use crate::library::history::{HISTORY, run_records, runs};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, SIGNED_LISTS, Scope, finished_lock_of, locked};
 use crate::store::{
@@ -422,6 +422,19 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             .collect()
     };
     let (renamed_fold, cards_fold) = (by_fold(&map), by_fold(&card_map));
+    // What older versions of the target hold at each path, read once.
+    let older: HashSet<String> = runs(into)
+        .iter()
+        .flat_map(|run| &run.replaced)
+        .map(|r| {
+            fold_case(
+                &plain_path(Path::new(r.path.as_str()))
+                    .to_string_lossy()
+                    .replace('\\', "/"),
+            )
+        })
+        .collect();
+    let no_names: BTreeMap<BackupRel, String> = BTreeMap::new();
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
@@ -431,9 +444,9 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let mut targets = Vec::new();
     // The sum of each copy, made while it was written, so no copy is read again for it.
     let mut made = HashMap::new();
-    // Copied files get sums, and their real phone names, whichever way the merge ends. Files
-    // that kept their name keep their real phone name too; " (2)" copies restore as named,
-    // except one whose path was listed for another phone file: its own entry keeps its name.
+    // Copied files get sums, and their real phone names, whichever way the merge ends: an entry
+    // only where the path does not mean the phone path by itself and the target holds none of
+    // that phone file yet; with one, the copy restores as named, " (2)".
     let end = |targets: &[PathBuf],
                kept_names: &HashSet<String>,
                made: &HashMap<PathBuf, String>,
@@ -484,58 +497,80 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             ));
         };
         let is_card = plain_rel.starts_with("storage_");
-        let source_phone = (!is_card)
-            .then(|| phone_path(&plain_rel, &from_names))
-            .flatten();
-        let source_card = is_card.then(|| {
-            from_cards
-                .get(plain_rel.as_str())
-                .cloned()
-                .unwrap_or_else(|| plain_rel.clone())
-        });
+        let source_s = if is_card {
+            Some(
+                from_cards
+                    .get(plain_rel.as_str())
+                    .cloned()
+                    .unwrap_or_else(|| plain_rel.clone()),
+            )
+        } else {
+            phone_path(&plain_rel, &from_names)
+        };
         let first = into.at(&rel);
         let mut target = first.clone();
         let mut k = 1;
-        let mut needs_name = false;
         let mut met_same = false;
         let free = loop {
-            match stored(&target) {
-                Some(there) => {
-                    match same_content(&from_side, &f.path, &into_side, &there) {
+            let here = crate::backup::rel(into, &target);
+            let there = stored(&target);
+            if source_s.is_none() {
+                match there {
+                    Some(there) => match same_content(&from_side, &f.path, &into_side, &there) {
                         Same::Yes => break false,
                         Same::TargetDamaged => damaged_targets += 1,
                         Same::No => {}
-                    }
-                    let here = crate::backup::rel(into, &target);
-                    if is_card {
-                        let real = card_map
-                            .get(here.as_str())
-                            .cloned()
-                            .unwrap_or_else(|| here.clone());
-                        met_same |= source_card.as_ref() == Some(&real);
-                    } else {
-                        let phone = phone_path(&here, &map);
-                        met_same |= phone.is_some() && phone == source_phone;
-                    }
+                    },
+                    None => break true,
                 }
-                None => {
-                    let here = crate::backup::rel(into, &target);
-                    let key = fold_case(&here);
-                    let reserved = if is_card {
-                        source_card.is_some()
-                            && cards_fold
-                                .get(&key)
-                                .is_some_and(|real| Some(real) != source_card.as_ref())
+            } else {
+                let owner = if is_card {
+                    if let Some(real) = cards_fold.get(&fold_case(&here)) {
+                        Some(real.clone())
+                    } else if there.is_some() || older.contains(&fold_case(&here)) {
+                        Some(here.clone())
                     } else {
-                        source_phone.is_some()
-                            && renamed_fold
-                                .get(&key)
-                                .is_some_and(|phone| Some(phone) != source_phone.as_ref())
-                    };
-                    if !reserved {
-                        break true;
+                        None
                     }
-                    needs_name = true;
+                } else if let Some(phone) = renamed_fold.get(&fold_case(&here)) {
+                    Some(phone.clone())
+                } else if there.is_some() || older.contains(&fold_case(&here)) {
+                    phone_path(&here, &no_names)
+                } else {
+                    None
+                };
+                match there {
+                    Some(there) => {
+                        if owner.as_ref() == source_s.as_ref() {
+                            match same_content(&from_side, &f.path, &into_side, &there) {
+                                Same::Yes => break false,
+                                Same::TargetDamaged => {
+                                    damaged_targets += 1;
+                                    met_same = true;
+                                }
+                                Same::No => met_same = true,
+                            }
+                        } else if met_same && k > 1 {
+                            // A numbered copy an earlier merge made of this file goes back as
+                            // named; the same bytes there are already saved.
+                            let self_owner = if is_card {
+                                Some(here.clone())
+                            } else {
+                                phone_path(&here, &no_names)
+                            };
+                            if owner == self_owner
+                                && same_content(&from_side, &f.path, &into_side, &there)
+                                    == Same::Yes
+                            {
+                                break false;
+                            }
+                        }
+                    }
+                    None => {
+                        if owner.is_none() || owner.as_ref() == source_s.as_ref() && !met_same {
+                            break true;
+                        }
+                    }
                 }
             }
             k += 1;
@@ -568,19 +603,29 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
         }
-        if needs_name
-            && !met_same
-            && let Some(key) = BackupRel::new(&crate::backup::rel(into, &target))
-        {
-            if let Some(real) = &source_card {
-                added_cards.insert(key, real.clone());
-            } else if let Some(phone) = &source_phone {
-                added_names.insert(key, phone.clone());
+        if let Some(source) = &source_s {
+            let here = crate::backup::rel(into, &target);
+            let means = if is_card {
+                here == *source
+            } else {
+                phone_path(&here, &no_names).as_ref() == Some(source)
+            };
+            if !means
+                && !met_same
+                && let Some(key) = BackupRel::new(&here)
+            {
+                if is_card {
+                    added_cards.insert(key, source.clone());
+                } else {
+                    added_names.insert(key, source.clone());
+                }
             }
         }
         if k == 1 {
             copied += 1;
-            kept_names.insert(plain_rel);
+            if source_s.is_none() {
+                kept_names.insert(plain_rel);
+            }
         } else {
             renamed_n += 1;
             if plain_rel.starts_with("data/") {
@@ -1096,6 +1141,280 @@ mod tests {
         );
         forget(&a);
         forget(&b);
+    }
+
+    fn restored_rows(root: &Path, version: Option<&str>) -> Vec<(String, String)> {
+        let listing = crate::restore::backup_listing(root, version).unwrap();
+        let mut rows: Vec<(String, String)> = listing
+            .files
+            .into_iter()
+            .map(|(path, ..)| rel(root, &path))
+            .zip(listing.remotes)
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    fn name_map(pairs: &[(&str, &str)]) -> BTreeMap<BackupRel, String> {
+        pairs
+            .iter()
+            .map(|(local, remote)| (BackupRel::new(local).unwrap(), (*remote).to_string()))
+            .collect()
+    }
+
+    fn rows(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut rows: Vec<(String, String)> = pairs
+            .iter()
+            .map(|(local, remote)| ((*local).to_string(), (*remote).to_string()))
+            .collect();
+        rows.sort();
+        rows
+    }
+
+    #[test]
+    fn merging_uses_the_owner_of_a_path_for_the_latest_and_older_restores() {
+        struct Case {
+            name: &'static str,
+            from_files: &'static [(&'static str, &'static str)],
+            from_names: &'static [(&'static str, &'static str)],
+            from_cards: &'static [(&'static str, &'static str)],
+            into_files: &'static [(&'static str, &'static str)],
+            into_names: &'static [(&'static str, &'static str)],
+            into_cards: &'static [(&'static str, &'static str)],
+            history_only: Option<(&'static str, &'static str)>,
+            want_names: &'static [(&'static str, &'static str)],
+            want_cards: &'static [(&'static str, &'static str)],
+            latest: &'static [(&'static str, &'static str)],
+            older: &'static [(&'static str, &'static str)],
+        }
+        let cases = [
+            Case {
+                name: "equal bytes of another phone file are not the same file",
+                from_files: &[("files/DCIM/a_b.jpg", "same")],
+                from_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")],
+                from_cards: &[],
+                into_files: &[("files/DCIM/a_b.jpg", "same")],
+                into_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/other.jpg")],
+                into_cards: &[],
+                history_only: None,
+                want_names: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/other.jpg"),
+                ],
+                want_cards: &[],
+                latest: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/other.jpg"),
+                ],
+                older: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/other.jpg"),
+                ],
+            },
+            Case {
+                name: "a numbered copy keeps its real phone name",
+                from_files: &[("files/DCIM/a_b.jpg", "new")],
+                from_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")],
+                from_cards: &[],
+                into_files: &[("files/DCIM/a_b.jpg", "old")],
+                into_names: &[],
+                into_cards: &[],
+                history_only: None,
+                want_names: &[("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg")],
+                want_cards: &[],
+                latest: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a_b.jpg"),
+                ],
+                older: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a_b.jpg"),
+                ],
+            },
+            Case {
+                name: "a copy with another of the phone file already there takes no old entry",
+                from_files: &[("files/DCIM/a_b.jpg", "new")],
+                from_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")],
+                from_cards: &[],
+                into_files: &[("files/DCIM/a_b.jpg", "old")],
+                into_names: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg"),
+                ],
+                into_cards: &[],
+                history_only: None,
+                want_names: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg"),
+                ],
+                want_cards: &[],
+                latest: &[
+                    ("files/DCIM/a_b (3).jpg", "/sdcard/DCIM/a_b (3).jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg"),
+                ],
+                older: &[
+                    ("files/DCIM/a_b (3).jpg", "/sdcard/DCIM/a_b (3).jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg"),
+                ],
+            },
+            Case {
+                name: "an entry is not added where only an older version holds a file",
+                from_files: &[("files/DCIM/a_b.jpg", "new")],
+                from_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")],
+                from_cards: &[],
+                into_files: &[("files/keep.txt", "keep")],
+                into_names: &[],
+                into_cards: &[],
+                history_only: Some(("files/DCIM/a_b.jpg", "older")),
+                want_names: &[("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg")],
+                want_cards: &[],
+                latest: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/keep.txt", "/sdcard/keep.txt"),
+                ],
+                older: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/keep.txt", "/sdcard/keep.txt"),
+                    ("history/r2/files/DCIM/a_b.jpg", "/sdcard/DCIM/a_b.jpg"),
+                ],
+            },
+            Case {
+                name: "card names follow the same owner rule",
+                from_files: &[
+                    ("files/keep.txt", "keep"),
+                    ("storage_SD card/Docs/_CON.txt", "from a"),
+                ],
+                from_names: &[],
+                from_cards: &[(
+                    "storage_SD card/Docs/_CON.txt",
+                    "storage_SD card/Docs/two.txt",
+                )],
+                into_files: &[
+                    ("files/keep.txt", "keep"),
+                    ("storage_SD card/Docs/_CON.txt", "from b"),
+                ],
+                into_names: &[],
+                into_cards: &[(
+                    "storage_SD card/Docs/_CON.txt",
+                    "storage_SD card/Docs/one.txt",
+                )],
+                history_only: None,
+                want_names: &[],
+                want_cards: &[
+                    (
+                        "storage_SD card/Docs/_CON (2).txt",
+                        "storage_SD card/Docs/two.txt",
+                    ),
+                    (
+                        "storage_SD card/Docs/_CON.txt",
+                        "storage_SD card/Docs/one.txt",
+                    ),
+                ],
+                latest: &[
+                    ("files/keep.txt", "/sdcard/keep.txt"),
+                    (
+                        "storage_SD card/Docs/_CON (2).txt",
+                        "/storage/SD card/Docs/two.txt",
+                    ),
+                    (
+                        "storage_SD card/Docs/_CON.txt",
+                        "/storage/SD card/Docs/one.txt",
+                    ),
+                ],
+                older: &[
+                    ("files/keep.txt", "/sdcard/keep.txt"),
+                    (
+                        "storage_SD card/Docs/_CON (2).txt",
+                        "/storage/SD card/Docs/two.txt",
+                    ),
+                    (
+                        "storage_SD card/Docs/_CON.txt",
+                        "/storage/SD card/Docs/one.txt",
+                    ),
+                ],
+            },
+            Case {
+                name: "a list entry in another letter case owns the path",
+                from_files: &[("files/DCIM/a_b.jpg", "same")],
+                from_names: &[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")],
+                from_cards: &[],
+                into_files: &[("files/DCIM/a_b.jpg", "same")],
+                into_names: &[("files/DCIM/A_B.JPG", "/sdcard/DCIM/other.jpg")],
+                into_cards: &[],
+                history_only: None,
+                want_names: &[
+                    ("files/DCIM/A_B.JPG", "/sdcard/DCIM/other.jpg"),
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                ],
+                want_cards: &[],
+                latest: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a_b.jpg"),
+                ],
+                older: &[
+                    ("files/DCIM/a_b (2).jpg", "/sdcard/DCIM/a:b.jpg"),
+                    ("files/DCIM/a_b.jpg", "/sdcard/DCIM/a_b.jpg"),
+                ],
+            },
+        ];
+        for case in cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (a, b) = (dir.path().join("A_1"), dir.path().join("B_2"));
+            put(&a, case.from_files);
+            put(&b, case.into_files);
+            if let Some((path, bytes)) = case.history_only {
+                let at = b.join(path);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(&at, bytes).unwrap();
+            }
+            let rec = crate::library::Recorder::named(&b, "r1", 1);
+            for (path, _) in case.into_files.iter().chain(case.history_only.iter()) {
+                let at = b.join(path);
+                rec.added(&at, fs::metadata(&at).unwrap().len());
+            }
+            rec.finish();
+            if let Some((path, _)) = case.history_only {
+                let rec = crate::library::Recorder::named(&b, "r2", 2);
+                rec.move_old(&b.join(path)).unwrap();
+                rec.finish();
+            }
+            let save = |root: &Path, list: &str, pairs: &[(&str, &str)]| {
+                if !pairs.is_empty() {
+                    save_names(root, list, &name_map(pairs)).unwrap();
+                }
+            };
+            save(&a, RENAMED, case.from_names);
+            save(&a, CARD_NAMES, case.from_cards);
+            save(&b, RENAMED, case.into_names);
+            save(&b, CARD_NAMES, case.into_cards);
+
+            merge_backups(&a, &b, &|_| {}).unwrap();
+
+            assert_eq!(
+                load_renamed(&b).unwrap(),
+                name_map(case.want_names),
+                "{}: renamed",
+                case.name
+            );
+            assert_eq!(
+                load_names_counted(&b, CARD_NAMES).unwrap().0,
+                name_map(case.want_cards),
+                "{}: card names",
+                case.name
+            );
+            assert_eq!(
+                restored_rows(&b, None),
+                rows(case.latest),
+                "{}: latest",
+                case.name
+            );
+            assert_eq!(
+                restored_rows(&b, Some("r1")),
+                rows(case.older),
+                "{}: older",
+                case.name
+            );
+        }
     }
 
     #[test]

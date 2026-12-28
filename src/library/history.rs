@@ -645,6 +645,8 @@ pub fn rename_in_runs(
             }
             r.path = new;
         }
+        let mut seen = HashSet::new();
+        run.replaced.retain(|r| seen.insert(r.path.clone()));
         if run != before {
             if run.damaged {
                 copy_whole(
@@ -2469,6 +2471,34 @@ mod tests {
         assert_eq!(runs[0].added[0].0, "files/a.txt.pbenc");
         assert_eq!(runs[1].replaced[0].path, "files/a.txt.pbenc");
         assert_eq!(runs[1].replaced[0].sum.as_deref(), Some("f00d"));
+    }
+
+    #[test]
+    fn renaming_keeps_the_recorded_entry_for_a_copy_existing_under_its_short_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let short = root.join("history/r1/files/a_short.jpg");
+        fs::create_dir_all(short.parent().unwrap()).unwrap();
+        fs::write(&short, "old").unwrap();
+        fs::write(
+            root.join("history/r1/run.json"),
+            r#"{"started": 1, "finished": true, "replaced": [{"path": "files/a_long.jpg", "size": 3, "sha256": "oldsum"}]}"#,
+        )
+        .unwrap();
+        let fresh = HashMap::from([(short, "newsum".to_string())]);
+        let rename = |_: &Path, p: &str| p.replace("a_long.jpg", "a_short.jpg");
+
+        rename_in_runs(root, &rename, &fresh).unwrap();
+
+        let run = &runs(root)[0];
+        assert_eq!(
+            run.replaced,
+            [Replaced {
+                path: BackupRel::fixed("files/a_short.jpg"),
+                size: 3,
+                sum: Some("newsum".to_string()),
+            }]
+        );
     }
 
     #[test]

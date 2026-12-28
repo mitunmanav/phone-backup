@@ -54,8 +54,6 @@ struct Left {
     /// The phone path it goes back to.
     remote: String,
     why: Why,
-    /// True when both copies hold the same file, so nothing is said of this one.
-    same: bool,
 }
 
 /// What a backup folder holds to restore, and what it holds but cannot put back.
@@ -200,37 +198,42 @@ fn why_not(take: Take) -> Why {
 }
 
 /// True when the files of `a` and `b` are the same file: sizes that differ tell them apart,
-/// the sums listed for two plain copies decide, equal times are the same, else the bytes are
-/// read with [`same_contents`].
+/// the sums listed for two plain copies decide, two sealed copies with the same time other
+/// than 0 are the same, else the bytes are read with [`same_contents`].
 fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job) -> bool {
     if a.size != b.size {
         return false;
     }
-    let sum = |p: &Path| {
-        let at = rel(root, p);
-        own_listed_sum(p, sums.get(at.as_str()).map(String::as_str))
-    };
-    if let (Some(sa), Some(sb)) = (sum(&a.local), sum(&b.local)) {
-        return sa == sb;
+    let (a_file, b_file) = (StoredFile::at(&a.local), StoredFile::at(&b.local));
+    if matches!(
+        (&a_file, &b_file),
+        (StoredFile::Plain(_), StoredFile::Plain(_))
+    ) {
+        let sum = |p: &Path| {
+            let at = rel(root, p);
+            own_listed_sum(p, sums.get(at.as_str()).map(String::as_str))
+        };
+        if let (Some(sa), Some(sb)) = (sum(&a.local), sum(&b.local)) {
+            return sa == sb;
+        }
     }
-    if a.mtime == b.mtime {
+    // By the rule every backup uses to call a file unchanged, the same size and a time other
+    // than 0 that matches mean the same file.
+    if matches!(
+        (&a_file, &b_file),
+        (StoredFile::Sealed(_), StoredFile::Sealed(_))
+    ) && a.mtime != 0
+        && a.mtime == b.mtime
+    {
         return true;
     }
-    same_contents(&StoredFile::at(&a.local), &StoredFile::at(&b.local))
+    same_contents(&a_file, &b_file)
 }
 
 /// Adds the copy `job` to the files going back to `jobs`, or keeps it aside: the later copy of
 /// one phone file goes back, equal times keep the copy already there, and a copy whose name
-/// differs only in capital letters is a twin. When `job` takes the place of another, that one is
-/// left as `Why::Same` with whether both hold the same file.
-fn place_copy(
-    root: &Path,
-    sums: &mut Option<BTreeMap<BackupRel, String>>,
-    jobs: &mut Vec<Job>,
-    left: &mut Vec<Left>,
-    taken: &mut Taken,
-    job: Job,
-) {
+/// differs only in capital letters is a twin.
+fn place_copy(jobs: &mut Vec<Job>, left: &mut Vec<Left>, taken: &mut Taken, job: Job) {
     match taken.look(&job.remote) {
         Take::New => {
             let at = jobs.len();
@@ -240,14 +243,11 @@ fn place_copy(
         Take::Same => {
             let at = taken.place(&job.remote);
             let there = jobs[at].clone();
-            let loaded = sums.get_or_insert_with(|| load_sums(root).unwrap_or_default());
-            let same = copies_same(root, loaded, &there, &job);
             if job.mtime > there.mtime {
                 left.push(Left {
                     local: there.local,
                     remote: there.remote,
                     why: Why::Same,
-                    same,
                 });
                 jobs[at] = job;
             } else {
@@ -255,7 +255,6 @@ fn place_copy(
                     local: job.local,
                     remote: job.remote,
                     why: Why::Same,
-                    same,
                 });
             }
         }
@@ -263,7 +262,6 @@ fn place_copy(
             local: job.local,
             remote: job.remote,
             why: Why::Twin,
-            same: false,
         }),
     }
 }
@@ -348,7 +346,6 @@ fn scan(
     out.card_names_bad = card_names_bad;
     let asked = only.map(|paths| asked_keys(folder, paths));
     let mut taken = Taken::default();
-    let mut sums: Option<BTreeMap<BackupRel, String>> = None;
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
         out.unreadable += found.errors.len();
@@ -384,7 +381,6 @@ fn scan(
                         local: f.path,
                         remote,
                         why: Why::Unsafe,
-                        same: false,
                     });
                     continue;
                 }
@@ -396,7 +392,6 @@ fn scan(
                     local: f.path,
                     remote,
                     why: Why::NoSize,
-                    same: false,
                 });
                 continue;
             };
@@ -406,14 +401,7 @@ fn scan(
                 mtime: f.mtime,
                 local: f.path,
             };
-            place_copy(
-                folder,
-                &mut sums,
-                &mut out.jobs,
-                &mut out.left,
-                &mut taken,
-                job,
-            );
+            place_copy(&mut out.jobs, &mut out.left, &mut taken, job);
         }
     }
     out.jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
@@ -436,6 +424,14 @@ pub fn saved_files(
     ))
 }
 
+/// The copies of one phone file other than the one in `scan.jobs`, as jobs.
+fn other_copies(root: &Path, left: &[Left]) -> Vec<Job> {
+    left.iter()
+        .filter(|l| l.why == Why::Same)
+        .filter_map(|l| old_copy(root, l.local.clone(), l.remote.clone()))
+        .collect()
+}
+
 /// Every file saved in a backup folder and the phone path each goes back to, as
 /// [`saved_files`] lists them, or Err when part of the backup could not be read, as files may
 /// be missing from the list. A sealed file of an odd length is left out: the next backup copies
@@ -448,7 +444,11 @@ pub(crate) fn all_saved_files(folder: &Path) -> Result<Vec<Job>, String> {
             folder.display()
         ));
     }
-    Ok(scan.jobs)
+    let extra = other_copies(backup_root(folder), &scan.left);
+    let mut jobs = scan.jobs;
+    jobs.extend(extra);
+    jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
+    Ok(jobs)
 }
 
 /// The phone path of the file at `plain_rel` (without `.pbenc`) inside the backup folder `top`,
@@ -540,7 +540,6 @@ fn scan_as_of(
                 local,
                 remote: j.remote,
                 why: Why::MissingOld,
-                same: false,
             }),
         }
     }
@@ -548,7 +547,6 @@ fn scan_as_of(
     for (at, j) in jobs.iter().enumerate() {
         let _ = taken.take(&j.remote, at);
     }
-    let mut sums = None;
     // A damaged latest copy counts below only where the version holds that very copy.
     let damaged = |l: &&Left| l.why == Why::NoSize;
     scan.unreadable -= scan.left.iter().filter(damaged).count();
@@ -563,7 +561,7 @@ fn scan_as_of(
         if matches!(l.why, Why::Twin | Why::Same) || l.why == Why::NoSize && older {
             match old_copy(root, l.local.clone(), l.remote.clone()) {
                 Some(job) => {
-                    place_copy(root, &mut sums, &mut jobs, &mut left, &mut taken, job);
+                    place_copy(&mut jobs, &mut left, &mut taken, job);
                     continue;
                 }
                 None => {
@@ -668,31 +666,18 @@ fn scan_as_of(
                         local,
                         remote,
                         why: Why::Unsafe,
-                        same: false,
                     });
                     continue;
                 }
             };
         match old_copy(root, local.clone(), remote.clone()) {
-            Some(job) => place_copy(
-                root,
-                &mut sums,
-                &mut scan.jobs,
-                &mut scan.left,
-                &mut taken,
-                job,
-            ),
+            Some(job) => place_copy(&mut scan.jobs, &mut scan.left, &mut taken, job),
             None => {
                 let why = match taken.look(&remote) {
                     Take::New => Why::MissingOld,
                     take => why_not(take),
                 };
-                scan.left.push(Left {
-                    local,
-                    remote,
-                    why,
-                    same: false,
-                });
+                scan.left.push(Left { local, remote, why });
             }
         }
     }
@@ -868,9 +853,8 @@ impl Listing {
 
 /// [`backup_files`] with what could not be listed.
 pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, String> {
-    let version = version
-        .map(|name| as_of(backup_root(folder), name))
-        .transpose()?;
+    let root = backup_root(folder);
+    let version = version.map(|name| as_of(root, name)).transpose()?;
     let scan = scan_as_of(folder, None, version.as_ref(), None)?;
     let names = |why: Why| {
         scan.left
@@ -879,11 +863,18 @@ pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, S
             .map(|l| l.remote.clone())
             .collect()
     };
-    let (files, remotes) = scan
+    let mut entries: Vec<(String, (PathBuf, u64, i64))> = scan
         .jobs
-        .into_iter()
-        .map(|j| ((j.local, j.size, j.mtime), j.remote))
-        .unzip();
+        .iter()
+        .map(|j| (j.remote.clone(), (j.local.clone(), j.size, j.mtime)))
+        .collect();
+    entries.extend(
+        other_copies(root, &scan.left)
+            .into_iter()
+            .map(|j| (j.remote, (j.local, j.size, j.mtime))),
+    );
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.0.cmp(&b.1.0)));
+    let (remotes, files) = entries.into_iter().unzip();
     Ok(Listing {
         files,
         remotes,
@@ -1112,7 +1103,7 @@ fn left_out_lines(scan: &Scan, left_out: &[&Job]) -> Vec<String> {
     let names = |why: Why| {
         scan.left
             .iter()
-            .filter(|l| l.why == why && !l.same)
+            .filter(|l| l.why == why)
             .map(|l| l.remote.clone())
             .collect::<Vec<_>>()
     };
@@ -1459,29 +1450,65 @@ fn restore_files_as(
     };
     unlocked(&jobs)?;
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
-    let sums = backup_sums(backup_root(folder))?;
-    let cut = not_whole(backup_root(folder), sums.as_ref(), &jobs);
+    let root = backup_root(folder);
+    let sums = backup_sums(root)?;
+    let cut = not_whole(root, sums.as_ref(), &jobs);
     let (mut left_out, mut jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     // Of two copies of one phone file, the other goes back when the first may not be whole.
     let mut open: HashSet<String> = left_out.iter().map(|j| j.remote.clone()).collect();
+    let mut fallback: BTreeMap<String, Vec<Left>> = BTreeMap::new();
+    let mut left = Vec::new();
     for l in std::mem::take(&mut scan.left) {
-        if l.why != Why::Same {
-            scan.left.push(l);
-        } else if open.contains(&l.remote) {
-            let root = backup_root(folder);
-            match old_copy(root, l.local, l.remote.clone()) {
+        if l.why == Why::Same && open.contains(&l.remote) {
+            fallback.entry(l.remote.clone()).or_default().push(l);
+        } else {
+            left.push(l);
+        }
+    }
+    for (remote, candidates) in fallback {
+        let mut entries: Vec<(Left, Option<Job>)> = candidates
+            .into_iter()
+            .map(|l| {
+                let job = old_copy(root, l.local.clone(), l.remote.clone());
+                (l, job)
+            })
+            .collect();
+        entries
+            .sort_by_key(|(_, job)| std::cmp::Reverse(job.as_ref().map_or(i64::MIN, |j| j.mtime)));
+        let mut chosen = false;
+        for (l, job) in entries {
+            if chosen {
+                left.push(l);
+                continue;
+            }
+            match job {
                 Some(j) if not_whole(root, sums.as_ref(), std::slice::from_ref(&j)).is_empty() => {
-                    open.remove(&l.remote);
+                    open.remove(&remote);
                     jobs.push(j);
+                    chosen = true;
                 }
                 Some(j) => left_out.push(j),
                 None => scan.leftovers.push(l.remote),
             }
-        } else if only.is_some() || !l.same {
-            scan.left.push(l);
         }
     }
+    // Each other copy is said only when it holds another file than the one going back.
+    let empty = BTreeMap::new();
+    let listed = sums.as_ref().unwrap_or(&empty);
+    let going: HashMap<&str, &Job> = jobs.iter().map(|j| (j.remote.as_str(), j)).collect();
+    let mut kept = Vec::new();
+    for l in left {
+        let same = l.why == Why::Same
+            && going.get(l.remote.as_str()).is_some_and(|job| {
+                old_copy(root, l.local.clone(), l.remote.clone())
+                    .is_some_and(|copy| copies_same(root, listed, job, &copy))
+            });
+        if !same {
+            kept.push(l);
+        }
+    }
+    scan.left = kept;
     jobs.sort_by(|a, b| a.remote.cmp(&b.remote));
     // A copy that goes back in place of another may be locked where that one was not.
     unlocked(&jobs)?;
@@ -2978,7 +3005,8 @@ mod tests {
 
         assert_eq!(remotes(&scan.jobs), ["/storage/1234-AB/Music/s.mp3"]);
         assert!(left_names(&scan, Why::Twin).is_empty());
-        assert_eq!(left_out_lines(&scan, &[]), Vec::<String>::new());
+        let (a, b) = pair(&dir, &scan);
+        assert!(same_copies(dir.path(), &BTreeMap::new(), &a, &b));
     }
 
     #[test]
@@ -3033,6 +3061,110 @@ mod tests {
         );
     }
 
+    fn same_copies(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job) -> bool {
+        copies_same(root, sums, a, b)
+    }
+
+    #[test]
+    fn copies_same_reads_plain_files_when_there_are_no_sums_and_times_are_equal() {
+        let dir = tempfile::tempdir().unwrap();
+        put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
+        put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "phot0", 100);
+        let a = job_from(
+            &dir,
+            "sdcard_1234-AB/DCIM/a.jpg",
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+        let b = job_from(
+            &dir,
+            "storage_SD card/DCIM/a.jpg",
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+
+        assert!(!same_copies(dir.path(), &BTreeMap::new(), &a, &b));
+    }
+
+    #[test]
+    fn copies_same_uses_the_listed_sums_of_two_plain_files() {
+        let dir = tempfile::tempdir().unwrap();
+        put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
+        put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "photo", 200);
+        let a = job_from(
+            &dir,
+            "sdcard_1234-AB/DCIM/a.jpg",
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+        let b = job_from(
+            &dir,
+            "storage_SD card/DCIM/a.jpg",
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+        let other = "f".repeat(64);
+
+        assert!(same_copies(
+            dir.path(),
+            &BTreeMap::from([
+                (
+                    BackupRel::new("sdcard_1234-AB/DCIM/a.jpg").unwrap(),
+                    "a".repeat(64)
+                ),
+                (
+                    BackupRel::new("storage_SD card/DCIM/a.jpg").unwrap(),
+                    "a".repeat(64)
+                ),
+            ]),
+            &a,
+            &b
+        ));
+        assert!(!same_copies(
+            dir.path(),
+            &BTreeMap::from([
+                (BackupRel::new("sdcard_1234-AB/DCIM/a.jpg").unwrap(), other),
+                (
+                    BackupRel::new("storage_SD card/DCIM/a.jpg").unwrap(),
+                    "a".repeat(64)
+                ),
+            ]),
+            &a,
+            &b
+        ));
+    }
+
+    #[test]
+    fn sealed_copies_with_the_same_time_are_the_same_without_opening() {
+        use crate::password::{Scope, forget, set_password};
+        let dir = tempfile::tempdir().unwrap();
+        put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
+        put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "phot0", 100);
+        set_password(dir.path(), "pw", Scope::All).unwrap();
+        for rel in ["sdcard_1234-AB/DCIM/a.jpg", "storage_SD card/DCIM/a.jpg"] {
+            crate::store::write_file(
+                dir.path(),
+                &dir.path().join(rel),
+                &fs::read(dir.path().join(rel)).unwrap(),
+            )
+            .unwrap();
+        }
+        let sealed = |rel: &str| {
+            dir.path()
+                .join(format!("{rel}.{}", crate::password::crypt::EXT))
+        };
+        let a = job_from(
+            &dir,
+            &format!("sdcard_1234-AB/DCIM/a.jpg.{}", crate::password::crypt::EXT),
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+        let b = job_from(
+            &dir,
+            &format!("storage_SD card/DCIM/a.jpg.{}", crate::password::crypt::EXT),
+            "/storage/1234-AB/DCIM/a.jpg",
+        );
+        assert!(sealed("sdcard_1234-AB/DCIM/a.jpg").exists());
+        forget(dir.path());
+
+        assert!(same_copies(dir.path(), &BTreeMap::new(), &a, &b));
+    }
+
     #[test]
     fn copies_with_the_same_file_are_not_said_to_be_left_out() {
         // Same bytes, other times, with no sums: the bytes are read and are equal.
@@ -3040,43 +3172,52 @@ mod tests {
         put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
         put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "photo", 200);
         let found = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
-        assert_eq!(left_out_lines(&found, &[]), Vec::<String>::new());
-
-        // Same size and time, no sums: equal without reading.
-        let dir = tempfile::tempdir().unwrap();
-        put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
-        put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "phot0", 100);
-        let found = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
-        assert_eq!(left_out_lines(&found, &[]), Vec::<String>::new());
+        let (a, b) = pair(&dir, &found);
+        assert!(same_copies(dir.path(), &BTreeMap::new(), &a, &b));
 
         // The same sum listed for both, other times: the sums decide without reading.
         let dir = tempfile::tempdir().unwrap();
         put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
         put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "phot0", 200);
         let sum = sha256(&dir.path().join("sdcard_1234-AB/DCIM/a.jpg")).unwrap();
-        fs::write(
-            dir.path().join(CHECKSUMS),
-            format!("{sum}  sdcard_1234-AB/DCIM/a.jpg\n{sum}  storage_SD card/DCIM/a.jpg\n"),
-        )
-        .unwrap();
+        let sums = BTreeMap::from([
+            (
+                BackupRel::new("sdcard_1234-AB/DCIM/a.jpg").unwrap(),
+                sum.clone(),
+            ),
+            (BackupRel::new("storage_SD card/DCIM/a.jpg").unwrap(), sum),
+        ]);
         let found = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
-        assert_eq!(left_out_lines(&found, &[]), Vec::<String>::new());
+        let (a, b) = pair(&dir, &found);
+        assert!(same_copies(dir.path(), &sums, &a, &b));
     }
 
-    #[test]
-    fn sealed_copies_with_the_same_contents_are_not_said_to_be_left_out() {
-        use crate::password::{Scope, forget, protect, set_password};
-        let dir = tempfile::tempdir().unwrap();
-        put_at_time(&dir, "sdcard_1234-AB/DCIM/a.jpg", "photo", 100);
-        put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "photo", 200);
-        set_password(dir.path(), "pw", Scope::All).unwrap();
-        protect(dir.path(), &|_| {}).unwrap();
+    fn job_from(dir: &tempfile::TempDir, rel: &str, remote: &str) -> Job {
+        let local = dir.path().join(rel);
+        Job {
+            remote: remote.to_string(),
+            size: plain_size(&local, fs::metadata(&local).unwrap().len()).unwrap(),
+            mtime: mtime_of(&local),
+            local,
+        }
+    }
 
-        let scan = scan(dir.path(), Some("emulated self 1234-AB"), None, false).unwrap();
-
-        assert_eq!(left_out_lines(&scan, &[]), Vec::<String>::new());
-        assert_eq!(scan.jobs.len(), 1);
-        forget(dir.path());
+    fn pair(dir: &tempfile::TempDir, found: &Scan) -> (Job, Job) {
+        let mut jobs = found.jobs.iter().cloned();
+        let latest = jobs.next().unwrap();
+        let other = found
+            .left
+            .iter()
+            .find(|l| l.why == Why::Same)
+            .map(|l| {
+                job_from(
+                    dir,
+                    l.local.strip_prefix(dir.path()).unwrap().to_str().unwrap(),
+                    &l.remote,
+                )
+            })
+            .unwrap();
+        (latest, other)
     }
 
     #[test]
@@ -3398,7 +3539,6 @@ mod tests {
                 local: PathBuf::from("files/a\\b"),
                 remote: "/sdcard/a\\b".into(),
                 why: Why::Unsafe,
-                same: false,
             }],
             unreadable: 2,
             links: 1,
@@ -3451,19 +3591,16 @@ mod tests {
                     local: PathBuf::from("files/a\\b"),
                     remote: "/sdcard/a\\b".into(),
                     why: Why::Unsafe,
-                    same: false,
                 },
                 Left {
                     local: PathBuf::from("history/r1/files/old.txt"),
                     remote: "/sdcard/old.txt".into(),
                     why: Why::MissingOld,
-                    same: false,
                 },
                 Left {
                     local: PathBuf::from("files/A.txt"),
                     remote: "/sdcard/A.txt".into(),
                     why: Why::Twin,
-                    same: false,
                 },
             ],
             unreadable: 2,
