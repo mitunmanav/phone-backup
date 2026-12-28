@@ -873,9 +873,6 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     } = load_sum_file(root).map_err(|e| {
         format!("The checksum file could not be read ({e}). Close any program using it, then verify again.")
     })?;
-    if sums.is_empty() && bad_lines.saturating_add(twice) == 0 {
-        return Err("This backup has no checksums yet. Back it up again to add them.".into());
-    }
     let list: Vec<(&BackupRel, &String)> = sums.iter().collect();
     let mut shown = usize::MAX;
     // Unlocked, a sealed file is also opened, which shows one sealed for another place.
@@ -933,10 +930,21 @@ pub fn verify(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
     if stopped() {
         return Err("You stopped the check. The backup was not changed.".into());
     }
+    let whole_history = history.is_empty() && no_sum == 0;
+    let none = sums.is_empty() && bad_lines == 0 && twice == 0;
+    if none && older == 0 && whole_history {
+        return Err("This backup has no checksums yet. Back it up again to add them.".into());
+    }
     let unlisted = unsummed.is_empty() && unreadable == 0 && links == 0;
     let whole_list = bad_lines == 0 && twice == 0 && signed != ListCheck::Changed;
-    let whole_history = history.is_empty() && no_sum == 0;
     if bad.iter().all(Vec::is_empty) && unlisted && whole_list && whole_history {
+        if none {
+            let verb = if older == 1 { "matches" } else { "match" };
+            return Ok(format!(
+                "The {} kept from older versions {verb}.",
+                files(older)
+            ));
+        }
         let mut said = format!(
             "All {} match. Nothing has changed since they were backed up.",
             files(sums.len())
@@ -1539,6 +1547,33 @@ mod tests {
             err.contains("1 file could not be checked because it has no checksum, for example data/mms/1_pic.jpg."),
             "{err}"
         );
+    }
+
+    #[test]
+    fn verify_checks_the_older_versions_of_a_backup_with_no_latest_files() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let root = dir.path();
+        assert!(
+            verify(root, &quiet)
+                .unwrap_err()
+                .contains("no checksums yet")
+        );
+        let photo = root.join("files/a.jpg");
+        update_sums(root, &[], std::slice::from_ref(&photo), &quiet).unwrap();
+        let rec = crate::library::Recorder::named(root, "r1", 1);
+        rec.keep_old(&photo).unwrap();
+        rec.finish();
+        fs::remove_file(&photo).unwrap();
+        write_sums(root, &BTreeMap::new()).unwrap();
+
+        assert_eq!(
+            verify(root, &quiet).unwrap(),
+            "The 1 file kept from older versions matches."
+        );
+
+        fs::write(root.join("history/r1/files/a.jpg"), "abd").unwrap();
+        let err = verify(root, &quiet).unwrap_err();
+        assert!(!err.contains("no checksums yet"), "{err}");
     }
 
     #[test]

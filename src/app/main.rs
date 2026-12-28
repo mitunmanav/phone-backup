@@ -914,7 +914,6 @@ impl App {
             // Looks for phones each time adb or Windows says a device changed, except while a
             // job is using a phone or adb is being downloaded.
             app.adb_checking = true;
-            app.lookout.ask_adb();
             let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
             // The window hears only of changes, so it stays asleep while nothing happens.
             let mut looker = jobs::Looker::default();

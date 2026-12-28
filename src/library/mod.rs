@@ -108,14 +108,16 @@ fn recorded_runs(path: &Path) -> impl Iterator<Item = PathBuf> {
 /// True when a run in the history of the folder `path` kept files of the phone or a card, which
 /// an older version still holds when the latest copy has no such folder any more.
 fn has_files_in_history(path: &Path) -> bool {
-    recorded_runs(path).any(|run| {
-        fs::read_dir(run).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().into_owned();
-            let ours =
-                name == "files" || name.starts_with("sdcard_") || name.starts_with("storage_");
-            ours && disk::is_plain_dir(&e.path())
+    recorded_runs(path)
+        .filter(|run| history::is_record(run))
+        .any(|run| {
+            fs::read_dir(run).into_iter().flatten().flatten().any(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let ours =
+                    name == "files" || name.starts_with("sdcard_") || name.starts_with("storage_");
+                ours && disk::is_plain_dir(&e.path())
+            })
         })
-    })
 }
 
 /// True when `path`, which has a `storage_…` folder, is a backup of a card in File transfer mode
@@ -344,8 +346,13 @@ mod tests {
 
             assert!(saved(&root).is_some_and(|s| s.files), "{top}");
 
-            // Without its record the folder is no version of a backup.
-            fs::remove_file(root.join("history/r1").join(history::RUN)).unwrap();
+            // Without a record of ours the folder may be the user's own, which could be deleted.
+            let record = root.join("history/r1").join(history::RUN);
+            for text in ["some text", "{}", "[1]"] {
+                fs::write(&record, text).unwrap();
+                assert!(saved(&root).is_none(), "{top}: {text}");
+            }
+            fs::remove_file(&record).unwrap();
             assert!(saved(&root).is_none(), "{top}");
         }
     }

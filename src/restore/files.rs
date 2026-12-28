@@ -210,11 +210,7 @@ fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job
         let at = rel(root, p);
         own_listed_sum(p, sums.get(at.as_str()).map(String::as_str))
     };
-    let both_plain = matches!(
-        (StoredFile::at(&a.local), StoredFile::at(&b.local)),
-        (StoredFile::Plain(_), StoredFile::Plain(_))
-    );
-    if both_plain && let (Some(sa), Some(sb)) = (sum(&a.local), sum(&b.local)) {
+    if let (Some(sa), Some(sb)) = (sum(&a.local), sum(&b.local)) {
         return sa == sb;
     }
     if a.mtime == b.mtime {

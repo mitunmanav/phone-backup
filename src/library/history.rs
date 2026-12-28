@@ -303,6 +303,12 @@ fn read_run(name: String, dir: &Path) -> Run {
     run
 }
 
+/// True when the run's folder `dir` holds a record this app wrote: one that says when it started.
+pub(super) fn is_record(dir: &Path) -> bool {
+    let run = read_record(String::new(), dir);
+    !run.damaged && run.when > 0
+}
+
 /// One run from its records alone: `run.json`, with what its `run.log` adds.
 fn read_record(name: String, dir: &Path) -> Run {
     read_record_of(name, dir, Want::All)

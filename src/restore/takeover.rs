@@ -88,6 +88,10 @@ fn turn_on<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
         return None;
     }
     let mark = mark_of(marks, device.serial());
+    // Another phone's, still waiting for it: never written over.
+    if fs::read_to_string(&mark).is_ok_and(|text| !text.is_empty() && text != device.serial()) {
+        return None;
+    }
     Changed::change(device, mark, device.serial(), turn_off, || {
         switch(device, true)
     })
@@ -381,6 +385,31 @@ mod tests {
         assert!(mark.exists());
         let phone = Plane::new("a-5Fb", true);
         assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+        assert!(!phone.is_on() && !mark.exists());
+    }
+
+    #[test]
+    fn a_restore_never_takes_the_mark_of_another_phone() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = mark_2_1_0_of(marks.path(), "a-5Fb");
+        std::fs::write(&mark, "a-5Fb").unwrap();
+        let phone = Plane::new("a_b", false);
+
+        let done = take_over(&phone, marks.path(), false, &|_| {}, || {
+            assert!(!phone.is_on(), "it could not be marked");
+            Ok(("done".into(), 0))
+        });
+
+        assert_eq!(done, Ok(("done".into(), 0)));
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), "a-5Fb");
+
+        // One cut off names no phone: it is written over.
+        std::fs::write(&mark, "").unwrap();
+        take_over(&phone, marks.path(), false, &|_| {}, || {
+            assert!(phone.is_on());
+            Ok(("done".into(), 0))
+        })
+        .unwrap();
         assert!(!phone.is_on() && !mark.exists());
     }
 

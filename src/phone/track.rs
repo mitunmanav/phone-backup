@@ -33,8 +33,8 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 /// How often a listed phone's battery is read again, as `devices::phone_state` keeps it.
 const BATTERY_EVERY: Duration = Duration::from_secs(20);
 
-/// How often to look again when adb is missing or cannot start and no phone is over adb: an
-/// adb copied in by hand is found then.
+/// How often to look again when adb is missing, cannot start or is slow and no phone is over
+/// adb: an adb copied in by hand, or one that works again, is found then.
 const NO_ADB_EVERY: Duration = Duration::from_secs(60);
 
 /// What a look for phones found, for how long the watcher waits with no news.
@@ -44,6 +44,8 @@ pub enum Found {
     AdbPhone,
     /// adb is missing or cannot start, and no phone over adb is listed.
     NoAdb,
+    /// adb is there but did not answer in time, and no phone over adb is listed.
+    SlowAdb,
     /// Nothing to look at again for: wait for news.
     Nothing,
 }
@@ -142,6 +144,8 @@ pub fn watch_phones(
     let Some(nudges) = lookout.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
+    // The window waits for the first answer about adb, whatever it is.
+    lookout.ask_adb.store(true, Ordering::Relaxed);
     let tx = lookout.tx.clone();
     let device_news = on_device_change(tx.clone());
     std::thread::spawn(move || {
@@ -195,7 +199,7 @@ fn watch(
         } else {
             match found {
                 Found::AdbPhone => Some(BATTERY_EVERY),
-                Found::NoAdb => Some(NO_ADB_EVERY),
+                Found::NoAdb | Found::SlowAdb => Some(NO_ADB_EVERY),
                 Found::Nothing => None,
             }
         };
@@ -448,6 +452,7 @@ mod tests {
         for (found, want) in [
             (Found::AdbPhone, Some(Duration::from_secs(20))),
             (Found::NoAdb, Some(Duration::from_secs(60))),
+            (Found::SlowAdb, Some(Duration::from_secs(60))),
             (Found::Nothing, None),
         ] {
             assert_eq!(

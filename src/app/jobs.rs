@@ -96,12 +96,13 @@ impl AdbAsk {
         self.say(state, forced)
     }
 
-    /// True when the last answer was no adb, or one that cannot start.
-    fn broken(&self) -> bool {
-        matches!(
-            self.state,
-            Some(phone::AdbState::Missing | phone::AdbState::CannotStart(_))
-        )
+    /// What a look that found no phone over adb says of adb, for how soon to look again.
+    fn found(&self) -> phone::Found {
+        match self.state {
+            Some(phone::AdbState::Missing | phone::AdbState::CannotStart(_)) => phone::Found::NoAdb,
+            Some(phone::AdbState::TooSlow) => phone::Found::SlowAdb,
+            Some(phone::AdbState::Ready) | None => phone::Found::Nothing,
+        }
     }
 
     fn say(&mut self, state: phone::AdbState, forced: bool) -> Option<phone::AdbState> {
@@ -173,8 +174,8 @@ impl Looker {
         self.phones = found;
         if adb_phone {
             phone::Found::AdbPhone
-        } else if self.phones.is_some() && self.adb.broken() {
-            phone::Found::NoAdb
+        } else if self.phones.is_some() {
+            self.adb.found()
         } else {
             phone::Found::Nothing
         }
@@ -3119,7 +3120,7 @@ mod tests {
                 false,
                 mtp(),
                 phone::AdbState::TooSlow,
-                phone::Found::Nothing,
+                phone::Found::SlowAdb,
             ),
             (true, mtp(), phone::AdbState::Ready, phone::Found::Nothing),
         ] {

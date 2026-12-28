@@ -928,8 +928,8 @@ fn shorter_names(names: &[BackupRel], part_most: Option<usize>) -> BTreeMap<usiz
     out
 }
 
-/// The old plain path of each moved file, without `history/<run>/` and `.pbenc`, by its new
-/// plain path.
+/// The new plain path of each moved file, without `history/<run>/` and `.pbenc`, by its old
+/// one.
 fn moved_plain(moved: &[(&BackupRel, &BackupRel)]) -> BTreeMap<String, String> {
     moved
         .iter()
