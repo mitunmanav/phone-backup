@@ -615,17 +615,19 @@ impl Helper {
         true
     }
 
-    /// Whether the helper is the phone's messages app. Asked of the helper, and when it does
-    /// not answer (still adding a batch that Stop cut short), of the phone's settings, which
-    /// answer while the phone is plugged in. None when neither answers.
+    /// Whether the helper is the phone's messages app. Asked of the helper; unless it says
+    /// yes, of the phone's settings too, which can name the helper while Android's own
+    /// default-messages-app answer does not. Also when the helper is busy and does not answer,
+    /// the phone's settings do. None when the phone's answer gives none either.
     pub fn holds_sms_role(&self) -> Option<bool> {
-        if let Some(role) = self.sms_role() {
-            return Some(role.default);
+        if self.sms_role().is_some_and(|role| role.default) {
+            return Some(true);
         }
         if let Some(serial) = self.serial() {
-            return sms_app(serial);
+            sms_app(serial)
+        } else {
+            read_sms_app(self.shell.as_ref().map(|shell| shell(SMS_APP)).as_deref())
         }
-        read_sms_app(self.shell.as_ref().map(|shell| shell(SMS_APP)).as_deref())
     }
 }
 

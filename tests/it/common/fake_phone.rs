@@ -702,6 +702,12 @@ impl FakePhone {
         self.personal().role.quiet_after_adding = true;
     }
 
+    /// The helper answers about the role as if Android did not count it as a messages app,
+    /// though the phone's list still names it.
+    pub fn helper_rejects_sms_role(&self) {
+        self.personal().role.rejected_by_android = true;
+    }
+
     /// The phone's messages app now; "Phone Backup Helper" while the helper is.
     pub fn messages_app_now(&self) -> String {
         let role = &self.personal().role;

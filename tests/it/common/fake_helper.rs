@@ -137,6 +137,9 @@ pub struct Role {
     pub quiet_after_adding: bool,
     /// Set once the helper has gone quiet.
     quiet: bool,
+    /// The helper answers as if Android did not count it as a messages app, though the phone's
+    /// list still names it, as with a helper lacking a permission its manifest needs.
+    pub rejected_by_android: bool,
 }
 
 impl Role {
@@ -186,15 +189,24 @@ impl Role {
         if self.quiet {
             return with_id(id, json!({"ok": false, "error": "busy"}));
         }
-        let helper = self.holder.is_empty();
+        let holds = self.holder.is_empty();
+        let hidden = holds && self.rejected_by_android;
+        let shown = holds && !self.rejected_by_android;
+        let name = if shown {
+            "Phone Backup Helper"
+        } else if hidden {
+            ""
+        } else {
+            self.holder.as_str()
+        };
         // Android has no name for an app it cannot find; the helper then gives its package.
         with_id(
             id,
             json!({
                 "ok": true,
-                "default": helper,
-                "package": if helper { "org.phonebackup.companion" } else { self.holder.as_str() },
-                "name": if helper { "Phone Backup Helper" } else { self.holder.as_str() },
+                "default": shown,
+                "package": if shown { "org.phonebackup.companion" } else { name },
+                "name": name,
                 "request": self.answer,
             }),
         )

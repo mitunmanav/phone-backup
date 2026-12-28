@@ -861,7 +861,11 @@ fn hand_back_sms_role(
     previous: &Previous,
     report: &dyn Fn(Msg),
 ) -> Option<String> {
-    let choose = switch_back_to(previous, helper.sms_role().as_ref())?;
+    let choose = switch_back_to(
+        previous,
+        helper.sms_role().as_ref(),
+        helper.holds_sms_role(),
+    )?;
     report(Msg::Status(format!(
         "On {phone}, choose {choose} as the messages app again."
     )));
@@ -890,11 +894,16 @@ fn hand_back_sms_role(
 }
 
 /// The messages app the user must choose again at the end of a restore, or None when the
-/// helper (`now`) is not the messages app any more. Also when it already was before this
-/// restore: a restore cut short left it so, and it must not stay. A phone that did not answer
-/// (`now` None) may still have the helper, so the user is asked all the same.
-fn switch_back_to<'a>(previous: &'a Previous, now: Option<&helper::SmsRole>) -> Option<&'a str> {
-    if now.is_some_and(|r| !r.default) {
+/// helper is not the messages app any more: its own answer (`now`) says no and the phone's
+/// list (`holds`) also says no. Also when it already was before this restore: a restore cut
+/// short left it so, and it must not stay. A phone that did not answer (`now` or `holds` None)
+/// may still have the helper, so the user is asked all the same.
+fn switch_back_to<'a>(
+    previous: &'a Previous,
+    now: Option<&helper::SmsRole>,
+    holds: Option<bool>,
+) -> Option<&'a str> {
+    if now.is_some_and(|r| !r.default) && holds == Some(false) {
         return None;
     }
     Some(match previous {
@@ -1126,17 +1135,33 @@ mod tests {
         let app = Previous::App("Messages".into());
         // Left by a restore cut short: the helper must not stay the messages app.
         assert_eq!(
-            switch_back_to(&Previous::Helper, Some(&role(true))),
+            switch_back_to(&Previous::Helper, Some(&role(true)), Some(true)),
             Some("your messages app")
         );
-        assert_eq!(switch_back_to(&app, Some(&role(true))), Some("Messages"));
         assert_eq!(
-            switch_back_to(&Previous::None, None),
+            switch_back_to(&app, Some(&role(true)), Some(true)),
+            Some("Messages")
+        );
+        assert_eq!(
+            switch_back_to(&Previous::None, None, None),
+            Some("your messages app")
+        );
+        // The helper says no, but the phone's list names it, or the list did not answer:
+        // the user is still asked.
+        assert_eq!(
+            switch_back_to(&Previous::Helper, Some(&role(false)), Some(true)),
+            Some("your messages app")
+        );
+        assert_eq!(
+            switch_back_to(&Previous::Helper, Some(&role(false)), None),
             Some("your messages app")
         );
         // Already switched back: nothing to ask.
-        assert_eq!(switch_back_to(&Previous::Helper, Some(&role(false))), None);
-        assert_eq!(switch_back_to(&app, Some(&role(false))), None);
+        assert_eq!(
+            switch_back_to(&Previous::Helper, Some(&role(false)), Some(false)),
+            None
+        );
+        assert_eq!(switch_back_to(&app, Some(&role(false)), Some(false)), None);
     }
 
     #[test]
@@ -1452,6 +1477,194 @@ mod tests {
             assert!(first.contains("added 1 of 1"), "{first}");
             assert!(second.contains("added 0 of 1"), "{second}");
             assert_eq!(events_titled(&device, &title), 1);
+        }
+
+        /// Records the phone's messages app now and puts it back, with the helper removed from
+        /// the role and the test messages removed, when dropped.
+        struct SmsRoleGuard {
+            device: AdbDevice,
+            before: String,
+        }
+
+        impl SmsRoleGuard {
+            fn new(device: &AdbDevice) -> Self {
+                let before = device
+                    .shell("cmd role get-role-holders android.app.role.SMS")
+                    .unwrap_or_default();
+                Self {
+                    device: device.clone(),
+                    before,
+                }
+            }
+
+            /// Puts the messages app back as it was before the test, and takes the helper out
+            /// of the role.
+            fn switch_back(&self) {
+                for package in self
+                    .before
+                    .lines()
+                    .map(str::trim)
+                    .filter(|p| !p.is_empty() && !p.contains(char::is_whitespace))
+                {
+                    let _ = self.device.shell(&format!(
+                        "cmd role add-role-holder android.app.role.SMS {package}"
+                    ));
+                }
+                let _ = self.device.shell(
+                    "cmd role remove-role-holder android.app.role.SMS org.phonebackup.companion",
+                );
+            }
+        }
+
+        impl Drop for SmsRoleGuard {
+            fn drop(&mut self) {
+                self.switch_back();
+                clear_test_messages(&self.device);
+            }
+        }
+
+        /// Removes the test texts and picture messages the restore tests add, leaving the
+        /// phone's own and the seeded ones alone.
+        fn clear_test_messages(device: &AdbDevice) {
+            let _ =
+                device.shell("content delete --uri content://sms --where \"address='+15550198'\"");
+            let _ = device.shell(
+                "content delete --uri content://sms --where \"address='+15550100' and date=1700000000\"",
+            );
+            let _ = device.shell("content delete --uri content://mms --where \"date=1700000000\"");
+        }
+
+        /// The phone's Android API level from `getprop`, or 0 when it did not say.
+        fn sdk_level(device: &AdbDevice) -> u32 {
+            device
+                .shell("getprop ro.build.version.sdk")
+                .unwrap_or_default()
+                .trim()
+                .parse()
+                .unwrap_or(0)
+        }
+
+        /// When the restore asks for the messages app back, picks the app that held it before
+        /// the test, so the restore does not wait three minutes.
+        fn report_switching_back(guard: &SmsRoleGuard, m: Msg) {
+            if let Msg::Status(s) = m
+                && s.contains("as the messages app again")
+            {
+                guard.switch_back();
+            }
+        }
+
+        /// Checklist step 4: on Android 10 and later, the helper with the messages permission
+        /// is made the messages app by the phone's role command, and a restore adds texts. A
+        /// helper already on the phone is installed over, keeps the role, and goes on.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn messages_restore_with_helper_as_messages_app_and_reinstall_over() {
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            if sdk_level(&device) < 29 {
+                // Android 6 to 9 choose the messages app the older way, with a tap. Starting
+                // the helper once shows the extra permission does no harm there.
+                let helper = device.helper(Put::Fresh, &|_| {}).unwrap();
+                drop(helper);
+                return;
+            }
+            let guard = SmsRoleGuard::new(&device);
+            let mut first = device.helper(Put::Fresh, &|_| {}).unwrap();
+            first.keep();
+            drop(first);
+            device
+                .shell("cmd role add-role-holder android.app.role.SMS org.phonebackup.companion")
+                .unwrap();
+            let mut over = device.helper(Put::Over, &|_| {}).unwrap();
+            assert!(
+                over.sms_role().is_some_and(|role| role.default),
+                "the helper lost the messages app role when installed over"
+            );
+            over.keep();
+            drop(over);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir_all(&data).unwrap();
+            fs::write(
+                data.join("sms.txt"),
+                format!("Row: 0 address=+15550198, date={stamp}, type=1, body=E2E-191-{stamp}\n"),
+            )
+            .unwrap();
+            let phone = (&device as &dyn Device, "E2E phone");
+            let report = |m: Msg| report_switching_back(&guard, m);
+
+            let (said, failed) = restore_personal(
+                phone,
+                dir.path(),
+                [false, false, false, true],
+                None,
+                false,
+                &report,
+            )
+            .unwrap();
+
+            let body = device
+                .shell(
+                    "content query --uri content://sms --projection body --where \"address='+15550198'\"",
+                )
+                .unwrap();
+            device
+                .shell("content delete --uri content://sms --where \"address='+15550198'\"")
+                .unwrap();
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.contains("added 1 of 1"), "{said}");
+            assert!(body.contains(&format!("E2E-191-{stamp}")), "{body}");
+        }
+
+        const OLD_RELEASES: [&str; 5] = ["v2.0.0", "v2.0.1", "v2.1.0", "v2.1.1", "v2.1.2"];
+
+        /// Checklist step 4: the texts saved by each release from 2.0.0 to 2.1.2 come back on
+        /// Android 10 and later with the helper as the messages app.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn old_backups_messages_restore_with_helper_as_messages_app() {
+            let device = AdbDevice::new(std::env::var("PB_E2E_SERIAL").expect("PB_E2E_SERIAL"));
+            if sdk_level(&device) < 29 {
+                return;
+            }
+            let guard = SmsRoleGuard::new(&device);
+            let report = |m: Msg| report_switching_back(&guard, m);
+            let phone = (&device as &dyn Device, "E2E phone");
+            for release in OLD_RELEASES {
+                clear_test_messages(&device);
+                let mut helper = device.helper(Put::Fresh, &|_| {}).unwrap();
+                helper.keep();
+                drop(helper);
+                device
+                    .shell(
+                        "cmd role add-role-holder android.app.role.SMS org.phonebackup.companion",
+                    )
+                    .unwrap();
+                let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/it/data/old-releases")
+                    .join(release)
+                    .join("plain/Pixel_FAKE0001");
+                let (said, failed) = restore_personal(
+                    phone,
+                    &root,
+                    [false, false, false, true],
+                    None,
+                    false,
+                    &report,
+                )
+                .unwrap_or_else(|e| panic!("{release}: {e}"));
+                let body = device
+                    .shell(
+                        "content query --uri content://sms --projection address:body --where \"address='+15550100'\"",
+                    )
+                    .unwrap();
+                assert_eq!(failed, 0, "{release}: {said}");
+                assert!(body.contains("Hello there"), "{release}: {body}");
+            }
         }
     }
 }

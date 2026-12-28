@@ -74,6 +74,8 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
    | `both_modes_back_a_phone_up_into_one_folder` | USB debugging and File transfer backups of one phone go into one folder |
    | `a_file_transfer_backup_saves_the_phones_id_on_it_and_says_so` | A File transfer backup saves the phone's ID on the phone and says so |
    | `personal_restore_adds_nothing_twice` | Contacts, calls and an event restore once; a second restore adds nothing |
+   | `messages_restore_with_helper_as_messages_app_and_reinstall_over` | On Android 10 and later, the helper takes the messages role, keeps it when installed over, and a restore adds a text |
+   | `old_backups_messages_restore_with_helper_as_messages_app` | The texts of the 2.0.0 to 2.1.2 samples come back on Android 10 and later with the helper as the messages app |
    | `phone_to_phone_moves_only_this_run` | Phone to phone sends only this run's files, after a safety backup of the other phone |
    | `frees_space_without_deleting_changed_files` | Free up space keeps a phone file that differs from its backup copy |
    | `helper_session_keeps_its_safety_rules` | The helper checks its token, serves one connection, closes a silent one and leaves when done |

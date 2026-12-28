@@ -3059,6 +3059,35 @@ fn a_user_who_never_answers_the_helper_gets_no_messages_after_the_wait() {
     assert_eq!(new.messages_app_now(), "Messages");
 }
 
+#[test]
+fn a_helper_rejected_by_android_still_asks_the_user_to_switch_back() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_switches_back();
+    new.helper_rejects_sms_role();
+
+    let err = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        messages_only(),
+        None,
+        None,
+        false,
+        &quiet,
+    )
+    .unwrap_err();
+
+    assert!(
+        err.contains("did not make Phone Backup Helper its messages app"),
+        "{err}"
+    );
+    assert_eq!(new.role_screens(), ["ask", "default apps"]);
+    assert_eq!(new.messages_app_now(), "Messages");
+}
+
 /// A phone whose messages app is "Messages", with a user who picks it again at the end.
 fn phone_that_switches_back() -> FakePhone {
     let new = FakePhone::with_helper();
