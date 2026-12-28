@@ -36,7 +36,10 @@ pub use checksums::{
     SUMS_CHANGED, backup_rel, load_renamed, load_sums, read_sums, rel, sha256, sha256_bytes,
     unhashed, update_sums, verify, write_sums,
 };
-pub(crate) use checksums::{load_names_counted, save_names, update_sums_with};
+pub(crate) use checksums::{
+    card_names_damage_note, load_names_counted, load_renamed_counted, renamed_damage_note,
+    save_names, update_sums_with,
+};
 pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};

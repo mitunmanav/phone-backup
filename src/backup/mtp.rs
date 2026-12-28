@@ -4,9 +4,9 @@ use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
     Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Held, Journal, RENAMED, RENAMED_JOURNAL,
-    drop_sums, give_back_sums, load_names_counted, load_renamed_counted, load_sum_file,
-    name_change_line, read_sums, renamed_damage_note, save_names, save_renamed, unhashed,
-    update_sums_before,
+    card_names_damage_note, drop_sums, give_back_sums, load_names_counted, load_renamed_counted,
+    load_sum_file, name_change_line, read_sums, renamed_damage_note, save_names, save_renamed,
+    unhashed, update_sums_before,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{
@@ -28,7 +28,7 @@ use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, hex, locked};
 use crate::phone::{TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size, seal_staged_hashed};
-use crate::words::{count, size};
+use crate::words::size;
 use bytes::Bytes;
 use futures_util::stream;
 use mtp_rs::mtp::{
@@ -973,21 +973,6 @@ fn broken_name(on_phone: &str) -> Option<String> {
     on_phone
         .contains(['\n', '\r'])
         .then(|| not_backed_up(on_phone))
-}
-
-/// The problem note for `bad` lines of the list of SD card names that could not be read, or None.
-fn card_names_damage_note(bad: usize) -> Option<String> {
-    (bad > 0).then(|| {
-        format!(
-            "{} of the list of SD card names could not be read and {} left out, so {} may be copied again under a new name.",
-            match bad {
-                1 => "1 line".to_string(),
-                n => format!("{} lines", count(n)),
-            },
-            if bad == 1 { "was" } else { "were" },
-            if bad == 1 { "the file it named" } else { "the files they named" },
-        )
-    })
 }
 
 /// The problem note when the list of SD card names could not be saved.
@@ -2212,7 +2197,7 @@ mod tests {
         assert_eq!(
             card_names_damage_note(1).as_deref(),
             Some(
-                "1 line of the list of SD card names could not be read and was left out, so the file it named may be copied again under a new name."
+                "1 line of the list of SD card names could not be read and was left out, so a restore may put the file it named back under the name the backup gave it, and the next backup may copy it again under a new name."
             )
         );
         assert!(

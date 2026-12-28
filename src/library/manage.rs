@@ -5,7 +5,7 @@ use crate::backup::{
     RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
     load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
-use crate::disk::{BackupRel, BackupRoot, Found, safe_name, walk, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Found, fold_case, safe_name, walk};
 use crate::job::{JobError, Msg, stopped};
 use crate::library::history::{HISTORY, run_records};
 use crate::library::{is_ours, saved};
@@ -306,6 +306,41 @@ fn differing_apps(from: &Side, todo: &[Found], into: &Side) -> BTreeSet<String> 
     differ
 }
 
+/// The phone path a backup path would go back to, or None for a file a files restore does not
+/// handle: its entry in `renamed.txt`, or its own name under `files` or `sdcard_*`.
+fn phone_path(rel: &str, names: &BTreeMap<BackupRel, String>) -> Option<String> {
+    if let Some(remote) = names.get(rel) {
+        return Some(remote.clone());
+    }
+    let (top, inner) = rel.split_once('/')?;
+    match top {
+        "files" => Some(format!("/sdcard/{inner}")),
+        _ => top
+            .strip_prefix("sdcard_")
+            .map(|card| format!("/storage/{card}/{inner}")),
+    }
+}
+
+/// The lists `into` will hold after a merge: its own entries, the entries of copied files that
+/// kept their name, and the entries added for numbered copies whose path was reserved.
+fn carried_names(
+    into_map: &BTreeMap<BackupRel, String>,
+    from_map: &BTreeMap<BackupRel, String>,
+    kept_names: &HashSet<String>,
+    added: &BTreeMap<BackupRel, String>,
+) -> BTreeMap<BackupRel, String> {
+    let mut map = into_map.clone();
+    for (local, remote) in from_map {
+        if kept_names.contains(local.as_str()) {
+            map.entry(local.clone()).or_insert_with(|| remote.clone());
+        }
+    }
+    for (local, remote) in added {
+        map.insert(local.clone(), remote.clone());
+    }
+    map
+}
+
 /// Copies every file of backup `from` into backup `into`. A file already there with the same
 /// bytes is skipped; one with different bytes is never replaced: the copy gets " (2)", " (3)"...
 /// An app whose files differ keeps `into`'s copy, as two versions of one app cannot restore
@@ -381,44 +416,49 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     );
     let cards = |b: &Path| load_names_counted(b, CARD_NAMES).map(|(m, _)| m);
     let (from_cards, card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
+    let by_fold = |m: &BTreeMap<BackupRel, String>| -> HashMap<String, String> {
+        m.iter()
+            .map(|(local, remote)| (fold_case(local.as_str()), remote.clone()))
+            .collect()
+    };
+    let (renamed_fold, cards_fold) = (by_fold(&map), by_fold(&card_map));
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
     let mut kept_names = HashSet::new();
+    let mut added_names: BTreeMap<BackupRel, String> = BTreeMap::new();
+    let mut added_cards: BTreeMap<BackupRel, String> = BTreeMap::new();
     let mut targets = Vec::new();
     // The sum of each copy, made while it was written, so no copy is read again for it.
     let mut made = HashMap::new();
     // Copied files get sums, and their real phone names, whichever way the merge ends. Files
-    // that kept their name keep their real phone name too; " (2)" copies restore as named.
-    let end =
-        |targets: &[PathBuf], kept_names: &HashSet<String>, made: &HashMap<PathBuf, String>| {
-            let carried = |into_map: &BTreeMap<BackupRel, String>,
-                           from_map: &BTreeMap<BackupRel, String>| {
-                let mut map = into_map.clone();
-                for (local, remote) in from_map {
-                    if kept_names.contains(local.as_str()) {
-                        map.entry(local.clone()).or_insert_with(|| remote.clone());
-                    }
-                }
-                map
-            };
-            let names = write_whole(
-                &into.at(&BackupRel::fixed(RENAMED)),
-                carried(&map, &from_names)
-                    .iter()
-                    .map(|(l, r)| format!("{l}\t{r}\n"))
-                    .collect::<String>()
-                    .as_bytes(),
+    // that kept their name keep their real phone name too; " (2)" copies restore as named,
+    // except one whose path was listed for another phone file: its own entry keeps its name.
+    let end = |targets: &[PathBuf],
+               kept_names: &HashSet<String>,
+               made: &HashMap<PathBuf, String>,
+               added_names: &BTreeMap<BackupRel, String>,
+               added_cards: &BTreeMap<BackupRel, String>| {
+        let names = save_names(
+            into,
+            RENAMED,
+            &carried_names(&map, &from_names, kept_names, added_names),
+        )
+        .and_then(|()| {
+            save_names(
+                into,
+                CARD_NAMES,
+                &carried_names(&card_map, &from_cards, kept_names, added_cards),
             )
-            .and_then(|()| save_names(into, CARD_NAMES, &carried(&card_map, &from_cards)));
-            (
-                names,
-                update_sums_with(into, &[], targets, made.clone(), report),
-            )
-        };
+        });
+        (
+            names,
+            update_sums_with(into, &[], targets, made.clone(), report),
+        )
+    };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = end(&targets, &kept_names, &made);
+            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
@@ -437,23 +477,66 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             continue;
         }
         let Some(rel) = BackupRel::new(&plain_rel) else {
-            let _ = end(&targets, &kept_names, &made);
+            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
             return Err(format!(
                 "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
                 files(copied + renamed_n)
             ));
         };
+        let is_card = plain_rel.starts_with("storage_");
+        let source_phone = (!is_card)
+            .then(|| phone_path(&plain_rel, &from_names))
+            .flatten();
+        let source_card = is_card.then(|| {
+            from_cards
+                .get(plain_rel.as_str())
+                .cloned()
+                .unwrap_or_else(|| plain_rel.clone())
+        });
         let first = into.at(&rel);
         let mut target = first.clone();
         let mut k = 1;
+        let mut needs_name = false;
+        let mut met_same = false;
         let free = loop {
-            let Some(there) = stored(&target) else {
-                break true;
-            };
-            match same_content(&from_side, &f.path, &into_side, &there) {
-                Same::Yes => break false,
-                Same::TargetDamaged => damaged_targets += 1,
-                Same::No => {}
+            match stored(&target) {
+                Some(there) => {
+                    match same_content(&from_side, &f.path, &into_side, &there) {
+                        Same::Yes => break false,
+                        Same::TargetDamaged => damaged_targets += 1,
+                        Same::No => {}
+                    }
+                    let here = crate::backup::rel(into, &target);
+                    if is_card {
+                        let real = card_map
+                            .get(here.as_str())
+                            .cloned()
+                            .unwrap_or_else(|| here.clone());
+                        met_same |= source_card.as_ref() == Some(&real);
+                    } else {
+                        let phone = phone_path(&here, &map);
+                        met_same |= phone.is_some() && phone == source_phone;
+                    }
+                }
+                None => {
+                    let here = crate::backup::rel(into, &target);
+                    let key = fold_case(&here);
+                    let reserved = if is_card {
+                        source_card.is_some()
+                            && cards_fold
+                                .get(&key)
+                                .is_some_and(|real| Some(real) != source_card.as_ref())
+                    } else {
+                        source_phone.is_some()
+                            && renamed_fold
+                                .get(&key)
+                                .is_some_and(|phone| Some(phone) != source_phone.as_ref())
+                    };
+                    if !reserved {
+                        break true;
+                    }
+                    needs_name = true;
+                }
             }
             k += 1;
             let stem = first.file_stem().unwrap_or_default().to_string_lossy();
@@ -469,7 +552,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = end(&targets, &kept_names, &made);
+            let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
             return Err(format!("Cannot write in {}: {e}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
@@ -481,8 +564,18 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 targets.push(c.at);
             }
             Err(e) => {
-                let _ = end(&targets, &kept_names, &made);
+                let _ = end(&targets, &kept_names, &made, &added_names, &added_cards);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
+            }
+        }
+        if needs_name
+            && !met_same
+            && let Some(key) = BackupRel::new(&crate::backup::rel(into, &target))
+        {
+            if let Some(real) = &source_card {
+                added_cards.insert(key, real.clone());
+            } else if let Some(phone) = &source_phone {
+                added_names.insert(key, phone.clone());
             }
         }
         if k == 1 {
@@ -495,7 +588,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    let (names, sums) = end(&targets, &kept_names, &made);
+    let (names, sums) = end(&targets, &kept_names, &made, &added_names, &added_cards);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),
@@ -584,7 +677,7 @@ mod tests {
     use crate::disk::folder_size;
     #[cfg(any(windows, target_os = "linux"))]
     use crate::password::lock_of;
-    use crate::password::{forget, set_password};
+    use crate::password::{forget, protect, set_password};
     use crate::store::{read_file, write_file};
 
     fn put(root: &Path, files: &[(&str, &str)]) {
@@ -777,6 +870,232 @@ mod tests {
         );
         // The list describes its own backup, so it is never copied over as a file.
         assert!(!b.join("card-names (2).txt").exists());
+    }
+
+    #[test]
+    fn a_copied_file_never_takes_a_path_listed_for_another_phone_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/DCIM/a_b.jpg", "from a")]);
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(!b.join("files/DCIM/a_b.jpg").exists());
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b (2).jpg")).unwrap(),
+            "from a"
+        );
+        let names = load_renamed(&b).unwrap();
+        assert_eq!(names["files/DCIM/a_b.jpg"].as_str(), "/sdcard/DCIM/a:b.jpg");
+        assert_eq!(
+            names["files/DCIM/a_b (2).jpg"].as_str(),
+            "/sdcard/DCIM/a_b.jpg"
+        );
+    }
+
+    #[test]
+    fn a_copied_file_uses_a_path_whose_stale_entry_names_the_same_phone_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/DCIM/a_b.jpg", "same phone file"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b.jpg")).unwrap(),
+            "same phone file"
+        );
+        assert!(!b.join("files/DCIM/a_b (2).jpg").exists());
+        assert_eq!(
+            load_renamed(&b).unwrap()["files/DCIM/a_b.jpg"].as_str(),
+            "/sdcard/DCIM/a:b.jpg"
+        );
+    }
+
+    #[test]
+    fn a_copied_file_skips_a_numbered_path_listed_for_another_phone_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/DCIM/a_b.jpg", "from a")]);
+        put(
+            &b,
+            &[
+                ("files/DCIM/a_b.jpg", "from b"),
+                (RENAMED, "files/DCIM/a_b (2).jpg\t/sdcard/DCIM/other.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b.jpg")).unwrap(),
+            "from b"
+        );
+        assert!(!b.join("files/DCIM/a_b (2).jpg").exists());
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b (3).jpg")).unwrap(),
+            "from a"
+        );
+        let names = load_renamed(&b).unwrap();
+        assert_eq!(
+            names["files/DCIM/a_b (2).jpg"].as_str(),
+            "/sdcard/DCIM/other.jpg"
+        );
+        assert!(!names.contains_key("files/DCIM/a_b (3).jpg"));
+    }
+
+    #[test]
+    fn a_copied_card_file_never_takes_a_path_listed_for_another_card_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/a.txt", "phone file"),
+                ("storage_SD/Docs/_CON.txt", "from a"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/Docs/_CON.txt\tstorage_SD/Docs/two.txt\n",
+                ),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/Docs/_CON.txt\tstorage_SD/Docs/one.txt\n",
+                ),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(!b.join("storage_SD/Docs/_CON.txt").exists());
+        assert_eq!(
+            fs::read_to_string(b.join("storage_SD/Docs/_CON (2).txt")).unwrap(),
+            "from a"
+        );
+        let cards = load_names_counted(&b, CARD_NAMES).unwrap().0;
+        assert_eq!(
+            cards["storage_SD/Docs/_CON.txt"].as_str(),
+            "storage_SD/Docs/one.txt"
+        );
+        assert_eq!(
+            cards["storage_SD/Docs/_CON (2).txt"].as_str(),
+            "storage_SD/Docs/two.txt"
+        );
+    }
+
+    #[test]
+    fn a_copied_card_file_meeting_its_own_card_path_restores_as_named() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/keep.txt", "keep"),
+                ("storage_SD/Docs/a.txt", "from a"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/Docs/a.txt\tstorage_SD/Docs/from_a.txt\n",
+                ),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                ("storage_SD/Docs/a.txt", "from b"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/Docs/a.txt\tstorage_SD/Docs/from_a.txt\nstorage_SD/Docs/a (2).txt\tstorage_SD/Docs/other.txt\n",
+                ),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("storage_SD/Docs/a.txt")).unwrap(),
+            "from b"
+        );
+        assert_eq!(
+            fs::read_to_string(b.join("storage_SD/Docs/a (3).txt")).unwrap(),
+            "from a"
+        );
+        let cards = load_names_counted(&b, CARD_NAMES).unwrap().0;
+        assert!(!cards.contains_key("storage_SD/Docs/a (3).txt"));
+    }
+
+    #[test]
+    fn a_merge_saves_the_rename_list_and_clears_its_leftover_journal() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/new.txt", "new")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+        fs::write(
+            b.join(RENAMED_JOURNAL),
+            "+files/Docs/C_x.txt\t/sdcard/Docs/C:.txt\n",
+        )
+        .unwrap();
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(!b.join(RENAMED_JOURNAL).exists());
+        assert_eq!(
+            load_renamed(&b).unwrap()["files/Docs/C_x.txt"].as_str(),
+            "/sdcard/Docs/C:.txt"
+        );
+    }
+
+    #[test]
+    fn a_copied_file_of_a_protected_backup_keeps_a_path_for_another_phone_file_free() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/DCIM/a_b.jpg", "from a")]);
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+        for side in [&a, &b] {
+            set_password(side, "pw", Scope::All).unwrap();
+            protect(side, &|_| {}).unwrap();
+        }
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/DCIM/a_b (2).jpg.pbenc").exists());
+        assert_eq!(
+            load_renamed(&b).unwrap()["files/DCIM/a_b (2).jpg"].as_str(),
+            "/sdcard/DCIM/a_b.jpg"
+        );
+        forget(&a);
+        forget(&b);
     }
 
     #[test]

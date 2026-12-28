@@ -2623,3 +2623,36 @@ fn a_locked_phone_in_file_transfer_mode_is_asked_to_be_unlocked_not_backed_up_em
     assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 0);
     assert!(!phone.storage(0).join(ON_PHONE).exists());
 }
+
+#[test]
+fn a_file_the_phone_lists_twice_keeps_both_names_and_the_next_backup_finds_its_copy() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Docs/C:.txt", "cee");
+    phone.put("/sdcard/Docs/keep.txt", "keep");
+    phone.list_twice("/sdcard/Docs/C:.txt");
+    let dest = folder();
+
+    let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    let names = load_renamed(&s.root).unwrap();
+    assert_eq!(names["files/Docs/C_.txt"].as_str(), "/sdcard/Docs/C:.txt");
+    assert_eq!(
+        names["files/Docs/C_ (2).txt"].as_str(),
+        "/sdcard/Docs/C:.txt"
+    );
+    phone.list_once("/sdcard/Docs/C:.txt");
+    let again = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert!(again.errors.is_empty(), "{:?}", again.errors);
+    assert_eq!(again.copied, 0, "{:?}", again.errors);
+    let left: Vec<String> = fs::read_dir(s.root.join("files/Docs"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left.len(), 3, "{left:?}");
+    assert_eq!(load_renamed(&s.root).unwrap(), names);
+    assert_eq!(text(&s.root, "files/Docs/keep.txt"), "keep");
+    assert_eq!(text(&s.root, "files/Docs/C_.txt"), "cee");
+    assert_eq!(text(&s.root, "files/Docs/C_ (2).txt"), "cee");
+}

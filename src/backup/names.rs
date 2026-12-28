@@ -91,8 +91,9 @@ pub(crate) struct Names {
     folders: HashSet<String>,
     /// Files in the backup held for the phone file with exactly their name.
     held: HashSet<String>,
-    /// This run's choices: phone path to (path in the backup, the phone's own name as a path).
-    chosen: BTreeMap<String, (String, String)>,
+    /// This run's choices for each phone path: (path in the backup, the phone's own name as a
+    /// path). A phone that lists one file twice has two choices for it.
+    chosen: BTreeMap<String, Vec<(String, String)>>,
     /// The paths of `before`'s entries by their phone path, and by their own path in folded
     /// case: a choice of this run drops the entries it finds there.
     before_by_remote: HashMap<String, Vec<String>>,
@@ -220,49 +221,71 @@ impl Names {
     fn record(&mut self, remote: &str, local: String, own: &str) -> String {
         let folded = fold_case(&local);
         add_folders(&mut self.folders, &folded);
-        let earlier = self
-            .chosen
-            .insert(remote.to_string(), (local.clone(), own.to_string()));
-        if let Some((was, _)) = earlier {
+        if let Some(choices) = self.chosen.get_mut(remote) {
             // A phone file named twice in one run, which a phone that lists a file twice can
-            // cause: what renamed.txt keeps is worked out again whole.
-            self.touched.insert(was);
+            // cause: both paths keep an entry for it, and the list is worked out again whole.
+            choices.push((local.clone(), own.to_string()));
+            self.touched.insert(local.clone());
             self.touched.extend(self.kept.keys().cloned());
             self.touched.extend(self.renamed_now.keys().cloned());
-            self.handed = self.chosen.values().map(|(l, _)| fold_case(l)).collect();
+            self.handed = self
+                .chosen
+                .values()
+                .flatten()
+                .map(|(l, _)| fold_case(l))
+                .collect();
             self.renamed_now = self
                 .chosen
                 .iter()
-                .filter(|(_, (l, own))| l != own)
-                .map(|(remote, (l, _))| (l.clone(), remote.clone()))
+                .flat_map(|(remote, choices)| {
+                    choices
+                        .iter()
+                        .filter(|(l, own)| l != own)
+                        .map(move |(l, _)| (l.clone(), remote.clone()))
+                })
                 .collect();
             self.kept = self
                 .before
                 .iter()
-                .filter(|(l, r)| {
-                    !self.chosen.contains_key(*r) && !self.handed.contains(&fold_case(l))
-                })
+                .filter(|(l, r)| self.keeps_before(l, r))
                 .map(|(l, r)| (l.clone(), r.clone()))
                 .collect();
         } else {
-            // The entries of the phone file named now go, and those of a path now its, in any
-            // letter case.
-            let dropped = [
-                self.before_by_remote.get(remote),
-                self.before_by_fold.get(&folded),
-            ];
-            for l in dropped.into_iter().flatten().flatten() {
-                if self.kept.remove(l).is_some() {
-                    self.touched.insert(l.clone());
+            // The entries of the phone file named now go, except those of another copy still
+            // in the backup, and those of a path now its in any letter case.
+            let mut dropped: Vec<String> = Vec::new();
+            if let Some(list) = self.before_by_remote.get(remote) {
+                for l in list {
+                    if fold_case(l) == folded || !self.on_disk.contains_key(&fold_case(l)) {
+                        dropped.push(l.clone());
+                    }
+                }
+            }
+            if let Some(list) = self.before_by_fold.get(&folded) {
+                dropped.extend(list.iter().cloned());
+            }
+            for l in dropped {
+                if self.kept.remove(&l).is_some() {
+                    self.touched.insert(l);
                 }
             }
             self.handed.insert(folded);
+            self.chosen
+                .insert(remote.to_string(), vec![(local.clone(), own.to_string())]);
         }
         if local != own {
             self.renamed_now.insert(local.clone(), remote.to_string());
             self.touched.insert(local.clone());
         }
         local
+    }
+
+    /// Whether an entry of `renamed.txt` from before this run stays after the choices so far: its
+    /// path was not handed to another file, and if its phone file was named in this run, its
+    /// copy is still in the backup.
+    fn keeps_before(&self, local: &str, remote: &str) -> bool {
+        !self.handed.contains(&fold_case(local))
+            && (!self.chosen.contains_key(remote) || self.on_disk.contains_key(&fold_case(local)))
     }
 
     /// `renamed.txt` after this run: the entries of phone files named this run are replaced by
@@ -384,19 +407,24 @@ mod tests {
         let handed_out: HashSet<String> = names
             .chosen
             .values()
+            .flatten()
             .map(|(local, _)| fold_case(local))
             .collect();
         let mut map: BTreeMap<String, String> = names
             .before
             .iter()
             .filter(|(local, remote)| {
-                !names.chosen.contains_key(*remote) && !handed_out.contains(&fold_case(local))
+                !handed_out.contains(&fold_case(local))
+                    && (!names.chosen.contains_key(*remote)
+                        || names.on_disk.contains_key(&fold_case(local)))
             })
             .map(|(l, r)| (l.clone(), r.clone()))
             .collect();
-        for (remote, (local, own)) in &names.chosen {
-            if local != own {
-                map.insert(local.clone(), remote.clone());
+        for (remote, choices) in &names.chosen {
+            for (local, own) in choices {
+                if local != own {
+                    map.insert(local.clone(), remote.clone());
+                }
             }
         }
         map
@@ -418,6 +446,84 @@ mod tests {
 
         assert_eq!(names.renamed(), renamed_whole(&names));
         assert!(!names.changes().is_empty());
+    }
+
+    #[test]
+    fn a_file_listed_twice_keeps_both_paths_named_in_the_list_changes_and_journal() {
+        let mut names = names(&[], &[]);
+        let mut journaled: BTreeMap<String, String> = BTreeMap::new();
+        let mut noted = |names: &mut Names| {
+            let mut changed = false;
+            for (local, remote) in names.changes() {
+                changed = true;
+                match remote {
+                    Some(remote) => {
+                        journaled.insert(local.to_string(), remote.to_string());
+                    }
+                    None => {
+                        journaled.remove(local);
+                    }
+                }
+            }
+            names.saved();
+            changed
+        };
+        let phone = "/sdcard/Docs/C:.txt";
+        let own = "files/Docs/C:.txt";
+        let natural = "files/Docs/C_.txt";
+        let first = names.claim(phone, own, natural);
+        assert!(noted(&mut names));
+        let second = names.claim(phone, own, natural);
+        assert!(noted(&mut names));
+
+        assert_eq!(first, natural);
+        assert_eq!(second, "files/Docs/C_ (2).txt");
+        let map = names.renamed();
+        assert_eq!(map["files/Docs/C_.txt"].as_str(), phone);
+        assert_eq!(map["files/Docs/C_ (2).txt"].as_str(), phone);
+        assert_eq!(map, renamed_whole(&names));
+        assert_eq!(journaled, map);
+    }
+
+    #[test]
+    fn a_file_listed_twice_under_the_phones_own_name_needs_one_entry_only() {
+        let mut names = names(&[], &[]);
+        let phone = "/sdcard/Docs/plain.txt";
+        let own = "files/Docs/plain.txt";
+        let natural = "files/Docs/plain.txt";
+
+        let first = names.claim(phone, own, natural);
+        let second = names.claim(phone, own, natural);
+
+        assert_eq!(first, own);
+        assert_eq!(second, "files/Docs/plain (2).txt");
+        let map = names.renamed();
+        assert!(!map.contains_key(own));
+        assert_eq!(map["files/Docs/plain (2).txt"].as_str(), phone);
+        assert_eq!(map, renamed_whole(&names));
+    }
+
+    #[test]
+    fn the_next_backup_after_a_file_was_listed_twice_finds_its_copy_and_keeps_both_names() {
+        let mut first = names(&[], &[]);
+        let phone = "/sdcard/Docs/C:.txt";
+        let own = "files/Docs/C:.txt";
+        let natural = "files/Docs/C_.txt";
+        let got = [
+            first.claim(phone, own, natural),
+            first.claim(phone, own, natural),
+        ];
+        let list = names_text(&first.renamed());
+        let on_disk = got.iter().map(String::as_str);
+        let (before, bad) = names_in(&list);
+        assert_eq!(bad, 0);
+
+        let mut next = Names::new(before, on_disk);
+        let found = next.claim(phone, own, natural);
+
+        assert!(got.contains(&found), "{found} vs {got:?}");
+        assert_eq!(next.renamed(), first.renamed());
+        assert_eq!(next.renamed(), renamed_whole(&next));
     }
 
     /// True when `path` is one of the folders of `file`, as Windows reads both.

@@ -56,6 +56,8 @@ struct State {
     extra_users: Vec<(u32, String)>,
     /// Folders whose listing fails, as an SD card that cannot be read.
     unreadable: BTreeSet<String>,
+    /// Files the phone lists twice, as some phones do.
+    listed_twice: BTreeSet<String>,
     pulls: usize,
     /// After this many whole pulls, the next copies half of each file and the job ends.
     cut: Option<(usize, Cut)>,
@@ -589,6 +591,16 @@ impl FakePhone {
     /// contents: for a file of 4 GB or more that a test never copies.
     pub fn claim_size(&self, path: &str, size: u64) {
         self.state().claimed.insert(path.into(), size);
+    }
+
+    /// Lists `path` twice in the phone's listings, as some phones do.
+    pub fn list_twice(&self, path: &str) {
+        self.state().listed_twice.insert(path.into());
+    }
+
+    /// Lists `path` once again after [`list_twice`](FakePhone::list_twice).
+    pub fn list_once(&self, path: &str) {
+        self.state().listed_twice.remove(path);
     }
 
     /// Puts a file on the phone, last changed at `mtime` (Unix seconds).
@@ -1505,11 +1517,19 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         if s.unreadable.iter().any(|u| root.starts_with(&under(u))) {
             return names(format!("find: '{root}': Input/output error\n__pb_end=1\n"));
         }
+        let row = |p: &String, b: &Vec<u8>, t: &i64| format!("{} {t} {p}\n", s.size(p, b));
         let out: String = s
             .files
             .iter()
             .filter(|(p, _)| p.starts_with(&root))
-            .map(|(p, (b, t))| format!("{} {t} {p}\n", s.size(p, b)))
+            .flat_map(|(p, (b, t))| {
+                let line = row(p, b, t);
+                if s.listed_twice.contains(p) {
+                    vec![line.clone(), line]
+                } else {
+                    vec![line]
+                }
+            })
             .collect();
         return names(out + "__pb_end=0\n");
     }
@@ -1548,7 +1568,14 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
             .files
             .keys()
             .filter(|p| p.starts_with(&root))
-            .map(|p| format!("{p}\n"))
+            .flat_map(|p| {
+                let line = format!("{p}\n");
+                if s.listed_twice.contains(p) {
+                    vec![line.clone(), line]
+                } else {
+                    vec![line]
+                }
+            })
             .collect();
         return match ended {
             true => out + "__pb_end=0\n",

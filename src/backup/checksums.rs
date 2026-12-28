@@ -18,8 +18,8 @@ use std::path::{Path, PathBuf};
 pub const RENAMED: &str = "renamed.txt";
 
 /// The same for files on an SD card or USB drive read over File transfer, whose path on the phone
-/// is not known: "storage_SD/Docs/_CON.txt<TAB>storage_SD/Docs/CON.txt". It only keeps their
-/// names the same from run to run; restore never reads it.
+/// is not known: "storage_SD/Docs/_CON.txt<TAB>storage_SD/Docs/CON.txt". It keeps their names
+/// the same from run to run, and restore reads it to put them back under their real names.
 pub const CARD_NAMES: &str = "card-names.txt";
 
 /// The renamed files of a backup folder: path inside it (with `/`) to the phone path, or why
@@ -189,6 +189,17 @@ pub(crate) fn renamed_damage_note(bad: usize) -> Option<String> {
                 crate::changed_names!(),
                 "."
             ),
+            count(n)
+        ),
+    })
+}
+
+/// The problem note for `bad` lines of the list of SD card names that could not be read, or None.
+pub(crate) fn card_names_damage_note(bad: usize) -> Option<String> {
+    (bad > 0).then(|| match bad {
+        1 => "1 line of the list of SD card names could not be read and was left out, so a restore may put the file it named back under the name the backup gave it, and the next backup may copy it again under a new name.".to_string(),
+        n => format!(
+            "{} lines of the list of SD card names could not be read and were left out, so a restore may put the files they named back under the names the backup gave them, and the next backup may copy them again under new names.",
             count(n)
         ),
     })

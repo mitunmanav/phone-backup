@@ -462,6 +462,18 @@ pub fn open_archive(
     say: &dyn Fn(String),
     stop: &dyn Fn() -> bool,
 ) -> Result<Opened, String> {
+    open_archive_with(zip_file, dest, password, say, stop, PART_MOST)
+}
+
+/// [`open_archive`] with the drive's longest name part given, so a shorter limit can be tried.
+fn open_archive_with(
+    zip_file: &Path,
+    dest: &Path,
+    password: Option<&str>,
+    say: &dyn Fn(String),
+    stop: &dyn Fn() -> bool,
+    part_most: Option<usize>,
+) -> Result<Opened, String> {
     let mut a = open_zip(zip_file)?;
     let survey = survey(&mut a)?;
     let ours = survey.names.iter().any(|n| {
@@ -497,7 +509,7 @@ pub fn open_archive(
     // crash or a failed seal never leaves half a backup, nor one without its password.
     let staging = reserve_unpack_folder(dest)
         .map_err(|e| format!("Cannot create a folder in {}: {e}", dest.display()))?;
-    let shorter = shorter_names(&survey.names);
+    let shorter = shorter_names(&survey.names, part_most);
     let mut shortened = 0;
     let made = unpack(&mut a, &survey, &shorter, &staging, pw, say, stop)
         .and_then(|(n, fresh, mark)| {
@@ -834,21 +846,52 @@ const PART_MOST: Option<usize> = if cfg!(target_os = "linux") {
     None
 };
 
+/// An archive entry's name split into its `history/<run>/` prefix, its plain path without
+/// `.pbenc`, and whether it carried the sealed ending.
+fn archive_name(name: &str) -> (String, String, bool) {
+    let (prefix, rest) = match name.split_once('/') {
+        Some(("history", after)) => match after.split_once('/') {
+            Some((run, rest)) => (format!("history/{run}/"), rest),
+            None => (String::new(), name),
+        },
+        _ => (String::new(), name),
+    };
+    let sealed = format!(".{}", crypt::EXT);
+    match rest.strip_suffix(&sealed) {
+        Some(plain) => (prefix, plain.to_string(), true),
+        None => (prefix, rest.to_string(), false),
+    }
+}
+
 /// The entries of `names`, by their place there, whose name has a part too long for this
 /// drive, each with the shorter name it is unpacked under: each long part cut as a backup made
-/// here cuts it, and a file whose shorter name another entry has gets " (2)" and so on.
-fn shorter_names(names: &[BackupRel]) -> BTreeMap<usize, BackupRel> {
-    let long = |part: &str| PART_MOST.is_some_and(|most| part.len() > most);
+/// here cuts it, and a file whose shorter name another entry has gets " (2)" and so on. The
+/// shorter name is decided by the plain path without `history/<run>/` and `.pbenc`, so the
+/// latest copy and every run's copy get the same one.
+fn shorter_names(names: &[BackupRel], part_most: Option<usize>) -> BTreeMap<usize, BackupRel> {
     let mut out = BTreeMap::new();
-    if !names.iter().any(|n| n.split('/').any(long)) {
+    let Some(most) = part_most else {
+        return out;
+    };
+    let long = |part: &str| part.len() > most;
+    let entries: Vec<(String, String, bool)> =
+        names.iter().map(|n| archive_name(n.as_str())).collect();
+    if !entries
+        .iter()
+        .any(|(_, plain, _)| plain.split('/').any(long))
+    {
         return out;
     }
-    let mut taken: HashSet<String> = names.iter().map(|n| disk::fold_case(n)).collect();
-    for (i, name) in names.iter().enumerate() {
-        if !name.split('/').any(long) {
+    let mut taken: HashSet<String> = entries
+        .iter()
+        .map(|(_, plain, _)| disk::fold_case(plain))
+        .collect();
+    let mut assigned: HashMap<String, String> = HashMap::new();
+    for (_, plain, _) in &entries {
+        if assigned.contains_key(plain) || !plain.split('/').any(long) {
             continue;
         }
-        let parts: Vec<String> = name
+        let parts: Vec<String> = plain
             .split('/')
             .map(|p| if long(p) { safe_name(p) } else { p.to_string() })
             .collect();
@@ -866,37 +909,62 @@ fn shorter_names(names: &[BackupRel]) -> BTreeMap<usize, BackupRel> {
             })
             .find(|r| taken.insert(disk::fold_case(r)));
         if let Some(short) = short {
-            out.insert(i, short);
+            assigned.insert(plain.clone(), short.as_str().to_string());
+        }
+    }
+    for (i, (prefix, plain, sealed)) in entries.iter().enumerate() {
+        let Some(short) = assigned.get(plain) else {
+            continue;
+        };
+        let sealed = if *sealed {
+            format!(".{}", crypt::EXT)
+        } else {
+            String::new()
+        };
+        if let Some(name) = BackupRel::new(&format!("{prefix}{short}{sealed}")) {
+            out.insert(i, name);
         }
     }
     out
 }
 
+/// The old plain path of each moved file, without `history/<run>/` and `.pbenc`, by its new
+/// plain path.
+fn moved_plain(moved: &[(&BackupRel, &BackupRel)]) -> BTreeMap<String, String> {
+    moved
+        .iter()
+        .filter_map(|(was, now)| {
+            let old = archive_name(was.as_str()).1;
+            let new = archive_name(now.as_str()).1;
+            (old != new).then_some((old, new))
+        })
+        .collect()
+}
+
 /// Keeps the phone names of the files unpacked under shorter names, `moved` from their name in
 /// the archive to the one they have: in `renamed.txt` for a phone file, in the list of an SD
-/// card saved over File transfer for one of those, so a restore puts each back as it was.
+/// card saved over File transfer for one of those, so a restore puts each back as it was. A
+/// copy kept only in a run's history is named too, by its path without `history/<run>/`.
 fn keep_names(folder: &Path, moved: &[(&BackupRel, &BackupRel)]) -> Result<(), String> {
     let cannot = |e: io::Error| format!("Cannot save the list of renamed files: {e}");
     let mut renamed = load_renamed(folder).map_err(cannot)?;
     let mut cards = load_names_counted(folder, CARD_NAMES).map_err(cannot)?.0;
-    let plain =
-        |r: &BackupRel| BackupRel::new(&plain_path(Path::new(r.as_str())).to_string_lossy());
-    for (was, now) in moved {
-        let (Some(was), Some(now)) = (plain(was), plain(now)) else {
+    for (old, new) in moved_plain(moved) {
+        let (Some(old_key), Some(new_key)) = (BackupRel::new(&old), BackupRel::new(&new)) else {
             continue;
         };
-        let (top, inner) = was.split_once('/').unwrap_or_default();
+        let (top, inner) = old.split_once('/').unwrap_or_default();
         let phone = match top {
             "files" => Some(format!("/sdcard/{inner}")),
             _ => top
                 .strip_prefix("sdcard_")
                 .map(|card| format!("/storage/{card}/{inner}")),
         };
-        if let Some(phone) = renamed.remove(&was).or(phone) {
-            renamed.insert(now, phone);
+        if let Some(phone) = renamed.remove(&old_key).or(phone) {
+            renamed.insert(new_key, phone);
         } else if top.starts_with("storage_") {
-            let real = cards.remove(&was).unwrap_or_else(|| was.to_string());
-            cards.insert(now, real);
+            let real = cards.remove(&old_key).unwrap_or_else(|| old.clone());
+            cards.insert(new_key, real);
         }
     }
     save_names(folder, RENAMED, &renamed).map_err(cannot)?;
@@ -1041,6 +1109,20 @@ fn list_unpacked(
         .collect();
     if !moved.is_empty() {
         keep_names(folder, moved)?;
+        let renamed = moved_plain(moved);
+        let sealed = format!(".{}", crypt::EXT);
+        let by_short = |_: &Path, rel: &str| -> String {
+            let (plain, had) = match rel.strip_suffix(&sealed) {
+                Some(plain) => (plain, true),
+                None => (rel, false),
+            };
+            match renamed.get(plain) {
+                Some(new) if had => format!("{new}{sealed}"),
+                Some(new) => new.clone(),
+                None => rel.to_string(),
+            }
+        };
+        crate::library::rename_in_runs(folder, &by_short, &fresh)?;
     }
     if kept != listed {
         write_sums(folder, &kept).map_err(|e| format!("Cannot save the checksums: {e}"))?;
@@ -1651,6 +1733,224 @@ mod tests {
                 "/sdcard/DCIM/".to_string() + &long,
                 "/sdcard/a.jpg".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn shortened_names_match_in_the_latest_copy_and_every_run() {
+        let tail = "a".repeat(245);
+        let long_a = format!("{tail}-1.jpg");
+        let long_b = format!("{tail}-2.jpg");
+        let most = 255 - 1 - crypt::EXT.len();
+        let names: Vec<BackupRel> = [
+            format!("files/DCIM/{long_a}"),
+            format!("history/r1/files/DCIM/{long_a}"),
+            format!("history/r2/files/DCIM/{long_a}.pbenc"),
+            format!("files/DCIM/{long_b}"),
+            format!("history/r1/files/DCIM/{long_b}"),
+            "files/DCIM/short.jpg".to_string(),
+        ]
+        .iter()
+        .map(|name| BackupRel::new(name).unwrap())
+        .collect();
+
+        let short = shorter_names(&names, Some(most));
+
+        assert_eq!(short.len(), 5);
+        let latest_a = short[&0].as_str();
+        assert_eq!(short[&1].as_str(), format!("history/r1/{latest_a}"));
+        assert_eq!(short[&2].as_str(), format!("history/r2/{latest_a}.pbenc"));
+        let latest_b = short[&3].as_str();
+        assert_eq!(short[&4].as_str(), format!("history/r1/{latest_b}"));
+        assert_ne!(latest_a, latest_b);
+        assert!(!short.contains_key(&5));
+        for name in short.values() {
+            for part in name.split('/') {
+                assert!(part.len() <= most, "{part}");
+            }
+        }
+        assert!(shorter_names(&names, None).is_empty());
+    }
+
+    #[test]
+    fn renamed_lists_keep_real_names_of_history_only_shortened_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long = format!("{}.jpg", "a".repeat(80));
+        let old_file = format!("history/r1/files/DCIM/{long}");
+        let new_file = format!("history/r1/files/DCIM/{}.jpg", "s".repeat(20));
+        let old_storage = format!("history/r1/storage_SD/Docs/{}.txt", "a".repeat(80));
+        let new_storage = format!("history/r1/storage_SD/Docs/{}.txt", "s".repeat(20));
+        let old_storage_key = archive_name(&old_storage).1;
+        let old_card = BackupRel::new(&old_storage_key).unwrap();
+        save_names(
+            root,
+            CARD_NAMES,
+            &BTreeMap::from([(old_card, "storage_SD/Docs/CON.txt".to_string())]),
+        )
+        .unwrap();
+        let moved = [
+            (
+                BackupRel::new(&old_file).unwrap(),
+                BackupRel::new(&new_file).unwrap(),
+            ),
+            (
+                BackupRel::new(&old_storage).unwrap(),
+                BackupRel::new(&new_storage).unwrap(),
+            ),
+        ];
+        let refs: Vec<(&BackupRel, &BackupRel)> = moved.iter().map(|(a, b)| (a, b)).collect();
+
+        keep_names(root, &refs).unwrap();
+
+        let renamed = load_renamed(root).unwrap();
+        let new_file_key = archive_name(&new_file).1;
+        assert_eq!(
+            renamed.get(new_file_key.as_str()).map(String::as_str),
+            Some(format!("/sdcard/DCIM/{long}").as_str())
+        );
+        let cards = load_names_counted(root, CARD_NAMES).unwrap().0;
+        let new_storage_key = archive_name(&new_storage).1;
+        assert_eq!(
+            cards.get(new_storage_key.as_str()).map(String::as_str),
+            Some("storage_SD/Docs/CON.txt")
+        );
+        assert!(!cards.contains_key(old_storage_key.as_str()));
+    }
+
+    #[test]
+    fn unpacking_a_long_name_shortens_it_in_every_run_and_keeps_the_real_name() {
+        use crate::backup::sha256;
+        use crate::library::{Recorder, file_as_of, runs};
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let long_name = format!("{}.jpg", "a".repeat(246));
+        let long_key = format!("files/DCIM/{long_name}");
+        let long_path = root.join(&long_key);
+        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
+        fs::write(&long_path, "old").unwrap();
+        let rec = Recorder::named(root, "2026-01-01_000000", 1);
+        rec.added(&long_path, 3);
+        rec.finish();
+        let rec = Recorder::named(root, "2026-01-02_000000", 2);
+        rec.keep_old(&long_path).unwrap();
+        rec.finish();
+        fs::remove_file(&long_path).unwrap();
+        fs::write(&long_path, "new").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([(
+                BackupRel::new(&long_key).unwrap(),
+                sha256(&long_path).unwrap(),
+            )]),
+        )
+        .unwrap();
+        let names = vec![
+            BackupRel::new(&long_key).unwrap(),
+            BackupRel::new(&format!("history/2026-01-02_000000/{long_key}")).unwrap(),
+        ];
+        let most = 255 - 1 - crypt::EXT.len();
+        let short = shorter_names(&names, Some(most));
+        let (short_latest, short_history) = (short[&0].clone(), short[&1].clone());
+        let new_latest = root.at(&short_latest);
+        fs::rename(&long_path, &new_latest).unwrap();
+        let old_history = root.join(format!("history/2026-01-02_000000/{long_key}"));
+        let new_history = root.at(&short_history);
+        fs::rename(&old_history, &new_history).unwrap();
+        let fresh = HashMap::from([
+            (new_latest.clone(), sha256(&new_latest).unwrap()),
+            (new_history.clone(), sha256(&new_history).unwrap()),
+        ]);
+        let moved = [(&names[0], &short_latest), (&names[1], &short_history)];
+
+        let (mismatched, missing) = list_unpacked(root, fresh, &moved).unwrap();
+
+        assert_eq!((mismatched, missing), (0, 0));
+        let records = runs(root);
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].added[0].0.as_str(), short_latest.as_str());
+        assert_eq!(records[1].replaced[0].path.as_str(), short_latest.as_str());
+        let old = file_as_of(root, Some("2026-01-01_000000"), short_latest.as_str())
+            .unwrap()
+            .unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "old");
+        let renamed = load_renamed(root).unwrap();
+        assert_eq!(
+            renamed.get(short_latest.as_str()).map(String::as_str),
+            Some(format!("/sdcard/DCIM/{long_name}").as_str())
+        );
+        let sums = load_sums(root).unwrap();
+        assert!(sums.contains_key(short_latest.as_str()), "{sums:?}");
+        assert!(!sums.contains_key(long_key.as_str()), "{sums:?}");
+    }
+
+    #[test]
+    fn an_archive_with_a_long_history_copy_opens_with_its_run_record_shortened() {
+        use crate::backup::sha256;
+        use crate::library::{Recorder, file_as_of, runs};
+        let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = dir.path();
+        let long_name = format!("{}.jpg", "a".repeat(246));
+        let long_key = format!("files/DCIM/{long_name}");
+        let long_path = root.join(&long_key);
+        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
+        fs::write(&long_path, "old").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([(
+                BackupRel::new(&long_key).unwrap(),
+                sha256(&long_path).unwrap(),
+            )]),
+        )
+        .unwrap();
+        let rec = Recorder::named(root, "2026-01-01_000000", 1);
+        rec.added(&long_path, 3);
+        rec.finish();
+        let rec = Recorder::named(root, "2026-01-02_000000", 2);
+        rec.keep_old(&long_path).unwrap();
+        rec.finish();
+        fs::remove_file(&long_path).unwrap();
+        fs::write(&long_path, "new").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([(
+                BackupRel::new(&long_key).unwrap(),
+                sha256(&long_path).unwrap(),
+            )]),
+        )
+        .unwrap();
+        let zip = out.path().join("Pixel.zip");
+        save_archive(root, &zip, None, &|_| {}, &|| false).unwrap();
+        let names = vec![
+            BackupRel::new(&long_key).unwrap(),
+            BackupRel::new(&format!("history/2026-01-02_000000/{long_key}")).unwrap(),
+        ];
+        let most = 255 - 1 - crypt::EXT.len();
+        let short = shorter_names(&names, Some(most));
+        let short_latest = short[&0].clone();
+
+        let opened =
+            open_archive_with(&zip, out.path(), None, &|_| {}, &|| false, Some(most)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(opened.folder.at(&short_latest)).unwrap(),
+            "new"
+        );
+        let old = file_as_of(
+            &opened.folder,
+            Some("2026-01-01_000000"),
+            short_latest.as_str(),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(fs::read_to_string(old).unwrap(), "old");
+        let records = runs(&opened.folder);
+        assert_eq!(records[0].added[0].0.as_str(), short_latest.as_str());
+        assert_eq!(records[1].replaced[0].path.as_str(), short_latest.as_str());
+        let renamed = load_renamed(&opened.folder).unwrap();
+        assert_eq!(
+            renamed.get(short_latest.as_str()).map(String::as_str),
+            Some(format!("/sdcard/DCIM/{long_name}").as_str())
         );
     }
 
