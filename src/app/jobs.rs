@@ -210,8 +210,18 @@ impl App {
     /// Backs up into the backup folder and with the choices on the Backup page, as Back up now
     /// does.
     pub(crate) fn start(&mut self) {
+        self.start_with_answers(self.dest.clone(), self.pick.clone(), Vec::new());
+    }
+
+    /// [`start`] with the answers already given about folders in this job.
+    pub(crate) fn start_with_answers(
+        &mut self,
+        dest: PathBuf,
+        pick: Pick,
+        answers: Vec<backup::FolderAnswer>,
+    ) {
         let folder = self.auto_folder();
-        self.start_with(self.dest.clone(), self.pick.clone());
+        self.start_into(dest, pick, answers);
         // A phone that backs itself up does so next time with the choices of this backup.
         if self.running()
             && let Some(folder) = folder.filter(|f| self.auto.contains_key(f))
@@ -222,6 +232,10 @@ impl App {
 
     /// Backs up the connected phones into `dest` with the choices `pick`.
     fn start_with(&mut self, dest: PathBuf, pick: Pick) {
+        self.start_into(dest, pick, Vec::new());
+    }
+
+    fn start_into(&mut self, dest: PathBuf, pick: Pick, answers: Vec<backup::FolderAnswer>) {
         let phones = self.phones.clone().unwrap_or_default();
         // File transfer mode can save only files. A backup of nothing would end well and let
         // older versions go.
@@ -234,6 +248,7 @@ impl App {
         if !self.begin(Job::Backup) {
             return;
         }
+        self.backup_answers = answers.clone();
         self.backup_id = self.job_id;
         self.forget_transfer_check();
         self.result = None;
@@ -262,7 +277,7 @@ impl App {
                     serial: None,
                     words: Some(phone::MAY_LOCK.into()),
                 }));
-                match backup::mtp_backup(&dest, &pick, report) {
+                match backup::mtp_backup_answers(&dest, &pick, &answers, report) {
                     Ok(mut s) => {
                         prune(&mut s);
                         done.push(s);
@@ -298,8 +313,14 @@ impl App {
                         }
                         report(m);
                     };
-                    let backed_up =
-                        backup::adb_backup(&device, model, &dest, pick.clone(), &with_charger);
+                    let backed_up = backup::adb_backup_answers(
+                        &device,
+                        model,
+                        &dest,
+                        pick.clone(),
+                        &answers,
+                        &with_charger,
+                    );
                     drop(stop_watch);
                     match backed_up {
                         Ok(mut s) => {
@@ -2186,7 +2207,9 @@ mod tests {
                     expect_by_itself && by.serial == "OLD" && by.look == old,
                     "the question keeps exactly the variant it started with"
                 ),
-                Rerun::Job(_) => panic!("the question keeps exactly the variant it started with"),
+                Rerun::Job(_) | Rerun::Backup(_) => {
+                    panic!("the question keeps exactly the variant it started with")
+                }
             }
         }
     }

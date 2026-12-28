@@ -27,10 +27,10 @@ mod report;
 pub(crate) mod tag;
 
 pub use adb::{
-    Job, PHONE_ID, adb_backup, adb_backup_run, next_folder, pull_one, read_folders, read_sizes,
-    too_long,
+    Job, PHONE_ID, adb_backup, adb_backup_answers, adb_backup_run, adb_backup_run_answers,
+    next_folder, pull_one, read_folders, read_sizes, too_long,
 };
-pub(crate) use adb::{PIECES, app_folder_denied};
+pub(crate) use adb::{NextFolder, PIECES, app_folder_denied, next_folder_state};
 pub use checksums::{
     CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, RENAMED, RENAMED_JOURNAL,
     SUMS_CHANGED, backup_rel, load_renamed, load_sums, read_sums, rel, sha256, sha256_bytes,
@@ -44,14 +44,14 @@ pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
 pub(crate) use data::{SavedFile, saved_attachments};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
-pub use mtp::{mtp_backup, mtp_folders};
+pub use mtp::{mtp_backup, mtp_backup_answers, mtp_folders};
 #[doc(hidden)]
 pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
 pub use report::{
     CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
 };
-pub use tag::{ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
+pub use tag::{FolderAnswer, ID_PUT_BACK, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, SAVED_ON_PHONE};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use {

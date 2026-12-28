@@ -318,8 +318,24 @@ const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [
 enum Rerun {
     /// The job that stopped for the password.
     Job(Job),
+    /// A backup by hand that asked about a folder, with the answers given so far.
+    Backup(Box<BackupRerun>),
     /// The backup by itself that stopped for its folder's password.
     ByItself(Box<ByItself>),
+}
+
+/// A backup by hand that asked about a folder and starts again with these answers.
+#[derive(Clone)]
+struct BackupRerun {
+    answers: Vec<backup::FolderAnswer>,
+}
+
+/// The folder question on screen: which phone and folder, and the answers already given in this
+/// job before it.
+#[derive(Clone)]
+struct FolderAsk {
+    question: job::FolderQuestion,
+    answers: Vec<backup::FolderAnswer>,
 }
 
 /// A backup that started by itself: the phone, and its folder and choices.
@@ -353,6 +369,9 @@ enum Ask {
         bool,
         bool,
     ),
+    /// A backup folder may belong to another phone sharing this one's serial number, and whether
+    /// the user said it is this phone's.
+    Folder(FolderAsk, bool),
     /// A new recovery key, shown once, and whether the user ticked that they kept it.
     Recovery(PathBuf, zeroize::Zeroizing<String>, bool),
     /// Saving a backup as one zip: the backup, the password typed twice (none for a plain
@@ -533,6 +552,8 @@ struct App {
     /// A backup by hand or by itself was unlocked while another job was running: it runs when
     /// that job ends.
     again: Option<Rerun>,
+    /// The folder answers of the backup by hand that is running, or that stopped for a password.
+    backup_answers: Vec<backup::FolderAnswer>,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -1039,6 +1060,7 @@ impl App {
             mtp_folders: None,
             mtp_reading: false,
             again: None,
+            backup_answers: Vec::new(),
             status: String::new(),
             now: String::new(),
             fraction: None,

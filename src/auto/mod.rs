@@ -5,7 +5,7 @@
 mod look;
 mod rules;
 
-pub use look::{Look, look};
+pub use look::{Look, in_doubt, look};
 pub use rules::{
     BATTERY_LEAST, TRIES_A_DAY, Wait, arrived, check, missing_folders, same_day, tries_left,
 };

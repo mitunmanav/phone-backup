@@ -34,6 +34,23 @@ fn saved_when(days: Option<u64>) -> String {
     })
 }
 
+/// The folder question for the phone `model` backed up in `folder`.
+const FOLDER_YES: &str = "Yes, it is this phone";
+const FOLDER_NO: &str = "No, another phone";
+const FOLDER_CANCEL: &str = "Cancel";
+const FOLDER_WHY: &str = "It has no phone ID, and many phones share this serial number, so it could be another phone's backup.";
+
+fn folder_question_title(folder: &Path) -> String {
+    format!("Is this the phone backed up in {}?", folder.display())
+}
+
+fn folder_question_model(model: &str, last_backup: Option<&str>) -> String {
+    match last_backup {
+        Some(date) => format!("{model}, last backed up {date}."),
+        None => format!("{model}, last backed up at an unknown date."),
+    }
+}
+
 /// What a backup holds, in the line under its name.
 fn holds_words(b: &library::Saved) -> &'static str {
     match (b.files, b.older_files, b.apps) {
@@ -1487,6 +1504,24 @@ impl App {
                 })
                 .then_some(false)
             }
+            Ask::Folder(folder, yes) => confirm_three(
+                ctx,
+                &folder_question_title(&folder.question.folder),
+                FOLDER_YES,
+                FOLDER_NO,
+                FOLDER_CANCEL,
+                |ui| {
+                    ui.label(folder_question_model(
+                        &folder.question.model,
+                        folder.question.last_backup.as_deref(),
+                    ));
+                    ui.add(egui::Label::new(FOLDER_WHY).wrap());
+                },
+            )
+            .map(|said| {
+                *yes = said == Some(true);
+                said.is_some()
+            }),
         };
         // While a password is checked, nothing closes its dialog. On test data, nothing acts on
         // the made-up backups.
@@ -1525,6 +1560,7 @@ impl App {
                 }
                 Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
                 Some(Ask::Rename(path, name, _)) => self.rename(path, name),
+                Some(Ask::Folder(folder, yes)) => self.answer_folder(folder, yes),
                 None => {}
             },
             None => {}
@@ -1790,7 +1826,7 @@ impl App {
     pub(crate) fn unlocked(&mut self, job: Option<Rerun>) {
         let Some(job) = job else { return };
         match &job {
-            Rerun::Job(Job::Backup) => {}
+            Rerun::Job(Job::Backup) | Rerun::Backup(_) => {}
             Rerun::ByItself(by) => {
                 // The user is here now: the folder's used-up tries do not hold this backup back.
                 self.auto_tries.remove(&by.look.root);
@@ -1811,6 +1847,9 @@ impl App {
     fn run_unlocked(&mut self, job: Rerun) {
         match job {
             Rerun::Job(Job::Backup) => self.start(),
+            Rerun::Backup(by) => {
+                self.start_with_answers(self.dest.clone(), self.pick.clone(), by.answers.clone())
+            }
             Rerun::ByItself(by) => {
                 if !self.has_adb_phone(&by.serial) {
                     self.auto_said = Some(auto::Wait::Gone.words(&by.model));
@@ -1820,6 +1859,20 @@ impl App {
             }
             Rerun::Job(_) => {}
         }
+    }
+
+    /// Takes the user's yes or no about `folder` and starts the backup again with it.
+    pub(crate) fn answer_folder(&mut self, folder: FolderAsk, yes: bool) {
+        // The backup starts again, and asks again about another phone's folder.
+        self.asks_waiting.retain(|a| !matches!(a, Ask::Folder(..)));
+        let mut answers = folder.answers;
+        answers.push(backup::FolderAnswer {
+            phone: folder.question.phone,
+            model: folder.question.model,
+            folder: folder.question.folder,
+            yes,
+        });
+        self.unlocked(Some(Rerun::Backup(Box::new(BackupRerun { answers }))));
     }
 
     /// Asks for the backup's password when reading what the job needs takes one not yet
@@ -2419,6 +2472,134 @@ mod tests {
             charging: None,
             form: phone::Form::Phone,
         }
+    }
+
+    fn folder_ask_app(folder: &Path) -> App {
+        let mut app = app();
+        app.ask = Some(Ask::Folder(
+            FolderAsk {
+                question: job::FolderQuestion {
+                    phone: "R58M".into(),
+                    model: "Pixel 8".into(),
+                    folder: folder.to_path_buf(),
+                    last_backup: Some("2026-12-27".into()),
+                },
+                answers: Vec::new(),
+            },
+            false,
+        ));
+        app
+    }
+
+    fn ask_drawn(app: &mut App) -> (String, Vec<String>) {
+        let ctx = app.ctx.clone();
+        let mut fonts = egui::FontDefinitions::default();
+        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
+        for name in ["semibold", "icons"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(name.into()), plain.clone());
+        }
+        ctx.set_fonts(fonts);
+        ctx.enable_accesskit();
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        let mut buttons: Vec<String> = Vec::new();
+        fn add_text(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    text.push_str(t.galley.text());
+                    text.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
+                _ => {}
+            }
+        }
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.ask_dialog(ui.ctx(), &t));
+            out.textures_delta.clear();
+            text.clear();
+            for clipped in &out.shapes {
+                add_text(&clipped.shape, &mut text);
+            }
+            if let Some(update) = out.platform_output.accesskit_update {
+                for (_, n) in update.nodes {
+                    if n.role() == egui::accesskit::Role::Button
+                        && let Some(label) = n.label()
+                    {
+                        let label = label.to_string();
+                        if !buttons.contains(&label) {
+                            buttons.push(label);
+                        }
+                    }
+                }
+            }
+        }
+        (text, buttons)
+    }
+
+    #[test]
+    fn the_folder_question_shows_the_phone_folder_date_reason_and_three_buttons() {
+        let folder = PathBuf::from("Backups").join("Pixel_8_shared");
+        let mut app = folder_ask_app(&folder);
+
+        let (text, buttons) = ask_drawn(&mut app);
+
+        assert!(
+            text.contains("Is this the phone backed up in")
+                && text.contains("Backups")
+                && text.contains("Pixel_8_shared"),
+            "{text}"
+        );
+        assert!(
+            text.contains("Pixel 8") && text.contains("2026-12-27"),
+            "{text}"
+        );
+        assert!(text.contains(FOLDER_WHY), "{text}");
+        for button in [FOLDER_YES, FOLDER_NO, FOLDER_CANCEL] {
+            assert!(buttons.iter().any(|b| b == button), "{button}: {buttons:?}");
+        }
+    }
+
+    #[test]
+    fn cancel_leaves_a_folder_question_and_starts_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Pixel_8_shared");
+        let mut app = folder_ask_app(&folder);
+        let ctx = app.ctx.clone();
+        let t = tokens(false);
+        for keys in [&[][..], &[], &[egui::Key::Escape]] {
+            let events = keys
+                .iter()
+                .flat_map(|&key| {
+                    [true, false].map(|pressed| egui::Event::Key {
+                        key,
+                        physical_key: None,
+                        pressed,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                })
+                .collect();
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.ask_dialog(ui.ctx(), &t));
+            out.textures_delta.clear();
+        }
+
+        assert!(app.ask.is_none(), "Cancel closes the question");
+        assert!(app.again.is_none(), "Cancel starts nothing");
+        assert!(!app.running());
+        assert!(!folder.exists(), "Cancel writes nothing");
     }
 
     #[test]

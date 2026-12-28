@@ -23,7 +23,7 @@ use crate::disk::{
     name_count, safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
-use crate::job::{JobError, Msg, hold, stopped};
+use crate::job::{FolderQuestion, JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
 use crate::password::{crypt, hex, locked};
 use crate::phone::{TWO_MTP, is_phone};
@@ -228,16 +228,36 @@ impl Walked {
 /// Backs up the phone in File transfer mode, on the calling thread. Run by `futures`' own small
 /// runner, the one mtp-rs uses inside itself, so the app needs no other async runtime.
 pub fn mtp_backup(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
-    futures_executor::block_on(backup_mtp(dest, pick, report))
+    futures_executor::block_on(backup_mtp(dest, pick, &[], report))
 }
 
-async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Summary, String> {
+/// [`mtp_backup`] carrying the user's answers about folders in this job.
+pub fn mtp_backup_answers(
+    dest: &Path,
+    pick: &Pick,
+    answers: &[tag::FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<Summary, String> {
+    futures_executor::block_on(backup_mtp(dest, pick, answers, report))
+}
+
+/// The message when a new folder for a shared serial number cannot be made because the phone
+/// did not take Phone Backup's ID file.
+const NEW_FOLDER_NEEDS_ID: &str = "The phone did not take Phone Backup's ID file, so Phone Backup did not start a new folder for it: another phone with the same model and serial number could share the folder. Turn on USB debugging instead: it keeps their backups apart.";
+
+async fn backup_mtp(
+    dest: &Path,
+    pick: &Pick,
+    answers: &[tag::FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<Summary, String> {
     let mut pick = pick.clone();
     pick.files = pick.saves_files();
     let devices = listed().map_err(phone)?;
     // Cameras and watches speak the same protocol; the phone list shows only phones, so the
     // backup opens the phone the user saw there.
     let found = only_phone(&devices, |d| d.vendor_id)?;
+    let phone_key = found.location_id.to_string();
     let device = MtpDevice::open_by_location(found.location_id)
         .await
         .map_err(phone)?;
@@ -246,15 +266,38 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     let folder = safe_name(&format!("{}_{}", info.model, info.serial_number));
     let shared = shared_serial(&info.serial_number);
     let on_phone = read_tag(&device).await?;
-    let chosen = tag::choose(
+    let answers: Vec<(PathBuf, bool)> = answers
+        .iter()
+        .filter(|a| a.phone == phone_key && a.model == info.model)
+        .map(|a| (a.folder.clone(), a.yes))
+        .collect();
+    let chosen = match tag::choose(
         dest,
         &folder,
         &info.model,
         on_phone.as_deref(),
         None,
         shared,
-    )?;
+        &answers,
+    )? {
+        tag::Chosen::Folder(folder) => folder,
+        tag::Chosen::Ask(folder) => {
+            report(Msg::AskFolder(FolderQuestion {
+                phone: phone_key,
+                model: info.model.clone(),
+                folder: folder.clone(),
+                last_backup: tag::last_backup(&folder),
+            }));
+            return Err(JobError::AskFolder.into());
+        }
+    };
     let root = chosen.root;
+    // Beside a folder the user said is another phone's, a new one must hold what tells the two
+    // apart, or the next backup would have to ask about both.
+    let held_early = answers.iter().any(|(_, yes)| !yes) && chosen.to_phone && !root.exists();
+    if held_early && !put_tag(&device, &chosen.tag).await {
+        return Err(NEW_FOLDER_NEEDS_ID.into());
+    }
     let mut notes = Vec::new();
     // Until the phone holds an ID, phones that share a serial number cannot be told apart.
     if shared && chosen.to_phone {
@@ -281,7 +324,7 @@ async fn backup_mtp(dest: &Path, pick: &Pick, report: &dyn Fn(Msg)) -> Result<Su
     }
     // The folder takes the ID only once the phone holds it: an ID only the folder holds would
     // keep the phone out of it.
-    let held = !chosen.to_phone || put_tag(&device, &chosen.tag).await;
+    let held = held_early || !chosen.to_phone || put_tag(&device, &chosen.tag).await;
     if chosen.to_phone {
         notes.push(
             if held {

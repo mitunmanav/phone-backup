@@ -931,44 +931,29 @@ fn next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release() {
             summary.errors
         );
         let changes: &[(&str, &[u8])] = &[("files/Documents/note.txt", b"note, edited again")];
-        let stays = !matches!(release, "v2.0.0" | "v2.0.1");
-        if stays {
-            assert_eq!(
-                summary.root, root,
-                "{at}: did not stay in the renamed folder"
-            );
-            let new = runs(&root).last().cloned().unwrap();
-            assert_eq!(
-                summary.copied, 2,
-                "{at}: copied; added {:?}, replaced {:?}",
-                new.added, new.replaced
-            );
-            let adds: &[(&str, &[u8])] = &[("files/Download/same-one.bin", b"duplicate bytes")];
-            assert_eq!(
-                user_files(&root),
-                expected_after(&before, changes, adds),
-                "{at}: files after the backup"
-            );
-        } else {
-            let new = parent.join("Pixel_FAKE0001");
-            assert_eq!(summary.root, new, "{at}: expected a new folder");
-            assert_eq!(user_files(&root), before, "{at}: old backup changed");
-            let mut on_phone = expected_after(&plain_backup_files(), changes, &[]);
-            on_phone.retain(|(p, _)| p != "files/Download/remove-me.bin");
-            assert_eq!(user_files(&new), on_phone, "{at}: the new folder");
-        }
+        assert_eq!(
+            summary.root, root,
+            "{at}: did not stay in the renamed folder"
+        );
+        let new = runs(&root).last().cloned().unwrap();
+        assert_eq!(
+            summary.copied, 2,
+            "{at}: copied; added {:?}, replaced {:?}",
+            new.added, new.replaced
+        );
+        let adds: &[(&str, &[u8])] = &[("files/Download/same-one.bin", b"duplicate bytes")];
+        assert_eq!(
+            user_files(&root),
+            expected_after(&before, changes, adds),
+            "{at}: files after the backup"
+        );
         let mut folders: Vec<String> = fs::read_dir(&parent)
             .unwrap()
             .filter(|e| e.as_ref().unwrap().file_type().unwrap().is_dir())
             .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
             .collect();
         folders.sort();
-        let expected_folders: Vec<&str> = if stays {
-            vec!["Renamed phone"]
-        } else {
-            vec!["Pixel_FAKE0001", "Renamed phone"]
-        };
-        assert_eq!(folders, expected_folders, "{at}: backup folders");
+        assert_eq!(folders, ["Renamed phone"], "{at}: backup folders");
     }
 }
 
@@ -1549,6 +1534,7 @@ fn transfer_to_the_phone_of_an_old_backup_uses_its_old_folder_for_the_safety_bac
         let (_dir, parent, root) = copy_sample(release, "plain");
         let target = maker_phone(&root, "plain");
         let source = source_phone();
+        source.set_android_id("sourceAndroid1");
         let before = user_files(&root);
         let before_runs = runs(&root);
 

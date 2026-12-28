@@ -42,7 +42,10 @@ fn adb_serials(phones: &[Phone]) -> Vec<String> {
 /// Whether a password question runs a backup once unlocked: a backup by hand or by itself does;
 /// questions that only unlock a backup for something else do not.
 fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
-    matches!(rerun, Some(Rerun::Job(Job::Backup) | Rerun::ByItself(_)))
+    matches!(
+        rerun,
+        Some(Rerun::Job(Job::Backup) | Rerun::Backup(_) | Rerun::ByItself(_))
+    )
 }
 
 impl App {
@@ -314,8 +317,25 @@ impl App {
                             *rerun = Some(Rerun::ByItself(Box::new(by)));
                         }
                     }
+                } else if self.job == Job::Backup && !self.backup_answers.is_empty() {
+                    let answers = self.backup_answers.clone();
+                    self.offer_ask(Ask::unlock(
+                        root,
+                        Some(Rerun::Backup(Box::new(BackupRerun { answers }))),
+                    ));
                 } else {
                     self.offer_ask(Ask::unlock(root, Some(Rerun::Job(self.job))));
+                }
+            }
+            Msg::AskFolder(question) => {
+                if let Some((by, _)) = &self.auto_running {
+                    if by.serial == question.phone {
+                        let why = auto::in_doubt(&question.folder);
+                        self.auto_said = Some(auto::Wait::NotRead(why).words(&question.model));
+                    }
+                } else if self.job == Job::Backup {
+                    let answers = self.backup_answers.clone();
+                    self.offer_ask(Ask::Folder(FolderAsk { question, answers }, false));
                 }
             }
             Msg::FolderSizes(sizes) => self.got_sizes(sizes),
@@ -835,6 +855,90 @@ mod tests {
         app.on_msg(Msg::Locked("b".into()));
         assert!(matches!(app.ask, Some(Ask::Recovery(..))));
         assert!(matches!(app.asks_waiting[..], [Ask::Unlock(..)]));
+    }
+
+    #[test]
+    fn a_folder_question_goes_to_the_window_and_a_backup_by_itself_only_waits() {
+        let folder = PathBuf::from("Backups").join("Pixel_8_shared");
+        let question = job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            folder: folder.clone(),
+            last_backup: Some("2026-12-27".into()),
+        };
+        let mut manual = app();
+        running(&mut manual, Job::Backup, 1);
+
+        manual.on_msg(Msg::AskFolder(question.clone()));
+
+        assert!(matches!(
+            &manual.ask,
+            Some(Ask::Folder(f, _)) if f.question == question && f.answers.is_empty()
+        ));
+
+        let mut auto = app();
+        running(&mut auto, Job::Backup, 1);
+        auto.auto_running = Some((
+            ByItself {
+                serial: "R58M".into(),
+                model: "Pixel 8".into(),
+                look: auto::Look {
+                    root: folder.clone(),
+                    pick: Pick::default(),
+                    room: estimate::Room::Unknown,
+                },
+            },
+            0,
+        ));
+        auto.on_msg(Msg::AskFolder(question));
+        assert!(auto.ask.is_none(), "a backup by itself does not ask");
+        let said = auto.auto_said.clone().unwrap_or_default();
+        assert!(said.contains("Back up now"), "{said}");
+        assert!(said.contains(&folder.display().to_string()), "{said}");
+    }
+
+    #[test]
+    fn an_answer_to_a_folder_question_runs_again_with_the_answers_so_far() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Pixel_8_shared");
+        let question = job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            folder: folder.clone(),
+            last_backup: None,
+        };
+        let earlier = backup::FolderAnswer {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            folder: dir.path().join("Pixel_8_shared_2"),
+            yes: false,
+        };
+        let mut app = app();
+        app.job_id = 1;
+        app.job = Job::Backup;
+        app.busy.store(true, Ordering::Relaxed);
+        let ask = FolderAsk {
+            question,
+            answers: vec![earlier.clone()],
+        };
+
+        app.answer_folder(ask, true);
+
+        let Some(Rerun::Backup(by)) = &app.again else {
+            panic!("the backup starts again with the answer");
+        };
+        assert_eq!(
+            by.answers,
+            [
+                earlier,
+                backup::FolderAnswer {
+                    phone: "R58M".into(),
+                    model: "Pixel 8".into(),
+                    folder,
+                    yes: true,
+                }
+            ]
+        );
     }
 
     #[test]

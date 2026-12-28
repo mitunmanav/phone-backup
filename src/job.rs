@@ -239,6 +239,8 @@ pub enum JobError {
     Stalled,
     /// The backup has a password that was not entered this session (`Msg::Locked`).
     Locked,
+    /// The backup needs to know whether a folder holds this phone's backups (`Msg::AskFolder`).
+    AskFolder,
     /// Anything else, in words for the user.
     Other(String),
 }
@@ -269,6 +271,9 @@ impl std::fmt::Display for JobError {
                 "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again."
             }
             JobError::Locked => "This backup has a password. Enter it to continue.",
+            JobError::AskFolder => {
+                "Phone Backup cannot tell whether a backup folder holds this phone's backups, because many phones share its serial number. Back up this phone with Back up now to answer, then try again."
+            }
             JobError::Other(words) => words,
         })
     }
@@ -302,6 +307,17 @@ impl From<JobError> for String {
 pub struct Warning {
     pub serial: Option<String>,
     pub words: Option<String>,
+}
+
+/// A question a backup asks before it writes anything: which phone a folder in doubt belongs
+/// to. `phone` is the adb serial or MTP location id, with `model`, and `last_backup` is the
+/// date of the folder's last backup as `YYYY-MM-DD`, when it could be read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderQuestion {
+    pub phone: String,
+    pub model: String,
+    pub folder: PathBuf,
+    pub last_backup: Option<String>,
 }
 
 /// What the backup reports back to the window while it runs.
@@ -366,6 +382,8 @@ pub enum Msg {
     FolderSizes(Vec<(PathBuf, u64)>),
     /// The job needs this backup's password first.
     Locked(PathBuf),
+    /// The job needs to know whether a folder holds this phone's backups or another phone's.
+    AskFolder(FolderQuestion),
     /// What the user should know while the job runs, such as a phone that may lock during it.
     Warning(Warning),
 }

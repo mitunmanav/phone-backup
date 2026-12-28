@@ -28,6 +28,20 @@ pub struct FakeMtp {
 impl FakeMtp {
     /// A phone whose storages carry the names in `descriptions`, as the phone tells them.
     pub fn new(descriptions: &[&str]) -> Self {
+        Self::with(descriptions, "Pixel MTP", "MTPTEST0001", false)
+    }
+
+    /// A phone with its own model and serial, whose storages carry `descriptions`.
+    pub fn named(descriptions: &[&str], model: &str, serial: &str) -> Self {
+        Self::with(descriptions, model, serial, false)
+    }
+
+    /// A phone whose storages refuse uploads, as one that cannot hold an ID file does.
+    pub fn read_only(descriptions: &[&str], model: &str, serial: &str) -> Self {
+        Self::with(descriptions, model, serial, true)
+    }
+
+    fn with(descriptions: &[&str], model: &str, serial: &str, read_only: bool) -> Self {
         // A test that failed while it held the phone does not stop the others.
         let only = ONE_AT_A_TIME
             .lock()
@@ -41,8 +55,8 @@ impl FakeMtp {
         }
         let config = VirtualDeviceConfig {
             manufacturer: "Google".into(),
-            model: "Pixel MTP".into(),
-            serial: "MTPTEST0001".into(),
+            model: model.into(),
+            serial: serial.into(),
             storages: descriptions
                 .iter()
                 .zip(&storages)
@@ -50,7 +64,7 @@ impl FakeMtp {
                     description: (*description).into(),
                     capacity: 1 << 30,
                     backing_dir: dir.clone(),
-                    read_only: false,
+                    read_only,
                 })
                 .collect(),
             // File times carry their zone, so they read the same on every computer. A time with

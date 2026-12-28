@@ -7,7 +7,7 @@
 use crate::backup::adb::PHONE_ID;
 use crate::backup::adb::backup_folder;
 use crate::backup::mtp::shared_serial;
-use crate::disk::{BackupRel, BackupRoot, write_whole};
+use crate::disk::{self, BackupRel, BackupRoot, write_whole};
 use crate::password::crypt;
 use crate::phone::Device;
 use std::fs;
@@ -77,6 +77,36 @@ pub(crate) struct Folder {
     pub tag: String,
     /// True when the phone does not hold `tag` yet.
     pub to_phone: bool,
+}
+
+/// The user's answer about one folder for one phone (its adb serial or MTP location id, and
+/// model) in one job only.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FolderAnswer {
+    pub phone: String,
+    pub model: String,
+    pub folder: PathBuf,
+    pub yes: bool,
+}
+
+/// What [`choose`] found: a folder to back up into, or a folder it must ask about first.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Chosen {
+    Folder(Folder),
+    Ask(PathBuf),
+}
+
+/// The date of the last backup in `root` as `YYYY-MM-DD`, when it can be read.
+pub(crate) fn last_backup(root: &Path) -> Option<String> {
+    let stamp = fs::metadata(root.at(&BackupRel::fixed("report.txt")))
+        .or_else(|_| fs::metadata(root.at(&BackupRel::fixed("errors.log"))))
+        .or_else(|_| fs::metadata(root))
+        .and_then(|m| m.modified())
+        .ok()?;
+    let secs = stamp.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs();
+    let ms = i64::try_from(secs).ok()?.checked_mul(1000)?;
+    let when = crate::export::time::when_ms(ms);
+    Some(when.split_whitespace().next().unwrap_or(&when).to_string())
 }
 
 /// What a backup folder says of the phone it holds.
@@ -154,18 +184,62 @@ fn find(dest: &Path, tag: &str, model: &str) -> Result<Option<PathBuf>, String> 
     Ok(None)
 }
 
+/// One folder in `dest`, among those of ours with no phone ID, whose phone ID is `android_id`.
+/// A folder that cannot be read, a link, one not of ours, or an unpacking folder counts for
+/// nothing; a `phone-id.txt` that cannot be read is an error.
+fn find_renamed(
+    dest: &Path,
+    android_id: &str,
+    answers: &[(PathBuf, bool)],
+) -> Result<Option<PathBuf>, String> {
+    let Ok(entries) = fs::read_dir(dest) else {
+        return Ok(None);
+    };
+    let mut dirs: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+    dirs.sort();
+    let mut found = Vec::new();
+    for dir in dirs {
+        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+            continue;
+        };
+        if disk::is_staging(&name) || !disk::is_plain_dir(&dir) {
+            continue;
+        }
+        if !crate::library::is_ours(&dir) || crate::library::saved(&dir).is_none() {
+            continue;
+        }
+        let Ok(tag) = tag_of(&dir) else {
+            continue;
+        };
+        if tag.is_some() {
+            continue;
+        }
+        let id = read_if_there(&dir.at(&BackupRel::fixed(PHONE_ID)))?;
+        if id.as_deref().map(str::trim) != Some(android_id) {
+            continue;
+        }
+        if answers.iter().any(|(p, yes)| p == &dir && !*yes) {
+            continue;
+        }
+        found.push(dir);
+    }
+    Ok((found.len() == 1).then(|| found.remove(0)))
+}
+
 /// The backup folder in `dest` for a phone of model `model` that holds the ID `on_phone` (None
-/// when it holds none) and gives the Android ID `android_id` (only over USB debugging).
+/// when it holds none) and gives the Android ID `android_id` (only over USB debugging), with
+/// the answers `answers` already given about folders in this job.
 ///
 /// A phone that holds an ID goes to the folder that holds the same ID and model, whatever its
 /// name: a File transfer backup and a USB debugging backup of one phone meet there. Otherwise
 /// it goes to the first of `name`, `name_2`, `name_3`... that is its own:
 /// - a folder that holds an ID is another phone's, unless the phone holds none and gives the
 ///   Android ID the folder holds: then its ID file was deleted, and it gets the folder's back;
-/// - a folder that holds no ID is the phone's unless it holds another Android ID, or, for a
-///   phone that gives none (File transfer), holds an Android ID and the serial number is
-///   `shared` by many phones;
-/// - a folder that does not exist yet is the phone's.
+/// - a folder that holds no ID is the phone's unless it holds another Android ID, or, when the
+///   serial number is `shared` by many phones and no Android ID settles it, only with the
+///   user's yes;
+/// - a folder that does not exist yet is the phone's, unless over USB debugging one folder of
+///   ours with no phone ID has this phone's Android ID: that one is taken instead.
 ///
 /// When evidence disagrees, a new folder is taken: one phone's backups in two folders is safe,
 /// two phones' backups in one folder is not.
@@ -176,15 +250,16 @@ pub(crate) fn choose(
     on_phone: Option<&str>,
     android_id: Option<&str>,
     shared: bool,
-) -> Result<Folder, String> {
+    answers: &[(PathBuf, bool)],
+) -> Result<Chosen, String> {
     if let Some(tag) = on_phone
         && let Some(root) = find(dest, tag, model)?
     {
-        return Ok(Folder {
+        return Ok(Chosen::Folder(Folder {
             root,
             tag: tag.to_string(),
             to_phone: false,
-        });
+        }));
     }
     let first = BackupRel::new(name)
         .ok_or_else(|| format!("{name} cannot be the name of a backup folder."))?;
@@ -193,31 +268,57 @@ pub(crate) fn choose(
             1 => dest.at(&first),
             n => dest.at(&first.numbered('_', n)),
         };
+        let exists = dir.exists();
         let held = held(&dir)?;
         let same_android = |held: &Option<String>| match (android_id, held) {
             (Some(a), Some(h)) => Some(a == h),
             _ => None,
         };
+        let settled = same_android(&held.android_id);
         let ours = match (&held.tag, on_phone) {
             // A folder with this ID and model was found above.
             (Some(_), Some(_)) => false,
-            (Some(_), None) => same_android(&held.android_id) == Some(true),
-            (None, _) => match same_android(&held.android_id) {
+            (Some(_), None) => settled == Some(true),
+            (None, _) => match settled {
                 Some(same) => same,
                 None => !(android_id.is_none() && held.android_id.is_some() && shared),
             },
         };
-        if ours {
-            let tag = on_phone
-                .map(str::to_string)
-                .or(held.tag.map(|(t, _)| t))
-                .unwrap_or_else(new_tag);
-            return Ok(Folder {
-                to_phone: on_phone != Some(tag.as_str()),
-                root: dir,
-                tag,
-            });
+        if !ours {
+            continue;
         }
+        if exists && held.tag.is_none() && shared && settled.is_none() {
+            let answer = answers
+                .iter()
+                .rev()
+                .find(|(p, _)| p == &dir)
+                .map(|(_, y)| *y);
+            match answer {
+                Some(true) => {}
+                Some(false) => continue,
+                None => return Ok(Chosen::Ask(dir)),
+            }
+        }
+        if !exists
+            && let Some(id) = android_id
+            && let Some(root) = find_renamed(dest, id, answers)?
+        {
+            let tag = on_phone.map(str::to_string).unwrap_or_else(new_tag);
+            return Ok(Chosen::Folder(Folder {
+                to_phone: on_phone != Some(tag.as_str()),
+                root,
+                tag,
+            }));
+        }
+        let tag = on_phone
+            .map(str::to_string)
+            .or(held.tag.map(|(t, _)| t))
+            .unwrap_or_else(new_tag);
+        return Ok(Chosen::Folder(Folder {
+            to_phone: on_phone != Some(tag.as_str()),
+            root: dir,
+            tag,
+        }));
     }
     unreachable!("1.. never ends")
 }
@@ -277,6 +378,30 @@ mod tests {
         fs::write(root.join(PHONE_ID), format!("{id}\n")).unwrap();
     }
 
+    /// An old 2.0.x backup in `dest`: files and a report, no phone ID, and the Android ID `id`.
+    fn old_backup(dest: &Path, dir: &str, id: &str) -> PathBuf {
+        let root = dest.join(dir);
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files/a.txt"), "a").unwrap();
+        fs::write(root.join("report.txt"), "report").unwrap();
+        fs::write(root.join(PHONE_ID), format!("{id}\n")).unwrap();
+        root
+    }
+
+    fn folder_of(result: Result<Chosen, String>) -> Folder {
+        match result.unwrap() {
+            Chosen::Folder(f) => f,
+            Chosen::Ask(p) => panic!("asked about {}", p.display()),
+        }
+    }
+
+    fn asked(result: Result<Chosen, String>) -> PathBuf {
+        match result.unwrap() {
+            Chosen::Ask(p) => p,
+            Chosen::Folder(f) => panic!("chose {}", f.root.display()),
+        }
+    }
+
     fn name(f: &Folder) -> String {
         f.root.file_name().unwrap().to_string_lossy().into_owned()
     }
@@ -309,15 +434,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         mark(&dest.path().join("Pixel 8_R58M12"), A, "Pixel 8").unwrap();
 
-        let f = choose(
+        let f = folder_of(choose(
             dest.path(),
             "Pixel 8_9f86d0",
             "Pixel 8",
             Some(A),
             None,
             false,
-        )
-        .unwrap();
+            &[],
+        ));
 
         assert_eq!(name(&f), "Pixel 8_R58M12");
         assert!(!f.to_phone);
@@ -329,15 +454,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         mark(&dest.path().join("SM G991B_R58M12"), A, "SM G991B").unwrap();
 
-        let f = choose(
+        let f = folder_of(choose(
             dest.path(),
             "SM-G991B_9f86d0",
             "SM-G991B",
             Some(A),
             None,
             false,
-        )
-        .unwrap();
+            &[],
+        ));
 
         assert_eq!(name(&f), "SM G991B_R58M12");
     }
@@ -347,15 +472,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         mark(&dest.path().join("Pixel 8_R58M12"), A, "Pixel 8").unwrap();
 
-        let f = choose(
+        let f = folder_of(choose(
             dest.path(),
             "Galaxy A15_X1",
             "Galaxy A15",
             Some(A),
             None,
             false,
-        )
-        .unwrap();
+            &[],
+        ));
 
         assert_eq!(name(&f), "Galaxy A15_X1");
     }
@@ -365,7 +490,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         mark(&dest.path().join("Note_0123"), A, "Note").unwrap();
 
-        let f = choose(dest.path(), "Note_0123", "Note", Some(B), None, true).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(B),
+            None,
+            true,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123_2");
         assert_eq!(f.tag, B);
@@ -376,7 +509,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         mark(&dest.path().join("Note_0123"), A, "Note").unwrap();
 
-        let f = choose(dest.path(), "Note_0123", "Note", None, None, false).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            None,
+            false,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123_2");
         assert!(f.to_phone);
@@ -389,7 +530,15 @@ mod tests {
         mark(&dest.path().join("Note_0123"), A, "Note").unwrap();
         android_mark(dest.path(), "Note_0123", "a1");
 
-        let f = choose(dest.path(), "Note_0123", "Note", None, Some("a1"), false).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123");
         assert_eq!(f.tag, A);
@@ -401,7 +550,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         fs::create_dir_all(dest.path().join("Note_0123/files")).unwrap();
 
-        let f = choose(dest.path(), "Note_0123", "Note", Some(A), None, false).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(A),
+            None,
+            false,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123");
         assert_eq!(f.tag, A);
@@ -413,7 +570,15 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         android_mark(dest.path(), "Note_0123", "a1");
 
-        let f = choose(dest.path(), "Note_0123", "Note", None, Some("b2"), false).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("b2"),
+            false,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123_2");
     }
@@ -425,7 +590,15 @@ mod tests {
         android_mark(dest.path(), "Note_0123_2", "b2");
 
         let found = ["a1", "b2", "c3"].map(|id| {
-            name(&choose(dest.path(), "Note_0123", "Note", None, Some(id), false).unwrap())
+            name(&folder_of(choose(
+                dest.path(),
+                "Note_0123",
+                "Note",
+                None,
+                Some(id),
+                false,
+                &[],
+            )))
         });
 
         assert_eq!(found, ["Note_0123", "Note_0123_2", "Note_0123_3"]);
@@ -436,24 +609,24 @@ mod tests {
         let dest = tempfile::tempdir().unwrap();
         android_mark(dest.path(), "Note_0123456789ABCDEF", "a1");
 
-        let shared = choose(
+        let shared = folder_of(choose(
             dest.path(),
             "Note_0123456789ABCDEF",
             "Note",
             None,
             None,
             true,
-        )
-        .unwrap();
-        let own = choose(
+            &[],
+        ));
+        let own = folder_of(choose(
             dest.path(),
             "Note_0123456789ABCDEF",
             "Note",
             None,
             None,
             false,
-        )
-        .unwrap();
+            &[],
+        ));
 
         assert_eq!(name(&shared), "Note_0123456789ABCDEF_2");
         assert_eq!(name(&own), "Note_0123456789ABCDEF");
@@ -463,7 +636,15 @@ mod tests {
     fn a_new_phone_gets_a_new_folder_and_a_new_id() {
         let dest = tempfile::tempdir().unwrap();
 
-        let f = choose(dest.path(), "Note_0123", "Note", None, Some("a1"), false).unwrap();
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
 
         assert_eq!(name(&f), "Note_0123");
         assert!(valid(&f.tag).is_some());
@@ -482,5 +663,464 @@ mod tests {
             fs::read_to_string(root.join(PHONE_TAG)).unwrap(),
             format!("{A}\nNote\n")
         );
+    }
+
+    /// All the ways a folder that is there can be decided, over both connection modes: a
+    /// folder in doubt asks, an answer for it settles it, and a serial that is not shared or
+    /// an Android ID that settles it never asks.
+    #[test]
+    fn the_folder_choice_table_covers_both_modes_shared_serials_and_answers() {
+        // (folder tag, on-phone id, phone android id, folder android id, shared, answer,
+        //  whether it asks, chosen folder suffix, expected tag, expected to_phone)
+        type Case = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+            bool,
+            Option<bool>,
+            bool,
+            &'static str,
+            Option<&'static str>,
+            bool,
+        );
+        let cases: &[Case] = &[
+            // USB debugging, no folder ID: settled by Android IDs, never asks.
+            (
+                None,
+                Some(A),
+                Some("x"),
+                Some("x"),
+                true,
+                None,
+                false,
+                "",
+                Some(A),
+                false,
+            ),
+            (
+                None,
+                Some(A),
+                Some("x"),
+                Some("y"),
+                true,
+                None,
+                false,
+                "_2",
+                Some(A),
+                false,
+            ),
+            // USB debugging, either side has no Android ID and serial shared: asks.
+            (
+                None,
+                Some(A),
+                Some("x"),
+                None,
+                true,
+                None,
+                true,
+                "",
+                Some(A),
+                false,
+            ),
+            (
+                None,
+                Some(A),
+                Some("x"),
+                None,
+                true,
+                Some(true),
+                false,
+                "",
+                Some(A),
+                false,
+            ),
+            (
+                None,
+                Some(A),
+                Some("x"),
+                None,
+                true,
+                Some(false),
+                false,
+                "_2",
+                Some(A),
+                false,
+            ),
+            // An answer for another folder does not settle this one.
+            (
+                None,
+                Some(A),
+                Some("x"),
+                None,
+                true,
+                Some(true),
+                true,
+                "",
+                Some(A),
+                false,
+            ),
+            // Not shared: taken without asking.
+            (
+                None,
+                Some(A),
+                Some("x"),
+                None,
+                false,
+                None,
+                false,
+                "",
+                Some(A),
+                false,
+            ),
+            // A folder holding another phone's ID: not ours, no question.
+            (
+                Some(A),
+                Some(B),
+                Some("x"),
+                None,
+                true,
+                None,
+                false,
+                "_2",
+                Some(B),
+                false,
+            ),
+            // No ID on the phone: gets the folder's ID back by Android ID, no question.
+            (
+                Some(A),
+                None,
+                Some("x"),
+                Some("x"),
+                true,
+                None,
+                false,
+                "",
+                Some(A),
+                true,
+            ),
+            // No ID on the phone, folder holds no phone ID or Android ID and serial shared.
+            (
+                None,
+                None,
+                Some("x"),
+                None,
+                true,
+                None,
+                true,
+                "",
+                None,
+                true,
+            ),
+            (
+                None,
+                None,
+                Some("x"),
+                None,
+                true,
+                Some(true),
+                false,
+                "",
+                None,
+                true,
+            ),
+            (
+                None,
+                None,
+                Some("x"),
+                None,
+                true,
+                Some(false),
+                false,
+                "_2",
+                None,
+                true,
+            ),
+            // No ID on the phone and serial not shared: taken without asking.
+            (
+                None,
+                None,
+                Some("x"),
+                None,
+                false,
+                None,
+                false,
+                "",
+                None,
+                true,
+            ),
+            // File transfer, folder has no Android ID, serial shared: asks.
+            (None, None, None, None, true, None, true, "", None, true),
+            (
+                None,
+                None,
+                None,
+                None,
+                true,
+                Some(true),
+                false,
+                "",
+                None,
+                true,
+            ),
+            (
+                None,
+                None,
+                None,
+                None,
+                true,
+                Some(false),
+                false,
+                "_2",
+                None,
+                true,
+            ),
+            (None, None, None, None, false, None, false, "", None, true),
+            // File transfer, folder has another Android ID: kept apart when shared.
+            (
+                None,
+                None,
+                None,
+                Some("x"),
+                true,
+                None,
+                false,
+                "_2",
+                None,
+                true,
+            ),
+        ];
+        for (
+            n,
+            &(
+                tag,
+                on_phone,
+                android,
+                folder_android,
+                shared,
+                answer,
+                asks,
+                suffix,
+                expected_tag,
+                to_phone,
+            ),
+        ) in cases.iter().enumerate()
+        {
+            let dest = tempfile::tempdir().unwrap();
+            let root = dest.path().join("Note_0123");
+            fs::create_dir_all(&root).unwrap();
+            if let Some(t) = tag {
+                mark(&root, t, "Note").unwrap();
+            }
+            if let Some(a) = folder_android {
+                fs::write(root.join(PHONE_ID), format!("{a}\n")).unwrap();
+            }
+            let answers: Vec<(PathBuf, bool)> = answer
+                .map(|yes| {
+                    let folder = if n == 5 {
+                        dest.path().join("Other")
+                    } else {
+                        root.clone()
+                    };
+                    vec![(folder, yes)]
+                })
+                .unwrap_or_default();
+            let result = choose(
+                dest.path(),
+                "Note_0123",
+                "Note",
+                on_phone,
+                android,
+                shared,
+                &answers,
+            );
+            if asks {
+                assert_eq!(asked(result), root, "case {n}");
+            } else {
+                let f = folder_of(result);
+                assert_eq!(
+                    name(&f),
+                    format!("Note_0123{suffix}"),
+                    "case {n}: {tag:?} {on_phone:?} {android:?} {folder_android:?} {shared} {answer:?}"
+                );
+                match expected_tag {
+                    Some(t) => assert_eq!(f.tag, t, "case {n}"),
+                    None => assert!(valid(&f.tag).is_some(), "case {n}"),
+                }
+                assert_eq!(f.to_phone, to_phone, "case {n}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_no_answer_looks_at_the_next_folder_and_may_ask_about_it_too() {
+        let dest = tempfile::tempdir().unwrap();
+        let first = dest.path().join("Note_0123");
+        let second = dest.path().join("Note_0123_2");
+        let third = dest.path().join("Note_0123_3");
+        for dir in [&first, &second, &third] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let answers = vec![(first.clone(), false)];
+
+        let result = choose(dest.path(), "Note_0123", "Note", None, None, true, &answers);
+
+        assert_eq!(asked(result), second);
+    }
+
+    #[test]
+    fn a_yes_answer_holds_for_that_folder_only_and_no_for_the_next_makes_a_new_one() {
+        let dest = tempfile::tempdir().unwrap();
+        let first = dest.path().join("Note_0123");
+        let second = dest.path().join("Note_0123_2");
+        for dir in [&first, &second] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let no_both = vec![(first.clone(), false), (second.clone(), false)];
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(A),
+            Some("x"),
+            true,
+            &no_both,
+        ));
+
+        assert_eq!(name(&f), "Note_0123_3");
+        assert_eq!(f.tag, A);
+    }
+
+    #[test]
+    fn old_renamed_backup_is_found_by_its_exact_android_id_whatever_its_name() {
+        let dest = tempfile::tempdir().unwrap();
+        let old = old_backup(dest.path(), "Holiday photos", "a1");
+        old_backup(dest.path(), "Another phone", "b2");
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(f.root, old);
+        assert!(valid(&f.tag).is_some());
+        assert!(f.to_phone, "the phone holds no ID yet");
+    }
+
+    #[test]
+    fn two_old_renamed_backups_with_one_android_id_leave_the_choice_as_today() {
+        let dest = tempfile::tempdir().unwrap();
+        old_backup(dest.path(), "Old one", "a1");
+        old_backup(dest.path(), "Old two", "a1");
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
+    }
+
+    #[test]
+    fn the_phones_own_named_folder_is_taken_before_an_old_renamed_one() {
+        let dest = tempfile::tempdir().unwrap();
+        let own = dest.path().join("Note_0123");
+        fs::create_dir_all(own.join("files")).unwrap();
+        old_backup(dest.path(), "Old name", "a1");
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(f.root, own);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_ours_or_is_unpacking_or_a_link_is_not_an_old_backup() {
+        let dest = tempfile::tempdir().unwrap();
+        // Not a backup of ours: it holds phone-id.txt but no files, apps or data.
+        let not_ours = dest.path().join("Not ours");
+        fs::create_dir_all(&not_ours).unwrap();
+        fs::write(not_ours.join(PHONE_ID), "a1\n").unwrap();
+        fs::write(not_ours.join("report.txt"), "report").unwrap();
+        // An unpacking folder.
+        let staging = dest.path().join(".phone-backup-1-open-ab.part");
+        fs::create_dir_all(staging.join("files")).unwrap();
+        fs::write(staging.join(PHONE_ID), "a1\n").unwrap();
+        fs::write(staging.join("report.txt"), "report").unwrap();
+        // A link to an old backup.
+        let real = old_backup(dest.path().join("real").as_path(), "Real", "a1");
+        fs::create_dir_all(dest.path().join("real")).unwrap();
+        let linked = dest.path().join("Linked");
+        crate::disk::link_folder(&real, &linked);
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
+    }
+
+    #[test]
+    fn an_unreadable_phone_id_in_an_old_folder_is_an_error() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = old_backup(dest.path(), "Old", "a1");
+        fs::remove_file(root.join(PHONE_ID)).unwrap();
+        fs::create_dir(root.join(PHONE_ID)).unwrap();
+
+        let e = choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        )
+        .unwrap_err();
+
+        assert!(e.contains("phone-id.txt") || e.contains("Old"), "{e}");
+    }
+
+    #[test]
+    fn an_old_renamed_folder_with_a_phone_id_is_not_found_by_android_id() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = old_backup(dest.path(), "Old", "a1");
+        mark(&root, A, "Note").unwrap();
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
     }
 }

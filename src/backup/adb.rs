@@ -23,7 +23,7 @@ use crate::disk::{
     safe_name, stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
-use crate::job::{JobError, Msg, hold, par_map, stopped};
+use crate::job::{FolderQuestion, JobError, Msg, hold, par_map, stopped};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
@@ -523,14 +523,33 @@ pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, S
     Ok(safe_name(&format!("{model}_{id}")))
 }
 
+/// What [`next_folder_state`] found: a folder there already, none yet, or a folder in doubt.
+pub(crate) enum NextFolder {
+    Found(PathBuf),
+    None,
+    Unsure(PathBuf),
+}
+
 /// The backup folder in `dest` that the next backup of `phone`, of model `model`, goes to, when
-/// it is there already: None before the phone's first backup there. It is chosen the way a
-/// backup chooses it, and nothing is written.
+/// it is there already: None before the phone's first backup there, or while a folder is in
+/// doubt. It is chosen the way a backup chooses it, and nothing is written.
 pub fn next_folder(
     phone: &dyn Device,
     model: &str,
     dest: &Path,
 ) -> Result<Option<PathBuf>, String> {
+    Ok(match next_folder_state(phone, model, dest)? {
+        NextFolder::Found(root) => Some(root),
+        NextFolder::None | NextFolder::Unsure(_) => None,
+    })
+}
+
+/// [`next_folder`], keeping apart a folder in doubt that must be asked about.
+pub(crate) fn next_folder_state(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
+) -> Result<NextFolder, String> {
     let name = backup_folder(phone, model)?;
     let on_phone = phone.tag()?;
     let chosen = tag::choose(
@@ -540,8 +559,18 @@ pub fn next_folder(
         on_phone.as_deref(),
         phone.android_id().as_deref(),
         shared_serial(&phone.id()),
+        &[],
     )?;
-    Ok(crate::disk::is_plain_dir(&chosen.root).then_some(chosen.root))
+    Ok(match chosen {
+        tag::Chosen::Folder(chosen) => {
+            if crate::disk::is_plain_dir(&chosen.root) {
+                NextFolder::Found(chosen.root)
+            } else {
+                NextFolder::None
+            }
+        }
+        tag::Chosen::Ask(folder) => NextFolder::Unsure(folder),
+    })
 }
 
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
@@ -572,6 +601,22 @@ pub fn adb_backup(
     adb_backup_run(phone, model, dest, pick, report).map(|(s, _)| s)
 }
 
+/// [`adb_backup`] carrying the user's answers about folders in this job.
+pub fn adb_backup_answers(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
+    pick: Pick,
+    answers: &[tag::FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<Summary, String> {
+    adb_backup_run_answers(phone, model, dest, pick, answers, report).map(|(s, _)| s)
+}
+
+/// The message when a new folder for a shared serial number cannot be made because the phone
+/// did not take Phone Backup's ID file.
+const NEW_FOLDER_NEEDS_ID: &str = "The phone did not take Phone Backup's ID file, so Phone Backup did not start a new folder for it: another phone with the same model and serial number could share the folder. Keep USB debugging on, unlock the phone, and back up again.";
+
 /// What a backup plans to copy, from the phone's lists.
 #[derive(Default)]
 struct Plan {
@@ -592,7 +637,19 @@ pub fn adb_backup_run(
     phone: &dyn Device,
     model: &str,
     dest: &Path,
+    pick: Pick,
+    report: &dyn Fn(Msg),
+) -> Result<(Summary, HashSet<PathBuf>), String> {
+    adb_backup_run_answers(phone, model, dest, pick, &[], report)
+}
+
+/// [`adb_backup_run`] carrying the user's answers about folders in this job.
+pub fn adb_backup_run_answers(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
     mut pick: Pick,
+    answers: &[tag::FolderAnswer],
     report: &dyn Fn(Msg),
 ) -> Result<(Summary, HashSet<PathBuf>), String> {
     // With no type ticked no file is wanted, so none is looked for. Only for this run: the user's
@@ -607,15 +664,43 @@ pub fn adb_backup_run(
     let on_phone = phone
         .tag()
         .map_err(|e| phone.interrupted().map_or(e, String::from))?;
-    let chosen = tag::choose(
+    let shared = shared_serial(&phone.id());
+    let phone_key = phone.serial().to_string();
+    let answers: Vec<(PathBuf, bool)> = answers
+        .iter()
+        .filter(|a| a.phone == phone_key && a.model == model)
+        .map(|a| (a.folder.clone(), a.yes))
+        .collect();
+    let chosen = match tag::choose(
         dest,
         &name,
         model,
         on_phone.as_deref(),
         android_id.as_deref(),
-        shared_serial(&phone.id()),
-    )?;
+        shared,
+        &answers,
+    )? {
+        tag::Chosen::Folder(folder) => folder,
+        tag::Chosen::Ask(folder) => {
+            report(Msg::AskFolder(FolderQuestion {
+                phone: phone_key,
+                model: model.to_string(),
+                folder: folder.clone(),
+                last_backup: tag::last_backup(&folder),
+            }));
+            return Err(JobError::AskFolder.into());
+        }
+    };
     let root = chosen.root;
+    // Beside a folder the user said is another phone's, a new one must hold what tells the two
+    // apart, or the next backup would have to ask about both.
+    let held_early = answers.iter().any(|(_, yes)| !yes)
+        && chosen.to_phone
+        && android_id.is_none()
+        && !root.exists();
+    if held_early && phone.put_tag(&chosen.tag).is_err() {
+        return Err(NEW_FOLDER_NEEDS_ID.into());
+    }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(JobError::Locked.into());
@@ -656,7 +741,7 @@ pub fn adb_backup_run(
     }
     // The folder takes the ID only once the phone holds it: an ID only the folder holds would
     // keep the phone out of it.
-    let held = !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
+    let held = held_early || !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
     if chosen.to_phone {
         notes.push(
             if held {

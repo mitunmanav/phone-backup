@@ -106,7 +106,7 @@ then checked to stay inside it.
   by a test first, then settled.
 - Never repaired in silence: a backup already in that state still warns.
 
-**B4. Two phones that share a serial number.** When the folder found holds no ID, the serial is one
+**B4. Two phones that share a serial number.** (Done but for the last point.) When the folder found holds no ID, the serial is one
 many phones share and no Android ID settles it, over USB debugging too:
 
 - The job ends before it writes anything and the window asks: is this the phone of that backup? As
@@ -146,7 +146,7 @@ capital letters or is not safe on the phone, a card the phone lacks for an older
 the backup. So by their code in 2.1.1 and 2.1.2 too. What was asked for is now compared with what goes
 back, and the rest is named and counted.
 
-**B11. A backup renamed in 2.0.x** is not found again: those releases save no phone ID in the folder,
+**B11. A backup renamed in 2.0.x** (done) was not found again: those releases save no phone ID in the folder,
 only Android's, and only the folder with the phone's own name is asked for that. The next backup then
 copies everything into a new folder. Over USB debugging, one folder without a phone ID whose Android ID
 is exactly this phone's is taken, whatever its name; with two such folders, or none, all is as today.

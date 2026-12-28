@@ -872,9 +872,48 @@ pub(crate) fn dialog(
     modal.inner || modal.should_close()
 }
 
-/// A dialog that asks before doing something: a title, a body that scrolls when the window is
-/// short, the button that does it (first, as on Windows) and the safe answer `no`. Some(true) for
-/// the button, Some(false) for `no`, Esc or a click outside; None while it stays open.
+/// Like `confirm`, with a third button `cancel` that is neither yes nor no, and Esc or a click
+/// outside cancels. Some(Some(true)) for yes, Some(Some(false)) for no, Some(None) for cancel;
+/// None while it stays open.
+pub(crate) fn confirm_three(
+    ctx: &egui::Context,
+    title: &str,
+    yes: &str,
+    no: &str,
+    cancel: &str,
+    body: impl FnOnce(&mut egui::Ui),
+) -> Option<Option<bool>> {
+    let modal = egui::Modal::new(egui::Id::unique("confirm").with(title))
+        .frame(dialog_frame(ctx))
+        .show(ctx, |ui| {
+            let room = ctx.content_rect();
+            ui.set_width(440f32.min(room.width() - 72.0).max(0.0));
+            ui.add(egui::Label::new(RichText::new(title).font(semibold(20.0))).wrap());
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height((room.height() - 160.0).max(0.0))
+                .auto_shrink([false, true])
+                .show(ui, body);
+            ui.add_space(12.0);
+            let t = tokens(ui.visuals().dark_mode);
+            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+                if primary(ui, &t, yes, true) {
+                    return Some(Some(true));
+                }
+                if quiet(ui, &t, no, true).clicked() {
+                    return Some(Some(false));
+                }
+                if quiet(ui, &t, cancel, true).clicked() {
+                    return Some(None);
+                }
+                None
+            })
+            .inner
+        });
+    let closed = modal.should_close();
+    modal.inner.or(closed.then_some(None))
+}
+
 /// A dialog's text box `r`: the cursor starts in it while nothing else has focus, so Tab can
 /// still move on to the buttons. True when Enter was pressed in it, which answers the dialog as
 /// its main button does.
@@ -886,6 +925,9 @@ pub(crate) fn typed_in(ui: &egui::Ui, r: &egui::Response) -> bool {
     entered
 }
 
+/// A dialog that asks before doing something: a title, a body that scrolls when the window is
+/// short, the button that does it (first, as on Windows) and the safe answer `no`. Some(true) for
+/// the button, Some(false) for `no`, Esc or a click outside; None while it stays open.
 pub(crate) fn confirm(
     ctx: &egui::Context,
     title: &str,

@@ -2,11 +2,19 @@
 //! choices it backs up with, and whether the backup drive has room for what is new since that
 //! folder's last backup.
 
-use crate::backup::{Pick, next_folder};
+use crate::backup::{NextFolder, Pick, next_folder_state};
 use crate::disk::space_on;
 use crate::estimate::{Held, Room, held_apps, held_files, new_apps, new_since, room};
 use crate::phone::Device;
 use std::path::{Path, PathBuf};
+
+/// Why a backup by itself waits for the user: `folder` may be another phone's.
+pub fn in_doubt(folder: &Path) -> String {
+    format!(
+        "The backup in {} may be another phone's: this phone's serial number is shared by many phones, and the folder shows no phone ID that settles it.",
+        folder.display()
+    )
+}
 
 /// The phone's backup folder, the choices its backup uses and the room left after it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,11 +47,17 @@ pub fn look(
 ) -> Result<Option<Look>, String> {
     let mut chosen = None;
     for dest in dests {
-        if let Some(root) = next_folder(phone, model, dest)?
-            && let Some(pick) = pick_for(&root)
-        {
-            chosen = Some((dest, root, pick));
-            break;
+        match next_folder_state(phone, model, dest)? {
+            NextFolder::Found(root) => {
+                if let Some(pick) = pick_for(&root) {
+                    chosen = Some((dest, root, pick));
+                    break;
+                }
+            }
+            NextFolder::Unsure(folder) if pick_for(&folder).is_some() => {
+                return Err(in_doubt(&folder));
+            }
+            NextFolder::None | NextFolder::Unsure(_) => {}
         }
     }
     let Some((dest, root, pick)) = chosen else {

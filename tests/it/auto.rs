@@ -3,8 +3,9 @@
 
 use crate::common::{FakePhone, back_up, folder};
 use phone_backup::auto::look;
-use phone_backup::backup::Pick;
+use phone_backup::backup::{PHONE_ID, Pick};
 use phone_backup::estimate::Room;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Choices for every backup folder: each one counts as chosen to back itself up.
@@ -50,6 +51,52 @@ fn a_phone_backed_up_before_finds_its_folder() {
         "{:?}",
         found.room
     );
+}
+
+#[test]
+fn a_backup_by_itself_finds_an_old_renamed_folder_by_its_android_id() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    let old = dest.path().join("Holiday photos");
+    fs::create_dir_all(old.join("files")).unwrap();
+    fs::write(old.join("files/a.txt"), "a").unwrap();
+    fs::write(old.join("report.txt"), "report").unwrap();
+    fs::write(old.join(PHONE_ID), "a1b2c3d4e5f60001\n").unwrap();
+
+    let found = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == old).then(Pick::default),
+        |_| Ok((Vec::new(), 0)),
+    )
+    .unwrap()
+    .expect("the old renamed folder is found");
+
+    assert_eq!(found.root, old);
+}
+
+#[test]
+fn a_backup_by_itself_waits_with_words_when_a_folder_has_no_settling_id() {
+    let dest = folder();
+    let phone = FakePhone::named("adb-a", "0123456789ABCDEF");
+    phone.set_android_id("androidA");
+    let old = dest.path().join("Pixel_0123456789ABCDEF");
+    fs::create_dir_all(old.join("files")).unwrap();
+    fs::write(old.join("files/a.txt"), "a").unwrap();
+    fs::write(old.join("report.txt"), "report").unwrap();
+
+    let err = look(
+        &phone,
+        "Pixel",
+        &[dest.path().into()],
+        |folder| (folder == old).then(Pick::default),
+        |_| Ok((Vec::new(), 0)),
+    )
+    .unwrap_err();
+
+    assert!(err.contains("may be another phone's"), "{err}");
+    assert!(err.contains(&old.display().to_string()), "{err}");
 }
 
 #[test]

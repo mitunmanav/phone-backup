@@ -196,6 +196,15 @@ impl FakePhone {
         }
     }
 
+    /// An empty phone with adb serial `serial` and its own serial number `id`.
+    pub fn named(serial: &str, id: &str) -> Self {
+        FakePhone {
+            serial: serial.into(),
+            id: id.into(),
+            ..FakePhone::new()
+        }
+    }
+
     /// An empty phone connected over Wi-Fi: its adb serial is an address and port.
     pub fn on_wifi() -> Self {
         FakePhone {

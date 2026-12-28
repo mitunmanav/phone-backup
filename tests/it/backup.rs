@@ -6,12 +6,13 @@ use crate::common::{
     put,
 };
 use phone_backup::backup::{
-    CHECKSUMS, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_TAG, Pick, REPORT, SAVED_ON_PHONE, Summary,
-    adb_backup, load_renamed, load_sums, mtp_backup, mtp_shows_no_storage, read_folders,
-    read_sizes, sha256, update_sums, verify, write_sums,
+    CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
+    SAVED_ON_PHONE, Summary, adb_backup, adb_backup_answers, load_renamed, load_sums, mtp_backup,
+    mtp_backup_answers, mtp_shows_no_storage, read_folders, read_sizes, sha256, update_sums,
+    verify, write_sums,
 };
 use phone_backup::disk::{FAT32_MOST, is_staging, walk};
-use phone_backup::job::{Cancel, JobError, Msg};
+use phone_backup::job::{Cancel, FolderQuestion, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
 use phone_backup::phone::helper_version;
@@ -1266,6 +1267,381 @@ fn a_second_phone_with_the_same_serial_number_gets_its_own_folder() {
         "other phone's notes"
     );
     assert!(s.notes[0].contains("its own folder"), "{:?}", s.notes);
+}
+
+const SHARED_SERIAL: &str = "0123456789ABCDEF";
+
+fn old_folder(dest: &Path, name: &str) -> PathBuf {
+    let root = dest.join(name);
+    put(&root, &[("files/old.txt", "old"), (REPORT, "report")]);
+    root
+}
+
+#[test]
+fn a_shared_serial_usb_folder_with_no_phone_id_asks_before_writing_anything() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+
+    let err = adb_backup(&phone, "Pixel", dest.path(), files_only(), &report)
+        .err()
+        .expect("asks about the folder");
+
+    assert_eq!(err, JobError::AskFolder.to_string());
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].phone, "adb-a");
+    assert_eq!(asked[0].model, "Pixel");
+    assert_eq!(asked[0].folder, old);
+    assert!(asked[0].last_backup.is_some(), "{:?}", asked[0]);
+    assert!(!old.join(PHONE_TAG).exists() && !old.join(PHONE_ID).exists());
+    assert_eq!(phone.file(ID_FILE), None);
+    assert_eq!(
+        fs::read_dir(&old).unwrap().count(),
+        2,
+        "nothing was written in the folder"
+    );
+    assert_eq!(
+        fs::read_dir(dest.path()).unwrap().count(),
+        1,
+        "no new folder or lock"
+    );
+    assert_eq!(phone.pulls(), 0);
+}
+
+#[test]
+fn a_yes_answer_goes_on_in_the_shared_serial_folder_and_marks_it() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let answers = [FolderAnswer {
+        phone: "adb-a".into(),
+        model: "Pixel".into(),
+        folder: old.clone(),
+        yes: true,
+    }];
+
+    let s =
+        adb_backup_answers(&phone, "Pixel", dest.path(), files_only(), &answers, &quiet).unwrap();
+
+    assert_eq!(s.root, old);
+    assert!(s.errors.is_empty(), "{:?}", s.errors);
+    assert_eq!(text(&old, "files/Documents/notes.txt"), "notes");
+    assert_eq!(text(&old, "files/old.txt"), "old");
+    assert!(old.join(PHONE_TAG).is_file());
+    assert!(old.join(PHONE_ID).is_file());
+    assert!(phone.file(ID_FILE).is_some());
+    assert!(
+        s.notes.contains(&SAVED_ON_PHONE.to_string()),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn a_no_answer_begins_a_new_folder_once_the_phone_holds_the_id() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let answers = [FolderAnswer {
+        phone: "adb-a".into(),
+        model: "Pixel".into(),
+        folder: old.clone(),
+        yes: false,
+    }];
+
+    let s =
+        adb_backup_answers(&phone, "Pixel", dest.path(), files_only(), &answers, &quiet).unwrap();
+
+    let new = dest.path().join(format!("Pixel_{SHARED_SERIAL}_2"));
+    assert_eq!(s.root, new);
+    assert_eq!(text(&old, "files/old.txt"), "old");
+    assert!(!old.join(PHONE_TAG).exists());
+    assert!(new.join(PHONE_TAG).is_file());
+    assert!(new.join(PHONE_ID).is_file());
+    assert!(phone.file(ID_FILE).is_some());
+    assert_eq!(text(&new, "files/Documents/notes.txt"), "notes");
+    assert!(
+        s.notes.iter().any(|n| n.contains("its own folder")),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn a_no_answer_without_the_phones_id_copies_and_makes_nothing() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("");
+    phone.refuse_id_file();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let answers = [FolderAnswer {
+        phone: "adb-a".into(),
+        model: "Pixel".into(),
+        folder: old.clone(),
+        yes: false,
+    }];
+
+    let err = adb_backup_answers(&phone, "Pixel", dest.path(), files_only(), &answers, &quiet)
+        .err()
+        .expect("cannot begin a new folder");
+
+    assert!(err.contains("new folder"), "{err}");
+    assert!(err.contains("USB debugging"), "{err}");
+    assert!(
+        !dest
+            .path()
+            .join(format!("Pixel_{SHARED_SERIAL}_2"))
+            .exists()
+    );
+    assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+    assert!(!old.join(PHONE_TAG).exists() && !old.join(PHONE_ID).exists());
+    assert_eq!(phone.file(ID_FILE), None);
+    assert_eq!(phone.pulls(), 0);
+}
+
+/// Its Android ID, which the new folder keeps, tells the phones apart as well.
+#[test]
+fn a_no_answer_begins_a_new_folder_for_a_phone_with_an_android_id_that_refuses_the_id_file() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.refuse_id_file();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let answers = [FolderAnswer {
+        phone: "adb-a".into(),
+        model: "Pixel".into(),
+        folder: old.clone(),
+        yes: false,
+    }];
+    let second = dest.path().join(format!("Pixel_{SHARED_SERIAL}_2"));
+
+    // The next backup asks about the old folder again, but not about the new one.
+    for _ in 0..2 {
+        let backed_up =
+            adb_backup_answers(&phone, "Pixel", dest.path(), files_only(), &answers, &quiet)
+                .unwrap();
+        assert_eq!(backed_up.root, second);
+    }
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2, "left alone");
+}
+
+/// Nothing is there to be mixed up with, so a phone that refuses the ID file is still backed up.
+#[test]
+fn the_first_backup_of_a_shared_serial_asks_nothing_and_needs_no_id_file() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("");
+    phone.refuse_id_file();
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+
+    let backed_up = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
+
+    assert_eq!(
+        backed_up.root,
+        dest.path().join(format!("Pixel_{SHARED_SERIAL}"))
+    );
+    assert!(backed_up.root.join("files/Documents/notes.txt").exists());
+}
+
+#[test]
+fn an_answer_does_not_hold_for_another_phone_or_folder() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let other_phone = [FolderAnswer {
+        phone: "adb-b".into(),
+        model: "Pixel".into(),
+        folder: old.clone(),
+        yes: true,
+    }];
+    let err = adb_backup_answers(
+        &phone,
+        "Pixel",
+        dest.path(),
+        files_only(),
+        &other_phone,
+        &quiet,
+    )
+    .err()
+    .expect("another phone's answer does not hold");
+    assert_eq!(err, JobError::AskFolder.to_string());
+    let other_folder = [FolderAnswer {
+        phone: "adb-a".into(),
+        model: "Pixel".into(),
+        folder: dest.path().join("Other"),
+        yes: true,
+    }];
+    let err = adb_backup_answers(
+        &phone,
+        "Pixel",
+        dest.path(),
+        files_only(),
+        &other_folder,
+        &quiet,
+    )
+    .err()
+    .expect("an answer for another folder does not hold");
+    assert_eq!(err, JobError::AskFolder.to_string());
+    assert!(!old.join(PHONE_TAG).exists() && !old.join(PHONE_ID).exists());
+}
+
+fn mtp_shared_ask(
+    phone: &FakeMtp,
+    dest: &Path,
+    old: &Path,
+) -> (
+    Option<phone_backup::backup::Summary>,
+    String,
+    Vec<FolderQuestion>,
+) {
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+    let result = mtp_backup(dest, &files_only(), &report);
+    let (s, err) = match result {
+        Ok(s) => (Some(s), String::new()),
+        Err(e) => (None, e),
+    };
+    assert_eq!(err, JobError::AskFolder.to_string());
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].folder, old);
+    assert_eq!(asked[0].model, "Pixel MTP");
+    assert!(asked[0].last_backup.is_some(), "{:?}", asked[0]);
+    assert_eq!(fs::read_dir(old).unwrap().count(), 2);
+    assert_eq!(fs::read_dir(dest).unwrap().count(), 1);
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
+    (s, err, asked)
+}
+
+#[test]
+fn a_shared_serial_file_transfer_folder_with_no_phone_id_asks_before_writing_anything() {
+    let phone = FakeMtp::named(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+
+    let (s, err, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+
+    assert!(s.is_none());
+    assert_eq!(err, JobError::AskFolder.to_string());
+    assert!(!old.join(PHONE_TAG).exists() && !old.join(PHONE_ID).exists());
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
+    assert!(!asked[0].phone.is_empty());
+
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+    let made = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet).unwrap();
+    assert_eq!(made.root, old);
+    assert_eq!(text(&old, "files/DCIM/phone.jpg"), "phone photo");
+    assert_eq!(text(&old, "files/old.txt"), "old");
+    assert!(old.join(PHONE_TAG).is_file());
+    assert!(phone.storage(0).join(ON_PHONE).is_file());
+}
+
+#[test]
+fn a_file_transfer_no_answer_begins_a_new_folder_once_the_phone_holds_the_id() {
+    let phone = FakeMtp::named(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+    let (_, _, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        folder: old.clone(),
+        yes: false,
+    }];
+
+    let s = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet).unwrap();
+
+    let new = dest.path().join(format!("Pixel MTP_{SHARED_SERIAL}_2"));
+    assert_eq!(s.root, new);
+    assert_eq!(text(&old, "files/old.txt"), "old");
+    assert!(!old.join(PHONE_TAG).exists());
+    assert!(new.join(PHONE_TAG).is_file());
+    assert!(phone.storage(0).join(ON_PHONE).is_file());
+    assert_eq!(text(&new, "files/DCIM/phone.jpg"), "phone photo");
+    assert!(
+        s.notes.iter().any(|n| n.contains("its own folder")),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn a_file_transfer_no_answer_without_the_phones_id_copies_and_makes_nothing() {
+    let phone = FakeMtp::read_only(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+    let (_, _, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        folder: old.clone(),
+        yes: false,
+    }];
+
+    let err = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet)
+        .err()
+        .expect("cannot begin a new folder");
+
+    assert!(err.contains("new folder"), "{err}");
+    assert!(err.contains("USB debugging"), "{err}");
+    assert_eq!(fs::read_dir(dest.path()).unwrap().count(), 1);
+    assert_eq!(fs::read_dir(&old).unwrap().count(), 2);
+    assert!(!old.join(PHONE_TAG).exists() && !old.join(PHONE_ID).exists());
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
+}
+
+#[test]
+fn a_file_transfer_yes_without_the_phones_id_asks_again_next_time() {
+    let phone = FakeMtp::read_only(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+    let (_, _, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+
+    let s = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet).unwrap();
+    assert_eq!(s.root, old);
+    assert!(!old.join(PHONE_TAG).exists());
+    assert!(!phone.storage(0).join(ON_PHONE).exists());
+    let err = mtp_backup(dest.path(), &files_only(), &quiet)
+        .err()
+        .expect("asks again next time");
+    assert_eq!(err, JobError::AskFolder.to_string());
 }
 
 #[test]
