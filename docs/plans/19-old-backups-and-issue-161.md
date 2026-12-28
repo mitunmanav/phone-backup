@@ -122,14 +122,14 @@ many phones share and no Android ID settles it, over USB debugging too:
 **B5. `.part-download`:** the rule that moves such files to history goes. No release from 2.0.0 on
 makes them. Copies already in history stay.
 
-**B6. Airplane mode left on by a 2.1.0 restore that was cut off** is turned off: its mark has another
+**B6. Airplane mode left on by a 2.1.0 restore that was cut off** (done) is turned off: its mark has another
 file name but holds the phone's serial, which must match exactly. The old marks of "stay awake" do not
 say which phone they are of, so they are left alone.
 
 **B7. An older version of a backup** (done) whose whole card folder is gone from the latest copy shows and
 restores those files too.
 
-**B8. Fix contacts:** Undo is there after a restart too, whenever the merged file exists.
+**B8. Fix contacts** (done): Undo is there after a restart too, whenever the merged file exists.
 
 **B9. A comment** (done) in `src/password/crypt.rs` says files were sealed the older way until 2.2; it was
 until 2.1.1.

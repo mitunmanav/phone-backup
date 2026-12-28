@@ -11,9 +11,9 @@
 
 use crate::disk::{BackupRel, BackupRoot};
 use crate::job::Msg;
-use crate::phone::changed::put_back_left;
 use crate::phone::helper::STILL_MESSAGES_APP;
 use crate::phone::{Changed, Device, Notice, is_wifi, mark_of};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Reads airplane mode as "enabled" or "disabled"; with " enable" or " disable", switches it.
@@ -28,9 +28,29 @@ pub fn marks_dir() -> PathBuf {
     crate::disk::state_dir().at(&BackupRel::fixed("airplane"))
 }
 
+/// The mark 2.1.0 gave the phone with adb serial `serial`: every character other than an ASCII
+/// letter or digit became '_'. It holds the serial, so two serials can share its name.
+fn mark_2_1_0_of(marks: &Path, serial: &str) -> PathBuf {
+    let name: String = serial
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+        .collect();
+    marks.join(name)
+}
+
+/// The marks there are for the phone with adb serial `serial`: today's, whose name is this
+/// serial's alone, and 2.1.0's. That one counts only when its text is exactly `serial`: one that
+/// is empty, cut off, unreadable or of another serial is left alone.
+fn left_on_marks(marks: &Path, serial: &str) -> Vec<PathBuf> {
+    let (today, old) = (mark_of(marks, serial), mark_2_1_0_of(marks, serial));
+    let ours = old != today && fs::read_to_string(&old).is_ok_and(|text| text == serial);
+    let today = today.exists().then_some(today);
+    today.into_iter().chain(ours.then_some(old)).collect()
+}
+
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.
 pub fn marked(marks: &Path, serial: &str) -> bool {
-    mark_of(marks, serial).exists()
+    !left_on_marks(marks, serial).is_empty()
 }
 
 /// Airplane mode from what `AIRPLANE` printed: None when the phone cannot say.
@@ -116,7 +136,17 @@ fn said_already(words: &str, note: &str) -> bool {
 /// When a restore left airplane mode on (see `take_over`), turns it off: Some(true) when it did,
 /// Some(false) when the phone did not answer, None when nothing was left on.
 pub fn airplane_left_on(device: &dyn Device, marks: &Path) -> Option<bool> {
-    put_back_left(device, &mark_of(marks, device.serial()), turn_off)
+    let left = left_on_marks(marks, device.serial());
+    if left.is_empty() {
+        return None;
+    }
+    let off = switch(device, false);
+    if off {
+        for mark in &left {
+            let _ = fs::remove_file(mark);
+        }
+    }
+    Some(off)
 }
 
 #[cfg(test)]
@@ -136,6 +166,7 @@ mod tests {
     fn airplane_and_stay_awake_marks_share_the_app_state_folder() {
         let state = crate::disk::state_dir();
         assert_eq!(marks_dir().parent(), Some(state.as_path()));
+        assert!(marks_dir().ends_with("airplane"));
         assert_eq!(crate::phone::awake_marks().parent(), Some(state.as_path()));
     }
 
@@ -159,5 +190,254 @@ mod tests {
         std::fs::write(&mark, "NUL").unwrap();
         assert!(marked(marks.path(), "NUL"));
         assert!(!marked(marks.path(), "nul_"));
+    }
+
+    /// A phone with airplane mode, which answers or does not, and counts the times it was
+    /// switched off.
+    struct Plane {
+        serial: &'static str,
+        on: std::sync::atomic::AtomicBool,
+        answers: std::sync::atomic::AtomicBool,
+        off_switches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl Plane {
+        fn new(serial: &'static str, on: bool) -> Self {
+            use std::sync::atomic::AtomicBool;
+            Plane {
+                serial,
+                on: AtomicBool::new(on),
+                answers: AtomicBool::new(true),
+                off_switches: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn is_on(&self) -> bool {
+            self.on.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn off_switches(&self) -> usize {
+            self.off_switches.load(std::sync::atomic::Ordering::Relaxed)
+        }
+    }
+
+    impl Device for Plane {
+        fn serial(&self) -> &str {
+            self.serial
+        }
+
+        fn id(&self) -> String {
+            self.serial.into()
+        }
+
+        fn shell(&self, line: &str) -> Result<String, String> {
+            use std::sync::atomic::Ordering;
+            if !self.answers.load(Ordering::Relaxed) {
+                return Err("the phone is gone".into());
+            }
+            let Some(rest) = line.strip_prefix(AIRPLANE) else {
+                return Ok(String::new());
+            };
+            let on = self.on.load(Ordering::Relaxed);
+            match rest.trim() {
+                "" => Ok(if on { "enabled" } else { "disabled" }.into()),
+                "enable" => {
+                    self.on.store(true, Ordering::Relaxed);
+                    Ok(String::new())
+                }
+                "disable" => {
+                    self.on.store(false, Ordering::Relaxed);
+                    self.off_switches.fetch_add(1, Ordering::Relaxed);
+                    Ok(String::new())
+                }
+                _ => Ok("Unknown command: airplane-mode\n".into()),
+            }
+        }
+
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+
+        fn pull(&self, _: &[&str], _: &Path) {}
+
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+
+        fn connected(&self) -> bool {
+            self.answers.load(std::sync::atomic::Ordering::Relaxed)
+        }
+
+        fn notice(&self, _: bool, _: &dyn Fn(&str)) -> Result<Notice, String> {
+            Err("not in this test".into())
+        }
+    }
+
+    #[test]
+    fn a_2_1_0_mark_is_found_for_a_serial_with_a_dash() {
+        let marks = tempfile::tempdir().unwrap();
+        let old = marks.path().join("a_b");
+        std::fs::write(&old, "a-b").unwrap();
+        let other = mark_of(marks.path(), "R58M123");
+        std::fs::write(&other, "R58M123").unwrap();
+        let phone = Plane::new("a-b", true);
+
+        assert!(marked(marks.path(), "a-b"));
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!old.exists());
+        assert!(other.exists(), "only this phone's mark goes");
+    }
+
+    #[test]
+    fn a_2_1_0_mark_is_found_for_a_serial_with_an_underscore() {
+        let marks = tempfile::tempdir().unwrap();
+        let old = marks.path().join("a_b");
+        std::fs::write(&old, "a_b").unwrap();
+        let phone = Plane::new("a_b", true);
+
+        assert!(marked(marks.path(), "a_b"));
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!old.exists());
+        assert!(!mark_of(marks.path(), "a_b").exists());
+    }
+
+    #[test]
+    fn a_serial_of_letters_and_digits_only_uses_one_mark() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = mark_of(marks.path(), "R58M123");
+        std::fs::write(&mark, "R58M123").unwrap();
+        let phone = Plane::new("R58M123", true);
+
+        assert!(marked(marks.path(), "R58M123"));
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn a_mark_of_another_serial_with_the_same_2_1_0_name_is_left_alone() {
+        let marks = tempfile::tempdir().unwrap();
+        let old = marks.path().join("a_b");
+        std::fs::write(&old, "a_b").unwrap();
+        let dash = Plane::new("a-b", true);
+
+        assert!(!marked(marks.path(), "a-b"));
+        assert_eq!(airplane_left_on(&dash, marks.path()), None);
+        assert_eq!(dash.off_switches(), 0);
+        assert!(dash.is_on());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "a_b");
+
+        std::fs::write(&old, "a-b").unwrap();
+        let underscore = Plane::new("a_b", true);
+        assert!(!marked(marks.path(), "a_b"));
+        assert_eq!(airplane_left_on(&underscore, marks.path()), None);
+        assert_eq!(underscore.off_switches(), 0);
+        assert!(underscore.is_on());
+        assert_eq!(std::fs::read_to_string(&old).unwrap(), "a-b");
+    }
+
+    #[test]
+    fn an_empty_cut_off_unreadable_or_other_serials_mark_changes_nothing() {
+        for content in [b"".as_slice(), b"a-", &[0xff, 0xfe], b"a_b"] {
+            let marks = tempfile::tempdir().unwrap();
+            let old = marks.path().join("a_b");
+            std::fs::write(&old, content).unwrap();
+            let phone = Plane::new("a-b", true);
+
+            assert!(!marked(marks.path(), "a-b"), "{content:?}");
+            assert_eq!(airplane_left_on(&phone, marks.path()), None, "{content:?}");
+            assert_eq!(phone.off_switches(), 0, "{content:?}");
+            assert!(phone.is_on(), "{content:?}");
+            assert_eq!(std::fs::read(&old).unwrap(), content, "{content:?}");
+        }
+    }
+
+    #[test]
+    fn todays_mark_counts_whatever_it_holds() {
+        let marks = tempfile::tempdir().unwrap();
+        std::fs::write(mark_of(marks.path(), "a-b"), "").unwrap();
+        let phone = Plane::new("a-b", true);
+
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+
+        assert!(!phone.is_on(), "its name is of this phone alone");
+        assert!(!marked(marks.path(), "a-b"));
+    }
+
+    #[test]
+    fn both_marks_are_cleared_with_one_switch() {
+        let marks = tempfile::tempdir().unwrap();
+        let new = mark_of(marks.path(), "a-b");
+        let old = marks.path().join("a_b");
+        std::fs::write(&new, "a-b").unwrap();
+        std::fs::write(&old, "a-b").unwrap();
+        let phone = Plane::new("a-b", true);
+
+        assert!(marked(marks.path(), "a-b"));
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!new.exists());
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn a_phone_that_does_not_answer_keeps_both_marks() {
+        let marks = tempfile::tempdir().unwrap();
+        let new = mark_of(marks.path(), "a-b");
+        let old = marks.path().join("a_b");
+        std::fs::write(&new, "a-b").unwrap();
+        std::fs::write(&old, "a-b").unwrap();
+        let phone = Plane::new("a-b", true);
+        phone
+            .answers
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(false));
+        assert!(
+            new.exists() && old.exists(),
+            "both marks stay while the phone does not answer"
+        );
+        assert!(phone.is_on());
+
+        phone
+            .answers
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!new.exists() && !old.exists());
+    }
+
+    #[test]
+    fn take_over_still_marks_with_todays_name_and_turns_airplane_mode_off() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = Plane::new("a-b", false);
+
+        let result = take_over(&phone, marks.path(), false, &|_| {}, || {
+            assert!(marked(marks.path(), "a-b"));
+            assert!(mark_of(marks.path(), "a-b").exists());
+            assert!(!marks.path().join("a_b").exists());
+            assert!(phone.is_on());
+            Ok(("done".into(), 0))
+        });
+
+        assert_eq!(result, Ok(("done".into(), 0)));
+        assert_eq!(phone.off_switches(), 1);
+        assert!(!phone.is_on());
+        assert!(!mark_of(marks.path(), "a-b").exists());
     }
 }

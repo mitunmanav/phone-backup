@@ -98,6 +98,7 @@ impl App {
         self.learn_speed(&done);
         // The backup added to the phone's folder: what it holds is read again.
         self.held = None;
+        self.merged_seen = None;
         // A backup by itself counts as done only when it gained a Summary of its folder whose
         // report was saved: Stop, an unplugged phone or a missing password ends with no Summary,
         // and a drive pulled out part way can end with a Summary but no saved report. A Summary
@@ -544,6 +545,9 @@ impl App {
             self.sizes_changed();
             let which = self.tool_busy.take();
             self.sync_lookout();
+            if which == Some("contacts") {
+                self.merged_seen = None;
+            }
             which
         }
         .unwrap_or("");

@@ -699,6 +699,9 @@ struct App {
     /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
     /// is there (None while it is looked for): looked for once, off the window's thread.
     jpg_seen: Option<(PathBuf, Option<bool>)>,
+    /// The backup whose merged contacts file was looked for, and whether it is there (None
+    /// while it is looked for): looked for once, off the window's thread.
+    merged_seen: Option<(PathBuf, Option<bool>)>,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -1119,6 +1122,7 @@ impl App {
             tool_status: String::new(),
             tool_msg: None,
             jpg_seen: None,
+            merged_seen: None,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,

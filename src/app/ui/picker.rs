@@ -1488,6 +1488,7 @@ impl App {
             self.chosen = path;
             self.dupes = None;
             self.tool_msg = None;
+            self.merged_seen = None;
             self.export_msg = None;
             self.restore_msg = None;
         }

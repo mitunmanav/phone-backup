@@ -553,12 +553,18 @@ impl App {
                     }
                 }
                 "contacts" => {
-                    // Undoing leaves a message too, and there is then nothing to undo.
-                    let merged = matches!(
+                    // Right after a merge the buttons stay as today; a merged file from before
+                    // also offers Merge duplicates, quieter, as the contacts may be newer.
+                    let just_merged = matches!(
                         self.tool_result("contacts"),
                         Some(Ok(m)) if !m.starts_with("Removed")
                     );
-                    if merged && let Some(f) = &folder {
+                    let holds_merged = folder
+                        .as_deref()
+                        .and_then(|f| self.merged_file(f))
+                        .unwrap_or(just_merged);
+                    let mut merge = false;
+                    if holds_merged && let Some(f) = &folder {
                         let data = f.join("data");
                         if primary(ui, t, "Undo", can) {
                             self.unmerge(f.clone());
@@ -566,7 +572,13 @@ impl App {
                         if quiet(ui, t, "Open folder", true).clicked() {
                             let _ = phone::start_alone(phone::explorer().arg(&data));
                         }
-                    } else if primary(ui, t, "Merge duplicates", can)
+                        if !just_merged {
+                            merge = quiet(ui, t, "Merge duplicates", can).clicked();
+                        }
+                    } else {
+                        merge = primary(ui, t, "Merge duplicates", can);
+                    }
+                    if merge
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
@@ -865,6 +877,32 @@ impl App {
             move || dir.is_dir(),
             move |app, r| {
                 if let Some((f, seen)) = &mut app.jpg_seen
+                    && *f == looked
+                {
+                    *seen = Some(r.unwrap_or(false));
+                }
+            },
+        );
+        None
+    }
+
+    /// Whether the backup `folder` holds the merged contacts file, plain or sealed. Looked for
+    /// once, off the window's thread, not on every frame: the drive may be slow. None while it
+    /// is looked for.
+    fn merged_file(&mut self, folder: &Path) -> Option<bool> {
+        match &self.merged_seen {
+            Some((f, seen)) if f == folder => return *seen,
+            _ => {}
+        }
+        self.merged_seen = Some((folder.to_path_buf(), None));
+        let (looked, merged) = (
+            folder.to_path_buf(),
+            folder.join("data").join(tools::MERGED),
+        );
+        self.later(
+            move || store::stored(&merged).is_some(),
+            move |app, r| {
+                if let Some((f, seen)) = &mut app.merged_seen
                     && *f == looked
                 {
                     *seen = Some(r.unwrap_or(false));
@@ -1275,5 +1313,287 @@ mod tests {
     #[test]
     fn a_message_of_one_sentence_is_all_news() {
         assert_eq!(news("Converted 2 photos."), ("Converted 2 photos", ""));
+    }
+
+    /// An app with the Tools page on Fix contacts and one of `backups` chosen.
+    fn contacts_app(chosen: &Path, backups: &[&Path]) -> crate::App {
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.backups = backups
+            .iter()
+            .map(|path| crate::library::Saved {
+                path: path.to_path_buf(),
+                name: "Pixel".into(),
+                files: true,
+                apps: false,
+                personal: [true; 4],
+                age_days: Some(0),
+                bytes: Some(1),
+                password: false,
+            })
+            .collect();
+        app.chosen = Some(chosen.to_path_buf());
+        app.tool = TOOLS.iter().position(|k| k.id == "contacts").unwrap();
+        app
+    }
+
+    /// Gives the backup `folder` contacts with duplicates to merge.
+    fn contacts_backup(folder: &Path) {
+        fs::create_dir_all(folder.join("data")).unwrap();
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Ann\r\nTEL:+1 555 010 0100\r\nEND:VCARD\r\n";
+        fs::write(
+            folder.join("data").join("contacts.vcf"),
+            format!("{card}{card}"),
+        )
+        .unwrap();
+    }
+
+    /// Waits for the look of `folder` for a merged file to answer.
+    fn merged_file(app: &mut crate::App, folder: &Path) -> bool {
+        match app.merged_file(folder) {
+            Some(there) => there,
+            None => {
+                let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+                app.on_event(ev);
+                app.merged_file(folder).expect("the look answered")
+            }
+        }
+    }
+
+    /// Waits for the tool on the worker to end.
+    fn tool_done(app: &mut crate::App) {
+        let done = loop {
+            match app.tool_rx.recv_timeout(Duration::from_secs(30)).unwrap() {
+                tools::Done::Status(_) => continue,
+                done => break done,
+            }
+        };
+        app.on_tool(done);
+    }
+
+    /// The labels of the buttons the Tools page draws for Fix contacts.
+    fn contact_buttons(app: &mut crate::App) -> Vec<String> {
+        let ctx = app.ctx.clone();
+        ctx.enable_accesskit();
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.tools_page(ui, &t));
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                nodes = update.nodes;
+            }
+        }
+        nodes
+            .into_iter()
+            .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
+            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .collect()
+    }
+
+    #[test]
+    fn a_merged_contacts_file_at_start_can_be_undone_plain_or_sealed() {
+        for sealed in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let folder = dir.path();
+            fs::create_dir_all(folder.join("data")).unwrap();
+            let merged = folder.join("data").join(tools::MERGED);
+            let at = match sealed {
+                true => password::crypt::sealed_path(&merged),
+                false => merged,
+            };
+            fs::write(&at, "merged").unwrap();
+            let mut app = contacts_app(folder, &[folder]);
+
+            assert_eq!(app.merged_file(folder), None, "still looking");
+            let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.on_event(ev);
+            assert_eq!(app.merged_file(folder), Some(true), "sealed: {sealed}");
+
+            let buttons = contact_buttons(&mut app);
+            assert!(buttons.iter().any(|b| b == "Undo"), "{sealed}: {buttons:?}");
+            assert!(
+                buttons.iter().any(|b| b == "Open folder"),
+                "{sealed}: {buttons:?}"
+            );
+            assert!(
+                buttons.iter().any(|b| b == "Merge duplicates"),
+                "{sealed}: {buttons:?}"
+            );
+
+            // Known now: the drive is not asked again on the next frames.
+            fs::remove_file(&at).unwrap();
+            assert_eq!(app.merged_file(folder), Some(true));
+            assert!(app.rx.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn no_merged_contacts_file_offers_only_merge_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        contacts_backup(dir.path());
+        let mut app = contacts_app(dir.path(), &[dir.path()]);
+
+        assert!(!merged_file(&mut app, dir.path()));
+        let buttons = contact_buttons(&mut app);
+        assert!(
+            buttons.iter().any(|b| b == "Merge duplicates"),
+            "{buttons:?}"
+        );
+        assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
+        assert!(!buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
+    }
+
+    #[test]
+    fn another_chosen_backup_is_looked_at_again_for_merged_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let with = dir.path().join("with");
+        let without = dir.path().join("without");
+        fs::create_dir_all(with.join("data")).unwrap();
+        fs::create_dir_all(without.join("data")).unwrap();
+        fs::write(with.join("data").join(tools::MERGED), "merged").unwrap();
+        let mut app = contacts_app(&with, &[&with, &without]);
+
+        assert!(merged_file(&mut app, &with));
+        assert!(contact_buttons(&mut app).iter().any(|b| b == "Undo"));
+
+        app.choose(Some(without.clone()));
+        assert_eq!(app.merged_file(&without), None, "looked at again");
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert_eq!(app.merged_file(&without), Some(false));
+        let buttons = contact_buttons(&mut app);
+        assert!(
+            buttons.iter().any(|b| b == "Merge duplicates"),
+            "{buttons:?}"
+        );
+        assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
+
+        app.choose(Some(with.clone()));
+        assert_eq!(app.merged_file(&with), None, "looked at again");
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert_eq!(app.merged_file(&with), Some(true));
+    }
+
+    #[test]
+    fn a_backup_ending_looks_at_the_merged_contacts_file_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        contacts_backup(folder);
+        let mut app = contacts_app(folder, &[folder]);
+        app.sound = false;
+        assert!(!merged_file(&mut app, folder));
+
+        fs::write(folder.join("data").join(tools::MERGED), "merged").unwrap();
+        app.on_event(crate::jobs::Event::End(
+            app.job_id,
+            crate::jobs::End::Backup(Vec::new(), Vec::new()),
+        ));
+
+        assert_eq!(app.merged_file(folder), None, "looked at again");
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert_eq!(app.merged_file(folder), Some(true));
+    }
+
+    #[test]
+    fn after_undo_the_page_is_as_before_the_merge() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        contacts_backup(folder);
+        tools::merge_contacts(folder).unwrap();
+        let mut app = contacts_app(folder, &[folder]);
+
+        assert!(merged_file(&mut app, folder));
+        assert!(contact_buttons(&mut app).iter().any(|b| b == "Undo"));
+
+        app.unmerge(folder.to_path_buf());
+        tool_done(&mut app);
+        assert!(
+            matches!(&app.tool_msg, Some(("contacts", Ok(m))) if m.starts_with("Removed")),
+            "{:?}",
+            app.tool_msg
+        );
+        assert!(!merged_file(&mut app, folder));
+
+        let buttons = contact_buttons(&mut app);
+        assert!(
+            buttons.iter().any(|b| b == "Merge duplicates"),
+            "{buttons:?}"
+        );
+        assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
+        assert!(!buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
+    }
+
+    #[test]
+    fn when_the_merged_file_is_gone_meanwhile_undo_says_so_and_merge_is_offered_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        contacts_backup(folder);
+        let merged = folder.join("data").join(tools::MERGED);
+        fs::write(&merged, "merged").unwrap();
+        let mut app = contacts_app(folder, &[folder]);
+
+        assert!(merged_file(&mut app, folder));
+        assert!(contact_buttons(&mut app).iter().any(|b| b == "Undo"));
+        fs::remove_file(&merged).unwrap();
+
+        app.unmerge(folder.to_path_buf());
+        tool_done(&mut app);
+        assert_eq!(
+            app.tool_msg,
+            Some((
+                "contacts",
+                Err(format!("{} is already gone.", tools::MERGED))
+            ))
+        );
+        assert!(!merged_file(&mut app, folder));
+        let buttons = contact_buttons(&mut app);
+        assert!(
+            buttons.iter().any(|b| b == "Merge duplicates"),
+            "{buttons:?}"
+        );
+        assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
+    }
+
+    #[test]
+    fn after_a_merge_the_buttons_stay_as_they_are() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        contacts_backup(folder);
+        let mut app = contacts_app(folder, &[folder]);
+        assert!(!merged_file(&mut app, folder));
+        assert!(
+            contact_buttons(&mut app)
+                .iter()
+                .any(|b| b == "Merge duplicates")
+        );
+
+        let f = folder.to_path_buf();
+        app.run_tool("contacts", move |_| {
+            tools::Done::Text(tools::merge_contacts(&f).map_err(Into::into))
+        });
+        tool_done(&mut app);
+        assert!(
+            matches!(&app.tool_msg, Some(("contacts", Ok(m))) if m.starts_with("Merged")),
+            "{:?}",
+            app.tool_msg
+        );
+
+        assert!(merged_file(&mut app, folder));
+        let buttons = contact_buttons(&mut app);
+        assert!(buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
+        assert!(buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
+        assert!(
+            !buttons.iter().any(|b| b == "Merge duplicates"),
+            "{buttons:?}"
+        );
     }
 }
