@@ -7,7 +7,7 @@ mod protect;
 mod recovery;
 
 pub use lists::{ListCheck, SIGNED_LISTS};
-pub(crate) use lists::{check_list, forget_signature, save_signed};
+pub(crate) use lists::{check_list, forget_signature, save_signed, sign_missing};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use lock::fuzz_lock;

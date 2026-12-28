@@ -13,7 +13,7 @@
 //! matches; no job does that (a backup asks for the password first).
 
 use crate::disk::{BackupRel, BackupRoot, delete, write_whole};
-use crate::password::crypt;
+use crate::password::crypt::{self, Key};
 use crate::password::lock::{has_password, hex, key, signs_lists, unhex};
 use std::collections::BTreeMap;
 use std::io;
@@ -55,7 +55,7 @@ pub(crate) fn save_signed(
     write: impl FnOnce() -> io::Result<()>,
 ) -> io::Result<()> {
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut sigs = read_sigs(root);
+    let mut sigs = try_read_sigs(root)?;
     let Some(key) = has_password(root).then(|| key(root)).flatten() else {
         if sigs.remove(name).is_some() {
             save_sigs(root, &sigs)?;
@@ -76,8 +76,26 @@ pub(crate) fn save_signed(
     Ok(())
 }
 
+/// Signs the list `name` with `key` when it has no signature yet, leaving any signature there
+/// alone so a changed list still shows as changed.
+pub(crate) fn sign_missing(root: &Path, key: &Key, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut sigs = try_read_sigs(root)?;
+    if sigs.contains_key(name) {
+        return Ok(());
+    }
+    sigs.insert(
+        name.to_string(),
+        vec![hex(&crypt::sign_list(key, name, bytes))],
+    );
+    save_sigs(root, &sigs)
+}
+
 /// Checks `bytes`, the list `name` of the backup `root` as read now, against its signature.
 pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
+    if !has_password(root) {
+        return ListCheck::Unsigned;
+    }
     let sigs = read_sigs(root).remove(name);
     if sigs.is_none() && !signs_lists(root) {
         return ListCheck::Unsigned;
@@ -96,7 +114,7 @@ pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
 /// Removes the signature of the list `name`, as when the run whose record it is was deleted.
 pub(crate) fn forget_signature(root: &Path, name: &str) -> io::Result<()> {
     let _saving = SAVING.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut sigs = read_sigs(root);
+    let mut sigs = try_read_sigs(root)?;
     if sigs.remove(name).is_some() {
         save_sigs(root, &sigs)?;
     }
@@ -113,9 +131,13 @@ pub(crate) fn forget_signatures(root: &Path) -> io::Result<()> {
 }
 
 /// The signatures saved for `root`, by list: one each, or two while a list is saved. A line
-/// that does not read is left out.
-fn read_sigs(root: &Path) -> BTreeMap<String, Vec<String>> {
-    let text = std::fs::read(root.at(&BackupRel::fixed(SIGNED_LISTS))).unwrap_or_default();
+/// that does not read is left out. Err when the file is there and cannot be read.
+fn try_read_sigs(root: &Path) -> io::Result<BTreeMap<String, Vec<String>>> {
+    let text = match std::fs::read(root.at(&BackupRel::fixed(SIGNED_LISTS))) {
+        Ok(text) => text,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
     let mut sigs: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for line in String::from_utf8_lossy(&text).lines() {
         let Some((sig, name)) = line.split_once("  ") else {
@@ -127,7 +149,12 @@ fn read_sigs(root: &Path) -> BTreeMap<String, Vec<String>> {
                 .push(sig.to_string());
         }
     }
-    sigs
+    Ok(sigs)
+}
+
+/// [`try_read_sigs`], for checks that fail closed rather than report a read error.
+fn read_sigs(root: &Path) -> BTreeMap<String, Vec<String>> {
+    try_read_sigs(root).unwrap_or_default()
 }
 
 /// Saves `sigs` whole, or removes the file when there are none.
@@ -271,6 +298,81 @@ mod tests {
             check_list(dir.path(), "checksums.sha256", b"one"),
             ListCheck::Unsigned
         );
+    }
+
+    #[test]
+    fn sign_missing_leaves_a_mismatched_signature_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::All).unwrap();
+        saved(root, "checksums.sha256", b"one");
+        let before = std::fs::read(root.join(SIGNED_LISTS)).unwrap();
+
+        sign_missing(
+            root,
+            &crate::password::key(root).unwrap(),
+            "checksums.sha256",
+            b"two",
+        )
+        .unwrap();
+
+        assert_eq!(std::fs::read(root.join(SIGNED_LISTS)).unwrap(), before);
+        assert_eq!(
+            check_list(root, "checksums.sha256", b"two"),
+            ListCheck::Changed
+        );
+        sign_missing(
+            root,
+            &crate::password::key(root).unwrap(),
+            "history/r1/run.json",
+            b"run",
+        )
+        .unwrap();
+        assert_eq!(
+            check_list(root, "history/r1/run.json", b"run"),
+            ListCheck::Signed
+        );
+        forget(root);
+    }
+
+    #[test]
+    fn signing_and_forgetting_fail_when_the_signature_file_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        set_password(root, "pw", Scope::All).unwrap();
+        std::fs::remove_file(root.join(SIGNED_LISTS)).unwrap();
+        std::fs::create_dir(root.join(SIGNED_LISTS)).unwrap();
+        let key = crate::password::key(root).unwrap();
+
+        assert!(save_signed(root, "checksums.sha256", b"one", || Ok(())).is_err());
+        assert!(sign_missing(root, &key, "checksums.sha256", b"one").is_err());
+        assert!(forget_signature(root, "checksums.sha256").is_err());
+        assert_eq!(
+            check_list(root, "checksums.sha256", b"one"),
+            ListCheck::Changed
+        );
+        forget(root);
+    }
+
+    #[test]
+    fn an_orphan_signature_file_without_a_password_counts_as_unsigned() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(
+            root.join(SIGNED_LISTS),
+            format!("{}  checksums.sha256\n", "0".repeat(64)),
+        )
+        .unwrap();
+
+        assert_eq!(
+            check_list(root, "checksums.sha256", b"one"),
+            ListCheck::Unsigned
+        );
+        set_password(root, "pw", Scope::All).unwrap();
+        assert_eq!(check_list(root, "checksums.sha256", b""), ListCheck::Signed);
+        let text = std::fs::read_to_string(root.join(SIGNED_LISTS)).unwrap();
+        assert!(!text.contains(&"0".repeat(64)), "{text}");
+        forget(root);
     }
 
     #[test]

@@ -9,7 +9,9 @@ use crate::disk::{
     BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
     no_link_below, rename_patiently, walk, write_whole,
 };
-use crate::password::{ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed};
+use crate::password::{
+    ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed, sign_missing,
+};
 use crate::store::{plain_path, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
@@ -545,15 +547,17 @@ pub(crate) fn record_changed(root: &Path, name: &str) -> bool {
         .is_some_and(|bytes| check_list(root, &record_name(name), &bytes) == ListCheck::Changed)
 }
 
-/// Signs the record of every run kept, as it is now, when the backup is unlocked: for a
-/// password just set, which finds them unsigned.
-pub(crate) fn sign_records(root: &Path) -> std::io::Result<()> {
+/// Signs the record of every run kept, as it is now, when it has no signature yet: for a
+/// password just set, or a password file from before 2.1.1 signed for the first time.
+pub(crate) fn sign_records(root: &Path, key: &crypt::Key) -> std::io::Result<()> {
     for run in read_runs(root)? {
         let Some(dir) = run_dir(root, &run.name) else {
             continue;
         };
         match fs::read(dir.at(&BackupRel::fixed(RUN))) {
-            Ok(bytes) => save_signed(root, &record_name(&run.name), &bytes, || Ok(()))?,
+            Ok(bytes) => {
+                sign_missing(root, key, &record_name(&run.name), &bytes)?;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
         }

@@ -2,7 +2,7 @@
 //! made once and shown once.
 
 use crate::password::crypt::{self, Key};
-use crate::password::lock::{lock_of, read_through, sign_old, unlocked, update};
+use crate::password::lock::{hold_unlocked, lock_of, read_through, sign_old, unlocked, update};
 use std::path::Path;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -86,9 +86,10 @@ pub(super) fn recovery_bytes(text: &str) -> Option<Zeroizing<[u8; 20]>> {
 /// Makes a new recovery key for an unlocked backup and returns it to show once. A key made
 /// before stops working.
 pub fn make_recovery(root: &Path) -> Result<Zeroizing<String>, String> {
-    update(root, |lock, data| {
+    update(root, |lock, data, keep_old| {
         let bytes = Zeroizing::new(crypt::random::<20>());
-        lock.recovery = Some(lock.seal(&recovery_key(&*bytes), data, Some(&lock.wrapped)));
+        lock.recovery =
+            Some(lock.seal(&recovery_key(&*bytes), data, Some(&lock.wrapped), keep_old));
         Ok(recovery_text(&bytes))
     })
 }
@@ -113,8 +114,9 @@ pub fn unlock_with_recovery(root: &Path, text: &str) -> Result<(), String> {
         wrapped,
         "That recovery key does not open this backup.",
     )?;
+    hold_unlocked(&lock, &with, &data);
     let signed = sign_old(root, &lock, &with, &data, |l| l.recovery.as_mut());
-    unlocked(root, lock, with, data, signed);
+    unlocked(lock, with, data, signed);
     Ok(())
 }
 

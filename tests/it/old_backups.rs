@@ -2794,7 +2794,6 @@ fn cut_off_old_backup_is_finished_and_run_one_is_kept() {
 }
 
 #[test]
-#[ignore = "fails today: B3, a first unlock whose lists cannot be signed saves the password file signed"]
 fn unlocking_old_backup_when_lists_cannot_be_signed_leaves_password_file_unsigned() {
     let _one = password_guard();
     for release in OLD_UNSIGNED_RELEASES {
@@ -2813,6 +2812,155 @@ fn unlocking_old_backup_when_lists_cannot_be_signed_leaves_password_file_unsigne
         fs::remove_dir(&sig).unwrap();
         forget(&root);
         unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: second unlock: {e}"));
+        assert_verify_clean(&root, &at);
+    }
+}
+
+fn password_lock_json(root: &Path) -> serde_json::Value {
+    serde_json::from_str(&fs::read_to_string(root.join(LOCK)).unwrap()).unwrap()
+}
+
+#[test]
+fn changing_password_of_old_backup_when_lists_cannot_be_signed_keeps_it_opening() {
+    let _one = password_guard();
+    for release in OLD_UNSIGNED_RELEASES {
+        let at = format!("{release} password-data change password lists blocked");
+        let (_dir, _parent, root) = copy_sample(release, "password-data");
+        let sig = root.join("checksums.sig");
+        fs::create_dir(&sig).unwrap();
+        unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: unlock: {e}"));
+        let _keys = Unlocked(root.clone());
+
+        change_password(&root, "new pw").unwrap_or_else(|e| panic!("{at}: change password: {e}"));
+
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+        assert_eq!(json["key"].as_str().unwrap().len(), 120, "{at}: {json}");
+
+        fs::remove_dir(&sig).unwrap();
+        forget(&root);
+        unlock(&root, "new pw").unwrap_or_else(|e| panic!("{at}: unlock new pw: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 2, "{at}: {json}");
+        assert!(json["sig"].is_string(), "{at}: {json}");
+        assert_verify_clean(&root, &at);
+    }
+}
+
+#[test]
+fn changing_scope_of_old_backup_when_lists_cannot_be_signed_keeps_it_opening() {
+    let _one = password_guard();
+    for release in OLD_UNSIGNED_RELEASES {
+        let at = format!("{release} password-data scope lists blocked");
+        let (_dir, _parent, root) = copy_sample(release, "password-data");
+        let sig = root.join("checksums.sig");
+        fs::create_dir(&sig).unwrap();
+        unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: unlock: {e}"));
+        let _keys = Unlocked(root.clone());
+
+        set_scope(&root, Scope::All).unwrap_or_else(|e| panic!("{at}: set scope: {e}"));
+
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+        assert_eq!(json["key"].as_str().unwrap().len(), 120, "{at}: {json}");
+        assert_eq!(json["scope"], "all", "{at}: {json}");
+        assert_eq!(json["unfinished"], "protect", "{at}: {json}");
+
+        fs::remove_dir(&sig).unwrap();
+        forget(&root);
+        unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: unlock again: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 2, "{at}: {json}");
+        assert!(json["sig"].is_string(), "{at}: {json}");
+        protect(&root, &quiet).unwrap_or_else(|e| panic!("{at}: finish protect: {e}"));
+        assert_verify_clean(&root, &at);
+    }
+}
+
+#[test]
+fn making_recovery_key_for_old_backup_when_lists_cannot_be_signed_keeps_it_opening() {
+    let _one = password_guard();
+    for release in OLD_UNSIGNED_RELEASES {
+        let at = format!("{release} password-data make recovery lists blocked");
+        let (_dir, _parent, root) = copy_sample(release, "password-data");
+        let sig = root.join("checksums.sig");
+        fs::create_dir(&sig).unwrap();
+        unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: unlock: {e}"));
+        let _keys = Unlocked(root.clone());
+
+        let text = make_recovery(&root).unwrap_or_else(|e| panic!("{at}: make recovery: {e}"));
+
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+        assert_eq!(json["key"].as_str().unwrap().len(), 120, "{at}: {json}");
+        assert_eq!(
+            json["recovery"].as_str().unwrap().len(),
+            120,
+            "{at}: {json}"
+        );
+
+        fs::remove_dir(&sig).unwrap();
+        forget(&root);
+        unlock_with_recovery(&root, &text).unwrap_or_else(|e| panic!("{at}: recovery open: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+
+        forget(&root);
+        unlock(&root, "pw").unwrap_or_else(|e| panic!("{at}: unlock pw: {e}"));
+        let text = make_recovery(&root).unwrap_or_else(|e| panic!("{at}: remake recovery: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 2, "{at}: {json}");
+        assert!(json["sig"].is_string(), "{at}: {json}");
+
+        forget(&root);
+        unlock_with_recovery(&root, &text)
+            .unwrap_or_else(|e| panic!("{at}: new recovery open: {e}"));
+        assert_verify_clean(&root, &at);
+    }
+}
+
+#[test]
+fn unlocking_old_backup_with_recovery_key_when_lists_cannot_be_signed_stays_unsigned() {
+    let _one = password_guard();
+    for release in OLD_UNSIGNED_RELEASES {
+        let at = format!("{release} password-all recovery unlock lists blocked");
+        let (_dir, _parent, root) = copy_sample(release, "password-all");
+        let key = fs::read_to_string(data_dir().join(release).join("recovery-key.txt")).unwrap();
+        let sig = root.join("checksums.sig");
+        fs::create_dir(&sig).unwrap();
+        let before = fs::read(root.join(LOCK)).unwrap();
+
+        unlock_with_recovery(&root, key.trim())
+            .unwrap_or_else(|e| panic!("{at}: unlock recovery: {e}"));
+        let _keys = Unlocked(root.clone());
+
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+        assert_eq!(json["key"].as_str().unwrap().len(), 120, "{at}: {json}");
+        assert_eq!(
+            json["recovery"].as_str().unwrap().len(),
+            120,
+            "{at}: {json}"
+        );
+
+        fs::remove_dir(&sig).unwrap();
+        forget(&root);
+        unlock_with_recovery(&root, key.trim())
+            .unwrap_or_else(|e| panic!("{at}: second unlock recovery: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 1, "{at}: {json}");
+        assert!(json["sig"].is_null(), "{at}: {json}");
+        assert_eq!(fs::read(root.join(LOCK)).unwrap(), before, "{at}");
+
+        change_password(&root, "new pw").unwrap_or_else(|e| panic!("{at}: change password: {e}"));
+        let json = password_lock_json(&root);
+        assert_eq!(json["version"], 2, "{at}: {json}");
+        assert!(json["sig"].is_string(), "{at}: {json}");
         assert_verify_clean(&root, &at);
     }
 }

@@ -4,7 +4,7 @@ use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
-use crate::password::{ListCheck, check_list};
+use crate::password::{ListCheck, check_list, crypt::Key, sign_missing};
 use crate::store::{StoredFile, plain_path};
 use crate::tools::MERGED;
 use crate::words::{count, files, were};
@@ -748,12 +748,13 @@ pub(crate) fn give_back_sums(
     }
 }
 
-/// Signs the checksum file as it is now, when the backup is unlocked: for a password just set,
-/// which finds the file unsigned. With no file, the empty list it stands for is signed, as
-/// [`write_sums`] signs it, so a backup with no checksums yet does not count as changed.
-pub(crate) fn sign_sums(root: &Path) -> io::Result<()> {
+/// Signs the checksum file as it is now, when it has no signature yet: for a password just set,
+/// or a password file from before 2.1.1 signed for the first time. With no file, the empty list
+/// it stands for is signed, as [`write_sums`] signs it, so a backup with no checksums yet does
+/// not count as changed.
+pub(crate) fn sign_sums(root: &Path, key: &Key) -> io::Result<()> {
     let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
-    crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || Ok(()))
+    sign_missing(root, key, CHECKSUMS, text.as_bytes())
 }
 
 /// The checksum file as it is saved; [`parse_sums`] reads it back.

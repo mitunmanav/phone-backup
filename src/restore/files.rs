@@ -3602,10 +3602,9 @@ mod tests {
         use crate::password::{Scope, forget, set_password};
         let dir = backup(&["files/a.jpg"]);
         let root = dir.path();
-        set_password(root, "pw", Scope::All).unwrap();
         let line = |sum: &str| format!("{}  files/a.jpg\n", sum.repeat(64));
         fs::write(root.join(CHECKSUMS), line("0")).unwrap();
-        crate::backup::sign_sums(root).unwrap();
+        set_password(root, "pw", Scope::All).unwrap();
 
         let signed = sums_changed(root);
         fs::write(root.join(CHECKSUMS), line("1")).unwrap();
