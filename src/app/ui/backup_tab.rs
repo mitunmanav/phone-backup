@@ -3737,6 +3737,54 @@ mod tests {
     }
 
     #[test]
+    fn before_the_first_adb_answer_both_pages_say_adb_is_being_checked() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.fixture = Fixture::Real;
+        app.adb = phone::AdbState::Ready;
+        app.adb_checking = true;
+
+        let settings = drawn_text(&mut app, |app, ui, t| app.settings_page(ui, t));
+        let guide = drawn_text(&mut app, |app, ui, t| app.intro_page(ui, t, 1));
+
+        assert_eq!(
+            settings.lines().filter(|l| *l == "Checking adb…").count(),
+            1,
+            "{settings}"
+        );
+        assert!(!settings.contains("Found. Apps, contacts"), "{settings}");
+        assert_eq!(
+            guide.lines().filter(|l| *l == "Checking adb…").count(),
+            1,
+            "{guide}"
+        );
+        assert!(!guide.contains("adb is ready on this computer."), "{guide}");
+    }
+
+    #[test]
+    fn after_the_first_adb_answer_both_pages_say_what_it_found() {
+        let mut app = after(backed_up(true));
+        app.result = None;
+        app.fixture = Fixture::Real;
+        app.adb = phone::AdbState::Ready;
+        app.adb_checking = true;
+        app.on_msg(Msg::Adb(phone::AdbState::Ready, true));
+
+        let settings = drawn_text(&mut app, |app, ui, t| app.settings_page(ui, t));
+        let guide = drawn_text(&mut app, |app, ui, t| app.intro_page(ui, t, 1));
+
+        assert!(
+            settings.contains(
+                "Found. Apps, contacts and messages can be backed up over USB debugging."
+            ),
+            "{settings}"
+        );
+        assert!(guide.contains("adb is ready on this computer."), "{guide}");
+        assert!(!settings.contains("Checking adb…"), "{settings}");
+        assert!(!guide.contains("Checking adb…"), "{guide}");
+    }
+
+    #[test]
     fn get_adb_is_off_while_adb_is_being_checked() {
         let mut app = after(backed_up(true));
         app.result = None;
@@ -5229,8 +5277,12 @@ mod tests {
         app.mtp_folders = list();
 
         app.on_msg(Msg::Phones(vec![jo()]));
-        assert!(app.mtp_folders.is_some(), "the same phone keeps its list");
+        assert!(
+            app.mtp_folders.is_none(),
+            "the same list sent again after a job may be another phone of that name"
+        );
 
+        app.mtp_folders = list();
         app.on_msg(Msg::Phones(vec![jo(), jo()]));
         assert!(app.mtp_folders.is_none(), "two phones are not the one read");
 

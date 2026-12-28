@@ -38,14 +38,15 @@ fn mark_2_1_0_of(marks: &Path, serial: &str) -> PathBuf {
     marks.join(name)
 }
 
-/// The marks there are for the phone with adb serial `serial`: today's, whose name is this
-/// serial's alone, and 2.1.0's. That one counts only when its text is exactly `serial`: one that
-/// is empty, cut off, unreadable or of another serial is left alone.
+/// The marks there are for the phone with adb serial `serial`: today's and 2.1.0's. Each counts
+/// only when its text is exactly `serial`, as every release wrote it: 2.1.0's name for one serial
+/// can be today's for another, and Windows ignores letter case. A mark that is empty, cut off,
+/// unreadable or of another serial is left alone.
 fn left_on_marks(marks: &Path, serial: &str) -> Vec<PathBuf> {
-    let (today, old) = (mark_of(marks, serial), mark_2_1_0_of(marks, serial));
-    let ours = old != today && fs::read_to_string(&old).is_ok_and(|text| text == serial);
-    let today = today.exists().then_some(today);
-    today.into_iter().chain(ours.then_some(old)).collect()
+    let mut left = vec![mark_of(marks, serial), mark_2_1_0_of(marks, serial)];
+    left.dedup();
+    left.retain(|mark| fs::read_to_string(mark).is_ok_and(|text| text == serial));
+    left
 }
 
 /// Whether a restore turned on airplane mode on this phone and has not turned it off yet.
@@ -365,15 +366,33 @@ mod tests {
     }
 
     #[test]
-    fn todays_mark_counts_whatever_it_holds() {
+    fn another_phones_mark_at_todays_name_is_left_alone() {
         let marks = tempfile::tempdir().unwrap();
-        std::fs::write(mark_of(marks.path(), "a-b"), "").unwrap();
+        // 2.1.0's name for "a-5Fb" is today's for "a_b".
+        let mark = mark_2_1_0_of(marks.path(), "a-5Fb");
+        assert_eq!(mark, mark_of(marks.path(), "a_b"));
+        std::fs::write(&mark, "a-5Fb").unwrap();
+        let other = Plane::new("a_b", true);
+
+        assert!(!marked(marks.path(), "a_b"));
+        assert_eq!(airplane_left_on(&other, marks.path()), None);
+
+        assert!(other.is_on(), "its user turned airplane mode on");
+        assert!(mark.exists());
+        let phone = Plane::new("a-5Fb", true);
+        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+        assert!(!phone.is_on() && !mark.exists());
+    }
+
+    #[test]
+    fn a_mark_at_todays_name_that_cannot_be_read_changes_nothing() {
+        let marks = tempfile::tempdir().unwrap();
+        std::fs::create_dir(mark_of(marks.path(), "a-b")).unwrap();
         let phone = Plane::new("a-b", true);
 
-        assert_eq!(airplane_left_on(&phone, marks.path()), Some(true));
+        assert_eq!(airplane_left_on(&phone, marks.path()), None);
 
-        assert!(!phone.is_on(), "its name is of this phone alone");
-        assert!(!marked(marks.path(), "a-b"));
+        assert!(phone.is_on());
     }
 
     #[test]

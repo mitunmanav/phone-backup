@@ -45,51 +45,43 @@ fn uses_phone(job: Job) -> bool {
     matches!(job, Job::Backup | Job::Restore)
 }
 
-/// How long an adb answer that is not ready stands before adb is asked again on its own.
+/// How long an adb answer stands before adb is asked again on its own.
 const ASK_ADB_AGAIN: Duration = Duration::from_secs(60);
 
-/// What the phone watch knows of adb: the last answer, when it was asked, the adb found ready
-/// and the state last sent to the window. One rule decides when to ask.
+/// What the phone watch knows of adb: the last answer, when it was asked, what `adb_now()`
+/// gave before asking, and the state last sent to the window. One rule decides when to ask.
 #[derive(Default)]
 pub(crate) struct AdbAsk {
     state: Option<phone::AdbState>,
     at: Option<Instant>,
-    /// The adb `adb_path()` gave when it was last found ready, with its files' times.
-    ready: Option<(PathBuf, Vec<std::time::SystemTime>)>,
+    /// What `adb_now()` gave just before adb was last asked, with its files' times.
+    before: Option<(PathBuf, Vec<std::time::SystemTime>)>,
     sent: Option<phone::AdbState>,
 }
 
 impl AdbAsk {
-    /// The state to send for a look at `now`, if any. `seen` says a phone is listed over adb,
-    /// `moved` that a device came or went, and `forced` that the window asked for an answer in
-    /// any case. `adb_now` gives the adb `adb_path()` gives now and the times of its files;
-    /// `ask` asks how adb is. A phone seen over adb does not prove our adb starts: Ready is
-    /// said without asking only while the adb `adb_path()` gives is the one found ready here
-    /// and unchanged. The first TooSlow is asked a second time before it is believed. An answer
-    /// that is not ready is asked again only when forced, when a device came or went, or a
-    /// minute later.
+    /// The state to send for a look at `now`, if any. `moved` says a device came or went, and
+    /// `forced` that the window asked for an answer in any case. `adb_now` gives the adb
+    /// `adb_path()` gives now and the times of its files; `ask` asks how adb is. An answer
+    /// stands for a minute, except when forced, when `adb_now()` differs from what it gave just
+    /// before the last asking, or when a device came or went while the answer is not Ready. The
+    /// first TooSlow is asked a second time before it is believed.
     pub(crate) fn look(
         &mut self,
         now: Instant,
-        seen: bool,
         moved: bool,
         forced: bool,
         adb_now: impl Fn() -> Option<(PathBuf, Vec<std::time::SystemTime>)>,
         mut ask: impl FnMut() -> phone::AdbState,
     ) -> Option<phone::AdbState> {
         let current = adb_now();
-        if seen && !forced && self.ready.is_some() && self.ready == current {
-            return self.say(phone::AdbState::Ready, forced);
-        }
         let due = forced
-            || moved
-            || match &self.state {
-                None => true,
-                Some(phone::AdbState::Ready) => true,
-                Some(_) => self
-                    .at
-                    .is_none_or(|at| now.saturating_duration_since(at) >= ASK_ADB_AGAIN),
-            };
+            || self.state.is_none()
+            || self.before != current
+            || moved && self.state.as_ref() != Some(&phone::AdbState::Ready)
+            || self
+                .at
+                .is_none_or(|at| now.saturating_duration_since(at) >= ASK_ADB_AGAIN);
         if !due {
             return None;
         }
@@ -98,10 +90,18 @@ impl AdbAsk {
         if state == phone::AdbState::TooSlow {
             state = answer();
         }
-        self.ready = (state == phone::AdbState::Ready).then(adb_now).flatten();
+        self.before = current;
         self.state = Some(state.clone());
         self.at = Some(now);
         self.say(state, forced)
+    }
+
+    /// True when the last answer was no adb, or one that cannot start.
+    fn broken(&self) -> bool {
+        matches!(
+            self.state,
+            Some(phone::AdbState::Missing | phone::AdbState::CannotStart(_))
+        )
     }
 
     fn say(&mut self, state: phone::AdbState, forced: bool) -> Option<phone::AdbState> {
@@ -143,8 +143,8 @@ impl Looker {
     /// One look for phones: sends the phones as soon as they are found, then decides about adb.
     /// `forced` asks for an adb answer in any case, also when the look for phones fails: the
     /// window waits for it. While `busy` a job uses the phone, and may change what the list
-    /// shows, such as the battery, so nothing is looked at. Returns whether a phone over adb is
-    /// there, for how often its battery is read again.
+    /// shows, such as the battery, so nothing is looked at. Answers what it found, for how soon
+    /// to look again with no news; a look that was not made or failed answers as nothing special.
     pub(crate) fn look(
         &mut self,
         busy: bool,
@@ -153,7 +153,7 @@ impl Looker {
         adb_now: impl Fn() -> Option<(PathBuf, Vec<std::time::SystemTime>)>,
         ask: impl FnMut() -> phone::AdbState,
         send: &mut dyn FnMut(Msg),
-    ) -> bool {
+    ) -> phone::Found {
         let found = if busy { None } else { caught(find).ok() };
         let moved = self.phones.as_deref().map(device_ids) != found.as_deref().map(device_ids);
         if let Some(phones) = &found
@@ -161,19 +161,23 @@ impl Looker {
         {
             send(Msg::Phones(phones.clone()));
         }
-        let seen = found
+        let adb_phone = found
             .iter()
             .flatten()
             .any(|p| matches!(p, Phone::Adb { .. }));
         if (found.is_some() || forced)
-            && let Some(state) = self
-                .adb
-                .look(Instant::now(), seen, moved, forced, adb_now, ask)
+            && let Some(state) = self.adb.look(Instant::now(), moved, forced, adb_now, ask)
         {
             send(Msg::Adb(state, forced));
         }
         self.phones = found;
-        seen
+        if adb_phone {
+            phone::Found::AdbPhone
+        } else if self.phones.is_some() && self.adb.broken() {
+            phone::Found::NoAdb
+        } else {
+            phone::Found::Nothing
+        }
     }
 }
 
@@ -3082,8 +3086,65 @@ mod tests {
             &mut send,
         );
 
-        assert!(!there);
+        assert_eq!(there, phone::Found::NoAdb);
         assert_eq!(*order.borrow(), ["phones", "ask", "adb"]);
+    }
+
+    #[test]
+    fn a_look_says_what_it_found_for_the_wait() {
+        let mtp = || {
+            vec![Phone::Mtp {
+                name: "Jo".into(),
+                serial: None,
+            }]
+        };
+        let adb = || vec![adb_phone("R58M", "Galaxy A14")];
+        for (busy, found, state, want) in [
+            (false, adb(), phone::AdbState::Ready, phone::Found::AdbPhone),
+            (
+                false,
+                adb(),
+                phone::AdbState::TooSlow,
+                phone::Found::AdbPhone,
+            ),
+            (false, mtp(), phone::AdbState::Missing, phone::Found::NoAdb),
+            (
+                false,
+                mtp(),
+                phone::AdbState::CannotStart("blocked".into()),
+                phone::Found::NoAdb,
+            ),
+            (false, mtp(), phone::AdbState::Ready, phone::Found::Nothing),
+            (
+                false,
+                mtp(),
+                phone::AdbState::TooSlow,
+                phone::Found::Nothing,
+            ),
+            (true, mtp(), phone::AdbState::Ready, phone::Found::Nothing),
+        ] {
+            let mut looker = Looker::default();
+            let got = looker.look(
+                busy,
+                false,
+                || found.clone(),
+                || None,
+                || state.clone(),
+                &mut |_| {},
+            );
+            assert_eq!(got, want, "busy={busy} state={state:?}");
+        }
+
+        let mut looker = Looker::default();
+        let failed = looker.look(
+            false,
+            false,
+            || -> Vec<Phone> { panic!("bad answer") },
+            || None,
+            || phone::AdbState::Missing,
+            &mut |_| {},
+        );
+        assert_eq!(failed, phone::Found::Nothing);
     }
 
     #[test]
@@ -3247,7 +3308,6 @@ mod tests {
         let state = adb.look(
             Instant::now(),
             true,
-            true,
             false,
             || stamp("ours", 1),
             || {
@@ -3267,7 +3327,6 @@ mod tests {
         let mut asked = 0;
         let ready = adb.look(
             now,
-            false,
             true,
             false,
             || stamp("ours", 1),
@@ -3281,7 +3340,6 @@ mod tests {
 
         let same = adb.look(
             now + Duration::from_secs(2),
-            true,
             false,
             false,
             || stamp("ours", 1),
@@ -3292,7 +3350,6 @@ mod tests {
 
         let changed = adb.look(
             now + Duration::from_secs(4),
-            true,
             false,
             false,
             || stamp("ours", 2),
@@ -3309,36 +3366,20 @@ mod tests {
     }
 
     #[test]
-    fn a_state_that_goes_ready_too_slow_ready_ends_ready() {
+    fn a_too_slow_asked_again_can_turn_out_ready() {
         let mut adb = AdbAsk::default();
-        let now = Instant::now();
-        let answers = std::cell::RefCell::new(
-            [
-                phone::AdbState::Ready,
-                phone::AdbState::TooSlow,
-                phone::AdbState::Ready,
-            ]
-            .into_iter(),
-        );
+        let answers =
+            std::cell::RefCell::new([phone::AdbState::TooSlow, phone::AdbState::Ready].into_iter());
         let mut asked = 0;
         let mut ask = || {
             asked += 1;
             answers.borrow_mut().next().unwrap()
         };
 
-        let first = adb.look(now, false, true, false, || stamp("ours", 1), &mut ask);
-        let second = adb.look(
-            now + Duration::from_secs(2),
-            false,
-            false,
-            false,
-            || stamp("ours", 1),
-            &mut ask,
-        );
+        let state = adb.look(Instant::now(), true, false, || stamp("ours", 1), &mut ask);
 
-        assert_eq!(first, Some(phone::AdbState::Ready));
-        assert_eq!(second, None, "Ready is unchanged, so no new message");
-        assert_eq!(asked, 3, "the first TooSlow was asked a second time");
+        assert_eq!(state, Some(phone::AdbState::Ready));
+        assert_eq!(asked, 2, "the first TooSlow was asked a second time");
         assert_eq!(adb.state, Some(phone::AdbState::Ready));
     }
 
@@ -3348,7 +3389,6 @@ mod tests {
         let mut asked = 0;
         let state = adb.look(
             Instant::now(),
-            false,
             true,
             false,
             || None,
@@ -3374,7 +3414,6 @@ mod tests {
         let mut look = |at: u64, moved: bool, forced: bool| {
             adb.look(
                 start + Duration::from_secs(at),
-                false,
                 moved,
                 forced,
                 || None,
@@ -3400,6 +3439,146 @@ mod tests {
         assert_eq!(asked.get(), 3, "less than a minute after it was asked");
         assert_eq!(look(80, false, false), None);
         assert_eq!(asked.get(), 4, "a minute later");
+    }
+
+    #[test]
+    fn an_adb_replaced_while_it_is_asked_is_asked_again() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let calls = std::cell::Cell::new(0);
+        let adb_now = || {
+            let n = calls.get();
+            calls.set(n + 1);
+            stamp("ours", if n == 0 { 1 } else { 2 })
+        };
+        let mut ask = || {
+            asked += 1;
+            phone::AdbState::Ready
+        };
+
+        let first = adb.look(now, false, false, adb_now, &mut ask);
+        let again = adb.look(
+            now + Duration::from_secs(2),
+            false,
+            false,
+            adb_now,
+            &mut ask,
+        );
+
+        assert_eq!(first, Some(phone::AdbState::Ready));
+        assert_eq!(asked, 2, "the adb changed while it was checked");
+        assert_eq!(again, None, "unchanged Ready sends nothing new");
+    }
+
+    #[test]
+    fn an_adb_blocked_later_while_a_phone_stays_listed_is_asked_again_after_a_minute() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let blocked = std::cell::Cell::new(false);
+        let mut ask = || {
+            asked += 1;
+            if blocked.get() {
+                phone::AdbState::CannotStart("Access is denied.".into())
+            } else {
+                phone::AdbState::Ready
+            }
+        };
+
+        let first = adb.look(now, false, false, || stamp("ours", 1), &mut ask);
+        blocked.set(true);
+        let again = adb.look(
+            now + Duration::from_secs(61),
+            false,
+            false,
+            || stamp("ours", 1),
+            &mut ask,
+        );
+
+        assert_eq!(first, Some(phone::AdbState::Ready));
+        assert_eq!(
+            asked, 2,
+            "unchanged files do not mean the same adb still starts"
+        );
+        assert_eq!(
+            again,
+            Some(phone::AdbState::CannotStart("Access is denied.".into()))
+        );
+    }
+
+    #[test]
+    fn an_adb_copied_in_by_hand_is_asked_again_at_once() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            if asked == 1 {
+                phone::AdbState::Missing
+            } else {
+                phone::AdbState::Ready
+            }
+        };
+
+        let first = adb.look(now, false, false, || None, &mut ask);
+        let again = adb.look(
+            now + Duration::from_secs(2),
+            false,
+            false,
+            || stamp("ours", 1),
+            &mut ask,
+        );
+
+        assert_eq!(first, Some(phone::AdbState::Missing));
+        assert_eq!(asked, 2);
+        assert_eq!(again, Some(phone::AdbState::Ready));
+    }
+
+    #[test]
+    fn a_phone_plugged_in_with_a_ready_adb_asks_nothing_within_the_minute() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            phone::AdbState::Ready
+        };
+        adb.look(now, true, false, || stamp("ours", 1), &mut ask);
+
+        let again = adb.look(
+            now + Duration::from_secs(10),
+            true,
+            false,
+            || stamp("ours", 1),
+            &mut ask,
+        );
+
+        assert_eq!(again, None);
+        assert_eq!(asked, 1, "a Ready answer stands for a minute");
+    }
+
+    #[test]
+    fn a_broken_adb_is_asked_again_when_a_device_comes_or_goes() {
+        let mut adb = AdbAsk::default();
+        let now = Instant::now();
+        let mut asked = 0;
+        let mut ask = || {
+            asked += 1;
+            phone::AdbState::Missing
+        };
+        adb.look(now, true, false, || None, &mut ask);
+
+        let again = adb.look(
+            now + Duration::from_secs(10),
+            true,
+            false,
+            || None,
+            &mut ask,
+        );
+
+        assert_eq!(again, None);
+        assert_eq!(asked, 2, "a device came or went while adb is not Ready");
     }
 
     fn summary(name: &str) -> Summary {

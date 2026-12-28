@@ -1513,6 +1513,8 @@ impl App {
                 }
                 app.scanning = false;
                 app.backups = r.unwrap_or_default();
+                // The drive may have been pulled out and be back.
+                app.merged_seen = None;
                 app.show_sizes();
                 if !app
                     .backups

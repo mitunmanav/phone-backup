@@ -49,7 +49,7 @@ pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use tar::fuzz_tar;
-pub use track::{Lookout, watch_phones};
+pub use track::{Found, Lookout, watch_phones};
 pub use wifi::{QR_WAIT, qr_code, qr_pair, wifi, wifi_result};
 
 /// What kind of device an ADB device is: TVs and watches also have USB debugging.

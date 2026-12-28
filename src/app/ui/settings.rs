@@ -1,3 +1,4 @@
+use super::device::checking_adb;
 use crate::*;
 
 /// Above Settings opened while a job runs.
@@ -254,14 +255,19 @@ impl App {
         plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(txt("Phone connection tool (adb)", 13.0, 600.0, t.ink));
-            let note = if self.adb_ok() {
-                "Found. Apps, contacts and messages can be backed up over USB debugging.".to_string()
-            } else if let Some(words) = self.adb_trouble() {
-                words
+            if self.adb_ok() && self.adb_checking {
+                checking_adb(ui);
             } else {
-                "Not found. Photos and files still back up in File transfer mode. Apps, contacts and messages need it.".to_string()
-            };
-            ui.add(egui::Label::new(txt(&note, 12.0, 400.0, t.muted)).wrap());
+                let note = if self.adb_ok() {
+                    "Found. Apps, contacts and messages can be backed up over USB debugging."
+                        .to_string()
+                } else if let Some(words) = self.adb_trouble() {
+                    words
+                } else {
+                    "Not found. Photos and files still back up in File transfer mode. Apps, contacts and messages need it.".to_string()
+                };
+                ui.add(egui::Label::new(txt(&note, 12.0, 400.0, t.muted)).wrap());
+            }
             ui.add_space(8.0);
             if !self.adb_ok() {
                 self.adb_missing(ui, t);

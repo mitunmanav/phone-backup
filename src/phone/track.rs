@@ -2,9 +2,9 @@
 //! adb server tells of each change to its list of devices (`host:track-devices`, on the
 //! connection `wire` speaks), and Windows tells when a device comes, starts or goes
 //! (`CM_Register_Notification`), as Linux does through nusb; the list is looked at again only
-//! then. While the adb server
-//! cannot be followed, the list is asked for every 2 seconds as before, adb.exe taking over
-//! (which starts the server again) the way every other command falls back.
+//! then. While the adb server cannot be followed, the list is asked for every 2 seconds only
+//! when this computer gives no news of devices, or adb is installed and not known to be broken;
+//! otherwise an adb may be copied in by hand, checked every minute.
 
 use crate::phone::adb::{adb_installed, server_ended};
 use crate::phone::link::Link;
@@ -32,6 +32,43 @@ const FOLLOW_EVERY: Duration = Duration::from_secs(1);
 
 /// How often a listed phone's battery is read again, as `devices::phone_state` keeps it.
 const BATTERY_EVERY: Duration = Duration::from_secs(20);
+
+/// How often to look again when adb is missing or cannot start and no phone is over adb: an
+/// adb copied in by hand is found then.
+const NO_ADB_EVERY: Duration = Duration::from_secs(60);
+
+/// What a look for phones found, for how long the watcher waits with no news.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Found {
+    /// A phone over adb is listed: its battery is read again in a while.
+    AdbPhone,
+    /// adb is missing or cannot start, and no phone over adb is listed.
+    NoAdb,
+    /// Nothing to look at again for: wait for news.
+    Nothing,
+}
+
+/// What woke the watcher while it waited for news.
+enum Woke {
+    Nudge(Nudge),
+    Timeout,
+    Gone,
+}
+
+/// Waits up to `wait` for a nudge, or until one comes when `wait` is None.
+fn wait_nudge(nudges: &Receiver<Nudge>, wait: Option<Duration>) -> Woke {
+    match wait {
+        Some(wait) => match nudges.recv_timeout(wait) {
+            Ok(nudge) => Woke::Nudge(nudge),
+            Err(RecvTimeoutError::Timeout) => Woke::Timeout,
+            Err(RecvTimeoutError::Disconnected) => Woke::Gone,
+        },
+        None => match nudges.recv() {
+            Ok(nudge) => Woke::Nudge(nudge),
+            Err(_) => Woke::Gone,
+        },
+    }
+}
 
 /// What the window holds of the phone watcher: it says when a job is using the phone (the
 /// watcher does not look meanwhile) and when to look again.
@@ -88,12 +125,19 @@ impl Lookout {
     }
 }
 
+/// Whether, while the adb server cannot be followed, to ask for the list every [`ASK_EVERY`]:
+/// always when this computer gives no news of devices, else only when adb is installed and not
+/// known to be broken. TooSlow is not known broken: a slow adb is one that is starting.
+fn ask_often(found: Found, device_news: bool, adb_there: bool) -> bool {
+    !device_news || (adb_there && found != Found::NoAdb)
+}
+
 /// Watches for phones on a thread of its own. `look` is called with a way to get adb's list
-/// of devices each time something may have changed, and says whether to look again in a while
-/// with no news (to read a battery again), or None once the window no longer listens.
+/// of devices each time something may have changed, and says what it found, for how soon to
+/// look again with no news, or None once the window no longer listens.
 pub fn watch_phones(
     lookout: &Lookout,
-    look: impl FnMut(&dyn Fn() -> Option<String>) -> Option<bool> + Send + 'static,
+    look: impl FnMut(&dyn Fn() -> Option<String>) -> Option<Found> + Send + 'static,
 ) {
     let Some(nudges) = lookout.rx.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
@@ -102,24 +146,31 @@ pub fn watch_phones(
     let device_news = on_device_change(tx.clone());
     std::thread::spawn(move || {
         let link = Link::local();
-        // While the server cannot be followed, adb.exe is asked every 2 seconds, which starts
-        // the server again. With no adb.exe nothing can start one, so only a device coming or
-        // going brings a look, unless Windows gives no such news.
-        let ask_every = move || adb_installed() || !device_news;
-        watch(&link, &tx, &nudges, ask_every, &std::thread::sleep, look);
+        let ask_every = move |found| ask_often(found, device_news, adb_installed());
+        watch(
+            &link,
+            &tx,
+            &nudges,
+            ask_every,
+            &std::thread::sleep,
+            &wait_nudge,
+            look,
+        );
     });
 }
 
 /// The watcher's loop, until `look` says the window is gone or the app ended the adb server.
 /// `ask_every` says whether to ask for the list every [`ASK_EVERY`] while the server cannot be
-/// followed. `pause` waits, between starts of following that came too fast.
+/// followed, `pause` waits between starts of following that came too fast, and `waiter` waits
+/// for news.
 fn watch(
     link: &Link,
     tx: &Sender<Nudge>,
     nudges: &Receiver<Nudge>,
-    ask_every: impl Fn() -> bool,
+    ask_every: impl Fn(Found) -> bool,
     pause: &dyn Fn(Duration),
-    mut look: impl FnMut(&dyn Fn() -> Option<String>) -> Option<bool>,
+    waiter: &dyn Fn(&Receiver<Nudge>, Option<Duration>) -> Woke,
+    mut look: impl FnMut(&dyn Fn() -> Option<String>) -> Option<Found>,
 ) {
     let mut following = false;
     let mut followed: Option<Instant> = None;
@@ -136,24 +187,22 @@ fn watch(
             followed = Some(Instant::now());
             following = follow(link, tx.clone());
         }
-        let Some(battery) = look(&|| link.devices()) else {
+        let Some(found) = look(&|| link.devices()) else {
             return;
         };
-        let wait = if !following && ask_every() {
+        let wait = if !following && ask_every(found) {
             Some(ASK_EVERY)
         } else {
-            battery.then_some(BATTERY_EVERY)
+            match found {
+                Found::AdbPhone => Some(BATTERY_EVERY),
+                Found::NoAdb => Some(NO_ADB_EVERY),
+                Found::Nothing => None,
+            }
         };
-        let first = match wait {
-            Some(wait) => match nudges.recv_timeout(wait) {
-                Ok(nudge) => Some(nudge),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => return,
-            },
-            None => match nudges.recv() {
-                Ok(nudge) => Some(nudge),
-                Err(_) => return,
-            },
+        let first = match waiter(nudges, wait) {
+            Woke::Nudge(nudge) => Some(nudge),
+            Woke::Timeout => None,
+            Woke::Gone => return,
         };
         // Plugging a phone in brings several pieces of news at once: one look covers them.
         for nudge in first.into_iter().chain(nudges.try_iter()) {
@@ -290,14 +339,48 @@ mod tests {
                 &link,
                 &tx,
                 &nudges,
-                || false,
+                |_| false,
                 &|wait| {
                     let _ = paused_tx.send(wait);
                 },
-                |list: &dyn Fn() -> Option<String>| seen_tx.send(list()).ok().map(|_| false),
+                &wait_nudge,
+                |list: &dyn Fn() -> Option<String>| {
+                    seen_tx.send(list()).ok().map(|_| Found::Nothing)
+                },
             );
         });
         (seen, starts, paused)
+    }
+
+    /// The time the watcher waits after one look that found `found`, with no sleeping: the wait
+    /// is recorded and the loop ends on its next look.
+    fn wait_after_one_look(
+        fake: &FakeServer,
+        found: Found,
+        device_news: bool,
+        adb_there: bool,
+    ) -> Option<Duration> {
+        let exe: Arc<FakeExe> = Arc::new(|_: &[String]| b"List of devices attached\n".to_vec());
+        let link = Link::faked(fake.server(), exe);
+        let (tx, nudges) = mpsc::channel();
+        let (waited_tx, waited) = mpsc::channel();
+        let looked = Arc::new(AtomicUsize::new(0));
+        let calls = looked.clone();
+        std::thread::spawn(move || {
+            watch(
+                &link,
+                &tx,
+                &nudges,
+                |found| ask_often(found, device_news, adb_there),
+                &|_| {},
+                &|_, wait| {
+                    let _ = waited_tx.send(wait);
+                    Woke::Timeout
+                },
+                move |_| (calls.fetch_add(1, Ordering::Relaxed) == 0).then_some(found),
+            );
+        });
+        waited.recv_timeout(Duration::from_secs(10)).unwrap()
     }
 
     #[test]
@@ -353,6 +436,74 @@ mod tests {
         let wait = paused.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(wait > Duration::from_millis(500), "{wait:?}");
         assert!(wait <= Duration::from_secs(1), "{wait:?}");
+    }
+
+    #[test]
+    fn the_wait_after_a_look_follows_what_was_found_with_and_without_news_and_adb() {
+        let followed = FakeServer::start(&[], true);
+        followed.fail_with(Fault::FollowEnds);
+        let unfollowed = FakeServer::start(&[], true);
+        unfollowed.fail_with(Fault::Nonsense);
+
+        for (found, want) in [
+            (Found::AdbPhone, Some(Duration::from_secs(20))),
+            (Found::NoAdb, Some(Duration::from_secs(60))),
+            (Found::Nothing, None),
+        ] {
+            assert_eq!(
+                wait_after_one_look(&followed, found, true, true),
+                want,
+                "server followed, {found:?}"
+            );
+        }
+
+        let secs = |n: Option<u64>| n.map(Duration::from_secs);
+        for (news, adb, cases) in [
+            (
+                true,
+                true,
+                [
+                    (Found::AdbPhone, secs(Some(2))),
+                    (Found::NoAdb, secs(Some(60))),
+                    (Found::Nothing, secs(Some(2))),
+                ],
+            ),
+            (
+                true,
+                false,
+                [
+                    (Found::AdbPhone, secs(Some(20))),
+                    (Found::NoAdb, secs(Some(60))),
+                    (Found::Nothing, None),
+                ],
+            ),
+            (
+                false,
+                true,
+                [
+                    (Found::AdbPhone, secs(Some(2))),
+                    (Found::NoAdb, secs(Some(2))),
+                    (Found::Nothing, secs(Some(2))),
+                ],
+            ),
+            (
+                false,
+                false,
+                [
+                    (Found::AdbPhone, secs(Some(2))),
+                    (Found::NoAdb, secs(Some(2))),
+                    (Found::Nothing, secs(Some(2))),
+                ],
+            ),
+        ] {
+            for (found, want) in cases {
+                assert_eq!(
+                    wait_after_one_look(&unfollowed, found, news, adb),
+                    want,
+                    "server not followed, {found:?}, news={news}, adb={adb}"
+                );
+            }
+        }
     }
 
     #[test]

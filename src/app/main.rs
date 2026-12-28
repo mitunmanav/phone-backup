@@ -702,6 +702,8 @@ struct App {
     /// The backup whose merged contacts file was looked for, and whether it is there (None
     /// while it is looked for): looked for once, off the window's thread.
     merged_seen: Option<(PathBuf, Option<bool>)>,
+    /// The number of that look: an answer to an earlier one is not taken.
+    merged_asked: u64,
     /// Groups of identical files, the rows of the list showing them, and what the search could
     /// not read in the backup.
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
@@ -911,6 +913,8 @@ impl App {
         {
             // Looks for phones each time adb or Windows says a device changed, except while a
             // job is using a phone or adb is being downloaded.
+            app.adb_checking = true;
+            app.lookout.ask_adb();
             let (tx, ctx, lookout) = (app.tx.clone(), ctx.clone(), app.lookout.clone());
             // The window hears only of changes, so it stays asleep while nothing happens.
             let mut looker = jobs::Looker::default();
@@ -925,7 +929,7 @@ impl App {
                         open = false;
                     }
                 };
-                let there = looker.look(
+                let found = looker.look(
                     busy,
                     forced,
                     || phone::detect_in(list()),
@@ -933,7 +937,7 @@ impl App {
                     phone::adb_state,
                     &mut send,
                 );
-                open.then_some(there)
+                open.then_some(found)
             });
         }
         // Plain copies of locked files left by a run that crashed or was killed, and archives
@@ -968,6 +972,8 @@ impl App {
             for word in app.apply_fixture(ctx, &spec) {
                 eprintln!("PB_FIXTURE: unknown word {word:?}");
             }
+            // A fixture ignores Msg::Adb, so no answer would end "Checking adb…".
+            app.adb_checking &= app.fixture == Fixture::Real;
         }
         app
     }
@@ -1123,6 +1129,7 @@ impl App {
             tool_msg: None,
             jpg_seen: None,
             merged_seen: None,
+            merged_asked: 0,
             dupes: None,
             ticked: HashSet::new(),
             free_pick: None,

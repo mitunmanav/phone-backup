@@ -1660,9 +1660,9 @@ fn personal_first(
         .collect();
     let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
     let mut held = Held::default();
-    drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
+    let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
     // Lines that could not be used are in no sum taken out, yet may name a file about to change.
-    if damaged {
+    if damaged && !wrote {
         write_sums(root, &sums).map_err(cannot)?;
     }
     let data = save_personal(phone, root, rec, picked, report);
@@ -1918,6 +1918,9 @@ mod tests {
         }
         fn connected(&self) -> bool {
             self.0.connected()
+        }
+        fn helper(&self, _: helper::Put, _: &dyn Fn(&str)) -> Result<Helper, String> {
+            Err("no helper in a unit test".into())
         }
     }
 
@@ -2654,6 +2657,81 @@ mod tests {
         }
         write_sums(dir.path(), &sums).unwrap();
         dir
+    }
+
+    /// How many disk steps `job` takes, cutting at each step in turn on a fresh folder from
+    /// `setup`.
+    fn disk_steps<T>(mut setup: impl FnMut() -> T, job: impl Fn(&T)) -> usize {
+        let mut n = 0;
+        loop {
+            let t = setup();
+            let (_, cut) = crate::disk::cut_off(n, crate::disk::After::Fails, || job(&t));
+            if !cut {
+                return n;
+            }
+            n += 1;
+        }
+    }
+
+    /// A damaged checksum list must be written once, with the damaged lines gone, not a second
+    /// time: a failed second write would leave the sums of the unchanged personal files out.
+    #[test]
+    fn a_damaged_checksum_list_is_written_once_before_personal_data() {
+        let steps = |damaged: bool| {
+            disk_steps(
+                move || {
+                    let dir = tempfile::tempdir().unwrap();
+                    let root = dir.path();
+                    fs::create_dir_all(root.join("data")).unwrap();
+                    let mut sums = BTreeMap::new();
+                    for (rel, body) in [
+                        ("data/contacts.txt", "contacts"),
+                        ("data/call_log.txt", "calls"),
+                    ] {
+                        let path = root.join(rel);
+                        fs::write(&path, body).unwrap();
+                        sums.insert(BackupRel::new(rel).unwrap(), sha256(&path).unwrap());
+                    }
+                    write_sums(root, &sums).unwrap();
+                    if damaged {
+                        let list = root.join(CHECKSUMS);
+                        let text = fs::read_to_string(&list).unwrap();
+                        fs::write(
+                            &list,
+                            format!(
+                                "{text}{}  files/gone.jpg\n{}  files/gone.jpg\n",
+                                "1".repeat(64),
+                                "2".repeat(64)
+                            ),
+                        )
+                        .unwrap();
+                    }
+                    let rec = Recorder::start(root, "test").unwrap();
+                    let disk = Disk::read(root);
+                    let sums = read_sums(root);
+                    (dir, rec, disk, sums)
+                },
+                move |(dir, rec, disk, sums)| {
+                    let phone = Tagged(FakePhone::new(&[]));
+                    let _ = personal_first(
+                        &phone,
+                        dir.path(),
+                        (sums.clone(), damaged),
+                        disk,
+                        rec,
+                        ([true, false, false, false], false),
+                        &|_| {},
+                    );
+                },
+            )
+        };
+
+        let (good, damaged) = (steps(false), steps(true));
+        assert_eq!(
+            damaged - good,
+            4,
+            "only the copy of the old damaged file adds a write: damaged {damaged}, good {good}"
+        );
     }
 
     #[test]

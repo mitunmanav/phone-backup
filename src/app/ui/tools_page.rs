@@ -559,10 +559,11 @@ impl App {
                         self.tool_result("contacts"),
                         Some(Ok(m)) if !m.starts_with("Removed")
                     );
-                    let holds_merged = folder
-                        .as_deref()
-                        .and_then(|f| self.merged_file(f))
-                        .unwrap_or(just_merged);
+                    let seen = folder.as_deref().and_then(|f| self.merged_file(f));
+                    let holds_merged = seen.unwrap_or(just_merged);
+                    // Off until it is known: a press begun on one button must not end on the
+                    // other, drawn in its place when the answer comes.
+                    let can = can && seen.is_some();
                     let mut merge = false;
                     if holds_merged && let Some(f) = &folder {
                         let data = f.join("data");
@@ -895,15 +896,14 @@ impl App {
             _ => {}
         }
         self.merged_seen = Some((folder.to_path_buf(), None));
-        let (looked, merged) = (
-            folder.to_path_buf(),
-            folder.join("data").join(tools::MERGED),
-        );
+        self.merged_asked += 1;
+        let asked = self.merged_asked;
+        let merged = folder.join("data").join(tools::MERGED);
         self.later(
             move || store::stored(&merged).is_some(),
             move |app, r| {
-                if let Some((f, seen)) = &mut app.merged_seen
-                    && *f == looked
+                if asked == app.merged_asked
+                    && let Some((_, seen)) = &mut app.merged_seen
                 {
                     *seen = Some(r.unwrap_or(false));
                 }
@@ -1375,6 +1375,18 @@ mod tests {
 
     /// The labels of the buttons the Tools page draws for Fix contacts.
     fn contact_buttons(app: &mut crate::App) -> Vec<String> {
+        let nodes = contact_nodes(app).into_iter();
+        nodes.map(|(label, _)| label).collect()
+    }
+
+    /// Whether "Merge duplicates" is off, or None when it is not drawn.
+    fn contact_merge_is_off(app: &mut crate::App) -> Option<bool> {
+        let mut nodes = contact_nodes(app).into_iter();
+        nodes.find(|(l, _)| l == "Merge duplicates").map(|n| n.1)
+    }
+
+    /// The buttons the Tools page draws for Fix contacts: each label, and whether it is off.
+    fn contact_nodes(app: &mut crate::App) -> Vec<(String, bool)> {
         let ctx = app.ctx.clone();
         ctx.enable_accesskit();
         let t = tokens(false);
@@ -1393,7 +1405,7 @@ mod tests {
         nodes
             .into_iter()
             .filter(|(_, n)| n.role() == egui::accesskit::Role::Button)
-            .filter_map(|(_, n)| n.label().map(str::to_string))
+            .filter_map(|(_, n)| Some((n.label()?.to_string(), n.is_disabled())))
             .collect()
     }
 
@@ -1480,6 +1492,36 @@ mod tests {
         let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
         app.on_event(ev);
         assert_eq!(app.merged_file(&with), Some(true));
+    }
+
+    #[test]
+    fn a_late_answer_to_an_earlier_look_is_not_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        contacts_backup(folder);
+        let mut app = contacts_app(folder, &[folder]);
+        assert_eq!(app.merged_file(folder), None);
+        let early = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+
+        fs::write(folder.join("data").join(tools::MERGED), "merged").unwrap();
+        app.merged_seen = None;
+        assert_eq!(app.merged_file(folder), None, "looked at again");
+        let late = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(late);
+        app.on_event(early);
+
+        assert_eq!(app.merged_file(folder), Some(true));
+    }
+
+    #[test]
+    fn the_merge_is_off_until_the_merged_file_was_looked_for() {
+        let dir = tempfile::tempdir().unwrap();
+        contacts_backup(dir.path());
+        let mut app = contacts_app(dir.path(), &[dir.path()]);
+
+        assert_eq!(contact_merge_is_off(&mut app), Some(true));
+        assert!(!merged_file(&mut app, dir.path()));
+        assert_eq!(contact_merge_is_off(&mut app), Some(false));
     }
 
     #[test]

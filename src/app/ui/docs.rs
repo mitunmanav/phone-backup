@@ -1,4 +1,4 @@
-use super::device::BRANDS;
+use super::device::{BRANDS, checking_adb};
 use crate::*;
 
 impl App {
@@ -307,7 +307,9 @@ impl App {
                 ui.add(egui::Label::new(big("Apps and messages need adb")).wrap());
                 ui.add(egui::Label::new("Photos, videos and files back up without it. For apps, contacts, messages and the calendar, the app uses adb, Google's free tool for Android phones.").wrap());
                 ui.add_space(4.0);
-                if self.adb_ok() {
+                if self.adb_ok() && self.adb_checking {
+                    checking_adb(ui);
+                } else if self.adb_ok() {
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label("adb is ready on this computer.");
