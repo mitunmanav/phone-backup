@@ -1826,7 +1826,7 @@ impl App {
     pub(crate) fn unlocked(&mut self, job: Option<Rerun>) {
         let Some(job) = job else { return };
         match &job {
-            Rerun::Job(Job::Backup) | Rerun::Backup(_) => {}
+            Rerun::Job(Job::Backup) | Rerun::Backup(_) | Rerun::Transfer(_) => {}
             Rerun::ByItself(by) => {
                 // The user is here now: the folder's used-up tries do not hold this backup back.
                 self.auto_tries.remove(&by.look.root);
@@ -1834,8 +1834,17 @@ impl App {
             Rerun::Job(_) => return,
         }
         if self.busy.load(Ordering::Relaxed) {
-            if self.again.is_none() {
-                self.again = Some(job);
+            match (self.again.as_mut(), job) {
+                (Some(Rerun::Backup(waiting)), Rerun::Backup(by)) => {
+                    for a in by.answers {
+                        if !waiting.answers.contains(&a) {
+                            waiting.answers.push(a);
+                        }
+                    }
+                }
+                (Some(Rerun::Job(Job::Backup)), job @ Rerun::Backup(_)) => self.again = Some(job),
+                (None, job) => self.again = Some(job),
+                _ => {}
             }
         } else {
             self.run_unlocked(job);
@@ -1850,6 +1859,9 @@ impl App {
             Rerun::Backup(by) => {
                 self.start_with_answers(self.dest.clone(), self.pick.clone(), by.answers.clone())
             }
+            Rerun::Transfer(by) => {
+                self.run_transfer_answers(by.plan, by.space_unknown_ok, by.answers)
+            }
             Rerun::ByItself(by) => {
                 if !self.has_adb_phone(&by.serial) {
                     self.auto_said = Some(auto::Wait::Gone.words(&by.model));
@@ -1861,18 +1873,29 @@ impl App {
         }
     }
 
-    /// Takes the user's yes or no about `folder` and starts the backup again with it.
+    /// Takes the user's yes or no about `folder` and starts the backup or transfer again with it.
     pub(crate) fn answer_folder(&mut self, folder: FolderAsk, yes: bool) {
         // The backup starts again, and asks again about another phone's folder.
         self.asks_waiting.retain(|a| !matches!(a, Ask::Folder(..)));
         let mut answers = folder.answers;
+        let q = folder.question;
         answers.push(backup::FolderAnswer {
-            phone: folder.question.phone,
-            model: folder.question.model,
-            folder: folder.question.folder,
+            phone: q.phone,
+            model: q.model,
+            android_id: q.android_id,
+            phone_id: q.phone_id,
+            folder: q.folder,
             yes,
         });
-        self.unlocked(Some(Rerun::Backup(Box::new(BackupRerun { answers }))));
+        match folder.retry {
+            FolderRetry::Backup => {
+                self.unlocked(Some(Rerun::Backup(Box::new(BackupRerun { answers }))));
+            }
+            FolderRetry::Transfer(mut run) => {
+                run.answers = answers;
+                self.unlocked(Some(Rerun::Transfer(run)));
+            }
+        }
     }
 
     /// Asks for the backup's password when reading what the job needs takes one not yet
@@ -2481,10 +2504,14 @@ mod tests {
                 question: job::FolderQuestion {
                     phone: "R58M".into(),
                     model: "Pixel 8".into(),
+                    mtp: false,
+                    android_id: Some("a1".into()),
+                    phone_id: None,
                     folder: folder.to_path_buf(),
                     last_backup: Some("2026-12-27".into()),
                 },
                 answers: Vec::new(),
+                retry: FolderRetry::Backup,
             },
             false,
         ));

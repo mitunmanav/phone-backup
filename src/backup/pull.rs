@@ -6,7 +6,7 @@ use crate::backup::Job;
 use crate::backup::listing::parse_stat;
 use crate::backup::local::{pulling, pulling_next, system_time};
 use crate::disk::{BackupRel, BackupRoot, Staged};
-use crate::job::{JobError, Msg, hold};
+use crate::job::{JobError, Msg, hold_phone};
 use crate::password::crypt;
 use crate::phone::{Device, Landed, Listed};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -203,8 +203,8 @@ pub(crate) fn pull(
             let came = coming
                 .take()
                 .map(|it| it.join().unwrap_or_else(|e| std::panic::resume_unwind(e)));
-            if hold() {
-                out.stop = Some(JobError::Stopped);
+            if let Some(why) = hold_phone(phone) {
+                out.stop = Some(why);
                 break;
             }
             if came.is_none() {
@@ -244,7 +244,9 @@ pub(crate) fn pull(
                 let cancel = crate::job::Cancel::current();
                 coming = Some(s.spawn(move || {
                     let _job = cancel.enter();
-                    (!hold()).then(|| bring(phone, &next.jobs, next_stage))
+                    hold_phone(phone)
+                        .is_none()
+                        .then(|| bring(phone, &next.jobs, next_stage))
                 }));
             }
             if !place(unit, ready, &mut out) {

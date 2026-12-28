@@ -54,7 +54,7 @@ const SHARED_SERIALS: [&str; 8] = [
     "????????",
 ];
 
-const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share, and File transfer mode cannot tell such phones apart: another phone of the same model backed up here this way would share this folder. Turn on USB debugging to keep their backups apart.";
+const SHARED_SERIAL: &str = "This phone gives a serial number that many phones share and did not take Phone Backup's ID file, so the next backup in File transfer mode will ask again whether this folder is this phone's. Turn on USB debugging to keep their backups apart.";
 
 /// True when `serial` is one that many phones give, or none.
 pub(crate) fn shared_serial(serial: &str) -> bool {
@@ -268,7 +268,12 @@ async fn backup_mtp(
     let on_phone = read_tag(&device).await?;
     let answers: Vec<(PathBuf, bool)> = answers
         .iter()
-        .filter(|a| a.phone == phone_key && a.model == info.model)
+        .filter(|a| {
+            a.phone == phone_key
+                && a.model == info.model
+                && a.android_id.is_none()
+                && a.phone_id == on_phone
+        })
         .map(|a| (a.folder.clone(), a.yes))
         .collect();
     let chosen = match tag::choose(
@@ -285,6 +290,9 @@ async fn backup_mtp(
             report(Msg::AskFolder(FolderQuestion {
                 phone: phone_key,
                 model: info.model.clone(),
+                mtp: true,
+                android_id: None,
+                phone_id: on_phone.clone(),
                 folder: folder.clone(),
                 last_backup: tag::last_backup(&folder),
             }));
@@ -299,10 +307,6 @@ async fn backup_mtp(
         return Err(NEW_FOLDER_NEEDS_ID.into());
     }
     let mut notes = Vec::new();
-    // Until the phone holds an ID, phones that share a serial number cannot be told apart.
-    if shared && chosen.to_phone {
-        notes.push(SHARED_SERIAL.to_string());
-    }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
         return Err(JobError::Locked.into());
@@ -325,6 +329,11 @@ async fn backup_mtp(
     // The folder takes the ID only once the phone holds it: an ID only the folder holds would
     // keep the phone out of it.
     let held = held_early || !chosen.to_phone || put_tag(&device, &chosen.tag).await;
+    // Without the phone's ID, another phone sharing the serial number could share the folder:
+    // the next backup has to ask again.
+    if shared && chosen.to_phone && !held {
+        notes.push(SHARED_SERIAL.to_string());
+    }
     if chosen.to_phone {
         notes.push(
             if held {

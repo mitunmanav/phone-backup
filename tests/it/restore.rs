@@ -3,16 +3,18 @@
 
 use crate::common::{
     Asked, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
+    wait_until_paused,
 };
-use phone_backup::backup::{ID_PUT_BACK, Pick, adb_backup, update_sums};
+use phone_backup::backup::{FolderAnswer, ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
-use phone_backup::job::Msg;
+use phone_backup::job::{Cancel, FolderQuestion, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
-use phone_backup::phone::{Device, LINE};
+use phone_backup::phone::{Device, LINE, stay_awake};
 use phone_backup::restore::{
     Part, Row, SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
-    restore_apps, restore_files, restore_version, take_over, transfer_check, transfer_now,
+    restore_apps, restore_files, restore_version, take_over, transfer_check,
+    transfer_check_answers, transfer_now, transfer_now_answers,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -2293,6 +2295,120 @@ fn a_file_changed_after_the_check_makes_the_transfer_ask_for_a_new_check() {
     assert!(new.pushed().is_empty());
 }
 
+const SHARED_SERIAL: &str = "0123456789ABCDEF";
+
+fn answered(question: &FolderQuestion, yes: bool) -> FolderAnswer {
+    FolderAnswer {
+        phone: question.phone.clone(),
+        model: question.model.clone(),
+        android_id: question.android_id.clone(),
+        phone_id: question.phone_id.clone(),
+        folder: question.folder.clone(),
+        yes,
+    }
+}
+
+#[test]
+fn a_transfer_check_goes_on_with_the_answer_to_its_folder_question() {
+    let dest = folder();
+    let old = FakePhone::named("adb-old", SHARED_SERIAL);
+    old.set_android_id("");
+    old.refuse_id_file();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let old_folder = dest.path().join(format!("Old_{SHARED_SERIAL}"));
+    put(&old_folder, &[(phone_backup::backup::REPORT, "report")]);
+    let new = FakePhone::new();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &report,
+    );
+    assert!(made.is_none(), "{checked:?}");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    let answer = [answered(&asked[0], true)];
+
+    let (made, checked) = transfer_check_answers(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &answer,
+        &quiet,
+    );
+
+    assert!(checked.is_ok(), "{checked:?}");
+    assert_eq!(made.unwrap().0, old_folder);
+}
+
+#[test]
+fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::named("adb-new", SHARED_SERIAL);
+    new.set_android_id("");
+    new.refuse_id_file();
+    let old_folder = dest.path().join(format!("New_{SHARED_SERIAL}"));
+    put(&old_folder, &[(phone_backup::backup::REPORT, "report")]);
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (source, ran) = made.unwrap();
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+    let failed = transfer_now(
+        (&new, "New"),
+        dest.path(),
+        &source,
+        &ran,
+        files_only(),
+        true,
+        &report,
+    );
+    assert!(failed.is_err(), "the safety backup asks first");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].folder, old_folder);
+    let answer = [answered(&asked[0], true)];
+
+    let (said, failed) = transfer_now_answers(
+        (&new, "New"),
+        dest.path(),
+        (&source, &ran),
+        files_only(),
+        true,
+        &answer,
+        &quiet,
+    )
+    .unwrap_or_else(|e| panic!("the safety backup goes on: {e}"));
+
+    assert!(said.starts_with("Safety backup of New saved in"), "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/Camera/a.jpg").as_deref(),
+        Some(&b"photo a"[..])
+    );
+    let _ = failed;
+}
+
 #[test]
 fn a_transfer_to_an_unplugged_phone_backs_up_nothing() {
     let dest = folder();
@@ -3970,4 +4086,289 @@ fn a_personal_restore_cut_short_adds_only_the_rest_when_run_again() {
     assert_eq!(new.calls(), old.calls());
     assert_eq!(new.events(), old.events());
     assert_eq!(new.texts(), old.texts());
+}
+
+/// Runs `job` on a thread under `cancel`, paused before it starts, and while it waits swaps in
+/// another phone, then resumes it.
+fn restore_paused<T: Send>(
+    cancel: &Cancel,
+    phone: &FakePhone,
+    other: &FakePhone,
+    job: impl FnOnce() -> T + Send,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    cancel.pause(true);
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = job();
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(cancel, &done_rx);
+        phone.swap_with(other);
+        cancel.pause(false);
+        handle.join().expect("the restore thread")
+    })
+}
+
+#[test]
+fn another_phone_at_resume_ends_a_paused_file_restore_without_writing_to_it() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let phone = FakePhone::new();
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        restore_files(&phone, &root, None, None, false, &quiet)
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+    assert!(phone.pushed().is_empty(), "{:?}", phone.pushed());
+    assert!(phone.folders().is_empty(), "{:?}", phone.folders());
+}
+
+#[test]
+fn another_phone_at_resume_ends_a_paused_apps_restore_and_installs_nothing() {
+    let dest = folder();
+    let root = apps_backed_up(dest.path());
+    let phone = FakePhone::new();
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        restore_apps(&phone, &root, None, false, &quiet)
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert!(phone.installed().is_empty(), "{:?}", phone.installed());
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+}
+
+#[test]
+fn another_phone_at_resume_ends_a_paused_personal_restore_and_adds_nothing() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let phone = FakePhone::with_helper();
+    let other = FakePhone::with_helper();
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+    let pick = Pick {
+        personal: [true, false, false, false],
+        ..personal_only()
+    };
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        restore_version(&phone, "Pixel", &root, pick, None, None, false, &quiet)
+    });
+
+    let another = JobError::AnotherPhone.to_string();
+    assert!(ended.unwrap_err().contains(&another));
+    assert!(phone.contacts().is_empty(), "{:?}", phone.contacts());
+    assert!(phone.texts().is_empty(), "{:?}", phone.texts());
+}
+
+#[test]
+fn another_phone_at_resume_with_another_id_file_ends_a_file_restore() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let phone = FakePhone::new();
+    phone.set_id_file("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let other = FakePhone::new();
+    other.set_id_file("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        restore_files(&phone, &root, None, None, false, &quiet)
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+}
+
+#[test]
+fn a_phone_that_does_not_answer_at_resume_counts_as_disconnected() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let phone = FakePhone::new();
+    let cancel = Cancel::new();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    cancel.pause(true);
+
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = restore_files(&phone, &root, None, None, false, &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        phone.unplug();
+        cancel.pause(false);
+        handle.join().expect("the restore thread")
+    });
+
+    let err = ended.unwrap_err();
+    let another = JobError::AnotherPhone.to_string();
+    assert!(err.contains("The phone was disconnected"), "{err}");
+    assert!(!err.contains(&another), "{err}");
+}
+
+#[test]
+fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let phone = FakePhone::new();
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+    cancel.pause(true);
+    let (paused_tx, paused_rx) = std::sync::mpsc::channel();
+    let report = |m: Msg| {
+        if matches!(&m, Msg::Progress { now, .. } if now == "/sdcard/Documents") {
+            cancel.pause(true);
+            let _ = paused_tx.send(());
+        }
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = restore_files(&phone, &root, None, None, false, &report);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        cancel.pause(false);
+        paused_rx.recv().unwrap();
+        wait_until_paused(&cancel, &done_rx);
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the restore thread")
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert!(!phone.paths().iter().any(|p| p.contains("Documents")));
+}
+
+#[test]
+fn a_phone_swapped_when_pause_is_pressed_in_a_message_is_caught() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let phone = FakePhone::new();
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+    let swapped = std::cell::Cell::new(false);
+    let report = |m: Msg| {
+        if matches!(&m, Msg::Progress { now, .. } if !now.is_empty()) && !swapped.replace(true) {
+            cancel.pause(true);
+            phone.swap_with(&other);
+            let c = cancel.clone();
+            std::thread::spawn(move || {
+                while c.waiting() == 0 {
+                    std::thread::yield_now();
+                }
+                c.pause(false);
+            });
+        }
+    };
+    let _job = cancel.enter();
+
+    let ended = restore_files(&phone, &root, None, None, false, &report);
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert!(phone.paths().is_empty(), "{:?}", phone.paths());
+}
+
+#[test]
+fn another_phone_at_resume_keeps_the_airplane_mark_for_the_right_phone() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.airplane_mode(false);
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    other.airplane_mode(true);
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        take_over(&phone, marks.path(), false, &quiet, || {
+            restore_version(
+                &phone,
+                "Pixel",
+                &root,
+                files_only(),
+                None,
+                None,
+                false,
+                &quiet,
+            )
+        })
+    });
+
+    let another = JobError::AnotherPhone.to_string();
+    assert!(ended.unwrap_err().contains(&another));
+    assert_eq!(phone.airplane_on(), Some(true));
+    assert!(marked(marks.path(), phone.serial()));
+}
+
+#[test]
+fn another_phone_at_resume_keeps_the_stay_awake_mark_for_the_right_phone() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let marks = folder();
+    let phone = FakePhone::new();
+    phone.set_stay_on(Some(2));
+    let other = FakePhone::new();
+    other.set_android_id("a1b2c3d4e5f60002");
+    other.set_stay_on(Some(1));
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        let _awake = stay_awake(&phone, marks.path());
+        restore_files(&phone, &root, None, None, false, &quiet)
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert_eq!(phone.stay_on(), Some(1));
+    assert!(marks.path().join(phone.id()).exists());
+}
+
+#[test]
+fn swapping_one_phone_in_a_job_still_puts_stay_awake_back_on_the_other() {
+    let dest = folder();
+    let (_, root) = backed_up(dest.path());
+    let marks = folder();
+    let untouched = FakePhone::named("adb-from", "FROM0001");
+    untouched.set_stay_on(Some(2));
+    let phone = FakePhone::named("adb-to", "TO0001");
+    phone.set_stay_on(Some(2));
+    let other = FakePhone::named("adb-to", "TO0001");
+    other.set_android_id("a1b2c3d4e5f60002");
+    other.set_stay_on(Some(1));
+    let cancel = Cancel::new();
+
+    let ended = restore_paused(&cancel, &phone, &other, || {
+        let _awake = (
+            stay_awake(&untouched, marks.path()),
+            stay_awake(&phone, marks.path()),
+        );
+        restore_files(&phone, &root, None, None, false, &quiet)
+    });
+
+    assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
+    assert_eq!(phone.stay_on(), Some(1), "swapped phone is left alone");
+    assert_eq!(
+        untouched.stay_on(),
+        Some(2),
+        "the other phone gets its setting back"
+    );
+    assert!(!marks.path().join(untouched.id()).exists());
 }

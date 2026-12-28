@@ -4,8 +4,7 @@
 //! phones share. The ID keeps one phone's backups in one folder either way, and two phones'
 //! backups apart.
 
-use crate::backup::adb::PHONE_ID;
-use crate::backup::adb::backup_folder;
+use crate::backup::adb::{PHONE_ID, backup_folder_of};
 use crate::backup::mtp::shared_serial;
 use crate::disk::{self, BackupRel, BackupRoot, write_whole};
 use crate::password::crypt;
@@ -79,12 +78,14 @@ pub(crate) struct Folder {
     pub to_phone: bool,
 }
 
-/// The user's answer about one folder for one phone (its adb serial or MTP location id, and
-/// model) in one job only.
+/// The user's answer about one folder for one phone (its adb serial or MTP location id, model,
+/// Android ID and ID file's value) in one job only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderAnswer {
     pub phone: String,
     pub model: String,
+    pub android_id: Option<String>,
+    pub phone_id: Option<String>,
     pub folder: PathBuf,
     pub yes: bool,
 }
@@ -162,8 +163,17 @@ fn same_model(a: &str, b: &str) -> bool {
     plain(a) == plain(b)
 }
 
+/// True for a plain folder in `dest` that is neither a link nor an unpacking folder.
+fn usable_folder(dir: &Path) -> bool {
+    let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
+        return false;
+    };
+    !disk::is_staging(&name) && disk::is_plain_dir(dir)
+}
+
 /// The folder in `dest` that holds the ID `tag` for a phone of model `model`, under any name.
-fn find(dest: &Path, tag: &str, model: &str) -> Result<Option<PathBuf>, String> {
+/// When several hold it, the one named `name` is taken, else the first.
+fn find(dest: &Path, name: &str, tag: &str, model: &str) -> Result<Option<PathBuf>, String> {
     let Ok(entries) = fs::read_dir(dest) else {
         return Ok(None);
     };
@@ -173,15 +183,25 @@ fn find(dest: &Path, tag: &str, model: &str) -> Result<Option<PathBuf>, String> 
         .filter(|p| p.is_dir())
         .collect();
     dirs.sort();
+    let mut found = Vec::new();
     for dir in dirs {
+        if !usable_folder(&dir) {
+            continue;
+        }
         if let Some((held, held_model)) = tag_of(&dir)?
             && held == tag
             && same_model(&held_model, model)
         {
-            return Ok(Some(dir));
+            found.push(dir);
         }
     }
-    Ok(None)
+    if let Some(named) = found
+        .iter()
+        .find(|dir| dir.file_name().is_some_and(|n| n == name))
+    {
+        return Ok(Some(named.clone()));
+    }
+    Ok(found.into_iter().next())
 }
 
 /// One folder in `dest`, among those of ours with no phone ID, whose phone ID is `android_id`.
@@ -199,10 +219,7 @@ fn find_renamed(
     dirs.sort();
     let mut found = Vec::new();
     for dir in dirs {
-        let Some(name) = dir.file_name().map(|n| n.to_string_lossy().into_owned()) else {
-            continue;
-        };
-        if disk::is_staging(&name) || !disk::is_plain_dir(&dir) {
+        if !usable_folder(&dir) {
             continue;
         }
         if !crate::library::is_ours(&dir) || crate::library::saved(&dir).is_none() {
@@ -252,8 +269,10 @@ pub(crate) fn choose(
     shared: bool,
     answers: &[(PathBuf, bool)],
 ) -> Result<Chosen, String> {
+    let first = BackupRel::new(name)
+        .ok_or_else(|| format!("{name} cannot be the name of a backup folder."))?;
     if let Some(tag) = on_phone
-        && let Some(root) = find(dest, tag, model)?
+        && let Some(root) = find(dest, name, tag, model)?
     {
         return Ok(Chosen::Folder(Folder {
             root,
@@ -261,8 +280,6 @@ pub(crate) fn choose(
             to_phone: false,
         }));
     }
-    let first = BackupRel::new(name)
-        .ok_or_else(|| format!("{name} cannot be the name of a backup folder."))?;
     for n in 1.. {
         let dir = match n {
             1 => dest.at(&first),
@@ -332,8 +349,9 @@ pub const ID_PUT_BACK: &str = "Phone Backup put its small ID file back on the ph
 /// serial number, that serial number is not one many phones share, and no second folder beside
 /// it shows another phone giving it too. Says so when it did.
 pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<&'static str> {
-    let name = backup_folder(phone, model).ok()?;
-    if shared_serial(&phone.id()) {
+    let id = phone.id();
+    let name = backup_folder_of(phone, &id, model).ok()?;
+    if shared_serial(&id) {
         return None;
     }
     let dest = root.parent()?;
@@ -1053,21 +1071,53 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_that_is_not_ours_or_is_unpacking_or_a_link_is_not_an_old_backup() {
+    fn a_folder_that_is_not_ours_is_not_an_old_backup() {
         let dest = tempfile::tempdir().unwrap();
-        // Not a backup of ours: it holds phone-id.txt but no files, apps or data.
         let not_ours = dest.path().join("Not ours");
         fs::create_dir_all(&not_ours).unwrap();
         fs::write(not_ours.join(PHONE_ID), "a1\n").unwrap();
         fs::write(not_ours.join("report.txt"), "report").unwrap();
-        // An unpacking folder.
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
+    }
+
+    #[test]
+    fn an_unpacking_folder_is_not_an_old_backup() {
+        let dest = tempfile::tempdir().unwrap();
         let staging = dest.path().join(".phone-backup-1-open-ab.part");
         fs::create_dir_all(staging.join("files")).unwrap();
         fs::write(staging.join(PHONE_ID), "a1\n").unwrap();
         fs::write(staging.join("report.txt"), "report").unwrap();
-        // A link to an old backup.
-        let real = old_backup(dest.path().join("real").as_path(), "Real", "a1");
-        fs::create_dir_all(dest.path().join("real")).unwrap();
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            None,
+            Some("a1"),
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
+    }
+
+    #[test]
+    fn a_link_to_an_old_backup_is_not_an_old_backup() {
+        let dest = tempfile::tempdir().unwrap();
+        let real_parent = dest.path().join("real");
+        fs::create_dir_all(&real_parent).unwrap();
+        let real = old_backup(&real_parent, "Real", "a1");
         let linked = dest.path().join("Linked");
         crate::disk::link_folder(&real, &linked);
 
@@ -1082,6 +1132,61 @@ mod tests {
         ));
 
         assert_eq!(name(&f), "Note_0123");
+    }
+
+    #[test]
+    fn the_phones_id_in_a_link_or_unpacking_folder_is_not_its_folder() {
+        let dest = tempfile::tempdir().unwrap();
+        let real_parent = dest.path().join("real");
+        fs::create_dir_all(&real_parent).unwrap();
+        let real = real_parent.join("Real");
+        mark(&real, A, "Note").unwrap();
+        crate::disk::link_folder(&real, &dest.path().join("Linked"));
+        mark(&dest.path().join(".phone-backup-1-open-ab.part"), A, "Note").unwrap();
+
+        let f = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(A),
+            None,
+            false,
+            &[],
+        ));
+
+        assert_eq!(name(&f), "Note_0123");
+        assert!(!f.to_phone);
+    }
+
+    #[test]
+    fn several_folders_with_the_id_take_the_named_one_else_the_first() {
+        let dest = tempfile::tempdir().unwrap();
+        mark(&dest.path().join("A old"), A, "Note").unwrap();
+        mark(&dest.path().join("Note_0123"), A, "Note").unwrap();
+
+        let named = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(A),
+            None,
+            false,
+            &[],
+        ));
+        assert_eq!(name(&named), "Note_0123");
+
+        fs::remove_dir_all(dest.path().join("Note_0123")).unwrap();
+        mark(&dest.path().join("B old"), A, "Note").unwrap();
+        let first = folder_of(choose(
+            dest.path(),
+            "Note_0123",
+            "Note",
+            Some(A),
+            None,
+            false,
+            &[],
+        ));
+        assert_eq!(name(&first), "A old");
     }
 
     #[test]

@@ -39,6 +39,19 @@ fn adb_serials(phones: &[Phone]) -> Vec<String> {
         .collect()
 }
 
+/// The File transfer phones in `phones` (name and serial), sorted to compare across looks.
+fn mtp_phones(phones: &[Phone]) -> Vec<(String, Option<String>)> {
+    let mut out: Vec<_> = phones
+        .iter()
+        .filter_map(|p| match p {
+            Phone::Mtp { name, serial } => Some((name.clone(), serial.clone())),
+            _ => None,
+        })
+        .collect();
+    out.sort();
+    out
+}
+
 /// Whether a password question runs a backup once unlocked: a backup by hand or by itself does;
 /// questions that only unlock a backup for something else do not.
 fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
@@ -118,7 +131,9 @@ impl App {
             Msg::Phones(..) | Msg::Adb(..) if self.fixture != Fixture::Real => {}
             Msg::Phones(p) => {
                 let before = self.phones.as_deref().map(adb_serials);
+                let before_mtp = self.phones.as_deref().map(mtp_phones);
                 let now = adb_serials(&p);
+                let now_mtp = mtp_phones(&p);
                 let plugged = auto::arrived(before.as_deref(), &now);
                 // Words go once none of the phones listed before is still here; "More than one
                 // phone" also goes once at most one is left. This runs before `plugged_in`, so
@@ -141,6 +156,29 @@ impl App {
                     && !now.contains(serial)
                 {
                     self.adb_folders = None;
+                }
+                let gone = |q: &job::FolderQuestion| {
+                    if q.mtp {
+                        now_mtp.is_empty()
+                            || !now.is_empty()
+                            || before_mtp
+                                .as_deref()
+                                .is_some_and(|b| b != now_mtp.as_slice())
+                    } else {
+                        !now.contains(&q.phone)
+                    }
+                };
+                self.asks_waiting
+                    .retain(|a| !matches!(a, Ask::Folder(f, _) if gone(&f.question)));
+                if self
+                    .ask
+                    .as_ref()
+                    .is_some_and(|a| matches!(a, Ask::Folder(f, _) if gone(&f.question)))
+                {
+                    self.ask = None;
+                    if !self.asks_waiting.is_empty() {
+                        self.ask = Some(self.asks_waiting.remove(0));
+                    }
                 }
                 // Unplugged: the next cable is looked at afresh.
                 if self.adb_phone().is_none() {
@@ -323,6 +361,14 @@ impl App {
                         root,
                         Some(Rerun::Backup(Box::new(BackupRerun { answers }))),
                     ));
+                } else if self.job == Job::Restore
+                    && let Some(run) = self
+                        .transfer_run
+                        .as_ref()
+                        .filter(|r| !r.answers.is_empty())
+                        .cloned()
+                {
+                    self.offer_ask(Ask::unlock(root, Some(Rerun::Transfer(Box::new(run)))));
                 } else {
                     self.offer_ask(Ask::unlock(root, Some(Rerun::Job(self.job))));
                 }
@@ -335,7 +381,27 @@ impl App {
                     }
                 } else if self.job == Job::Backup {
                     let answers = self.backup_answers.clone();
-                    self.offer_ask(Ask::Folder(FolderAsk { question, answers }, false));
+                    let retry = FolderRetry::Backup;
+                    self.offer_ask(Ask::Folder(
+                        FolderAsk {
+                            question,
+                            answers,
+                            retry,
+                        },
+                        false,
+                    ));
+                } else if self.job == Job::Restore
+                    && let Some(run) = self.transfer_run.clone()
+                {
+                    let answers = run.answers.clone();
+                    self.offer_ask(Ask::Folder(
+                        FolderAsk {
+                            question,
+                            answers,
+                            retry: FolderRetry::Transfer(Box::new(run)),
+                        },
+                        false,
+                    ));
                 }
             }
             Msg::FolderSizes(sizes) => self.got_sizes(sizes),
@@ -863,6 +929,9 @@ mod tests {
         let question = job::FolderQuestion {
             phone: "R58M".into(),
             model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
             folder: folder.clone(),
             last_backup: Some("2026-12-27".into()),
         };
@@ -904,12 +973,17 @@ mod tests {
         let question = job::FolderQuestion {
             phone: "R58M".into(),
             model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
             folder: folder.clone(),
             last_backup: None,
         };
         let earlier = backup::FolderAnswer {
             phone: "R58M".into(),
             model: "Pixel 8".into(),
+            android_id: Some("a1".into()),
+            phone_id: None,
             folder: dir.path().join("Pixel_8_shared_2"),
             yes: false,
         };
@@ -920,6 +994,7 @@ mod tests {
         let ask = FolderAsk {
             question,
             answers: vec![earlier.clone()],
+            retry: FolderRetry::Backup,
         };
 
         app.answer_folder(ask, true);
@@ -934,11 +1009,297 @@ mod tests {
                 backup::FolderAnswer {
                     phone: "R58M".into(),
                     model: "Pixel 8".into(),
+                    android_id: Some("a1".into()),
+                    phone_id: None,
                     folder,
                     yes: true,
                 }
             ]
         );
+    }
+
+    #[test]
+    fn a_folder_question_closes_when_its_phone_leaves_the_phone_list() {
+        let folder = PathBuf::from("Backups").join("Pixel_8_shared");
+        let question = job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
+            folder: folder.clone(),
+            last_backup: None,
+        };
+        let mut app = app();
+        app.phones = Some(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Pixel 8".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        }]);
+        app.ask = Some(Ask::Folder(
+            FolderAsk {
+                question: question.clone(),
+                answers: Vec::new(),
+                retry: FolderRetry::Backup,
+            },
+            false,
+        ));
+        app.asks_waiting.push(Ask::Folder(
+            FolderAsk {
+                question,
+                answers: Vec::new(),
+                retry: FolderRetry::Backup,
+            },
+            false,
+        ));
+
+        app.on_msg(Msg::Phones(Vec::new()));
+
+        assert!(app.ask.is_none(), "the question closes");
+        assert!(app.asks_waiting.is_empty(), "and any waiting one too");
+    }
+
+    #[test]
+    fn a_file_transfer_folder_question_closes_on_unplug_swap_or_usb_debugging_but_not_same_list() {
+        let folder = PathBuf::from("Backups").join("Pixel_shared");
+        let make_ask = || {
+            Ask::Folder(
+                FolderAsk {
+                    question: job::FolderQuestion {
+                        phone: "101".into(),
+                        model: "Pixel".into(),
+                        mtp: true,
+                        android_id: None,
+                        phone_id: None,
+                        folder: folder.clone(),
+                        last_backup: None,
+                    },
+                    answers: Vec::new(),
+                    retry: FolderRetry::Backup,
+                },
+                false,
+            )
+        };
+        let mtp = Phone::Mtp {
+            name: "Pixel".into(),
+            serial: Some("0123456789ABCDEF".into()),
+        };
+        // The same list arriving right after the job ends leaves the question open.
+        let mut app = app();
+        app.phones = Some(vec![mtp.clone()]);
+        app.ask = Some(make_ask());
+        app.on_msg(Msg::Phones(vec![mtp.clone()]));
+        assert!(app.ask.is_some(), "same File transfer phone stays open");
+
+        // Unplugging closes it.
+        app.on_msg(Msg::Phones(Vec::new()));
+        assert!(app.ask.is_none(), "unplugged File transfer phone closes it");
+
+        // Swapping for another File transfer phone closes it.
+        app.phones = Some(vec![mtp.clone()]);
+        app.ask = Some(make_ask());
+        app.on_msg(Msg::Phones(vec![Phone::Mtp {
+            name: "Other".into(),
+            serial: Some("0123456789ABCDEF".into()),
+        }]));
+        assert!(app.ask.is_none(), "swapped File transfer phone closes it");
+
+        // A USB-debugging phone arriving closes it.
+        app.phones = Some(vec![mtp]);
+        app.ask = Some(make_ask());
+        app.on_msg(Msg::Phones(vec![Phone::Adb {
+            serial: "R58M".into(),
+            model: "Pixel".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: phone::Form::Phone,
+        }]));
+        assert!(app.ask.is_none(), "USB-debugging phone arriving closes it");
+    }
+
+    #[test]
+    fn a_folder_answer_replaces_a_plain_backup_waiting_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Pixel_8_shared");
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.again = Some(Rerun::Job(Job::Backup));
+        let ask = FolderAsk {
+            question: job::FolderQuestion {
+                phone: "R58M".into(),
+                model: "Pixel 8".into(),
+                mtp: false,
+                android_id: Some("a1".into()),
+                phone_id: None,
+                folder: folder.clone(),
+                last_backup: None,
+            },
+            answers: Vec::new(),
+            retry: FolderRetry::Backup,
+        };
+
+        app.answer_folder(ask, true);
+
+        let Some(Rerun::Backup(by)) = &app.again else {
+            panic!("the answer is kept instead of being dropped");
+        };
+        assert_eq!(by.answers.len(), 1);
+        assert_eq!(by.answers[0].folder, folder);
+    }
+
+    #[test]
+    fn a_locked_folder_in_a_transfer_with_folder_answers_restarts_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel_shared");
+        let answer = backup::FolderAnswer {
+            phone: "adb-old".into(),
+            model: "Old".into(),
+            android_id: None,
+            phone_id: None,
+            folder: root.clone(),
+            yes: true,
+        };
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.transfer_run = Some(TransferRerun {
+            plan: None,
+            space_unknown_ok: false,
+            answers: vec![answer.clone()],
+        });
+
+        app.on_msg(Msg::Locked(root.clone()));
+
+        let Some(Ask::Unlock(path, _, _, Some(Rerun::Transfer(run)), ..)) = &app.ask else {
+            panic!("the unlock question keeps the transfer and its folder answer");
+        };
+        assert_eq!(path, &root);
+        assert_eq!(run.answers, vec![answer]);
+    }
+
+    #[test]
+    fn a_second_folder_answer_joins_a_backup_waiting_to_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("Pixel_8_shared");
+        let second = dir.path().join("Pixel_8_shared_2");
+        let question = |folder: PathBuf| job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
+            folder,
+            last_backup: None,
+        };
+        let mut app = app();
+        running(&mut app, Job::Backup, 1);
+        app.on_msg(Msg::AskFolder(question(first.clone())));
+        let Some(Ask::Folder(one, _)) = app.ask.take() else {
+            panic!("the first question is shown");
+        };
+        app.answer_folder(one, true);
+        app.on_msg(Msg::AskFolder(question(second.clone())));
+        let Some(Ask::Folder(two, _)) = app.ask.take() else {
+            panic!("the second question is shown");
+        };
+
+        app.answer_folder(two, true);
+
+        let Some(Rerun::Backup(by)) = &app.again else {
+            panic!("the backup waits to start with both answers");
+        };
+        assert_eq!(by.answers.len(), 2, "{:?}", by.answers);
+        assert_eq!(by.answers[0].folder, first);
+        assert_eq!(by.answers[1].folder, second);
+    }
+
+    #[test]
+    fn a_folder_question_in_a_transfer_is_shown_and_starts_it_again() {
+        let folder = PathBuf::from("Backups").join("Pixel_8_shared");
+        let question = job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
+            folder: folder.clone(),
+            last_backup: None,
+        };
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.checking = Some(("to".into(), PathBuf::new(), true, true, None, [true; 4]));
+        app.transfer_run = Some(TransferRerun {
+            plan: None,
+            space_unknown_ok: false,
+            answers: Vec::new(),
+        });
+
+        app.on_msg(Msg::AskFolder(question.clone()));
+
+        let Some(Ask::Folder(asked, _)) = app.ask.take() else {
+            panic!("the transfer shows the folder question");
+        };
+        assert_eq!(asked.question, question);
+        app.answer_folder(asked, true);
+        let Some(Rerun::Transfer(run)) = &app.again else {
+            panic!("the transfer starts again");
+        };
+        assert!(run.plan.is_none());
+        assert_eq!(run.answers.len(), 1);
+        assert_eq!(run.answers[0].folder, folder);
+    }
+
+    #[test]
+    fn a_folder_question_in_a_safety_backup_is_shown_and_starts_the_transfer_again() {
+        let folder = PathBuf::from("Backups").join("Pixel_8_shared");
+        let source = PathBuf::from("Backups").join("From_1");
+        let plan = (
+            (
+                "to".into(),
+                source.clone(),
+                true,
+                false,
+                Some(Arc::new(HashSet::new())),
+                [false; 4],
+            ),
+            false,
+        );
+        let question = job::FolderQuestion {
+            phone: "R58M".into(),
+            model: "Pixel 8".into(),
+            mtp: false,
+            android_id: Some("a1".into()),
+            phone_id: None,
+            folder: folder.clone(),
+            last_backup: None,
+        };
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.transfer_run = Some(TransferRerun {
+            plan: Some(plan.clone()),
+            space_unknown_ok: true,
+            answers: Vec::new(),
+        });
+
+        app.on_msg(Msg::AskFolder(question.clone()));
+
+        let Some(Ask::Folder(asked, _)) = app.ask.take() else {
+            panic!("the safety backup shows the folder question");
+        };
+        assert_eq!(asked.question, question);
+        app.answer_folder(asked, true);
+        let Some(Rerun::Transfer(run)) = &app.again else {
+            panic!("the transfer starts again");
+        };
+        assert_eq!(run.plan, Some(plan));
+        assert!(run.space_unknown_ok);
+        assert_eq!(run.answers.len(), 1);
+        assert_eq!(run.answers[0].folder, folder);
     }
 
     #[test]

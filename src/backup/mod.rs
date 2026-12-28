@@ -27,8 +27,9 @@ mod report;
 pub(crate) mod tag;
 
 pub use adb::{
-    Job, PHONE_ID, adb_backup, adb_backup_answers, adb_backup_run, adb_backup_run_answers,
-    next_folder, pull_one, read_folders, read_sizes, too_long,
+    Job, PHONE_ID, PreparedBackup, adb_backup, adb_backup_answers, adb_backup_prepared,
+    adb_backup_run, adb_backup_run_answers, next_folder, prepare_backup, pull_one, read_folders,
+    read_sizes, too_long,
 };
 pub(crate) use adb::{NextFolder, PIECES, app_folder_denied, next_folder_state};
 pub use checksums::{

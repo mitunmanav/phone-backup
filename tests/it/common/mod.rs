@@ -61,3 +61,17 @@ pub fn back_up(phone: &FakePhone, dest: &Path) -> PathBuf {
     assert!(s.errors.is_empty(), "{:?}", s.errors);
     s.root
 }
+
+/// Waits without sleeping until the job on `done` really waits in a pause, or panics when it
+/// ends before it waits.
+pub fn wait_until_paused(cancel: &phone_backup::job::Cancel, done: &std::sync::mpsc::Receiver<()>) {
+    loop {
+        if cancel.waiting() > 0 {
+            return;
+        }
+        if done.try_recv().is_ok() {
+            panic!("the job ended before it waited in the pause");
+        }
+        std::thread::yield_now();
+    }
+}

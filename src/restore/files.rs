@@ -9,7 +9,7 @@ use crate::disk::{
     BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
     stale_staging_note, walk,
 };
-use crate::job::{JobError, Msg, hold, stopped};
+use crate::job::{JobError, Msg, hold_phone, stopped};
 use crate::library::{AsOf, HISTORY, as_of, changed_records};
 use crate::password::{ListCheck, check_list};
 use crate::phone::{
@@ -1407,6 +1407,7 @@ fn restore_files_as(
     if !device.connected() {
         return Err(JobError::Disconnected.into());
     }
+    crate::job::watch_phone(device);
     // A failed check would look like a phone without its SD card.
     let Some(volumes) = storage_names(&device.shell(STORAGES).unwrap_or_default()) else {
         return Err(device
@@ -1668,7 +1669,19 @@ fn restore_files_as(
             total: to_copy,
             now: dir.to_string(),
         });
-        if hold() {
+        if let Some(why) = hold_phone(device) {
+            if why != JobError::Stopped {
+                report(Msg::Progress {
+                    done: tried.len(),
+                    total: to_copy,
+                    now: String::new(),
+                });
+                return Err(if why == JobError::AnotherPhone {
+                    why.into()
+                } else {
+                    DISCONNECTED_RESTORE.into()
+                });
+            }
             break;
         }
         if unmade.contains(dir) || unmade.contains(temp) {

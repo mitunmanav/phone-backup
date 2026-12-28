@@ -91,6 +91,11 @@ impl Installed {
     /// note says so when the phone still has it afterwards, or did not say. Done once: dropping
     /// it after does nothing more.
     fn remove(&mut self) -> Option<String> {
+        // Another phone in this one's place is never written to, not even to remove the helper.
+        if crate::job::other_phone(&self.serial) {
+            self.keep = true;
+            return None;
+        }
         let serial = self.serial.as_str();
         if self.port != 0 {
             let forward = format!("tcp:{}", self.port);
@@ -441,6 +446,10 @@ impl Notice {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .retain(|(s, _)| *s != serial);
+        // Another phone is never written to; forgetting the notice here is only local.
+        if crate::job::other_phone(&serial) {
+            return;
+        }
         // Removing the helper closes the notice. One that stays as the messages app is told to
         // close it; removing it afterwards asks again, and says why it stays.
         if !removable(sms_app(&serial)) {
@@ -576,6 +585,12 @@ impl Helper {
         self.installed.as_ref().map(|i| i.serial.as_str())
     }
 
+    /// True when this helper's phone was swapped for another during a pause.
+    pub(crate) fn other_phone(&self) -> bool {
+        self.serial()
+            .map_or_else(crate::job::any_other_phone, crate::job::other_phone)
+    }
+
     /// Runs `am start` with `args` on the phone; true when the phone took it. A made-up
     /// phone always does.
     fn open(&self, args: &str) -> bool {
@@ -609,6 +624,11 @@ impl Drop for Helper {
     /// left on the phone as its messages app keeps waiting ten minutes for this connection to go
     /// quiet before it stops. The answer is not waited for.
     fn drop(&mut self) {
+        if self.other_phone() {
+            self.notice = false;
+            self.stays = true;
+            return;
+        }
         self.close_notice();
         self.bye();
         self.leave_made_up_phone();
@@ -618,8 +638,10 @@ impl Drop for Helper {
 impl Helper {
     /// Says bye once (see `drop`).
     fn bye(&mut self) {
+        let other = self.other_phone();
         let conn = self.conn.get_mut();
-        if conn.broken {
+        if conn.broken || other {
+            conn.broken = true;
             return;
         }
         let _ = conn.writer.set_write_timeout(Some(Duration::from_secs(2)));
@@ -630,7 +652,10 @@ impl Helper {
     /// On a made-up phone, tells it the helper leaves, as `Installed` removes it from a real one,
     /// unless it stays. Done once.
     fn leave_made_up_phone(&mut self) {
-        if self.installed.is_some() || std::mem::replace(&mut self.stays, true) {
+        if self.installed.is_some()
+            || self.other_phone()
+            || std::mem::replace(&mut self.stays, true)
+        {
             return;
         }
         if let Some(shell) = &self.shell {
@@ -647,7 +672,7 @@ impl Helper {
     /// Closes the backup notice, if open. Not cut short by Stop; a phone that is gone keeps it
     /// until the user leaves it. Done once.
     fn close_notice(&mut self) {
-        if std::mem::take(&mut self.notice) {
+        if std::mem::take(&mut self.notice) && !self.other_phone() {
             self.open(&notice_args(&self.key, Shown::Backup, true));
         }
     }
@@ -656,6 +681,11 @@ impl Helper {
     /// when the phone may still have it afterwards; none when it stays on purpose, as the
     /// phone's messages app or for the restore's notice. Use it no more after.
     pub fn remove(&mut self) -> Option<String> {
+        if self.other_phone() {
+            self.notice = false;
+            self.stays = true;
+            return None;
+        }
         self.close_notice();
         self.bye();
         self.leave_made_up_phone();

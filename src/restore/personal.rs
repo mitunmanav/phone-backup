@@ -3,7 +3,7 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
-use crate::job::{Cancel, JobError, Msg, Waited, poll_until, stopped};
+use crate::job::{JobError, Msg, Waited, hold_phone_while, poll_until, stopped};
 use crate::library::AsOf;
 use crate::phone::Device;
 use crate::phone::conn::Failure;
@@ -199,6 +199,7 @@ pub(crate) fn restore_personal(
     if !which.contains(&true) {
         return Ok((String::new(), 0));
     }
+    crate::job::watch_phone(device);
     // Sealed copies need the backup's password before anything else.
     let saved: Vec<PathBuf> = KINDS
         .iter()
@@ -471,8 +472,13 @@ impl Adding<'_> {
                 total: self.total,
                 now: self.name.to_string(),
             });
-            if wait_if_paused(self.helper) {
-                end = Some(Err(STOPPED_DATA.to_string()));
+            if let Some(why) = wait_if_paused(self.device, self.helper) {
+                end = Some(Err(match why {
+                    JobError::Stopped => STOPPED_DATA.to_string(),
+                    JobError::AnotherPhone => why.to_string(),
+                    JobError::Disconnected => DISCONNECTED_DATA.to_string(),
+                    _ => LOST_DATA.to_string(),
+                }));
                 break;
             }
             let pushed = match &mut files {
@@ -680,18 +686,15 @@ fn sizes(stat: &str) -> HashMap<&str, u64> {
 }
 
 /// Waits while the job is paused, keeping the helper's connection alive: it closes one that is
-/// quiet for ten minutes. True when the job was stopped.
-fn wait_if_paused(helper: &Helper) -> bool {
+/// quiet for ten minutes. Some says why the job ended before it goes on.
+fn wait_if_paused(device: &dyn Device, helper: &Helper) -> Option<JobError> {
     let mut last = Instant::now();
-    let cancel = Cancel::current();
-    while cancel.paused() && !stopped() {
-        std::thread::sleep(Duration::from_millis(200));
+    hold_phone_while(device, &mut || {
         if last.elapsed() > Duration::from_secs(60) {
             let _ = helper.sms_role();
             last = Instant::now();
         }
-    }
-    stopped()
+    })
 }
 
 /// The phone's messages app before the helper asked to take over.
@@ -731,6 +734,9 @@ impl SmsRoleLoan<'_> {
     /// Gives the messages app back now, then removes the helper. The notes say so when the
     /// helper had to stay, or could not be removed.
     fn give_back(mut self) -> Vec<String> {
+        if self.helper.other_phone() {
+            return Vec::new();
+        }
         let back = self.hand_back();
         back.into_iter().chain(self.helper.remove()).collect()
     }
@@ -738,6 +744,9 @@ impl SmsRoleLoan<'_> {
     /// Gives the messages app back, if it was asked for and not given back yet.
     fn hand_back(&mut self) -> Option<String> {
         let previous = self.previous.take()?;
+        if self.helper.other_phone() {
+            return None;
+        }
         give_back_sms_role(&mut self.helper, self.phone, &previous, self.report)
     }
 }

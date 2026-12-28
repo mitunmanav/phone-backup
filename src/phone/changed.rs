@@ -85,6 +85,11 @@ impl<'a> Changed<'a> {
         if !std::mem::take(&mut self.armed) {
             return true;
         }
+        if crate::job::other_phone(self.device.serial()) {
+            // Another phone is connected now: keep the mark for the right phone and write nothing
+            // to this one.
+            return false;
+        }
         put_back_and_unmark(self.device, &self.mark, &self.note, self.put_back)
     }
 }

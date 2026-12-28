@@ -321,6 +321,36 @@ fn phone_path(rel: &str, names: &BTreeMap<BackupRel, String>) -> Option<String> 
     }
 }
 
+/// The path in `into` that means `phone` by itself, when no other name claims that path:
+/// `files/…`, `sdcard_…/…`, or for a card the path itself.
+fn plain_holder(
+    into: &Path,
+    phone: &str,
+    names: &HashMap<String, String>,
+    cards: &HashMap<String, String>,
+) -> Option<PathBuf> {
+    let rel = if let Some(rest) = phone.strip_prefix("/sdcard/") {
+        format!("files/{rest}")
+    } else if let Some(rest) = phone.strip_prefix("/storage/") {
+        let (card, inner) = rest.split_once('/')?;
+        format!("sdcard_{card}/{inner}")
+    } else if phone.starts_with("storage_") {
+        phone.to_string()
+    } else {
+        return None;
+    };
+    let rel = BackupRel::new(&rel)?;
+    let key = fold_case(rel.as_str());
+    let owned = names
+        .get(&key)
+        .or_else(|| cards.get(&key))
+        .is_some_and(|owner| owner != phone);
+    if owned {
+        return None;
+    }
+    stored(&into.at(&rel))
+}
+
 /// Copies every file of backup `from` into backup `into`. A file already there with the same
 /// bytes is skipped; one with different bytes is never replaced: the copy gets " (2)", " (3)"...
 /// An app whose files differ keeps `into`'s copy, as two versions of one app cannot restore
@@ -483,7 +513,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         let mut k = 1;
         let mut met_same = false;
         let elsewhere = source_s.as_ref().and_then(|s| held.get(s));
-        let mut there = elsewhere.into_iter().flatten().filter_map(|p| stored(p));
+        let implied = source_s
+            .as_deref()
+            .and_then(|s| plain_holder(into, s, &renamed_fold, &cards_fold));
+        let mut there = elsewhere
+            .into_iter()
+            .flatten()
+            .filter_map(|p| stored(p))
+            .chain(implied);
         if there.any(|there| {
             met_same = true;
             same_content(&from_side, &f.path, &into_side, &there) == Same::Yes
@@ -896,6 +933,102 @@ mod tests {
             let listing = crate::restore::backup_listing(&b, None).unwrap();
             assert_eq!(listing.remotes, back, "{bytes}");
         }
+    }
+
+    #[test]
+    fn a_file_the_target_holds_at_its_plain_phone_path_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/old.jpg", "photo"),
+                (RENAMED, "files/old.jpg\t/sdcard/DCIM/photo.jpg\n"),
+            ],
+        );
+        put(&b, &[("files/DCIM/photo.jpg", "photo")]);
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(!b.join("files/old.jpg").exists());
+        let listing = crate::restore::backup_listing(&b, None).unwrap();
+        assert_eq!(listing.remotes, ["/sdcard/DCIM/photo.jpg"]);
+    }
+
+    #[test]
+    fn a_plain_phone_path_with_another_owner_is_not_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/old.jpg", "photo"),
+                (RENAMED, "files/old.jpg\t/sdcard/DCIM/photo.jpg\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/DCIM/photo.jpg", "photo"),
+                (RENAMED, "files/DCIM/photo.jpg\t/sdcard/DCIM/other.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/old.jpg").exists());
+    }
+
+    #[test]
+    fn a_plain_phone_path_with_another_owner_in_other_letter_case_is_not_the_same_file() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/old.jpg", "photo"),
+                (RENAMED, "files/old.jpg\t/sdcard/DCIM/photo.jpg\n"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/DCIM/photo.jpg", "photo"),
+                (RENAMED, "files/dcim/photo.jpg\t/sdcard/DCIM/other.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(b.join("files/old.jpg").exists());
+    }
+
+    #[test]
+    fn a_card_file_the_target_holds_at_its_plain_path_is_found() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/keep.txt", "keep"),
+                ("storage_SD/old.jpg", "photo"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/old.jpg\tstorage_SD/Pictures/card.jpg\n",
+                ),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                ("storage_SD/Pictures/card.jpg", "photo"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert!(!b.join("storage_SD/old.jpg").exists());
     }
 
     /// The first file takes the numbered path the second has in its own backup.

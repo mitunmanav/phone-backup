@@ -29,4 +29,4 @@ pub use preview::{EXAMPLES, Part, Row};
 pub(crate) use scratch::Scratch;
 pub use scratch::{homes as push_copy_folders, sweep as remove_old_push_copies};
 pub use takeover::{airplane_left_on, marked, marks_dir, take_over};
-pub use transfer::{transfer_check, transfer_now};
+pub use transfer::{transfer_check, transfer_check_answers, transfer_now, transfer_now_answers};

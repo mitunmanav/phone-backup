@@ -1,6 +1,8 @@
 //! Moving one phone onto another through a backup.
 
-use crate::backup::{Kept, Pick, Summary, adb_backup, adb_backup_run};
+use crate::backup::{
+    FolderAnswer, Kept, Pick, Summary, adb_backup_answers, adb_backup_run_answers,
+};
 use crate::job::Msg;
 use crate::phone::Device;
 use crate::restore::files::restore_in;
@@ -49,6 +51,18 @@ pub fn transfer_check(
     pick: Pick,
     report: &dyn Fn(Msg),
 ) -> (Option<RunFiles>, Result<String, String>) {
+    transfer_check_answers(from, to, dest, pick, &[], report)
+}
+
+/// [`transfer_check`] carrying the user's answers about folders in this job.
+pub fn transfer_check_answers(
+    from: (&dyn Device, &str),
+    to: (&dyn Device, &str),
+    dest: &Path,
+    pick: Pick,
+    answers: &[FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> (Option<RunFiles>, Result<String, String>) {
     // Before the backup, which can take hours: without the new phone it is wasted.
     if !to.0.connected() {
         return (
@@ -59,7 +73,8 @@ pub fn transfer_check(
             )),
         );
     }
-    let (s, ran) = match adb_backup_run(from.0, from.1, dest, pick.clone(), report) {
+    let (s, ran) = match adb_backup_run_answers(from.0, from.1, dest, pick.clone(), answers, report)
+    {
         Ok(s) => s,
         Err(e) => return (None, Err(format!("Backing up {}: {e}", from.1))),
     };
@@ -77,6 +92,11 @@ pub fn transfer_check(
         said += line;
     }
     let found = restore_in(to, &s.root, pick, Some(&ran), None, true, true, report);
+    // Another phone in the target's place ended the check: ask the source nothing more.
+    if crate::job::other_phone(to.0.serial()) {
+        let said = found.map(|(m, _)| as_transfer(m)).map_err(as_transfer);
+        return (Some((s.root, ran)), said);
+    }
     // On screen only: the check is not saved, and names of accounts stay off disk.
     let accounts = accounts(&from.0.shell("dumpsys account").unwrap_or_default());
     let sign_in = match accounts.is_empty() {
@@ -262,10 +282,24 @@ pub fn transfer_now(
     dest: &Path,
     folder: &Path,
     ran: &HashSet<PathBuf>,
-    mut pick: Pick,
+    pick: Pick,
     safety: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
+    transfer_now_answers(to, dest, (folder, ran), pick, safety, &[], report)
+}
+
+/// [`transfer_now`] carrying the user's answers about folders in this job.
+pub fn transfer_now_answers(
+    to: (&dyn Device, &str),
+    dest: &Path,
+    checked: (&Path, &HashSet<PathBuf>),
+    mut pick: Pick,
+    safety: bool,
+    answers: &[FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<(String, usize), String> {
+    let (folder, ran) = checked;
     // A backup or a password change since the check moves or seals what it named, and a file
     // changed on this computer is not what it showed: what moves would no longer be that.
     // The restore writes its report into the backup, which no other run may change meanwhile.
@@ -275,7 +309,7 @@ pub fn transfer_now(
     }
     let (mut said, mut missed) = (String::new(), 0);
     if safety {
-        let s = adb_backup(to.0, to.1, dest, Pick::default(), report)
+        let s = adb_backup_answers(to.0, to.1, dest, Pick::default(), answers, report)
             .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
         if !safety_ok(&s) {
             return Err(format!(

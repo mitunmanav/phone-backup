@@ -106,7 +106,7 @@ then checked to stay inside it.
   by a test first, then settled.
 - Never repaired in silence: a backup already in that state still warns.
 
-**B4. Two phones that share a serial number.** (Done but for the last point.) When the folder found holds no ID, the serial is one
+**B4. Two phones that share a serial number.** (Done.) When the folder found holds no ID, the serial is one
 many phones share and no Android ID settles it, over USB debugging too:
 
 - The job ends before it writes anything and the window asks: is this the phone of that backup? As
@@ -116,8 +116,7 @@ many phones share and no Android ID settles it, over USB debugging too:
   to use USB debugging.
 - A backup by itself waits for the user. The estimate and the look treat it as no folder yet.
 - Nobody looks for phones while a backup is paused, so another phone with the same serial could be in
-  its place at Resume: before it goes on, the phone must be the one it began with. To be shown by a
-  test first.
+  its place at Resume: before it goes on, the phone must be the one it began with.
 
 **B5. `.part-download`** (done): the rule that moves such files to history goes. No release from 2.0.0 on
 makes them. Copies already in history stay.
@@ -190,17 +189,18 @@ checklist has a step for it.
 
 ## Where it stands (28 December 2026)
 
-Done, with all tests passing: the samples, the tests that take them through 2.2, and all of Part A.
-One of those tests is still marked "fails today": B3; its fix takes the mark away. Not
-tried yet: a real download by "Get adb", the display settings button and the changed command for the
-list of folders on a real phone, and the Linux part of A6, which the checks on GitHub build.
+Done, with all tests passing: the samples, the tests that take them through 2.2, all of Part A,
+and Part B except B3. One of those tests is still marked "fails today": B3; its fix takes the mark
+away. Not tried yet: a real download by "Get adb", the display settings button and the changed
+command for the list of folders on a real phone, and the Linux part of A6, which the checks on
+GitHub build.
 
 Also there: tests of Transfer, of a backup by itself and of File transfer mode for all five releases
 (2.0.0 to 2.1.0 written by hand). 2.1.2 was run once on backups that today's code went on with: it lists,
 verifies, unlocks, restores and goes on with them, and loses nothing. File transfer backups of 2.0.0 to
 2.1.0 get one more copy of a card file whose name Windows refuses, as B2 says.
 
-Next: the last points of A6, then Part B.
+Next: B3 alone, then all tests, the phone tests on GitHub, and a review of everything.
 
 ## Order
 

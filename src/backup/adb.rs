@@ -23,7 +23,10 @@ use crate::disk::{
     safe_name, stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
-use crate::job::{FolderQuestion, JobError, Msg, hold, par_map, stopped};
+use crate::job::{
+    FolderQuestion, JobError, Msg, hold_phone, par_map, phone_tag_written, stopped,
+    watch_phone_known,
+};
 use crate::library::{Recorder, gone_from};
 use crate::password::{crypt, locked};
 use crate::phone::{
@@ -515,8 +518,11 @@ pub const PHONE_ID: &str = "phone-id.txt";
 
 /// The name of the phone's backup folder: model and serial number. Over Wi-Fi the adb serial is
 /// an address that changes, so it never stands in for the phone's own serial number.
-pub(crate) fn backup_folder(phone: &dyn Device, model: &str) -> Result<String, String> {
-    let id = phone.id();
+pub(crate) fn backup_folder_of(
+    phone: &dyn Device,
+    id: &str,
+    model: &str,
+) -> Result<String, String> {
     if id == phone.serial() && is_wifi(phone.serial()) {
         return Err(NO_SERIAL.into());
     }
@@ -550,7 +556,8 @@ pub(crate) fn next_folder_state(
     model: &str,
     dest: &Path,
 ) -> Result<NextFolder, String> {
-    let name = backup_folder(phone, model)?;
+    let id = phone.id();
+    let name = backup_folder_of(phone, &id, model)?;
     let on_phone = phone.tag()?;
     let chosen = tag::choose(
         dest,
@@ -558,7 +565,7 @@ pub(crate) fn next_folder_state(
         model,
         on_phone.as_deref(),
         phone.android_id().as_deref(),
-        shared_serial(&phone.id()),
+        shared_serial(&id),
         &[],
     )?;
     Ok(match chosen {
@@ -648,27 +655,65 @@ pub fn adb_backup_run_answers(
     phone: &dyn Device,
     model: &str,
     dest: &Path,
-    mut pick: Pick,
+    pick: Pick,
     answers: &[tag::FolderAnswer],
     report: &dyn Fn(Msg),
 ) -> Result<(Summary, HashSet<PathBuf>), String> {
-    // With no type ticked no file is wanted, so none is looked for. Only for this run: the user's
-    // own choices stay as they are.
-    pick.files = pick.saves_files();
+    let prepared = prepare_backup(phone, model, dest, answers, report)?;
+    adb_backup_prepared(phone, model, dest, pick, prepared, report)
+}
+
+/// What a backup found before changing anything on the phone: its folder, the phone's Android
+/// ID and whether a new folder beside another phone's must hold the ID file first.
+pub struct PreparedBackup {
+    id: String,
+    name: String,
+    android_id: Option<String>,
+    chosen: tag::Folder,
+    held_early: bool,
+}
+
+impl PreparedBackup {
+    /// The phone's own serial number as it gave it.
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The phone's Android ID when it gave one.
+    pub fn android_id(&self) -> Option<&str> {
+        self.android_id.as_deref()
+    }
+}
+
+/// Finds the folder of the backup of `phone` first, asking the user about a folder in doubt and
+/// asking the phone its identity once. Nothing is written.
+pub fn prepare_backup(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
+    answers: &[tag::FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<PreparedBackup, String> {
     if !phone.connected() {
         return Err(JobError::Disconnected.into());
     }
-    let status = |s: String| report(Msg::Status(s));
-    let name = backup_folder(phone, model)?;
+    let id = phone.id();
+    let name = backup_folder_of(phone, &id, model)?;
     let android_id = phone.android_id();
     let on_phone = phone
         .tag()
         .map_err(|e| phone.interrupted().map_or(e, String::from))?;
-    let shared = shared_serial(&phone.id());
+    watch_phone_known(phone, id.clone(), android_id.clone(), on_phone.clone());
+    let shared = shared_serial(&id);
     let phone_key = phone.serial().to_string();
     let answers: Vec<(PathBuf, bool)> = answers
         .iter()
-        .filter(|a| a.phone == phone_key && a.model == model)
+        .filter(|a| {
+            a.phone == phone_key
+                && a.model == model
+                && a.android_id == android_id
+                && a.phone_id == on_phone
+        })
         .map(|a| (a.folder.clone(), a.yes))
         .collect();
     let chosen = match tag::choose(
@@ -685,21 +730,57 @@ pub fn adb_backup_run_answers(
             report(Msg::AskFolder(FolderQuestion {
                 phone: phone_key,
                 model: model.to_string(),
+                mtp: false,
+                android_id: android_id.clone(),
+                phone_id: on_phone.clone(),
                 folder: folder.clone(),
                 last_backup: tag::last_backup(&folder),
             }));
             return Err(JobError::AskFolder.into());
         }
     };
-    let root = chosen.root;
     // Beside a folder the user said is another phone's, a new one must hold what tells the two
     // apart, or the next backup would have to ask about both.
     let held_early = answers.iter().any(|(_, yes)| !yes)
         && chosen.to_phone
         && android_id.is_none()
-        && !root.exists();
-    if held_early && phone.put_tag(&chosen.tag).is_err() {
-        return Err(NEW_FOLDER_NEEDS_ID.into());
+        && !chosen.root.exists();
+    Ok(PreparedBackup {
+        id,
+        name,
+        android_id,
+        chosen,
+        held_early,
+    })
+}
+
+/// [`adb_backup_run_answers`] with the folder [`prepare_backup`] found, asking the phone nothing
+/// again.
+pub fn adb_backup_prepared(
+    phone: &dyn Device,
+    model: &str,
+    dest: &Path,
+    mut pick: Pick,
+    prepared: PreparedBackup,
+    report: &dyn Fn(Msg),
+) -> Result<(Summary, HashSet<PathBuf>), String> {
+    // With no type ticked no file is wanted, so none is looked for. Only for this run: the user's
+    // own choices stay as they are.
+    pick.files = pick.saves_files();
+    let PreparedBackup {
+        name,
+        android_id,
+        chosen,
+        held_early,
+        ..
+    } = prepared;
+    let status = |s: String| report(Msg::Status(s));
+    let root = chosen.root;
+    if held_early {
+        if phone.put_tag(&chosen.tag).is_err() {
+            return Err(NEW_FOLDER_NEEDS_ID.into());
+        }
+        phone_tag_written(phone, &chosen.tag);
     }
     if locked(&root) {
         report(Msg::Locked(root.clone()));
@@ -741,7 +822,11 @@ pub fn adb_backup_run_answers(
     }
     // The folder takes the ID only once the phone holds it: an ID only the folder holds would
     // keep the phone out of it.
+    let wrote_tag = !held_early && chosen.to_phone;
     let held = held_early || !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
+    if wrote_tag && held {
+        phone_tag_written(phone, &chosen.tag);
+    }
     if chosen.to_phone {
         notes.push(
             if held {
@@ -1611,7 +1696,7 @@ fn with_senders(
     helper: Option<&Helper>,
     listed: String,
     report: &dyn Fn(Msg),
-) -> Option<String> {
+) -> Result<Option<String>, JobError> {
     let ids: Vec<String> = mms_tables(&listed)
         .map(|(list, ..)| list.into_iter().map(|[id, ..]| id).collect())
         .unwrap_or_default();
@@ -1637,7 +1722,7 @@ fn with_senders(
         }
     }
     if left.is_empty() {
-        return Some(text);
+        return Ok(Some(text));
     }
     let total = ids.len();
     let mut done = total.saturating_sub(left.len());
@@ -1658,17 +1743,23 @@ fn with_senders(
         .chunks(SENDERS_AT_ONCE)
         .flat_map(|c| batches(&cmd, c, LINE))
     {
-        if hold() || phone.interrupted().is_some() {
-            return None;
+        if let Some(why) = hold_phone(phone) {
+            return Err(why);
+        }
+        if let Some(why) = phone.interrupted() {
+            return Err(why);
         }
         let said = phone
             .shell(&ended(&senders_line(batch)))
             .unwrap_or_default();
-        text += complete(&said)?;
+        let Some(body) = complete(&said) else {
+            return Ok(None);
+        };
+        text += body;
         done = done.saturating_add(batch.len());
         say(done);
     }
-    Some(text)
+    Ok(Some(text))
 }
 
 /// The senders `people` of picture message `id`, as `content query` prints them: a row each,
@@ -1846,7 +1937,14 @@ fn save_personal(
         // copy: it is read as no answer.
         let mut old = complete(&said).unwrap_or_default().to_string();
         if file == "mms.txt" && !old.is_empty() {
-            old = with_senders(phone, helper.as_ref(), old, report).unwrap_or_default();
+            match with_senders(phone, helper.as_ref(), old, report) {
+                Ok(Some(said)) => old = said,
+                Ok(None) => old = String::new(),
+                Err(why) => {
+                    out.stop = Some(why);
+                    break;
+                }
+            }
         }
         let keys = helper::kind_of(file).map_or(&[][..], |(_, keys)| keys);
         let fuller = helper::fuller(
@@ -2007,6 +2105,93 @@ mod tests {
         fn helper(&self, _: helper::Put, _: &dyn Fn(&str)) -> Result<Helper, String> {
             Err("no helper in a unit test".into())
         }
+    }
+
+    /// A phone whose own serial number changes from one answer to the next.
+    struct ChangingId {
+        serial: String,
+        ids: std::sync::Mutex<std::collections::VecDeque<String>>,
+        put: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl ChangingId {
+        fn new(serial: &str, ids: &[&str]) -> Self {
+            ChangingId {
+                serial: serial.into(),
+                ids: std::sync::Mutex::new(ids.iter().map(|s| s.to_string()).collect()),
+                put: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Device for ChangingId {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            let mut ids = self.ids.lock().unwrap();
+            ids.pop_front()
+                .or_else(|| ids.back().cloned())
+                .unwrap_or_default()
+        }
+        fn android_id(&self) -> Option<String> {
+            None
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn put_tag(&self, tag: &str) -> Result<(), String> {
+            self.put.lock().unwrap().push(tag.into());
+            Ok(())
+        }
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn next_folder_uses_one_answer_for_the_name_and_the_shared_serial_check() {
+        let dest = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dest.path().join("Pixel_0123456789ABCDEF")).unwrap();
+        let phone = ChangingId::new("adb-a", &["0123456789ABCDEF", "R58M123"]);
+
+        let found = next_folder_state(&phone, "Pixel", dest.path()).unwrap();
+
+        assert!(matches!(found, NextFolder::Unsure(_)));
+    }
+
+    #[test]
+    fn give_back_uses_one_answer_for_the_name_and_the_shared_serial_check() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("Pixel_R58M123");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(crate::backup::tag::PHONE_TAG),
+            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        let phone = ChangingId::new("adb-a", &["R58M123", "0123456789ABCDEF"]);
+
+        let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
+
+        assert_eq!(said, Some(crate::backup::tag::ID_PUT_BACK));
+        assert_eq!(
+            phone.put.lock().unwrap().as_slice(),
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
     }
 
     #[test]

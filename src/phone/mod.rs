@@ -24,8 +24,8 @@ pub use adb::{
 };
 pub(crate) use adb::{QUICK, logged_for};
 pub use awake::{
-    AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_left_on, awake_marked, awake_marks, charging,
-    open_display_settings, stay_awake,
+    AWAKE_REFUSED, MAY_LOCK, awake_for_job, awake_for_job_known, awake_left_on, awake_marked,
+    awake_marks, charging, open_display_settings, stay_awake,
 };
 pub use cable::{SlowCable, slow_cable};
 pub use changed::{Changed, mark_of};

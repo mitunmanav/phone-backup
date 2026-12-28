@@ -320,6 +320,8 @@ enum Rerun {
     Job(Job),
     /// A backup by hand that asked about a folder, with the answers given so far.
     Backup(Box<BackupRerun>),
+    /// A transfer or its check that asked about a folder, with the answers given so far.
+    Transfer(Box<TransferRerun>),
     /// The backup by itself that stopped for its folder's password.
     ByItself(Box<ByItself>),
 }
@@ -330,12 +332,28 @@ struct BackupRerun {
     answers: Vec<backup::FolderAnswer>,
 }
 
-/// The folder question on screen: which phone and folder, and the answers already given in this
-/// job before it.
+/// A transfer, or its check, that asked about a folder and starts again with these answers.
+#[derive(Clone)]
+struct TransferRerun {
+    plan: Option<(Plan, bool)>,
+    space_unknown_ok: bool,
+    answers: Vec<backup::FolderAnswer>,
+}
+
+/// What a folder answer starts again: a backup by hand, or a transfer.
+#[derive(Clone)]
+enum FolderRetry {
+    Backup,
+    Transfer(Box<TransferRerun>),
+}
+
+/// The folder question on screen: which phone and folder, the answers already given in this
+/// job before it, and what an answer starts again.
 #[derive(Clone)]
 struct FolderAsk {
     question: job::FolderQuestion,
     answers: Vec<backup::FolderAnswer>,
+    retry: FolderRetry,
 }
 
 /// A backup that started by itself: the phone, and its folder and choices.
@@ -554,6 +572,8 @@ struct App {
     again: Option<Rerun>,
     /// The folder answers of the backup by hand that is running, or that stopped for a password.
     backup_answers: Vec<backup::FolderAnswer>,
+    /// How the running transfer or its check started, so a folder answer starts it again.
+    transfer_run: Option<TransferRerun>,
     status: String,
     now: String,
     fraction: Option<f32>,
@@ -1061,6 +1081,7 @@ impl App {
             mtp_reading: false,
             again: None,
             backup_answers: Vec::new(),
+            transfer_run: None,
             status: String::new(),
             now: String::new(),
             fraction: None,

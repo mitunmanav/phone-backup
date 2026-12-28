@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, UNIX_EPOCH};
 
@@ -152,13 +153,13 @@ struct State {
 
 pub struct FakePhone {
     serial: String,
-    id: String,
+    id: Mutex<String>,
     android_id: Mutex<String>,
     state: Arc<Mutex<State>>,
     /// Contacts, calls, calendar and messages; only the helper and `content query` reach them.
     personal: Arc<Mutex<Personal>>,
     /// Whether the helper app installs and answers.
-    helper: bool,
+    helper: AtomicBool,
 }
 
 impl State {
@@ -179,11 +180,11 @@ impl FakePhone {
     pub fn new() -> Self {
         FakePhone {
             serial: "fake-serial".into(),
-            id: "FAKE0001".into(),
+            id: Mutex::new("FAKE0001".into()),
             android_id: Mutex::new("a1b2c3d4e5f60001".into()),
             state: Arc::default(),
             personal: Arc::default(),
-            helper: false,
+            helper: AtomicBool::new(false),
         }
     }
 
@@ -191,7 +192,7 @@ impl FakePhone {
     /// and messages can be backed up and restored.
     pub fn with_helper() -> Self {
         FakePhone {
-            helper: true,
+            helper: AtomicBool::new(true),
             ..FakePhone::new()
         }
     }
@@ -200,7 +201,7 @@ impl FakePhone {
     pub fn named(serial: &str, id: &str) -> Self {
         FakePhone {
             serial: serial.into(),
-            id: id.into(),
+            id: Mutex::new(id.into()),
             ..FakePhone::new()
         }
     }
@@ -218,12 +219,50 @@ impl FakePhone {
     pub fn joined_as(&self, serial: &str) -> Self {
         FakePhone {
             serial: serial.into(),
-            id: self.id.clone(),
+            id: Mutex::new(self.id.lock().unwrap().clone()),
             android_id: Mutex::new(self.android_id.lock().unwrap().clone()),
             state: Arc::clone(&self.state),
             personal: Arc::clone(&self.personal),
-            helper: self.helper,
+            helper: AtomicBool::new(self.helper.load(Ordering::Relaxed)),
         }
+    }
+
+    /// Becomes `other` from now on, as when one phone is swapped for another with the same adb
+    /// serial while a job is paused. Both phones keep their own state afterwards.
+    pub fn swap_with(&self, other: &FakePhone) {
+        if std::ptr::eq(self, other) {
+            return;
+        }
+        std::mem::swap(
+            &mut *self.id.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *other.id.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        std::mem::swap(
+            &mut *self.android_id.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *other.android_id.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        std::mem::swap(
+            &mut *self.state.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *other.state.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        std::mem::swap(
+            &mut *self.personal.lock().unwrap_or_else(|e| e.into_inner()),
+            &mut *other.personal.lock().unwrap_or_else(|e| e.into_inner()),
+        );
+        let mine = self
+            .helper
+            .swap(other.helper.load(Ordering::Relaxed), Ordering::Relaxed);
+        other.helper.store(mine, Ordering::Relaxed);
+    }
+
+    /// Gives the phone another own serial number, as another phone has.
+    pub fn set_id(&self, id: &str) {
+        *self.id.lock().unwrap_or_else(|e| e.into_inner()) = id.into();
+    }
+
+    /// Saves Phone Backup's ID file on the phone as `tag`.
+    pub fn set_id_file(&self, tag: &str) {
+        self.put(ID_FILE, format!("{tag}\n"));
     }
 
     /// Gives the phone a shell that reads and switches airplane mode, as Android 11 and later
@@ -1039,6 +1078,7 @@ impl FakePhone {
     }
 
     fn run(&self, line: &str) -> Result<String, String> {
+        let id = self.id.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let mut s = self.state();
         if s.line_cut.is_some_and(|n| s.lines.len() >= n) {
             s.gone = true;
@@ -1140,8 +1180,8 @@ impl FakePhone {
             return Ok(format!("{id}\n"));
         }
         let said = match line.strip_suffix("; echo phone-backup-done") {
-            Some(rest) => answer(&mut s, &self.id, rest) + "phone-backup-done\n",
-            None => answer(&mut s, &self.id, line),
+            Some(rest) => answer(&mut s, &id, rest) + "phone-backup-done\n",
+            None => answer(&mut s, &id, line),
         };
         // Switched off in the middle of the line: what it said is lost.
         if s.gone {
@@ -1162,7 +1202,7 @@ impl Device for FakePhone {
     }
 
     fn id(&self) -> String {
-        self.id.clone()
+        self.id.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     fn shell(&self, line: &str) -> Result<String, String> {
@@ -1198,7 +1238,7 @@ impl Device for FakePhone {
 
     fn helper(&self, put: Put, _say: &dyn Fn(&str)) -> Result<Helper, String> {
         self.state().helpers += 1;
-        if !self.helper || self.state().gone {
+        if !self.helper.load(Ordering::Relaxed) || self.state().gone {
             return Err(
                 "The helper app on the phone did not answer. Unlock the phone, then try again."
                     .into(),

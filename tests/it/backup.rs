@@ -3,7 +3,7 @@
 
 use crate::common::{
     FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
-    put,
+    put, wait_until_paused,
 };
 use phone_backup::backup::{
     CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
@@ -1327,6 +1327,8 @@ fn a_yes_answer_goes_on_in_the_shared_serial_folder_and_marks_it() {
     let answers = [FolderAnswer {
         phone: "adb-a".into(),
         model: "Pixel".into(),
+        android_id: Some("androidA".into()),
+        phone_id: None,
         folder: old.clone(),
         yes: true,
     }];
@@ -1358,6 +1360,8 @@ fn a_no_answer_begins_a_new_folder_once_the_phone_holds_the_id() {
     let answers = [FolderAnswer {
         phone: "adb-a".into(),
         model: "Pixel".into(),
+        android_id: Some("androidA".into()),
+        phone_id: None,
         folder: old.clone(),
         yes: false,
     }];
@@ -1391,6 +1395,8 @@ fn a_no_answer_without_the_phones_id_copies_and_makes_nothing() {
     let answers = [FolderAnswer {
         phone: "adb-a".into(),
         model: "Pixel".into(),
+        android_id: None,
+        phone_id: None,
         folder: old.clone(),
         yes: false,
     }];
@@ -1426,6 +1432,8 @@ fn a_no_answer_begins_a_new_folder_for_a_phone_with_an_android_id_that_refuses_t
     let answers = [FolderAnswer {
         phone: "adb-a".into(),
         model: "Pixel".into(),
+        android_id: Some("androidA".into()),
+        phone_id: None,
         folder: old.clone(),
         yes: false,
     }];
@@ -1460,6 +1468,83 @@ fn the_first_backup_of_a_shared_serial_asks_nothing_and_needs_no_id_file() {
 }
 
 #[test]
+fn an_answer_does_not_hold_for_another_android_id() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+    adb_backup(&phone, "Pixel", dest.path(), files_only(), &report)
+        .err()
+        .expect("asks about the folder");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+    let other = FakePhone::named("adb-a", SHARED_SERIAL);
+    other.set_android_id("androidB");
+    other.put("/sdcard/Documents/notes.txt", "other notes");
+
+    let err = adb_backup_answers(&other, "Pixel", dest.path(), files_only(), &answers, &quiet)
+        .err()
+        .expect("another Android ID asks again");
+
+    assert_eq!(err, JobError::AskFolder.to_string());
+    assert!(!old.join(PHONE_TAG).exists());
+}
+
+#[test]
+fn an_answer_does_not_hold_for_another_id_file_on_the_phone() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("androidA");
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel_{SHARED_SERIAL}"));
+    let asked = std::cell::RefCell::new(Vec::new());
+    let report = |m: Msg| {
+        if let Msg::AskFolder(q) = m {
+            asked.borrow_mut().push(q);
+        }
+    };
+    adb_backup(&phone, "Pixel", dest.path(), files_only(), &report)
+        .err()
+        .expect("asks about the folder");
+    let asked = asked.into_inner();
+    assert_eq!(asked.len(), 1);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+    let other = FakePhone::named("adb-a", SHARED_SERIAL);
+    other.set_android_id("androidA");
+    other.set_id_file("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+    other.put("/sdcard/Documents/notes.txt", "other notes");
+
+    let err = adb_backup_answers(&other, "Pixel", dest.path(), files_only(), &answers, &quiet)
+        .err()
+        .expect("another phone ID asks again");
+
+    assert_eq!(err, JobError::AskFolder.to_string());
+    assert!(!old.join(PHONE_TAG).exists());
+}
+
+#[test]
 fn an_answer_does_not_hold_for_another_phone_or_folder() {
     let phone = FakePhone::named("adb-a", SHARED_SERIAL);
     phone.set_android_id("androidA");
@@ -1469,6 +1554,8 @@ fn an_answer_does_not_hold_for_another_phone_or_folder() {
     let other_phone = [FolderAnswer {
         phone: "adb-b".into(),
         model: "Pixel".into(),
+        android_id: Some("androidA".into()),
+        phone_id: None,
         folder: old.clone(),
         yes: true,
     }];
@@ -1486,6 +1573,8 @@ fn an_answer_does_not_hold_for_another_phone_or_folder() {
     let other_folder = [FolderAnswer {
         phone: "adb-a".into(),
         model: "Pixel".into(),
+        android_id: Some("androidA".into()),
+        phone_id: None,
         folder: dest.path().join("Other"),
         yes: true,
     }];
@@ -1553,6 +1642,8 @@ fn a_shared_serial_file_transfer_folder_with_no_phone_id_asks_before_writing_any
     let answers = [FolderAnswer {
         phone: asked[0].phone.clone(),
         model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
         folder: old.clone(),
         yes: true,
     }];
@@ -1574,6 +1665,8 @@ fn a_file_transfer_no_answer_begins_a_new_folder_once_the_phone_holds_the_id() {
     let answers = [FolderAnswer {
         phone: asked[0].phone.clone(),
         model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
         folder: old.clone(),
         yes: false,
     }];
@@ -1604,6 +1697,8 @@ fn a_file_transfer_no_answer_without_the_phones_id_copies_and_makes_nothing() {
     let answers = [FolderAnswer {
         phone: asked[0].phone.clone(),
         model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
         folder: old.clone(),
         yes: false,
     }];
@@ -1621,6 +1716,59 @@ fn a_file_transfer_no_answer_without_the_phones_id_copies_and_makes_nothing() {
 }
 
 #[test]
+fn a_file_transfer_backup_that_took_the_id_does_not_say_another_phone_would_share_it() {
+    let phone = FakeMtp::named(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+    let (_, _, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+
+    let s = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet).unwrap();
+
+    assert!(phone.storage(0).join(ON_PHONE).is_file());
+    assert!(
+        !s.notes.iter().any(|n| n.contains("share this folder")),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
+fn a_file_transfer_backup_without_the_phones_id_says_the_next_backup_asks_again() {
+    let phone = FakeMtp::read_only(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
+    phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
+    let dest = folder();
+    let old = old_folder(dest.path(), &format!("Pixel MTP_{SHARED_SERIAL}"));
+    let (_, _, asked) = mtp_shared_ask(&phone, dest.path(), &old);
+    let answers = [FolderAnswer {
+        phone: asked[0].phone.clone(),
+        model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
+        folder: old.clone(),
+        yes: true,
+    }];
+
+    let s = mtp_backup_answers(dest.path(), &files_only(), &answers, &quiet).unwrap();
+
+    assert!(
+        s.notes
+            .iter()
+            .any(|n| n.contains("next backup") && n.contains("ask")),
+        "{:?}",
+        s.notes
+    );
+}
+
+#[test]
 fn a_file_transfer_yes_without_the_phones_id_asks_again_next_time() {
     let phone = FakeMtp::read_only(&["Internal shared storage"], "Pixel MTP", SHARED_SERIAL);
     phone.put(0, &[("DCIM/phone.jpg", "phone photo")]);
@@ -1630,6 +1778,8 @@ fn a_file_transfer_yes_without_the_phones_id_asks_again_next_time() {
     let answers = [FolderAnswer {
         phone: asked[0].phone.clone(),
         model: asked[0].model.clone(),
+        android_id: asked[0].android_id.clone(),
+        phone_id: asked[0].phone_id.clone(),
         folder: old.clone(),
         yes: true,
     }];
@@ -3031,6 +3181,259 @@ fn a_file_the_phone_lists_twice_keeps_both_names_and_the_next_backup_finds_its_c
     assert_eq!(text(&s.root, "files/Docs/keep.txt"), "keep");
     assert_eq!(text(&s.root, "files/Docs/C_.txt"), "cee");
     assert_eq!(text(&s.root, "files/Docs/C_ (2).txt"), "cee");
+}
+
+/// Runs `job` under `cancel`, paused before it starts, and while it waits swaps in another
+/// phone, then resumes it.
+fn run_paused(
+    cancel: &Cancel,
+    phone: &FakePhone,
+    job: impl FnOnce() -> Result<Summary, String> + Send,
+) -> Result<Summary, String> {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    cancel.pause(true);
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = job();
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(cancel, &done_rx);
+        let other = FakePhone::new();
+        other.set_android_id("a1b2c3d4e5f60002");
+        other.put("/sdcard/DCIM/new.jpg", "new photo");
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    })
+}
+
+#[test]
+fn another_phone_at_resume_ends_a_paused_backup_without_copying_from_it() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+
+    let ended = run_paused(&cancel, &phone, || {
+        adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet)
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::AnotherPhone.to_string()
+    );
+    assert_eq!(phone.pulls(), 0);
+    let root = dest.path().join("Pixel_FAKE0001");
+    assert!(!root.join("files/DCIM/new.jpg").exists());
+    assert!(!root.join("files/DCIM/old.jpg").exists());
+    assert_eq!(
+        phone.file("/sdcard/DCIM/new.jpg").as_deref(),
+        Some(&b"new photo"[..])
+    );
+}
+
+#[test]
+fn a_backup_with_no_android_id_is_set_apart_by_the_phones_own_serial() {
+    let phone = FakePhone::new();
+    phone.set_android_id("");
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+    cancel.pause(true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        let other = FakePhone::new();
+        other.set_id("FAKE0002");
+        other.put("/sdcard/DCIM/new.jpg", "new photo");
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::AnotherPhone.to_string()
+    );
+    assert_eq!(phone.pulls(), 0);
+    assert!(
+        !dest
+            .path()
+            .join("Pixel_FAKE0001/files/DCIM/new.jpg")
+            .exists()
+    );
+}
+
+#[test]
+fn another_id_file_at_resume_ends_a_paused_backup() {
+    let phone = FakePhone::new();
+    phone.set_id_file("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+    cancel.pause(true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        let other = FakePhone::new();
+        other.set_id_file("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+        other.put("/sdcard/DCIM/new.jpg", "new photo");
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::AnotherPhone.to_string()
+    );
+    assert_eq!(phone.pulls(), 0);
+}
+
+#[test]
+fn a_phone_without_the_id_file_at_resume_counts_as_another_phone() {
+    let phone = FakePhone::named("adb-a", SHARED_SERIAL);
+    phone.set_android_id("");
+    phone.set_id_file("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+    cancel.pause(true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        let other = FakePhone::named("adb-a", SHARED_SERIAL);
+        other.set_android_id("");
+        other.put("/sdcard/DCIM/new.jpg", "new photo");
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::AnotherPhone.to_string()
+    );
+    assert_eq!(phone.pulls(), 0);
+}
+
+#[test]
+fn a_paused_backup_goes_on_when_the_same_phone_is_plugged_back_in() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+    cancel.pause(true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let done = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        phone.unplug();
+        phone.plug_in();
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    });
+
+    let s = done.unwrap();
+    assert_eq!(s.copied, 1);
+    assert_eq!(text(&s.root, "files/DCIM/old.jpg"), "old photo");
+}
+
+#[test]
+fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/a.jpg", "old a");
+    phone.put("/sdcard/Docs/b.txt", "old b");
+    let dest = folder();
+    let cancel = Cancel::new();
+    let report = |m: Msg| {
+        if matches!(&m, Msg::Progress { now, .. } if now.ends_with("Docs")) {
+            cancel.pause(true);
+        }
+    };
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &report);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        let other = FakePhone::new();
+        other.set_android_id("a1b2c3d4e5f60002");
+        other.put("/sdcard/DCIM/a.jpg", "new a");
+        other.put("/sdcard/Docs/b.txt", "new b");
+        phone.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the backup thread")
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::AnotherPhone.to_string()
+    );
+    let root = dest.path().join("Pixel_FAKE0001");
+    assert_eq!(text(&root, "files/DCIM/a.jpg"), "old a");
+    assert!(!root.join("files/Docs/b.txt").exists());
+}
+
+#[test]
+fn stop_during_a_pause_ends_a_backup_without_copying() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/old.jpg", "old photo");
+    let dest = folder();
+    let cancel = Cancel::new();
+    cancel.pause(true);
+
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    let ended = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        cancel.stop();
+        handle.join().expect("the backup thread")
+    });
+
+    assert_eq!(
+        ended.map(|_| ()).unwrap_err(),
+        JobError::Stopped.to_string()
+    );
+    assert_eq!(phone.pulls(), 0);
 }
 
 #[test]

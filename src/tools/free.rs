@@ -40,13 +40,10 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
         },
         &mut |_| {},
     );
-    // Two copies that hold the same stand for one file on the phone.
-    let mut seen = HashSet::new();
     Ok(jobs
         .into_iter()
         .zip(sums)
         .map(|((local, size, remote), sum)| (remote, size, sum, local))
-        .filter(|(remote, _, sum, _)| seen.insert((remote.clone(), sum.clone())))
         .collect())
 }
 
@@ -186,7 +183,15 @@ pub fn match_on_phone(
         return Err(CHECK_STOPPED.into());
     }
     let found = local_copies_match(root, summed);
-    let left = wanted.len() - found.len();
+    // Two good copies stand for one file on the phone; only now that both were checked is the
+    // second dropped.
+    let mut seen = HashSet::new();
+    let found: Vec<OnPhone> = found
+        .into_iter()
+        .filter(|file| seen.insert(file.0.clone()))
+        .collect();
+    let phone_files: HashSet<&str> = wanted.iter().map(|(path, ..)| path.as_str()).collect();
+    let left = phone_files.len().saturating_sub(found.len());
     Ok((found, left))
 }
 
@@ -425,9 +430,9 @@ mod tests {
         (dir, real)
     }
 
-    /// The picker lists both copies; the phone may hold the older.
+    /// The picker lists both copies; each is checked here, and equal ones count as one file.
     #[test]
-    fn each_ticked_copy_of_one_phone_file_is_compared_and_equal_ones_once() {
+    fn each_ticked_copy_of_one_phone_file_is_compared() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let (one, two) = (root.join("files/a_b.jpg"), root.join("files/a_b (2).jpg"));
@@ -437,20 +442,100 @@ mod tests {
             "files/a_b.jpg\t/sdcard/a:b.jpg\nfiles/a_b (2).jpg\t/sdcard/a:b.jpg\n",
         )
         .unwrap();
-        for (second, want) in [("newer", 2), ("photo", 1)] {
+        for second in ["newer", "photo"] {
             fs::write(&one, "photo").unwrap();
             fs::write(&two, second).unwrap();
             let both = [one.clone(), two.clone()];
             backup::update_sums(root, &both, &both, &|_| {}).unwrap();
 
-            for only in &both {
+            for only in [&one, &two] {
                 let found = chosen_on_phone(root, &HashSet::from([only.clone()])).unwrap();
                 assert_eq!(found.len(), 1);
                 assert_eq!((&found[0].0[..], &found[0].3), ("/sdcard/a:b.jpg", only));
             }
-            let found = chosen_on_phone(root, &HashSet::from(both)).unwrap();
-            assert_eq!(found.len(), want, "{second}");
+            let found = chosen_on_phone(root, &HashSet::from([one.clone(), two.clone()])).unwrap();
+            assert_eq!(found.len(), 2);
         }
+    }
+
+    fn two_copies_of_one_phone_file() -> (tempfile::TempDir, PathBuf, PathBuf, String) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let (one, two) = (root.join("files/a_b.jpg"), root.join("files/a_b (2).jpg"));
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(
+            root.join("renamed.txt"),
+            "files/a_b.jpg\t/sdcard/a:b.jpg\nfiles/a_b (2).jpg\t/sdcard/a:b.jpg\n",
+        )
+        .unwrap();
+        fs::write(&one, "photo").unwrap();
+        fs::write(&two, "photo").unwrap();
+        let both = [one.clone(), two.clone()];
+        backup::update_sums(&root, &both, &both, &|_| {}).unwrap();
+        let sum = backup::sha256(&one).unwrap();
+        (dir, root, one, sum)
+    }
+
+    #[test]
+    fn a_damaged_copy_does_not_hide_a_good_copy_with_the_same_sum() {
+        let (_dir, root, good, sum) = two_copies_of_one_phone_file();
+        let damaged = root.join("files/a_b (2).jpg");
+        fs::write(&damaged, "broken").unwrap();
+        let wanted =
+            chosen_on_phone(&root, &HashSet::from([good.clone(), damaged.clone()])).unwrap();
+        let phone = ShellOnly {
+            run: move |line: &str| {
+                Some(if line.contains("sha256sum /dev/null") {
+                    format!(
+                        "{}\n",
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    )
+                } else if line.starts_with("stat -c") {
+                    "5 /sdcard/a:b.jpg\n".into()
+                } else if line.starts_with("sha256sum") {
+                    format!("{sum}  /sdcard/a:b.jpg\nphone-backup-done\n")
+                } else {
+                    String::new()
+                })
+            },
+            there: || true,
+        };
+
+        let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
+
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].3, good);
+        assert_eq!(left, 0);
+    }
+
+    #[test]
+    fn left_over_files_are_counted_by_phone_file_not_by_copy() {
+        let (_dir, root, one, sum) = two_copies_of_one_phone_file();
+        let two = root.join("files/a_b (2).jpg");
+        fs::write(&one, "broken").unwrap();
+        fs::write(&two, "broken").unwrap();
+        let wanted = chosen_on_phone(&root, &HashSet::from([one, two])).unwrap();
+        let phone = ShellOnly {
+            run: move |line: &str| {
+                Some(if line.contains("sha256sum /dev/null") {
+                    format!(
+                        "{}\n",
+                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                    )
+                } else if line.starts_with("stat -c") {
+                    "5 /sdcard/a:b.jpg\n".into()
+                } else if line.starts_with("sha256sum") {
+                    format!("{sum}  /sdcard/a:b.jpg\nphone-backup-done\n")
+                } else {
+                    String::new()
+                })
+            },
+            there: || true,
+        };
+        let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
+
+        assert!(found.is_empty());
+        assert_eq!(left, 1);
     }
 
     #[test]

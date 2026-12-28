@@ -1,11 +1,12 @@
 //! Running a long job off the window thread: progress messages, stop and pause, and parallel work.
 
 use crate::backup::Summary;
-use crate::phone::{AdbState, Phone};
+use crate::phone::{AdbState, Device, Phone};
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
@@ -19,7 +20,21 @@ pub struct Cancel(Arc<Buttons>);
 struct Buttons {
     stop: AtomicBool,
     pause: AtomicBool,
+    /// Raised by each press of Pause, so a phone checks again after each pause.
+    pauses: AtomicUsize,
+    /// Threads waiting in a pause now, only for tests to know a wait began.
+    waiting: AtomicUsize,
+    phones: Mutex<HashMap<String, Watched>>,
 }
+
+/// Own serial, Android ID, ID file, pause count at the last check, and its answer.
+type Watched = (
+    String,
+    Option<String>,
+    Option<String>,
+    usize,
+    Option<JobError>,
+);
 
 thread_local! {
     /// The job this thread works for, while it does.
@@ -39,7 +54,12 @@ impl Cancel {
 
     /// Presses Pause (true) or Resume (false).
     pub fn pause(&self, on: bool) {
-        self.0.pause.store(on, Ordering::Relaxed);
+        if on {
+            self.0.pauses.fetch_add(1, Ordering::SeqCst);
+            self.0.pause.store(true, Ordering::SeqCst);
+        } else {
+            self.0.pause.store(false, Ordering::SeqCst);
+        }
     }
 
     /// True once Stop was pressed.
@@ -50,6 +70,30 @@ impl Cancel {
     /// True while paused.
     pub fn paused(&self) -> bool {
         self.0.pause.load(Ordering::Relaxed)
+    }
+
+    /// Threads waiting in a pause now, only for tests to know a wait began.
+    pub fn waiting(&self) -> usize {
+        self.0.waiting.load(Ordering::Relaxed)
+    }
+
+    /// Checks at each pause since the last check, holding the lock so threads share the answer.
+    fn check_phone(&self, device: &dyn Device) -> Option<JobError> {
+        let serial = device.serial().to_string();
+        let mut phones = self.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+        let phone = phones.get(&serial)?;
+        if phone.4 == Some(JobError::AnotherPhone) {
+            return Some(JobError::AnotherPhone);
+        }
+        let count = self.0.pauses.load(Ordering::SeqCst);
+        if phone.3 == count {
+            return phone.4.clone();
+        }
+        let answer = check_phone(device, self, &phone.clone());
+        let phone = phones.get_mut(&serial)?;
+        phone.3 = count;
+        phone.4 = answer.clone();
+        answer
     }
 
     /// Waits while paused; true when the job was stopped, before or during the wait.
@@ -105,6 +149,109 @@ pub fn hold_while(paused: &dyn Fn() -> bool) -> bool {
         std::thread::sleep(Duration::from_millis(200));
     }
     stopped()
+}
+
+pub fn hold_phone(device: &dyn Device) -> Option<JobError> {
+    hold_phone_while(device, &mut || {})
+}
+
+pub fn hold_phone_while(device: &dyn Device, on_wait: &mut dyn FnMut()) -> Option<JobError> {
+    let cancel = Cancel::current();
+    if other_phone(device.serial()) {
+        return Some(JobError::AnotherPhone);
+    }
+    if cancel.stopped() {
+        return Some(JobError::Stopped);
+    }
+    if cancel.paused() {
+        cancel.0.waiting.fetch_add(1, Ordering::Relaxed);
+        while cancel.paused() && !cancel.stopped() {
+            std::thread::sleep(Duration::from_millis(200));
+            on_wait();
+        }
+        cancel.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+    cancel.check_phone(device)
+}
+
+/// True when `serial` was found to be another phone after a pause in this job.
+pub fn other_phone(serial: &str) -> bool {
+    let cancel = Cancel::current();
+    let phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+    phones
+        .get(serial)
+        .is_some_and(|p| p.4 == Some(JobError::AnotherPhone))
+}
+
+/// True when any phone in this job was found to be another phone after a pause.
+pub fn any_other_phone() -> bool {
+    let cancel = Cancel::current();
+    let phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+    phones.values().any(|p| p.4 == Some(JobError::AnotherPhone))
+}
+
+fn watch(device: &dyn Device, answers: impl FnOnce() -> (String, Option<String>, Option<String>)) {
+    let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) else {
+        return;
+    };
+    let serial = device.serial().to_string();
+    let mut phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+    if phones.contains_key(&serial) {
+        return;
+    }
+    let count = cancel.0.pauses.load(Ordering::SeqCst);
+    let at = if cancel.paused() {
+        count.saturating_sub(1)
+    } else {
+        count
+    };
+    let (id, android_id, tag) = answers();
+    phones.insert(serial, (id, android_id, tag, at, None));
+}
+
+pub fn watch_phone(device: &dyn Device) {
+    watch(device, || {
+        (
+            device.id(),
+            device.android_id(),
+            device.tag().ok().flatten(),
+        )
+    });
+}
+
+pub fn watch_phone_known(phone: &dyn Device, id: String, aid: Option<String>, tag: Option<String>) {
+    watch(phone, || (id, aid, tag));
+}
+
+pub fn phone_tag_written(device: &dyn Device, tag: &str) {
+    if let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) {
+        let mut phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(phone) = phones.get_mut(device.serial()) {
+            phone.2 = Some(tag.to_string());
+        }
+    }
+}
+
+fn check_phone(device: &dyn Device, cancel: &Cancel, start: &Watched) -> Option<JobError> {
+    if cancel.stopped() {
+        return Some(JobError::Stopped);
+    }
+    if let Some(why) = device.interrupted() {
+        return Some(why);
+    }
+    let (id, android_id) = (device.id(), device.android_id());
+    let Ok(tag) = device.tag() else {
+        // A phone that stopped answering is disconnected, never another phone.
+        return Some(JobError::Disconnected);
+    };
+    if let Some(why) = device.interrupted() {
+        return Some(why);
+    }
+    let (start_id, start_android, start_tag, ..) = start;
+    let changed = id != *start_id && !(id == device.serial() && *start_id != device.serial())
+        || android_id != *start_android
+        || tag != *start_tag;
+    changed.then_some(JobError::AnotherPhone)
 }
 
 /// The time a wait goes by. `Real` sleeps; `Test` only counts, so a scenario test of a
@@ -235,6 +382,8 @@ pub enum JobError {
     Stopped,
     /// The phone went away.
     Disconnected,
+    /// Another phone is connected in this phone's place.
+    AnotherPhone,
     /// The phone stopped answering, so the job was ended.
     Stalled,
     /// The backup has a password that was not entered this session (`Msg::Locked`).
@@ -267,12 +416,15 @@ impl std::fmt::Display for JobError {
             JobError::Disconnected => {
                 "The phone was disconnected. Files copied so far are kept; plug it back in and press Try again to continue."
             }
+            JobError::AnotherPhone => {
+                "Another phone is connected now, so the job was ended. Files copied so far are kept; connect the first phone again and press Try again."
+            }
             JobError::Stalled => {
                 "The phone stopped answering, so the job was ended. Files copied so far are kept; unlock the phone and check its cable or Wi-Fi, then press Try again."
             }
             JobError::Locked => "This backup has a password. Enter it to continue.",
             JobError::AskFolder => {
-                "Phone Backup cannot tell whether a backup folder holds this phone's backups, because many phones share its serial number. Back up this phone with Back up now to answer, then try again."
+                "Phone Backup cannot tell whether a backup folder holds this phone's backups, because many phones share its serial number. Start it again to answer whether the folder is this phone's."
             }
             JobError::Other(words) => words,
         })
@@ -310,12 +462,14 @@ pub struct Warning {
 }
 
 /// A question a backup asks before it writes anything: which phone a folder in doubt belongs
-/// to. `phone` is the adb serial or MTP location id, with `model`, and `last_backup` is the
-/// date of the folder's last backup as `YYYY-MM-DD`, when it could be read.
+/// to, by serial, model, Android ID, ID file and the folder's last backup date.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderQuestion {
     pub phone: String,
     pub model: String,
+    pub mtp: bool,
+    pub android_id: Option<String>,
+    pub phone_id: Option<String>,
     pub folder: PathBuf,
     pub last_backup: Option<String>,
 }

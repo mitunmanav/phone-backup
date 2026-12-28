@@ -69,11 +69,19 @@ fn put_back(device: &dyn Device, note: &str) -> bool {
 /// with each connection, is named by Android's ID for it; None when it gives neither, as a mark
 /// under its address would never be found again.
 fn mark_key(device: &dyn Device) -> Option<String> {
-    let id = device.id();
-    if id != device.serial() || !is_wifi(&id) {
-        return Some(id);
+    mark_key_of(
+        device.serial(),
+        &device.id(),
+        device.android_id().as_deref(),
+    )
+}
+
+/// The phone's mark name from its serial number, own serial number and Android ID.
+pub fn mark_key_of(serial: &str, id: &str, android_id: Option<&str>) -> Option<String> {
+    if id != serial || !is_wifi(id) {
+        return Some(id.to_string());
     }
-    device.android_id().map(|a| format!("android_id {a}"))
+    android_id.map(|a| format!("android_id {a}"))
 }
 
 /// Turns on "stay awake while charging" for a job, keeping the chargers the user had picked,
@@ -81,7 +89,14 @@ fn mark_key(device: &dyn Device) -> Option<String> {
 /// unmarked. None, with nothing changed, when the phone cannot say what the setting is, the
 /// mark cannot be saved or the phone has nothing to name it after (see `mark_key`).
 pub fn stay_awake<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
-    let key = mark_key(device)?;
+    stay_awake_with_key(device, marks, mark_key(device)?)
+}
+
+fn stay_awake_with_key<'a>(
+    device: &'a dyn Device,
+    marks: &Path,
+    key: String,
+) -> Option<Changed<'a>> {
     let now = get(device)?;
     let mark = mark_of(marks, &key);
     // A mark left by a crash or an unplug holds the value from before that job.
@@ -153,7 +168,25 @@ pub fn awake_for_job<'a>(
     device: &'a dyn Device,
     marks: &Path,
 ) -> (Option<Changed<'a>>, Option<&'static str>) {
-    let awake = stay_awake(device, marks);
+    awake_for_job_with_key(device, marks, mark_key(device))
+}
+
+/// [`awake_for_job`] for a phone whose serial number and Android ID are already known.
+pub fn awake_for_job_known<'a>(
+    device: &'a dyn Device,
+    marks: &Path,
+    id: &str,
+    android_id: Option<&str>,
+) -> (Option<Changed<'a>>, Option<&'static str>) {
+    awake_for_job_with_key(device, marks, mark_key_of(device.serial(), id, android_id))
+}
+
+fn awake_for_job_with_key<'a>(
+    device: &'a dyn Device,
+    marks: &Path,
+    key: Option<String>,
+) -> (Option<Changed<'a>>, Option<&'static str>) {
+    let awake = key.and_then(|key| stay_awake_with_key(device, marks, key));
     let held = awake.is_some()
         && get(device).is_some_and(|v| v.unwrap_or(0) & EVERY_CHARGER == EVERY_CHARGER);
     let warning = if !held {

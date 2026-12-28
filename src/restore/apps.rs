@@ -4,7 +4,7 @@ use super::files::backup_sums;
 use super::scratch::{Scratch, needs_copy};
 use crate::backup::{PIECES, rel, sha256};
 use crate::disk::{BackupRel, BackupRoot, walk};
-use crate::job::{JobError, Msg, hold, par_map, stopped};
+use crate::job::{JobError, Msg, hold_phone, par_map};
 use crate::phone::Device;
 use crate::phone::helper::{is_helper, refused_why};
 use crate::restore::preview::{Part, Row};
@@ -207,6 +207,7 @@ pub fn restore_apps(
     if !device.connected() {
         return Err(DISCONNECTED_APPS.into());
     }
+    crate::job::watch_phone(device);
     let Some(installed) = parse_packages(&device.shell(PACKAGES).unwrap_or_default()) else {
         if !device.connected() {
             return Err(DISCONNECTED_APPS.into());
@@ -220,8 +221,8 @@ pub fn restore_apps(
     // installer is sent only when it matches its checksum; a backup without a checksum list
     // installs no app, since nothing shows its installers are whole.
     report(Msg::Status("Checking the saved apps…".into()));
-    if hold() {
-        return Err(STOPPED_APPS.into());
+    if let Some(why) = hold_phone(device) {
+        return Err(apps_ended(why));
     }
     let root = apps_root(folder);
     let sums = backup_sums(&root)?;
@@ -246,7 +247,7 @@ pub fn restore_apps(
     let whole = match &sums {
         Some(sums) => par_map(
             &apks,
-            |apk| !hold() && (later(apk) || saved_whole(&root, apk, sums)),
+            |apk| hold_phone(device).is_none() && (later(apk) || saved_whole(&root, apk, sums)),
             &mut |done| {
                 report(Msg::Progress {
                     done,
@@ -257,8 +258,8 @@ pub fn restore_apps(
         ),
         None => Vec::new(),
     };
-    if stopped() {
-        return Err(STOPPED_APPS.into());
+    if let Some(why) = hold_phone(device) {
+        return Err(apps_ended(why));
     }
     let mut whole = whole.into_iter();
     packages = Vec::new();
@@ -321,8 +322,8 @@ pub fn restore_apps(
     // Plain copies of sealed installers and of those whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
-        if hold() {
-            return Err(STOPPED_APPS.into());
+        if let Some(why) = hold_phone(device) {
+            return Err(apps_ended(why));
         }
         report(Msg::Status(format!(
             "Installing app {} of {}: {pkg}",
@@ -406,6 +407,15 @@ pub fn restore_apps(
 }
 
 const DISCONNECTED_APPS: &str = "The phone was disconnected. Apps installed so far stay on the phone; plug it back in and restore again to continue.";
+
+/// What an apps restore says when `why` ended it.
+fn apps_ended(why: JobError) -> String {
+    match why {
+        JobError::Stopped => STOPPED_APPS.into(),
+        JobError::AnotherPhone => why.to_string(),
+        _ => DISCONNECTED_APPS.into(),
+    }
+}
 
 #[cfg(test)]
 mod tests {

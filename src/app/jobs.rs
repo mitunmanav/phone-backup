@@ -294,37 +294,17 @@ impl App {
                         words: None,
                     }));
                     let device = phone::AdbDevice::new(serial.as_str());
-                    let (_awake, warning) = phone::awake_for_job(&device, &phone::awake_marks());
-                    if let Some(w) = warning {
-                        report(Msg::Warning(job::Warning {
-                            serial: Some(serial.to_string()),
-                            words: Some(named_warning(w, serial, model, &models)),
-                        }));
-                    }
-                    // The charger is read again every few minutes while the backup runs; what
-                    // it finds goes out with the backup's next message.
-                    let (stop_watch, watched) = watch_charging(serial.to_string());
-                    let with_charger = |m: Msg| {
-                        if let Ok(w) = watched.try_recv() {
-                            report(Msg::Warning(job::Warning {
-                                serial: Some(serial.to_string()),
-                                words: Some(named_warning(w, serial, model, &models)),
-                            }));
-                        }
-                        report(m);
-                    };
-                    let backed_up = backup::adb_backup_answers(
+                    let backed_up = back_up_phone(
                         &device,
-                        model,
+                        (serial, model, &models),
                         &dest,
-                        pick.clone(),
+                        &pick,
                         &answers,
-                        &with_charger,
+                        &phone::awake_marks(),
+                        report,
                     );
-                    drop(stop_watch);
                     match backed_up {
                         Ok(mut s) => {
-                            add_awake_note(&mut s, warning);
                             prune(&mut s);
                             done.push(s)
                         }
@@ -604,6 +584,7 @@ impl App {
         self.pace.clear();
         self.tiles = None;
         self.tidying = None;
+        self.transfer_run = None;
         // An old copy or delete result would otherwise read as this job's.
         self.tidy_msg = None;
         self.job_warning = None;
@@ -911,6 +892,16 @@ impl App {
     }
 
     fn run_transfer(&mut self, plan: Option<(Plan, bool)>, space_unknown_ok: bool) {
+        self.run_transfer_answers(plan, space_unknown_ok, Vec::new());
+    }
+
+    /// [`run_transfer`] carrying the folder answers already given for it.
+    pub(crate) fn run_transfer_answers(
+        &mut self,
+        plan: Option<(Plan, bool)>,
+        space_unknown_ok: bool,
+        answers: Vec<backup::FolderAnswer>,
+    ) {
         // A checked plan goes to the phone, with the choices, that the check looked at: while a
         // question was open, the user may have picked others.
         let (to, files, apps, personal) = match &plan {
@@ -951,6 +942,11 @@ impl App {
         }
         self.restore_msg = None;
         self.preview = None;
+        self.transfer_run = Some(TransferRerun {
+            plan: plan.clone(),
+            space_unknown_ok,
+            answers: answers.clone(),
+        });
         let (dest, safety) = (self.dest.clone(), self.safety);
         match plan {
             Some(((_, folder, _, _, Some(ran), _), false)) => {
@@ -971,18 +967,19 @@ impl App {
                 self.checking = None;
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
+                let answers = answers.clone();
                 self.spawn_job(fail, move |report| {
                     let device = phone::AdbDevice::new(to);
                     let _awake = phone::stay_awake(&device, &phone::awake_marks());
                     let r =
                         restore::take_over(&device, &restore::marks_dir(), true, report, || {
-                            restore::transfer_now(
+                            restore::transfer_now_answers(
                                 (&device, &to_model),
                                 &dest,
-                                &folder,
-                                &ran,
+                                (&folder, &ran),
                                 pick,
                                 safety,
+                                &answers,
                                 report,
                             )
                         });
@@ -1001,6 +998,7 @@ impl App {
                 ));
                 self.restore_report = None;
                 let fail = |e| End::Msg(Msg::Transferred(None, Err(e)));
+                let answers = answers.clone();
                 self.spawn_job(fail, move |report| {
                     let (from_phone, to_phone) = (
                         phone::AdbDevice::new(from.as_str()),
@@ -1011,11 +1009,12 @@ impl App {
                         phone::stay_awake(&from_phone, &marks),
                         phone::stay_awake(&to_phone, &marks),
                     );
-                    let (folder, r) = restore::transfer_check(
+                    let (folder, r) = restore::transfer_check_answers(
                         (&from_phone, &from_model),
                         (&to_phone, &to_model),
                         &dest,
                         pick,
+                        &answers,
                         report,
                     );
                     End::Msg(Msg::Transferred(folder.map(|(f, ran)| (from, f, ran)), r))
@@ -1140,6 +1139,45 @@ impl App {
             End::Msg(Msg::Tidied(r))
         });
     }
+}
+
+/// Backs up one USB-debugging phone, keeping it awake while it writes.
+fn back_up_phone(
+    device: &dyn phone::Device,
+    about: (&str, &str, &[&str]),
+    dest: &Path,
+    pick: &Pick,
+    answers: &[backup::FolderAnswer],
+    marks: &Path,
+    report: &dyn Fn(Msg),
+) -> Result<Summary, String> {
+    let (serial, model, models) = about;
+    let prepared = backup::prepare_backup(device, model, dest, answers, report)?;
+    let (_awake, warning) =
+        phone::awake_for_job_known(device, marks, prepared.id(), prepared.android_id());
+    if let Some(w) = warning {
+        report(Msg::Warning(job::Warning {
+            serial: Some(serial.to_string()),
+            words: Some(named_warning(w, serial, model, models)),
+        }));
+    }
+    // The charger is read again every few minutes while the backup runs; what it finds goes out
+    // with the backup's next message.
+    let (stop_watch, watched) = watch_charging(serial.to_string());
+    let with_charger = |m: Msg| {
+        if let Ok(w) = watched.try_recv() {
+            report(Msg::Warning(job::Warning {
+                serial: Some(serial.to_string()),
+                words: Some(named_warning(w, serial, model, models)),
+            }));
+        }
+        report(m);
+    };
+    let (mut s, _) =
+        backup::adb_backup_prepared(device, model, dest, pick.clone(), prepared, &with_charger)?;
+    drop(stop_watch);
+    add_awake_note(&mut s, warning);
+    Ok(s)
 }
 
 /// The sentences of `said` that name a storage whose free space the phone did not say, each once.
@@ -1415,6 +1453,93 @@ mod tests {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
+    }
+
+    /// A phone with a shared serial number and no Android ID, whose setting commands it records.
+    struct AwakePhone {
+        lines: std::sync::Mutex<Vec<String>>,
+        value: std::sync::Mutex<Option<u8>>,
+    }
+
+    impl phone::Device for AwakePhone {
+        fn serial(&self) -> &str {
+            "adb-a"
+        }
+        fn id(&self) -> String {
+            "0123456789ABCDEF".into()
+        }
+        fn android_id(&self) -> Option<String> {
+            None
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(None)
+        }
+        fn put_tag(&self, _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.lines.lock().unwrap().push(line.into());
+            let mut value = self.value.lock().unwrap();
+            if let Some(rest) = line.strip_prefix("settings put global stay_on_while_plugged_in ") {
+                *value = rest.parse().ok();
+            } else if line == "settings delete global stay_on_while_plugged_in" {
+                *value = None;
+            } else if line == "settings get global stay_on_while_plugged_in" {
+                return Ok(value.map_or("null".into(), |v| v.to_string()));
+            }
+            Ok(match line {
+                "dumpsys battery" => "AC powered: false\n".into(),
+                _ => String::new(),
+            })
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_backup_asks_whose_folder_it_is_before_keeping_the_phone_awake() {
+        let dest = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dest.path().join("Pixel_0123456789ABCDEF")).unwrap();
+        let marks = tempfile::tempdir().unwrap();
+        let phone = AwakePhone {
+            lines: Vec::new().into(),
+            value: Some(2).into(),
+        };
+        let asked = std::cell::Cell::new(false);
+        let report = |m: Msg| {
+            if matches!(m, Msg::AskFolder(_)) {
+                asked.set(true);
+            }
+        };
+
+        let r = back_up_phone(
+            &phone,
+            ("adb-a", "Pixel", &["Pixel"]),
+            dest.path(),
+            &Pick::default(),
+            &[],
+            marks.path(),
+            &report,
+        );
+
+        assert!(r.is_err());
+        assert!(asked.get());
+        let lines = phone.lines.lock().unwrap();
+        assert!(
+            !lines.iter().any(|l| l.starts_with("settings")),
+            "{lines:?}"
+        );
     }
 
     /// Lets the job `id` finish on its worker and hands its end to `app`.
@@ -2207,7 +2332,7 @@ mod tests {
                     expect_by_itself && by.serial == "OLD" && by.look == old,
                     "the question keeps exactly the variant it started with"
                 ),
-                Rerun::Job(_) | Rerun::Backup(_) => {
+                Rerun::Job(_) | Rerun::Backup(_) | Rerun::Transfer(_) => {
                     panic!("the question keeps exactly the variant it started with")
                 }
             }

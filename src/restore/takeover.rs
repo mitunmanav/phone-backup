@@ -112,6 +112,11 @@ pub fn take_over(
     let notice = device.notice(transfer, &say).ok();
     let airplane = turn_on(device, marks);
     let mut result = work();
+    // Another phone is connected in this one's place: nothing is put back or cleaned up on it,
+    // and the airplane-mode mark stays for the right phone. The guards skip their writes too.
+    if crate::job::other_phone(device.serial()) {
+        return result;
+    }
     let note = notice.and_then(Notice::remove).filter(|note| {
         let (Ok((text, _)) | Err(text)) = &result;
         !said_already(text, note)
