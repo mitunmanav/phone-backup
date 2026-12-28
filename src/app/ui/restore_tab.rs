@@ -34,6 +34,32 @@ fn saved_when(days: Option<u64>) -> String {
     })
 }
 
+/// What a backup holds, in the line under its name.
+fn holds_words(b: &library::Saved) -> &'static str {
+    match (b.files, b.older_files, b.apps) {
+        (true, _, true) => "Photos, files and apps",
+        (true, _, false) => "Photos and files",
+        (false, true, true) => "Photos and files in older versions, and apps",
+        (false, true, false) => "Photos and files in older versions",
+        _ => "Apps",
+    }
+}
+
+/// Why Choose files is off, or what to do first when it is.
+fn files_why(locked: bool, has_files: bool, older_only: bool) -> &'static str {
+    if locked {
+        "Wait for the job to finish."
+    } else if !has_files {
+        if older_only {
+            "This backup's files are in its older versions. Choose one with Version."
+        } else {
+            "This backup has no files to choose from."
+        }
+    } else {
+        "Turn on Photos, files above first."
+    }
+}
+
 /// One saved backup, drawn as a folder. The chosen one opens to show what you can do with it, so
 /// nothing hides in a menu. Returns if it was pressed, the action pressed, and where its middle is.
 #[allow(clippy::too_many_arguments)]
@@ -143,11 +169,7 @@ fn backup_card(
         txt(label, 13.0, 600.0, t.ink),
         shown.left() - tx - 10.0,
     );
-    let holds = match (b.files, b.apps) {
-        (true, true) => "Photos, files and apps",
-        (true, false) => "Photos and files",
-        _ => "Apps",
-    };
+    let holds = holds_words(b);
     let lock = if b.password { " · Password" } else { "" };
     let test = tested.map_or(String::new(), |(when, passed)| {
         let ago = days_since(when);
@@ -325,9 +347,10 @@ impl App {
             .as_ref()
             .filter(|(folder, ..)| *folder == chosen.path)
             .map(|(_, picked, _)| picked.clone());
+        let has_files =
+            chosen.files || (self.version_of(&chosen.path).is_some() && chosen.older_files);
         // A choice the chosen backup has nothing for is ignored, not run.
-        let files =
-            self.restore_files && chosen.files && only.as_ref().is_none_or(|o| !o.is_empty());
+        let files = self.restore_files && has_files && only.as_ref().is_none_or(|o| !o.is_empty());
         let apps = self.restore_apps && chosen.apps;
         let personal: [bool; 4] =
             std::array::from_fn(|k| self.restore_personal[k] && chosen.personal[k]);
@@ -585,7 +608,10 @@ impl App {
             .backups
             .iter()
             .find(|b| Some(&b.path) == self.chosen.as_ref());
-        let (has_files, has_apps) = chosen.map_or((false, false), |b| (b.files, b.apps));
+        let version = chosen.and_then(|b| self.version_of(&b.path));
+        let has_files = chosen.is_some_and(|b| b.files || (version.is_some() && b.older_files));
+        let older_only = version.is_none() && chosen.is_some_and(|b| b.older_files);
+        let has_apps = chosen.is_some_and(|b| b.apps);
         let has_personal = chosen.map_or([false; 4], |b| b.personal);
         let path = chosen.map(|b| b.path.clone());
         let folder = path.clone();
@@ -607,13 +633,7 @@ impl App {
         self.onto_tiles(ui, t, room, &files_line, has, personal, locked, phase);
         ui.add_space(6.0);
         let can = !locked && has_files && self.restore_files;
-        let why = if locked {
-            "Wait for the job to finish."
-        } else if !has_files {
-            "This backup has no files to choose from."
-        } else {
-            "Turn on Photos, files above first."
-        };
+        let why = files_why(locked, has_files, older_only);
         if quiet(ui, t, &label, can)
             .on_disabled_hover_text(why)
             .clicked()
@@ -622,7 +642,6 @@ impl App {
             self.open_picker(ui.ctx(), path, false);
         }
         if let Some(b) = folder {
-            let version = self.version_of(&b);
             let words = match &version {
                 Some(name) => format!(
                     "Version: {}…",
@@ -2420,12 +2439,123 @@ mod tests {
             path: PathBuf::from(path),
             name: name.into(),
             files: true,
+            older_files: false,
             apps: false,
             personal: [true; 4],
             age_days: Some(1),
             bytes: None,
             password: false,
         }
+    }
+
+    fn older_only(path: &str) -> library::Saved {
+        library::Saved {
+            files: false,
+            older_files: true,
+            personal: [false; 4],
+            ..saved(path, "Pixel 8")
+        }
+    }
+
+    fn restore_rows_nodes(app: &mut App) -> Vec<(String, bool)> {
+        let ctx = app.ctx.clone();
+        ctx.enable_accesskit();
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut nodes = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.restore_rows(ui, &t, 0.0));
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                nodes = update
+                    .nodes
+                    .into_iter()
+                    .filter_map(|(_, n)| Some((n.label()?.to_string(), n.is_disabled())))
+                    .collect();
+            }
+        }
+        nodes
+    }
+
+    #[test]
+    fn files_only_in_older_versions_are_off_with_latest_and_on_with_an_older_version() {
+        let mut app = app();
+        let path = PathBuf::from("Pixel 8_abc");
+        app.backups = vec![older_only("Pixel 8_abc")];
+        app.chosen = Some(path.clone());
+        app.phones = Some(vec![phone("one")]);
+        app.restore_files = true;
+
+        assert!(app.restore_plan().is_none());
+        let nodes = restore_rows_nodes(&mut app);
+        let choose = nodes
+            .iter()
+            .find(|(label, _)| label == "Choose files…")
+            .expect("the Choose files button is drawn");
+        assert!(choose.1, "Choose files is off with the latest chosen");
+        assert_eq!(
+            files_why(false, false, true),
+            "This backup's files are in its older versions. Choose one with Version."
+        );
+        assert_eq!(
+            files_why(false, false, false),
+            "This backup has no files to choose from."
+        );
+
+        app.version = Some((path, "r1".into()));
+        let plan = app
+            .restore_plan()
+            .expect("the older version holds files to restore");
+        assert!(plan.2, "the plan restores files from the older version");
+        let nodes = restore_rows_nodes(&mut app);
+        let choose = nodes
+            .iter()
+            .find(|(label, _)| label == "Choose files…")
+            .expect("the Choose files button is drawn");
+        assert!(!choose.1, "Choose files is on with an older version chosen");
+    }
+
+    #[test]
+    fn a_backup_with_latest_and_older_files_keeps_files_on_for_both() {
+        let mut app = app();
+        let path = PathBuf::from("Pixel 8_abc");
+        let mut both = saved("Pixel 8_abc", "Pixel 8");
+        both.personal = [false; 4];
+        app.backups = vec![both];
+        app.chosen = Some(path.clone());
+        app.phones = Some(vec![phone("one")]);
+        app.restore_files = true;
+
+        let latest = app.restore_plan().expect("the latest holds files");
+        assert!(latest.2);
+        assert_eq!(holds_words(&app.backups[0]), "Photos and files");
+        let nodes = restore_rows_nodes(&mut app);
+        let choose = nodes
+            .iter()
+            .find(|(label, _)| label == "Choose files…")
+            .expect("the Choose files button is drawn");
+        assert!(!choose.1);
+
+        app.version = Some((path, "r1".into()));
+        let older = app.restore_plan().expect("the older version holds files");
+        assert!(older.2);
+    }
+
+    #[test]
+    fn the_backup_line_says_when_files_are_only_in_older_versions() {
+        let mut b = older_only("Pixel 8_abc");
+        let files_only = holds_words(&b);
+        b.apps = true;
+        let with_apps = holds_words(&b);
+
+        assert_eq!(files_only, "Photos and files in older versions");
+        assert_eq!(with_apps, "Photos and files in older versions, and apps");
     }
 
     #[test]

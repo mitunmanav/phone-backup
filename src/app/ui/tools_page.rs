@@ -1327,6 +1327,7 @@ mod tests {
                 path: path.to_path_buf(),
                 name: "Pixel".into(),
                 files: true,
+                older_files: false,
                 apps: false,
                 personal: [true; 4],
                 age_days: Some(0),

@@ -832,6 +832,8 @@ fn in_app_folder(inner: &str) -> bool {
 pub struct Listing {
     /// Each file with its size and time (Unix seconds), in phone-path order.
     pub files: Vec<(PathBuf, u64, i64)>,
+    /// The phone path each file goes back to, in the same order as `files`.
+    pub remotes: Vec<String>,
     /// Files and folders in the backup that could not be read.
     pub unreadable: usize,
     /// Links and junctions in the backup, left alone.
@@ -877,12 +879,14 @@ pub fn backup_listing(folder: &Path, version: Option<&str>) -> Result<Listing, S
             .map(|l| l.remote.clone())
             .collect()
     };
+    let (files, remotes) = scan
+        .jobs
+        .into_iter()
+        .map(|j| ((j.local, j.size, j.mtime), j.remote))
+        .unzip();
     Ok(Listing {
-        files: scan
-            .jobs
-            .into_iter()
-            .map(|j| (j.local, j.size, j.mtime))
-            .collect(),
+        files,
+        remotes,
         unreadable: scan.unreadable,
         links: scan.links,
         unsafe_names: names(Why::Unsafe),

@@ -34,6 +34,7 @@ impl App {
             )),
             name: name.into(),
             files,
+            older_files: false,
             apps,
             personal: [files; 4],
             age_days: age,

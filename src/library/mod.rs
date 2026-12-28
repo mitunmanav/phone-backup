@@ -41,7 +41,10 @@ pub struct Saved {
     pub path: PathBuf,
     /// The phone model, from the folder name "<model>_<id>".
     pub name: String,
+    /// The latest copy holds files.
     pub files: bool,
+    /// Its files are in its older versions only: the latest copy has none.
+    pub older_files: bool,
     pub apps: bool,
     /// Which of `PERSONAL` it holds.
     pub personal: [bool; 4],
@@ -155,12 +158,12 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     let files = dirs
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"))
-        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs)
-        || has_files_in_history(path);
+        || dirs.iter().any(|n| n.starts_with("storage_")) && is_card_backup(path, &dirs);
+    let older_files = !files && has_files_in_history(path);
     let apps = dirs.iter().any(|n| n == "apps");
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
-    if !files && !apps && !personal.contains(&true) {
+    if !files && !older_files && !apps && !personal.contains(&true) {
         return None;
     }
     // Backups made before reports existed have errors.log instead.
@@ -178,6 +181,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
                 || path.at(&BackupRel::fixed(PHONE_TAG)).is_file(),
         ),
         files,
+        older_files,
         apps,
         personal,
         age_days: stamp
@@ -332,7 +336,7 @@ mod tests {
 
     /// All files were deleted on the phone, or the folder is gone: the older versions hold them.
     #[test]
-    fn a_backup_with_files_only_in_its_history_is_listed_with_files() {
+    fn a_backup_with_files_only_in_its_history_is_listed_without_latest_files() {
         for top in ["files", "sdcard_1234-AB", "storage_SD card"] {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path().join("Pixel 8_A");
@@ -344,7 +348,9 @@ mod tests {
             rec.finish();
             fs::remove_dir_all(root.join(top)).unwrap();
 
-            assert!(saved(&root).is_some_and(|s| s.files), "{top}");
+            let found = saved(&root).expect(top);
+            assert!(!found.files, "{top}: latest files");
+            assert!(found.older_files, "{top}: older files");
 
             // Without a record of ours the folder may be the user's own, which could be deleted.
             let record = root.join("history/r1").join(history::RUN);
@@ -355,6 +361,23 @@ mod tests {
             fs::remove_file(&record).unwrap();
             assert!(saved(&root).is_none(), "{top}");
         }
+    }
+
+    #[test]
+    fn a_backup_with_latest_files_does_not_count_them_as_older_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        let photo = root.join("files/DCIM/a.jpg");
+        fs::create_dir_all(photo.parent().unwrap()).unwrap();
+        fs::write(&photo, "photo").unwrap();
+        let rec = Recorder::named(&root, "r1", 1);
+        rec.keep_old(&photo).unwrap();
+        rec.finish();
+
+        let found = saved(&root).unwrap();
+
+        assert!(found.files);
+        assert!(!found.older_files);
     }
 
     #[test]

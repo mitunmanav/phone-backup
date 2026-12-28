@@ -3,7 +3,7 @@ use crate::*;
 
 /// What the file picker's worker sends back.
 pub(crate) enum Found {
-    List(Result<FoundList, String>),
+    List(Result<Box<FoundList>, String>),
     Thumb(PathBuf, Option<egui::ColorImage>),
 }
 
@@ -18,8 +18,12 @@ pub(crate) struct FoundList {
 pub(crate) struct Made {
     /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
+    /// Each file's real name on the phone, in the same order as the list.
+    pub(crate) names: Vec<String>,
+    /// Each file's real folder on the phone, in the same order as the list.
+    pub(crate) folders: Vec<String>,
     /// Each folder of the list with how many files it holds.
-    pub(crate) dirs: Vec<(PathBuf, usize)>,
+    pub(crate) dirs: Vec<(String, usize)>,
     /// The places of the files shown, in the order `by`.
     pub(crate) rows: Vec<usize>,
     /// The order `rows` is in.
@@ -29,12 +33,21 @@ pub(crate) struct Made {
 }
 
 impl Made {
-    fn of(list: &[(PathBuf, u64, i64)], by: Sort, now: i64) -> Self {
-        let mut rows = files_in(list, None);
-        sort_rows(&mut rows, list, by);
+    fn of(
+        list: &[(PathBuf, u64, i64)],
+        remotes: &[String],
+        root: &Path,
+        by: Sort,
+        now: i64,
+    ) -> Self {
+        let (names, folders) = places(list, remotes, root);
+        let mut rows = files_in(&folders, None);
+        sort_rows(&mut rows, list, &names, by);
         Self {
             flags: restore::flags(list, now),
-            dirs: folders_of(list),
+            dirs: folders_of(&folders),
+            names,
+            folders,
             rows,
             by,
             every: list.iter().map(|(f, ..)| f.clone()).collect(),
@@ -49,6 +62,10 @@ pub(crate) struct Picker {
     pub(crate) files: Option<Listed>,
     /// What the list leaves out because it could not be read.
     pub(crate) note: Option<String>,
+    /// Each file's real name on the phone, in the same order as the list.
+    pub(crate) names: Vec<String>,
+    /// Each file's real folder on the phone, in the same order as the list.
+    pub(crate) folders: Vec<String>,
     /// `restore::flags` of each file.
     pub(crate) flags: Vec<u8>,
     pub(crate) chosen: Ticked,
@@ -64,9 +81,9 @@ pub(crate) struct Picker {
     /// Choosing files to delete from the phone, not to restore.
     pub(crate) delete: bool,
     /// Each folder of the list with how many files it holds, worked out once.
-    pub(crate) dirs: Vec<(PathBuf, usize)>,
+    pub(crate) dirs: Vec<(String, usize)>,
     /// The folder whose files are shown; None shows them all.
-    pub(crate) dir: Option<PathBuf>,
+    pub(crate) dir: Option<String>,
     /// The files shown, as places in the list.
     pub(crate) rows: Vec<usize>,
     /// The picture shown large: None while it is read, Some(None) when it cannot be shown.
@@ -167,35 +184,147 @@ const THUMBS_KEPT: usize = 400;
 const TILE: f32 = 112.0;
 const TILE_NAME: f32 = 20.0;
 
-/// Each folder holding files in `list`, in order, with how many files it holds itself.
-fn folders_of(list: &[(PathBuf, u64, i64)]) -> Vec<(PathBuf, usize)> {
-    let mut held = std::collections::BTreeMap::<PathBuf, usize>::new();
-    for (path, ..) in list {
-        *held
-            .entry(path.parent().map(Path::to_path_buf).unwrap_or_default())
-            .or_default() += 1;
+/// The real phone name and phone folder of each file of `list`, using `remotes` where known.
+fn places(
+    list: &[(PathBuf, u64, i64)],
+    remotes: &[String],
+    root: &Path,
+) -> (Vec<String>, Vec<String>) {
+    list.iter()
+        .enumerate()
+        .map(|(i, (local, ..))| {
+            let remote = remotes.get(i).map(String::as_str).filter(|r| !r.is_empty());
+            place_of(local, remote, root)
+        })
+        .unzip()
+}
+
+fn path_parts(path: &Path) -> Vec<String> {
+    path.components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(part) => Some(part.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The storage folder of a backup a local path lies in, without `history/<run>/`, and the
+/// parts inside it.
+fn storage_place(local: &Path, root: &Path) -> Option<(String, Vec<String>)> {
+    let root = restore::backup_root(root);
+    let ours = |s: &str| s == "files" || s.starts_with("sdcard_") || s.starts_with("storage_");
+    let mut parts = match local.strip_prefix(root) {
+        Ok(rel) => path_parts(rel),
+        Err(_) => path_parts(local),
+    };
+    if parts.first().map(String::as_str) == Some(crate::library::HISTORY) && parts.len() >= 3 {
+        parts.drain(..2);
+    }
+    if !parts.first().is_some_and(|s| ours(s)) {
+        let at = parts.iter().position(|s| ours(s))?;
+        parts.drain(..at);
+    }
+    let (top, rest) = parts.split_first()?;
+    Some((top.clone(), rest.to_vec()))
+}
+
+fn local_shown_name(file: &str) -> String {
+    store::plain_path(Path::new(file))
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file.to_string())
+}
+
+/// The real name and folder inside its storage of `remote`, for the storage folder `top`.
+fn remote_place(top: &str, remote: &str) -> (String, String) {
+    let (folder, name) = remote.rsplit_once('/').unwrap_or(("", remote));
+    let base = match top {
+        "files" => Some("/sdcard".to_string()),
+        top if top.starts_with("sdcard_") => Some(format!("/storage/{}", &top[7..])),
+        top if top.starts_with("storage_") => Some(format!("/storage/{}", &top[8..])),
+        _ => None,
+    };
+    let inner = match base {
+        Some(base) if folder == base => String::new(),
+        Some(base) => folder
+            .strip_prefix(&format!("{base}/"))
+            .unwrap_or(folder)
+            .to_string(),
+        None => folder.to_string(),
+    };
+    (name.to_string(), inner)
+}
+
+fn place_of(local: &Path, remote: Option<&str>, root: &Path) -> (String, String) {
+    let Some((top, rest)) = storage_place(local, root) else {
+        let folder = local
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let name = local
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        return (name, folder);
+    };
+    let (local_file, local_folder) = match rest.split_last() {
+        Some((file, folder)) => (file.as_str(), folder.join("/")),
+        None => ("", String::new()),
+    };
+    let (name, inner) = match remote {
+        Some(remote) => remote_place(&top, remote),
+        None => (local_shown_name(local_file), local_folder),
+    };
+    let key = if inner.is_empty() {
+        top
+    } else {
+        format!("{top}/{inner}")
+    };
+    (name, key)
+}
+
+/// Each folder holding files, in order, with how many files it holds itself.
+fn folders_of(folders: &[String]) -> Vec<(String, usize)> {
+    let mut held = std::collections::BTreeMap::<String, usize>::new();
+    for folder in folders {
+        *held.entry(folder.clone()).or_default() += 1;
     }
     held.into_iter().collect()
 }
 
 /// The places in `list` of the files right in `dir`, or of every file.
-fn files_in(list: &[(PathBuf, u64, i64)], dir: Option<&Path>) -> Vec<usize> {
-    (0..list.len())
-        .filter(|&i| dir.is_none_or(|d| list[i].0.parent() == Some(d)))
+fn files_in(folders: &[String], dir: Option<&str>) -> Vec<usize> {
+    (0..folders.len())
+        .filter(|&i| dir.is_none_or(|d| folders[i] == d))
         .collect()
 }
 
-/// A folder of the list as the user knows it: inside the backup's files, or as it is.
-fn dir_name(dir: &Path, folder: &Path) -> String {
-    let inside = dir
-        .strip_prefix(folder.join("files"))
-        .or_else(|_| dir.strip_prefix(folder))
-        .unwrap_or(dir);
-    if inside.as_os_str().is_empty() {
-        "Not in a folder".into()
+/// A folder of the list as the user knows it from the phone: its storage, but for the phone's own,
+/// and the folder in it. One outside those is shown as it is.
+fn dir_name(folder: &str) -> String {
+    let (top, inner) = folder.split_once('/').unwrap_or((folder, ""));
+    let storage = if top == "files" {
+        String::new()
+    } else if let Some(card) = top.strip_prefix("sdcard_") {
+        format!("SD card {card}")
+    } else if let Some(name) = top.strip_prefix("storage_") {
+        name.to_string()
     } else {
-        inside.display().to_string()
-    }
+        return folder.to_string();
+    };
+    let shown = match (storage.is_empty(), inner.is_empty()) {
+        (true, true) => return "Not in a folder".into(),
+        (true, false) => inner.to_string(),
+        (false, true) => storage,
+        (false, false) => format!("{storage}/{inner}"),
+    };
+    shown.replace('/', std::path::MAIN_SEPARATOR_STR)
+}
+
+/// The file name's extension without its leading dot, as `Path::extension` reads it.
+fn extension(name: &str) -> Option<&str> {
+    let (stem, ext) = name.rsplit_once('.')?;
+    (!stem.is_empty()).then_some(ext)
 }
 
 /// What a file holds, by its name, for the button on its tile.
@@ -259,9 +388,9 @@ fn tile(
         // Not a picture, or not ready yet: its type instead.
         ui.painter()
             .rect(img, 6, t.bg, Stroke::new(1.0, t.line), StrokeKind::Inside);
-        let ext: String = store::plain_path(path)
-            .extension()
-            .map(|e| e.to_string_lossy().to_uppercase())
+        let name = p.names.get(i).map(String::as_str).unwrap_or_default();
+        let ext: String = extension(name)
+            .map(str::to_uppercase)
             .unwrap_or_default()
             .chars()
             .take(4)
@@ -275,10 +404,7 @@ fn tile(
         );
     }
     let on = p.chosen.contains(path);
-    let name = store::plain_path(path)
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = p.names.get(i).cloned().unwrap_or_default();
     // Read out as a tick box with its file name; Tab shows where it is.
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, &name));
     ring(ui, &resp, img, 6, t);
@@ -322,7 +448,7 @@ fn tile(
     let mut about = format!(
         "{name}\n{} in {}",
         size(*bytes),
-        dir_name(path.parent().unwrap_or(path), &p.folder)
+        dir_name(p.folders.get(i).map(String::as_str).unwrap_or_default())
     );
     if !why.is_empty() {
         let why = why.join(", ");
@@ -481,9 +607,11 @@ fn big_view(
         back = ui.button("Back to the files").clicked();
         ui.add_space(8.0);
         let mut on = p.chosen.contains(&path);
-        let name = store::plain_path(&path)
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
+        let name = list
+            .iter()
+            .position(|(p, ..)| *p == path)
+            .and_then(|i| p.names.get(i))
+            .cloned()
             .unwrap_or_default();
         if ui.checkbox(&mut on, name).changed() {
             if on {
@@ -757,19 +885,16 @@ impl Sort {
     }
 }
 
-/// Puts `rows`, places in `list`, in the order `by`. Files that tie keep the list's order.
-fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], by: Sort) {
+/// Puts `rows`, places in `list`, in the order `by`, by the names shown. Files that tie keep the
+/// list's order.
+fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], names: &[String], by: Sort) {
     use std::cmp::Reverse;
-    let name = |i: usize| {
-        store::plain_path(&list[i].0)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_lowercase())
-            .unwrap_or_default()
-    };
+    let name = |i: usize| names.get(i).map(|n| n.to_lowercase()).unwrap_or_default();
     let kind = |i: usize| {
-        store::plain_path(&list[i].0)
-            .extension()
-            .map(|e| e.to_string_lossy().to_lowercase())
+        names
+            .get(i)
+            .and_then(|n| extension(n))
+            .map(str::to_lowercase)
             .unwrap_or_default()
     };
     match by {
@@ -794,7 +919,7 @@ fn sort_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)]) {
             }
         });
     if p.sort != before {
-        sort_rows(&mut p.rows, list, p.sort);
+        sort_rows(&mut p.rows, list, &p.names, p.sort);
         p.anchor = None;
     }
 }
@@ -806,7 +931,7 @@ fn folder_rows(
     p: &Picker,
     list: &[(PathBuf, u64, i64)],
     range: std::ops::Range<usize>,
-) -> Option<Option<PathBuf>> {
+) -> Option<Option<String>> {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
     let mut to = None;
     for row in range {
@@ -816,7 +941,7 @@ fn folder_rows(
                 to = Some(None);
             }
         } else if let Some((dir, n)) = p.dirs.get(row - 1) {
-            let name = dir_name(dir, &p.folder);
+            let name = dir_name(dir);
             let on = p.dir.as_ref() == Some(dir);
             if ui
                 .selectable_label(on, format!("{name} ({})", count(*n)))
@@ -831,10 +956,11 @@ fn folder_rows(
 }
 
 /// The files of the folder clicked, if any: only its own, in the order chosen.
-fn show_folder(p: &mut Picker, list: &[(PathBuf, u64, i64)], to: Option<Option<PathBuf>>) {
+fn show_folder(p: &mut Picker, list: &[(PathBuf, u64, i64)], to: Option<Option<String>>) {
     let Some(dir) = to else { return };
-    p.rows = files_in(list, dir.as_deref());
-    sort_rows(&mut p.rows, list, p.sort);
+    let folders = &p.folders;
+    p.rows = files_in(folders, dir.as_deref());
+    sort_rows(&mut p.rows, list, &p.names, p.sort);
     p.dir = dir;
     p.big = None;
     p.anchor = None;
@@ -859,7 +985,7 @@ fn folder_list(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], 
 /// The folder list as a drop-down `width` points wide, for a narrow window.
 fn folder_menu(ui: &mut egui::Ui, p: &mut Picker, list: &[(PathBuf, u64, i64)], width: f32) {
     let shown = match &p.dir {
-        Some(dir) => dir_name(dir, &p.folder),
+        Some(dir) => dir_name(dir),
         None => format!("All files ({})", count(list.len())),
     };
     egui::ComboBox::from_id_salt("picker folder")
@@ -929,7 +1055,9 @@ fn picker_worker(
     asks: &mpsc::Receiver<Vec<PathBuf>>,
     send: impl Fn(Found) -> bool,
 ) {
-    if !send(Found::List(crate::jobs::caught(listing).and_then(|l| l))) {
+    if !send(Found::List(
+        crate::jobs::caught(listing).and_then(|l| l).map(Box::new),
+    )) {
         return;
     }
     let mut todo = Vec::new();
@@ -969,7 +1097,7 @@ impl App {
                     let now = std::time::SystemTime::now()
                         .duration_since(std::time::UNIX_EPOCH)
                         .map_or(0, |d| d.as_secs() as i64);
-                    let made = Made::of(&listing.files, sort, now);
+                    let made = Made::of(&listing.files, &listing.remotes, &dir, sort, now);
                     Ok(FoundList { listing, made })
                 },
                 |path| tile_picture(path).or_else(|| video_picture(path)),
@@ -984,6 +1112,8 @@ impl App {
             folder,
             files: None,
             note: None,
+            names: Vec::new(),
+            folders: Vec::new(),
             flags: Vec::new(),
             chosen: Ticked::default(),
             flagged: None,
@@ -1032,12 +1162,33 @@ impl App {
             })
             .cloned()
             .collect();
+        let names: Vec<String> = list
+            .iter()
+            .map(|(p, ..)| {
+                p.file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let folders: Vec<String> = list
+            .iter()
+            .map(|(p, ..)| match p.parent() {
+                Some(dir) if !dir.as_os_str().is_empty() => {
+                    format!("files/{}", path_parts(dir).join("/"))
+                }
+                _ => "files".into(),
+            })
+            .collect();
+        let mut rows = files_in(&folders, None);
+        sort_rows(&mut rows, &list, &names, Sort::Name);
         // No worker: there is no listing to read and no previews to make.
         let (ask, _) = mpsc::channel();
         let (_, rx) = mpsc::channel();
         self.picker = Some(Picker {
             folder: PathBuf::new(),
             note: None,
+            names,
+            folders: folders.clone(),
             flags: Vec::new(),
             chosen: chosen.into(),
             flagged: None,
@@ -1046,13 +1197,9 @@ impl App {
             ask,
             rx,
             delete: false,
-            dirs: folders_of(&list),
+            dirs: folders_of(&folders),
             dir: None,
-            rows: {
-                let mut rows = files_in(&list, None);
-                sort_rows(&mut rows, &list, Sort::Name);
-                rows
-            },
+            rows,
             big: None,
             phone: true,
             said: None,
@@ -1072,11 +1219,14 @@ impl App {
             match found {
                 Found::List(listed) => {
                     let list = match listed {
-                        Ok(FoundList { listing, made }) => {
+                        Ok(listed) => {
+                            let FoundList { listing, made } = *listed;
                             p.note = listing.note();
                             let files = listing.files;
                             let Made {
                                 flags,
+                                names,
+                                folders,
                                 dirs,
                                 rows,
                                 by,
@@ -1094,15 +1244,17 @@ impl App {
                                 _ => every,
                             });
                             p.flags = flags;
+                            p.names = names;
+                            p.folders = folders;
                             p.dirs = dirs;
                             p.rows = rows;
                             // A sort or a folder chosen before the files arrived still holds:
                             // the worker knew only the one it started with.
                             if by != p.sort || p.dir.is_some() {
                                 if let Some(dir) = &p.dir {
-                                    p.rows = files_in(&files, Some(dir));
+                                    p.rows = files_in(&p.folders, Some(dir));
                                 }
-                                sort_rows(&mut p.rows, &files, p.sort);
+                                sort_rows(&mut p.rows, &files, &p.names, p.sort);
                             }
                             Ok(files)
                         }
@@ -1602,13 +1754,21 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 mod tests {
     use super::*;
 
+    /// A folder as this system writes it.
+    fn on_screen(folder: &str) -> String {
+        folder.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+
     /// A picker of `list` with nothing ticked and no worker.
     fn picker_of(list: Vec<(PathBuf, u64, i64)>) -> Picker {
         let (ask, _) = mpsc::channel();
         let (_, rx) = mpsc::channel();
+        let (names, folders) = places(&list, &[], Path::new(""));
         Picker {
             folder: PathBuf::new(),
             note: None,
+            names,
+            folders: folders.clone(),
             flags: vec![0; list.len()],
             chosen: Ticked::default(),
             flagged: None,
@@ -1617,7 +1777,7 @@ mod tests {
             ask,
             rx,
             delete: false,
-            dirs: folders_of(&list),
+            dirs: folders_of(&folders),
             dir: None,
             rows: (0..list.len()).collect(),
             big: None,
@@ -1846,9 +2006,18 @@ mod tests {
             (Path::new("a").join("Mango.jpg.pbenc"), 100, 20),
             (Path::new("c").join("kiwi.pdf"), 300, 30),
         ];
+        let shown: Vec<String> = list
+            .iter()
+            .map(|(p, ..)| {
+                store::plain_path(p)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            })
+            .collect();
         let order = |by| {
             let mut rows = vec![0, 1, 2, 3];
-            sort_rows(&mut rows, &list, by);
+            sort_rows(&mut rows, &list, &shown, by);
             rows
         };
 
@@ -1941,35 +2110,30 @@ mod tests {
 
     #[test]
     fn the_folder_list_counts_each_folders_own_files_and_one_shows_only_those() {
-        let backup = PathBuf::from(if cfg!(windows) { r"E:\b" } else { "/media/b" });
-        // A path inside the backup's files, one folder at a time, as each system writes it.
-        let inside = |p: &str| p.split('/').collect::<PathBuf>();
-        let file = |p: &str| (backup.join("files").join(inside(p)), 1, 0);
-        let list = [
-            file("DCIM/Camera/a.jpg"),
-            file("Download/x.pdf"),
-            file("DCIM/Camera/b.jpg"),
-            file("DCIM/c.jpg"),
-            file("loose.txt"),
-        ];
+        let folders: Vec<String> = [
+            "files/DCIM/Camera",
+            "files/Download",
+            "files/DCIM/Camera",
+            "files/DCIM",
+            "files",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
 
-        let dirs = folders_of(&list);
-        let names: Vec<_> = dirs
-            .iter()
-            .map(|(d, n)| (dir_name(d, &backup), *n))
-            .collect();
+        let dirs = folders_of(&folders);
+        let names: Vec<_> = dirs.iter().map(|(d, n)| (dir_name(d), *n)).collect();
         assert_eq!(
             names,
             [
                 ("Not in a folder".to_string(), 1),
                 ("DCIM".into(), 1),
-                (inside("DCIM/Camera").display().to_string(), 2),
+                (on_screen("DCIM/Camera"), 2),
                 ("Download".into(), 1),
             ]
         );
-        let camera = backup.join("files").join(inside("DCIM/Camera"));
-        assert_eq!(files_in(&list, Some(&camera)), [0, 2]);
-        assert_eq!(files_in(&list, None), [0, 1, 2, 3, 4]);
+        assert_eq!(files_in(&folders, Some("files/DCIM/Camera")), [0, 2]);
+        assert_eq!(files_in(&folders, None), [0, 1, 2, 3, 4]);
     }
 
     /// The names of the files at places `rows` of `list`.
@@ -2019,8 +2183,8 @@ mod tests {
         assert_eq!(
             listed.made.dirs,
             [
-                (root.join("files/DCIM"), 2),
-                (root.join("files/Download"), 1)
+                ("files/DCIM".to_string(), 2),
+                ("files/Download".to_string(), 1)
             ]
         );
         assert_eq!(listed.made.every.len(), 3);
@@ -2060,7 +2224,7 @@ mod tests {
         p.phone = false;
         p.folder = backup.clone();
         p.sort = Sort::Size;
-        p.dir = Some(inside("DCIM"));
+        p.dir = Some("files/DCIM".into());
         let (tx, rx) = mpsc::channel();
         p.rx = rx;
         let ctx = egui::Context::default();
@@ -2070,12 +2234,12 @@ mod tests {
         );
         app.picker = Some(p);
         // The worker worked the list out in name order, with every file shown.
-        let made = Made::of(&list, Sort::Name, 0);
+        let made = Made::of(&list, &[], &backup, Sort::Name, 0);
         let listing = restore::Listing {
             files: list.clone(),
             ..Default::default()
         };
-        tx.send(Found::List(Ok(FoundList { listing, made })))
+        tx.send(Found::List(Ok(Box::new(FoundList { listing, made }))))
             .unwrap();
         let t = tokens(false);
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
@@ -2147,7 +2311,209 @@ mod tests {
             nodes > 0 && nodes < 100,
             "{nodes} rows built for 200 folders"
         );
-        assert_eq!(p.dir, Some(backup.join("files").join("d004")));
+        assert_eq!(p.dir, Some("files/d004".to_string()));
         assert_eq!(p.rows, [4]);
+    }
+
+    fn write_at(root: &Path, rel: &str, body: &str) {
+        let at = root.join(rel);
+        fs::create_dir_all(at.parent().unwrap()).unwrap();
+        fs::write(at, body).unwrap();
+    }
+
+    #[test]
+    fn folders_read_as_on_the_phone_for_every_kind_of_storage() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/DCIM/Camera/a.jpg", "a");
+        write_at(&root, "files/root.txt", "r");
+        write_at(&root, "sdcard_1234-ABCD/DCIM/card.jpg", "c");
+        write_at(&root, "storage_SD card/Pictures/stored.jpg", "s");
+        write_at(&root, "storage_SD card/loose.txt", "l");
+        let listing = restore::backup_listing(&root, None).unwrap();
+        let made = Made::of(&listing.files, &listing.remotes, &root, Sort::Name, 0);
+
+        let names: Vec<_> = made.rows.iter().map(|&i| made.names[i].as_str()).collect();
+        let dirs: Vec<_> = made.dirs.iter().map(|(k, n)| (dir_name(k), *n)).collect();
+
+        assert_eq!(
+            names,
+            ["a.jpg", "card.jpg", "loose.txt", "root.txt", "stored.jpg"]
+        );
+        assert_eq!(
+            dirs,
+            [
+                ("Not in a folder".to_string(), 1),
+                (on_screen("DCIM/Camera"), 1),
+                (on_screen("SD card 1234-ABCD/DCIM"), 1),
+                ("SD card".to_string(), 1),
+                (on_screen("SD card/Pictures"), 1),
+            ]
+        );
+        assert_eq!(listing.files.len(), 5);
+        assert_eq!(listing.remotes.len(), 5);
+        assert_eq!(listing.remotes[0], "/sdcard/DCIM/Camera/a.jpg".to_string());
+    }
+
+    #[test]
+    fn an_older_version_names_folders_as_the_phone_does_and_keeps_one_folder_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/DCIM/Camera/a.jpg", "new a");
+        write_at(&root, "files/DCIM/Camera/b.jpg", "b");
+        write_at(&root, "sdcard_1234-ABCD/Music/s.mp3", "new s");
+        write_at(
+            &root,
+            "history/r1/run.json",
+            r#"{"started":1,"seq":1,"finished":true}"#,
+        );
+        write_at(
+            &root,
+            "history/r2/run.json",
+            r#"{"started":2,"seq":2,"finished":true,"replaced":[{"path":"files/DCIM/Camera/a.jpg","size":5},{"path":"sdcard_1234-ABCD/Music/s.mp3","size":5}]}"#,
+        );
+        write_at(&root, "history/r2/files/DCIM/Camera/a.jpg", "old a");
+        write_at(&root, "history/r2/sdcard_1234-ABCD/Music/s.mp3", "old s");
+
+        for (version, history) in [(None, false), (Some("r1"), true)] {
+            let listing = restore::backup_listing(&root, version).unwrap();
+            let made = Made::of(&listing.files, &listing.remotes, &root, Sort::Name, 0);
+            let dirs: Vec<_> = made.dirs.iter().map(|(k, n)| (dir_name(k), *n)).collect();
+
+            assert_eq!(
+                dirs,
+                [
+                    (on_screen("DCIM/Camera"), 2),
+                    (on_screen("SD card 1234-ABCD/Music"), 1),
+                ],
+                "{version:?}"
+            );
+            if history {
+                let a = listing
+                    .files
+                    .iter()
+                    .position(|(p, ..)| p.ends_with("a.jpg"))
+                    .unwrap();
+                let b = listing
+                    .files
+                    .iter()
+                    .position(|(p, ..)| p.ends_with("b.jpg"))
+                    .unwrap();
+                assert!(listing.files[a].0.starts_with(root.join("history/r2")));
+                assert!(listing.files[b].0.starts_with(root.join("files")));
+                assert_eq!(made.folders[a], made.folders[b]);
+                let mut in_folder = files_in(&made.folders, Some(&made.folders[a]));
+                sort_rows(&mut in_folder, &listing.files, &made.names, Sort::Name);
+                let shown: Vec<_> = in_folder.iter().map(|&i| made.names[i].as_str()).collect();
+                assert_eq!(shown, ["a.jpg", "b.jpg"]);
+            }
+        }
+    }
+
+    #[test]
+    fn files_and_folders_show_their_real_phone_names_and_sort_by_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/Docs/What_So/_CON.txt", "con");
+        write_at(&root, "files/Docs/What_So/a_b.txt", "colon");
+        write_at(&root, "files/Docs/What_So/Zed.txt", "z");
+        write_at(&root, "storage_SD card/Card_Docs/_CON.txt", "card");
+        fs::write(
+            root.join("renamed.txt"),
+            "files/Docs/What_So/_CON.txt\t/sdcard/Docs/What:So/CON.txt\n\
+             files/Docs/What_So/a_b.txt\t/sdcard/Docs/What:So/a:b.txt\n\
+             files/Docs/What_So/Zed.txt\t/sdcard/Docs/What:So/Zed.txt\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("card-names.txt"),
+            "storage_SD card/Card_Docs/_CON.txt\tstorage_SD card/Card:Docs/CON.txt\n",
+        )
+        .unwrap();
+        let listing = restore::backup_listing(&root, None).unwrap();
+        let made = Made::of(&listing.files, &listing.remotes, &root, Sort::Name, 0);
+
+        let shown: Vec<_> = made.rows.iter().map(|&i| made.names[i].as_str()).collect();
+        let dirs: Vec<_> = made.dirs.iter().map(|(k, n)| (dir_name(k), *n)).collect();
+        let mut in_folder = files_in(&made.folders, made.dirs.first().map(|(k, _)| k.as_str()));
+        sort_rows(&mut in_folder, &listing.files, &made.names, Sort::Name);
+        let folder_names: Vec<_> = in_folder.iter().map(|&i| made.names[i].as_str()).collect();
+
+        assert_eq!(shown, ["a:b.txt", "CON.txt", "CON.txt", "Zed.txt"]);
+        assert_eq!(
+            dirs,
+            [
+                (on_screen("Docs/What:So"), 3),
+                (on_screen("SD card/Card:Docs"), 1),
+            ]
+        );
+        assert_eq!(folder_names, ["a:b.txt", "CON.txt", "Zed.txt"]);
+        assert!(
+            listing
+                .files
+                .iter()
+                .any(|(p, ..)| *p == root.join("files/Docs/What_So/_CON.txt"))
+        );
+    }
+
+    #[test]
+    fn the_picker_shows_phone_names_and_ticks_the_backup_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/Docs/_CON.txt", "con");
+        fs::write(
+            root.join("renamed.txt"),
+            "files/Docs/_CON.txt\t/sdcard/Docs/CON.txt\n",
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.open_picker(&ctx, root.clone(), false);
+        let p = app.picker.as_mut().unwrap();
+        let found = p.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let Found::List(Ok(listed)) = &found else {
+            panic!("the list did not arrive");
+        };
+        let local = root.join("files/Docs/_CON.txt");
+        assert_eq!(listed.made.names, ["CON.txt"]);
+        assert_eq!(dir_name(&listed.made.folders[0]), "Docs");
+        assert_eq!(listed.listing.files[0].0, local);
+
+        let (tx, rx) = mpsc::channel();
+        tx.send(found).unwrap();
+        app.picker.as_mut().unwrap().rx = rx;
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(
+                egui::pos2(0.0, 0.0),
+                vec2(900.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut labels = Vec::new();
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(input.clone(), |ui| {
+                app.picker_dialog(ui.ctx(), &t);
+            });
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                for (_, node) in update.nodes {
+                    if let Some(label) = node.label() {
+                        labels.push(label.to_string());
+                    }
+                }
+            }
+        }
+        let p = app.picker.as_ref().unwrap();
+        assert!(p.chosen.contains(&local));
+        assert!(!p.chosen.contains(Path::new("/sdcard/Docs/CON.txt")));
+        assert_eq!(p.files.as_ref().unwrap().as_ref().unwrap()[0].0, local);
+        assert!(labels.iter().any(|l| l == "CON.txt"), "{labels:?}");
+        assert!(labels.iter().any(|l| l == "Docs (1)"), "{labels:?}");
+        assert!(!labels.iter().any(|l| l == "_CON.txt"), "{labels:?}");
     }
 }
