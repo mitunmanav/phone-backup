@@ -1484,16 +1484,19 @@ mod tests {
         struct SmsRoleGuard {
             device: AdbDevice,
             before: String,
+            /// The `content delete` commands that remove only this test's messages.
+            cleanup: Vec<String>,
         }
 
         impl SmsRoleGuard {
-            fn new(device: &AdbDevice) -> Self {
+            fn new(device: &AdbDevice, cleanup: Vec<String>) -> Self {
                 let before = device
                     .shell("cmd role get-role-holders android.app.role.SMS")
                     .unwrap_or_default();
                 Self {
                     device: device.clone(),
                     before,
+                    cleanup,
                 }
             }
 
@@ -1519,19 +1522,26 @@ mod tests {
         impl Drop for SmsRoleGuard {
             fn drop(&mut self) {
                 self.switch_back();
-                clear_test_messages(&self.device);
+                for command in &self.cleanup {
+                    let _ = self.device.shell(command);
+                }
             }
         }
 
-        /// Removes the test texts and picture messages the restore tests add, leaving the
-        /// phone's own and the seeded ones alone.
+        /// The deletes for only the seeded old-release messages the restore tests add, leaving
+        /// the phone's own messages and other seeded rows alone.
+        fn seed_message_deletes() -> Vec<String> {
+            vec![
+                "content delete --uri content://sms --where \"address='+15550100' and date=1700000000 and body='Hello there'\"".into(),
+                "content delete --uri content://mms --where \"date=1700000000 and sub IS NULL\"".into(),
+            ]
+        }
+
+        /// Removes only the seeded old-release messages before the next release is tried.
         fn clear_test_messages(device: &AdbDevice) {
-            let _ =
-                device.shell("content delete --uri content://sms --where \"address='+15550198'\"");
-            let _ = device.shell(
-                "content delete --uri content://sms --where \"address='+15550100' and date=1700000000\"",
-            );
-            let _ = device.shell("content delete --uri content://mms --where \"date=1700000000\"");
+            for command in seed_message_deletes() {
+                let _ = device.shell(&command);
+            }
         }
 
         /// The phone's Android API level from `getprop`, or 0 when it did not say.
@@ -1568,7 +1578,16 @@ mod tests {
                 drop(helper);
                 return;
             }
-            let guard = SmsRoleGuard::new(&device);
+            let stamp = std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis();
+            let guard = SmsRoleGuard::new(
+                &device,
+                vec![format!(
+                    "content delete --uri content://sms --where \"address='+15550198' and body='E2E-191-{stamp}'\""
+                )],
+            );
             let mut first = device.helper(Put::Fresh, &|_| {}).unwrap();
             first.keep();
             drop(first);
@@ -1582,10 +1601,6 @@ mod tests {
             );
             over.keep();
             drop(over);
-            let stamp = std::time::SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_millis();
             let dir = tempfile::tempdir().unwrap();
             let data = dir.path().join("data");
             fs::create_dir_all(&data).unwrap();
@@ -1612,9 +1627,6 @@ mod tests {
                     "content query --uri content://sms --projection body --where \"address='+15550198'\"",
                 )
                 .unwrap();
-            device
-                .shell("content delete --uri content://sms --where \"address='+15550198'\"")
-                .unwrap();
             assert_eq!(failed, 0, "{said}");
             assert!(said.contains("added 1 of 1"), "{said}");
             assert!(body.contains(&format!("E2E-191-{stamp}")), "{body}");
@@ -1631,11 +1643,17 @@ mod tests {
             if sdk_level(&device) < 29 {
                 return;
             }
-            let guard = SmsRoleGuard::new(&device);
+            let guard = SmsRoleGuard::new(&device, seed_message_deletes());
             let report = |m: Msg| report_switching_back(&guard, m);
             let phone = (&device as &dyn Device, "E2E phone");
             for release in OLD_RELEASES {
                 clear_test_messages(&device);
+                let before = device
+                    .shell(
+                        "content query --uri content://sms --projection body --where \"address='+15550100' and date=1700000000 and body='Hello there'\"",
+                    )
+                    .unwrap();
+                assert!(!before.contains("Hello there"), "{release}: {before}");
                 let mut helper = device.helper(Put::Fresh, &|_| {}).unwrap();
                 helper.keep();
                 drop(helper);
@@ -1663,6 +1681,10 @@ mod tests {
                     )
                     .unwrap();
                 assert_eq!(failed, 0, "{release}: {said}");
+                assert!(
+                    said.contains("added ") && !said.contains("added 0 of"),
+                    "{release}: {said}"
+                );
                 assert!(body.contains("Hello there"), "{release}: {body}");
             }
         }

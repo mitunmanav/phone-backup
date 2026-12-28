@@ -184,6 +184,11 @@ impl<'a> Changed<'a> {
             // to this one.
             return false;
         }
+        if !parse_mark(&self.note).is_some_and(|(_, id)| id.matches(self.device)) {
+            // The same serial names another phone now, without a pause to show the swap: keep the
+            // mark for the phone it was written for and write nothing to this one.
+            return false;
+        }
         put_back_and_unmark(self.device, &self.mark, &self.note, self.put_back)
     }
 }
@@ -470,6 +475,31 @@ mod tests {
         cancel.pause(true);
         phone.swap();
         cancel.stop();
+        drop(changed);
+        assert!(!phone.wrote.load(Relaxed));
+        assert!(phone.on.load(Relaxed));
+        assert!(mark.exists());
+    }
+
+    fn switch_off_marked(device: &dyn Device, note: &str) -> bool {
+        parse_mark(note).is_some_and(|(first, _)| first == "was off") && device.shell("off").is_ok()
+    }
+
+    #[test]
+    fn drop_after_a_silent_same_serial_swap_leaves_the_new_phone_alone() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("adb-a");
+        let phone = SwapSwitch::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let note = mark_note("was off", "PHONEA", Some("aaa111"), Some("tag-a"));
+        let changed = Changed::change(&phone, mark.clone(), &note, switch_off_marked, || {
+            phone.shell("on").is_ok()
+        })
+        .unwrap();
+        phone.wrote.store(false, Relaxed);
+        phone.swap();
         drop(changed);
         assert!(!phone.wrote.load(Relaxed));
         assert!(phone.on.load(Relaxed));

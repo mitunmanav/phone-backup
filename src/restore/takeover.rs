@@ -32,6 +32,7 @@ pub fn marks_dir() -> PathBuf {
 
 /// The mark 2.1.0 gave the phone with adb serial `serial`: every character other than an ASCII
 /// letter or digit became '_'. It holds the serial, so two serials can share its name.
+#[cfg(test)]
 fn mark_2_1_0_of(marks: &Path, serial: &str) -> PathBuf {
     let name: String = serial
         .chars()
@@ -40,16 +41,21 @@ fn mark_2_1_0_of(marks: &Path, serial: &str) -> PathBuf {
     marks.join(name)
 }
 
-/// The marks there are for a phone with adb serial `serial`: today's and 2.1.0's, each with the
-/// identity it records. Each counts only when its first line is exactly `serial`, as every
-/// release wrote it: 2.1.0's name for one serial can be today's for another, and Windows ignores
-/// letter case. A mark that is empty, cut off, unreadable or of another serial is left alone.
+/// The marks there are for a phone with adb serial `serial`, each with the identity it records.
+/// Each counts only when its first line is exactly `serial`, as every release wrote it: an older
+/// name for one serial can be today's for another, and Windows ignores letter case. A mark that
+/// is empty, cut off, unreadable or of another serial is left alone.
 fn left_on_marks(marks: &Path, serial: &str) -> Vec<(PathBuf, MarkIdentity)> {
-    let mut paths = vec![mark_of(marks, serial), mark_2_1_0_of(marks, serial)];
-    paths.dedup();
-    paths
-        .into_iter()
-        .filter_map(|path| {
+    let Ok(entries) = fs::read_dir(marks) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            if !entry.file_type().ok()?.is_file() {
+                return None;
+            }
+            let path = entry.path();
             let note = fs::read_to_string(&path).ok()?;
             let (first, identity) = parse_mark(&note)?;
             (first == serial).then_some((path, identity))
@@ -97,30 +103,47 @@ fn turn_on<'a>(device: &'a dyn Device, marks: &Path) -> Option<Changed<'a>> {
     }
     let id = device.id();
     let android_id = device.android_id();
-    let tag = device.tag().ok().flatten();
+    // The tag is asked for only when Android's ID cannot tell phones with one serial apart.
+    let tag = if android_id.is_none() {
+        device.tag().ok().flatten()
+    } else {
+        None
+    };
     if (shared_serial(device.serial()) || shared_serial(&id))
         && android_id.is_none()
         && tag.is_none()
     {
         return None;
     }
-    let mark = mark_of(marks, device.serial());
-    // Another phone's, still waiting for it: never written over.
-    let taken = match fs::read_to_string(&mark) {
-        Ok(text) if text.is_empty() => false,
+    // True when the mark there is missing, empty, or this phone's own; false for another
+    // phone's; Err when it cannot be read.
+    let free_at = |path: &Path| match fs::read_to_string(path) {
+        Ok(text) if text.is_empty() => Ok(true),
         Ok(text) => match parse_mark(&text) {
-            Some((first, identity)) => {
-                first != device.serial()
-                    || !identity.matches_values(Some(&id), android_id.as_deref(), tag.as_deref())
-            }
-            None => true,
+            Some((first, identity)) => Ok(first == device.serial()
+                && identity.matches_values(Some(&id), android_id.as_deref(), tag.as_deref())),
+            None => Err(()),
         },
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
-        Err(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
+        Err(_) => Err(()),
     };
-    if taken {
-        return None;
-    }
+    let primary = mark_of(marks, device.serial());
+    let mark = match free_at(&primary) {
+        Ok(true) => primary,
+        Ok(false) => {
+            // Another phone's, still waiting for it: leave it and use this phone's own name.
+            let suffix = android_id
+                .as_deref()
+                .map(|a| format!("android_id {a}"))
+                .or_else(|| tag.as_deref().map(|t| format!("tag {t}")))?;
+            let secondary = mark_of(marks, &format!("{} {suffix}", device.serial()));
+            match free_at(&secondary) {
+                Ok(true) => secondary,
+                _ => return None,
+            }
+        }
+        Err(()) => return None,
+    };
     let note = mark_note(device.serial(), &id, android_id.as_deref(), tag.as_deref());
     Changed::change(device, mark, &note, turn_off, || switch(device, true))
 }
@@ -778,6 +801,7 @@ mod tests {
 
     #[test]
     fn another_phone_at_the_same_serial_does_not_write_over_a_mark() {
+        use std::sync::atomic::Ordering::Relaxed;
         let marks = tempfile::tempdir().unwrap();
         let original = SwapPlane::new();
         let guard = turn_on(&original, marks.path()).unwrap();
@@ -787,9 +811,111 @@ mod tests {
 
         let replacement = SwapPlane::new();
         replacement.identify("PHONEB", Some("bbb222"), Some("tag-b"));
-        assert!(turn_on(&replacement, marks.path()).is_none());
-        assert!(!replacement.on.load(std::sync::atomic::Ordering::Relaxed));
+        let guard = turn_on(&replacement, marks.path()).unwrap();
+        assert!(replacement.on.load(Relaxed));
         assert_eq!(std::fs::read_to_string(&mark).unwrap(), before);
+        let secondary = mark_of(marks.path(), "adb-a android_id bbb222");
+        assert!(secondary.exists());
+        guard.leave();
+
+        assert_eq!(airplane_left_on(&replacement, marks.path()), Some(true));
+        assert!(!replacement.on.load(Relaxed));
+        assert!(!secondary.exists());
+        assert_eq!(std::fs::read_to_string(&mark).unwrap(), before);
+
+        assert_eq!(airplane_left_on(&original, marks.path()), Some(true));
+        assert!(!original.on.load(Relaxed));
+        assert!(!mark.exists());
+    }
+
+    #[test]
+    fn another_phone_at_a_taken_secondary_mark_is_not_served() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let marks = tempfile::tempdir().unwrap();
+        let original = SwapPlane::new();
+        let guard = turn_on(&original, marks.path()).unwrap();
+        guard.leave();
+        let other = SwapPlane::new();
+        other.identify("PHONEB", Some("bbb222"), Some("tag-b"));
+        let guard = turn_on(&other, marks.path()).unwrap();
+        guard.leave();
+        let secondary = mark_of(marks.path(), "adb-a android_id bbb222");
+        let before = std::fs::read_to_string(&secondary).unwrap();
+
+        let third = SwapPlane::new();
+        third.identify("PHONEC", Some("bbb222"), Some("tag-b"));
+        assert!(turn_on(&third, marks.path()).is_none());
+        assert!(!third.on.load(Relaxed));
+        assert_eq!(std::fs::read_to_string(&secondary).unwrap(), before);
+    }
+
+    #[test]
+    fn airplane_mode_uses_a_tag_only_when_android_id_is_missing() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let marks = tempfile::tempdir().unwrap();
+        let original = SwapPlane::with_serial("0123456789abcdef");
+        original.identify("0123456789abcdef", None, Some("tag-a"));
+        let guard = turn_on(&original, marks.path()).unwrap();
+        guard.leave();
+        let mark = mark_of(marks.path(), "0123456789abcdef");
+        let note = std::fs::read_to_string(&mark).unwrap();
+        assert!(note.contains("\ntag=tag-a"), "{note}");
+        assert!(!note.contains("android_id="), "{note}");
+
+        let other = SwapPlane::with_serial("0123456789abcdef");
+        other.identify("0123456789abcdef", None, Some("tag-b"));
+        other.on.store(true, Relaxed);
+        assert_eq!(airplane_left_on(&other, marks.path()), None);
+        assert_eq!(
+            other
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(other.on.load(Relaxed));
+        assert!(mark.exists());
+
+        other.on.store(false, Relaxed);
+        let guard = turn_on(&other, marks.path()).unwrap();
+        assert!(other.on.load(Relaxed));
+        let secondary = mark_of(marks.path(), "0123456789abcdef tag tag-b");
+        assert!(secondary.exists());
+        guard.leave();
+        assert_eq!(airplane_left_on(&other, marks.path()), Some(true));
+        assert!(!secondary.exists());
+        assert!(mark.exists());
+    }
+
+    #[test]
+    fn a_deleted_tag_with_android_id_still_recovers_airplane_mode() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let marks = tempfile::tempdir().unwrap();
+        let original = SwapPlane::with_serial("0123456789abcdef");
+        original.identify("0123456789abcdef", Some("aaa111"), Some("tag-a"));
+        let guard = turn_on(&original, marks.path()).unwrap();
+        guard.leave();
+        let mark = mark_of(marks.path(), "0123456789abcdef");
+        let note = std::fs::read_to_string(&mark).unwrap();
+        assert!(note.contains("android_id=aaa111"), "{note}");
+        assert!(!note.contains("tag="), "{note}");
+
+        let reset = SwapPlane::with_serial("0123456789abcdef");
+        reset.identify("0123456789abcdef", Some("bbb222"), None);
+        reset.on.store(true, Relaxed);
+        assert_eq!(airplane_left_on(&reset, marks.path()), None);
+        assert_eq!(
+            reset
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(reset.on.load(Relaxed));
+        assert!(mark.exists());
+
+        *original.tag.lock().unwrap() = None;
+        assert_eq!(airplane_left_on(&original, marks.path()), Some(true));
+        assert!(!original.on.load(Relaxed));
+        assert!(!mark.exists());
     }
 
     #[test]

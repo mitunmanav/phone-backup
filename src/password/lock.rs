@@ -592,6 +592,9 @@ pub(super) fn sign_old(
     data: &Key,
     wrapped: fn(&mut Lock) -> Option<&mut Vec<u8>>,
 ) -> bool {
+    let Ok(_only_run) = crate::disk::lock_backup(root) else {
+        return false;
+    };
     let _saving = SAVING.lock().unwrap_or_else(|e| e.into_inner());
     let Ok(Some(mut lock)) = read_through(root, false) else {
         return false;
@@ -986,6 +989,47 @@ mod tests {
         assert_eq!(
             check_list(root, "checksums.sha256", sums.as_bytes()),
             ListCheck::Signed
+        );
+    }
+
+    #[test]
+    fn an_old_file_is_not_signed_while_another_run_uses_the_backup() {
+        let root = Folder::new();
+        let root = root.path();
+        let data = save_old(root, "pw", None);
+        let before = fs::read(root.join(LOCK)).unwrap();
+        // The lock another run holds: `lock_backup` itself is reentrant for this run's jobs.
+        let held = crate::disk::staging_path(root, "lock");
+        let since = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        fs::write(
+            &held,
+            format!(
+                "Phone Backup is using this backup folder.\npid 1\ncomputer another-{}\nsince {since}\n",
+                crate::disk::computer_name()
+            ),
+        )
+        .unwrap();
+
+        unlock(root, "pw").unwrap();
+
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        assert_eq!(fs::read(root.join(LOCK)).unwrap(), before);
+        assert!(lock_of(root).unwrap().unwrap().sig.is_none());
+
+        fs::remove_file(&held).unwrap();
+        unlock(root, "pw").unwrap();
+
+        let lock = lock_of(root).unwrap().unwrap();
+        assert!(lock.sig.is_some());
+        assert_eq!(lock.wrapped.len(), crypt::WRAPPED);
+        assert_eq!(key(root).unwrap().bytes(), data.bytes());
+        assert!(
+            fs::read_to_string(root.join(LOCK))
+                .unwrap()
+                .contains("\"version\": 2")
         );
     }
 

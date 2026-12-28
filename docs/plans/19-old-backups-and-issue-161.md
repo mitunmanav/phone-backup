@@ -239,57 +239,41 @@ messages came back; until then the reply says "should be fixed".
 
 ## Where it stands (28 December 2026)
 
-Done, with all tests passing: the samples, the tests that take them through 2.2, all of Part A,
-and Part B except B3. One of those tests is still marked "fails today": B3; its fix takes the mark
-away. Not tried yet: a real download by "Get adb", the display settings button and the changed
-command for the list of folders on a real phone, and the Linux part of A6, which the checks on
-GitHub build.
+Done, with all local tests passing (including `cargo medium` and the WSL helper v11 build): the
+samples, the tests that take them through 2.2, all of Part A (#161), all of Part B (including B3,
+whose test is no longer skipped), review fixes 1–4, and Part D (#191 helper `RECEIVE_WAP_PUSH` at
+version 11, `switch_back_to` / `holds_sms_role`, fake-phone test, and the `on_phone` emulator tests
+for D1, D3 and D5). An independent review found 10 real defects across those fixes; all 10 are
+fixed and covered by tests.
+
+Not tried yet: pushing to GitHub so Linux CI and the Android 6 and 14 emulators run (including D1,
+D3 and D5 for #191, and the Linux part of A6), a real download by "Get adb", the display settings
+button and the changed command for the list of folders on a real phone, and a final 2.1.2
+going-back run before merging to Development.
 
 Also there: tests of Transfer, of a backup by itself and of File transfer mode for all five releases
 (2.0.0 to 2.1.0 written by hand). 2.1.2 was run once on backups that today's code went on with: it lists,
 verifies, unlocks, restores and goes on with them, and loses nothing. File transfer backups of 2.0.0 to
 2.1.0 get one more copy of a card file whose name Windows refuses, as B2 says.
 
-A review of `c0e7d1e8` found 7 faults. They were put in four fixes:
+Deferred on purpose (stopped at Mitun's word on 28 December so pause-swap review rounds don't loop):
+the ~7 rarer pause-and-swap-to-another-phone spots below, logged here for later if ever wanted:
 
-1. Pause safety (faults 1 and 2), done in `425be4c7`: after a pause each phone is checked again,
-   also after Stop, and a phone found to be another, or one that cannot be confirmed, gets no write
-   and no cleanup (folders, ID file, airplane mode, stay awake, the helper, the messages app).
-2. Transfer (faults 3, 5, 6), done in `25fbcdd3`: the new phone is noted before the old one's backup,
-   a locked Transfer starts again after the unlock, and airplane mode comes on only for the restore.
-3. Shared-serial marks (fault 4), not started: a mark left by a restore names the phone by serial
-   only, so a second phone with the same serial can clear it and get the setting. Marks saved by
-   2.1.0 to 2.1.2 must still be read.
-4. Letter case on Windows (fault 7), not started: `plain_holder` (`src/library/manage.rs`) can take
-   two Android paths that differ only in capitals for one file when merging.
-
-All 2,380 tests pass at `25fbcdd3`. Review work stopped there at Mitun's word (28 December); these
-findings were checked or reported and are not fixed yet:
-
-- Transfer, checked in the code: the transfer itself (`transfer_now_run`) notes the new phone only
-  after its first look at the backup's files, and does not check it again between the safety backup
-  and the restore. A pause and a swap there send the restore, the helper and airplane mode to the
-  replacement. Fix: note the phone first, and check it before `take_over`.
-- From a second review, not checked in the code yet: the personal-data part of a backup reads the
-  phone without a check after a pause; a restore shows the notice and changes stay awake and airplane
-  mode before the phone is noted; a backup's last copy and its end note a swap but still end well; a
-  restore's end checks can find a swap and still end well; a helper the notice leaves on a phone that
-  cannot be confirmed is not named in the end message. Where, as reported at `425be4c7`:
-  `src/backup/adb.rs` ~1905, 1941, 1977 and `src/backup/data.rs` ~79-91 (personal data);
-  `src/restore/takeover.rs` ~112-114 and `src/app/jobs.rs` ~781 (notice and stay awake first);
-  `src/backup/pull.rs` ~201-206 and `src/backup/adb.rs` ~881, 1010, 1083, 1106-1113 (backup end);
-  `src/restore/publish.rs` ~295-302, `src/restore/files.rs` ~1829-1854, `src/restore/personal.rs`
-  ~398-403 and ~753-770, and the end of `restore_apps` (restore end); `src/restore/takeover.rs`
-  ~123-128 (the notice's helper not named).
+- Transfer (`transfer_now_run`): notes the new phone after its first look at the backup's files and
+  does not re-check it between the safety backup and the restore.
+- From an earlier second review (unchecked in code): personal-data reads after a pause; restore
+  notice and stay awake before noting the phone; backup/restore end checks seeing a swap; notice's
+  helper not named when the phone cannot be confirmed (`src/backup/adb.rs`, `src/backup/data.rs`,
+  `src/backup/pull.rs`, `src/restore/takeover.rs`, `src/restore/publish.rs`, `src/restore/files.rs`,
+  `src/restore/personal.rs`, `src/app/jobs.rs`).
 
 Known and left as they are: File transfer mode never checks the phone again after a pause, in every
 release; the screen for choosing the messages app again can open on a phone that cannot be
 confirmed, which changes nothing on it.
 
-Part D (#191) is added and not started.
-
-Next: check the second review's findings in the code, then the Transfer pair, then fixes 3 and 4,
-then B3 alone, then Part D, then all tests, the phone tests on GitHub, and a review of everything.
+Next: push `claude/issue-161-and-old-backups` to GitHub for Linux + Android 6/14 emulator checks
+(including #191), run the quick real-phone check for #161, then merge to Development when Mitun
+approves.
 
 ## Order
 

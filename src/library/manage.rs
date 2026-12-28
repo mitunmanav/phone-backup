@@ -328,7 +328,7 @@ fn plain_holder(
     phone: &str,
     into_exact: &HashSet<String>,
     names: &BTreeMap<BackupRel, String>,
-    folded: Option<&HashMap<String, String>>,
+    folded: &HashMap<String, String>,
 ) -> Option<PathBuf> {
     let rel = if let Some(rest) = phone.strip_prefix("/sdcard/") {
         format!("files/{rest}")
@@ -347,7 +347,7 @@ fn plain_holder(
     let key = fold_case(rel.as_str());
     let owned = names
         .get(rel.as_str())
-        .or_else(|| folded.and_then(|m| m.get(&key)))
+        .or_else(|| folded.get(&key))
         .is_some_and(|owner| owner != phone);
     if owned {
         return None;
@@ -531,9 +531,9 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         let elsewhere = source_s.as_ref().and_then(|s| held.get(s));
         let implied = source_s.as_deref().and_then(|s| {
             let (names, folded) = if is_card {
-                (&card_map, any_case.then_some(&cards_fold))
+                (&card_map, &cards_fold)
             } else {
-                (&map, any_case.then_some(&renamed_fold))
+                (&map, &renamed_fold)
             };
             plain_holder(into, s, &into_exact, names, folded)
         });
@@ -576,18 +576,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                             card_map
                                 .get(actual_here)
                                 .cloned()
-                                .or_else(|| {
-                                    any_case.then(|| cards_fold.get(&folded).cloned()).flatten()
-                                })
+                                .or_else(|| cards_fold.get(&folded).cloned())
                                 .or_else(|| Some(actual_here.to_string()))
                         } else {
                             map.get(actual_here)
                                 .cloned()
-                                .or_else(|| {
-                                    any_case
-                                        .then(|| renamed_fold.get(&folded).cloned())
-                                        .flatten()
-                                })
+                                .or_else(|| renamed_fold.get(&folded).cloned())
                                 .or_else(|| phone_path(actual_here, &no_names))
                         };
                         if owner.as_ref() == source_s.as_ref() {
@@ -622,24 +616,31 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                                 if !any_case && old_rel != &here {
                                     return false;
                                 }
+                                let old_fold = fold_case(old_rel);
                                 let old_owner = if is_card {
-                                    Some(old_rel.clone())
+                                    card_map
+                                        .get(old_rel.as_str())
+                                        .cloned()
+                                        .or_else(|| cards_fold.get(&old_fold).cloned())
+                                        .or_else(|| Some(old_rel.clone()))
                                 } else {
-                                    phone_path(old_rel, &no_names)
+                                    map.get(old_rel.as_str())
+                                        .cloned()
+                                        .or_else(|| renamed_fold.get(&old_fold).cloned())
+                                        .or_else(|| phone_path(old_rel, &no_names))
                                 };
                                 met_same || old_owner.as_ref() != source_s.as_ref()
                             })
                         });
                         let owner = if is_card {
-                            card_map.get(here.as_str()).cloned().or_else(|| {
-                                any_case.then(|| cards_fold.get(&folded).cloned()).flatten()
-                            })
+                            card_map
+                                .get(here.as_str())
+                                .cloned()
+                                .or_else(|| cards_fold.get(&folded).cloned())
                         } else {
-                            map.get(here.as_str()).cloned().or_else(|| {
-                                any_case
-                                    .then(|| renamed_fold.get(&folded).cloned())
-                                    .flatten()
-                            })
+                            map.get(here.as_str())
+                                .cloned()
+                                .or_else(|| renamed_fold.get(&folded).cloned())
                         };
                         if !blocked
                             && (owner.is_none() || owner.as_ref() == source_s.as_ref() && !met_same)
@@ -669,21 +670,30 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
         let copy =
             seal_in(into, &target).and_then(|seal| copy_hashed(&f.path, &target, seal.as_ref()));
-        match copy {
+        let (real_at, here) = match copy {
             Ok(c) => {
-                made.insert(c.at.clone(), c.sum);
-                targets.push(c.at);
-                let here = crate::backup::rel(into, &target);
+                // The name it is saved under on disk, which may differ in letter case from the
+                // one asked for on Windows.
+                let real_at = match (fs::canonicalize(&c.at), fs::canonicalize(into)) {
+                    (Ok(at), Ok(root)) => {
+                        BackupRel::new(&crate::backup::rel(&root, &at)).map(|rel| into.at(&rel))
+                    }
+                    _ => None,
+                }
+                .unwrap_or_else(|| c.at.clone());
+                let here = crate::backup::rel(into, &plain_path(&real_at));
+                made.insert(real_at.clone(), c.sum);
+                targets.push(real_at.clone());
                 into_folded.insert(fold_case(&here), here.clone());
-                into_exact.insert(here);
+                into_exact.insert(here.clone());
+                (real_at, here)
             }
             Err(e) => {
                 let _ = end(&targets, &made, &map, &card_map);
                 return Err(format!("Could not copy {}: {e}", f.path.display()));
             }
-        }
+        };
         if let Some(source) = &source_s {
-            let here = crate::backup::rel(into, &target);
             let means = if is_card {
                 here == *source
             } else {
@@ -699,7 +709,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 } else {
                     (&mut map, &mut renamed_fold)
                 };
-                held.entry(source.clone()).or_default().push(target.clone());
+                held.entry(source.clone()).or_default().push(real_at);
                 folded.insert(fold_case(&here), source.clone());
                 names.insert(key, source.clone());
             }
@@ -1066,6 +1076,59 @@ mod tests {
     }
 
     #[test]
+    fn a_stale_owner_in_another_letter_case_keeps_the_plain_path_free() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/DCIM/a_b.jpg", "from a")]);
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (RENAMED, "files/DCIM/A_B.JPG\t/sdcard/DCIM/other.jpg\n"),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b (2).jpg")).unwrap(),
+            "from a"
+        );
+        assert!(!b.join("files/DCIM/a_b.jpg").exists());
+    }
+
+    #[test]
+    fn a_stale_card_owner_in_another_letter_case_keeps_the_plain_path_free() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/keep.txt", "a keep"),
+                ("storage_SD/DCIM/a_b.jpg", "from a"),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/DCIM/A_B.JPG\tstorage_SD/DCIM/other.jpg\n",
+                ),
+            ],
+        );
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("storage_SD/DCIM/a_b (2).jpg")).unwrap(),
+            "from a"
+        );
+        assert!(!b.join("storage_SD/DCIM/a_b.jpg").exists());
+    }
+
+    #[test]
     fn a_card_file_the_target_holds_at_its_plain_path_is_found() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
@@ -1139,6 +1202,32 @@ mod tests {
         assert_eq!(
             load_renamed(&b).unwrap()["files/Photo (2).jpg"].as_str(),
             "/sdcard/Photo.jpg"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copied_file_is_recorded_under_the_letter_case_on_disk() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/dcim/a.jpg", "photo")]);
+        put(&b, &[("files/DCIM/b.jpg", "other")]);
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            load_renamed(&b).unwrap()["files/DCIM/a.jpg"].as_str(),
+            "/sdcard/dcim/a.jpg"
+        );
+        assert!(
+            load_sums(&b)
+                .unwrap()
+                .contains_key(&BackupRel::new("files/DCIM/a.jpg").unwrap())
+        );
+        let msg = merge_backups(&a, &b, &|_| {}).unwrap();
+        assert!(
+            msg.starts_with("Copied 0 files. 1 file was already there."),
+            "{msg}"
         );
     }
 
@@ -1892,6 +1981,93 @@ mod tests {
                 case.name
             );
         }
+    }
+
+    #[test]
+    fn a_history_only_renamed_path_of_the_same_phone_file_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/DCIM/a_b.jpg", "same"),
+                (RENAMED, "files/DCIM/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n"),
+            ],
+        );
+        put(
+            &b,
+            &[("files/keep.txt", "keep"), ("files/DCIM/a_b.jpg", "older")],
+        );
+        let rec = crate::library::Recorder::named(&b, "r1", 1);
+        for path in ["files/keep.txt", "files/DCIM/a_b.jpg"] {
+            let at = b.join(path);
+            rec.added(&at, fs::metadata(&at).unwrap().len());
+        }
+        rec.finish();
+        let rec = crate::library::Recorder::named(&b, "r2", 2);
+        rec.move_old(&b.join("files/DCIM/a_b.jpg")).unwrap();
+        rec.finish();
+        save_names(
+            &b,
+            RENAMED,
+            &name_map(&[("files/DCIM/a_b.jpg", "/sdcard/DCIM/a:b.jpg")]),
+        )
+        .unwrap();
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("files/DCIM/a_b.jpg")).unwrap(),
+            "same"
+        );
+        assert!(!b.join("files/DCIM/a_b (2).jpg").exists());
+    }
+
+    #[test]
+    fn a_history_only_renamed_card_path_of_the_same_phone_file_is_reused() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(
+            &a,
+            &[
+                ("files/keep.txt", "a keep"),
+                ("storage_SD/DCIM/a_b.jpg", "same"),
+                (
+                    CARD_NAMES,
+                    "storage_SD/DCIM/a_b.jpg\tstorage_SD/DCIM/a:b.jpg\n",
+                ),
+            ],
+        );
+        put(
+            &b,
+            &[
+                ("files/keep.txt", "keep"),
+                ("storage_SD/DCIM/a_b.jpg", "older"),
+            ],
+        );
+        let rec = crate::library::Recorder::named(&b, "r1", 1);
+        for path in ["files/keep.txt", "storage_SD/DCIM/a_b.jpg"] {
+            let at = b.join(path);
+            rec.added(&at, fs::metadata(&at).unwrap().len());
+        }
+        rec.finish();
+        let rec = crate::library::Recorder::named(&b, "r2", 2);
+        rec.move_old(&b.join("storage_SD/DCIM/a_b.jpg")).unwrap();
+        rec.finish();
+        save_names(
+            &b,
+            CARD_NAMES,
+            &name_map(&[("storage_SD/DCIM/a_b.jpg", "storage_SD/DCIM/a:b.jpg")]),
+        )
+        .unwrap();
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(b.join("storage_SD/DCIM/a_b.jpg")).unwrap(),
+            "same"
+        );
+        assert!(!b.join("storage_SD/DCIM/a_b (2).jpg").exists());
     }
 
     #[test]
