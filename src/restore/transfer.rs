@@ -1,8 +1,6 @@
 //! Moving one phone onto another through a backup.
 
-use crate::backup::{
-    FolderAnswer, Kept, Pick, Summary, adb_backup_answers, adb_backup_run_answers,
-};
+use crate::backup::{FolderAnswer, Kept, Pick, Summary, adb_backup_run_answers};
 use crate::job::Msg;
 use crate::phone::Device;
 use crate::restore::files::restore_in;
@@ -73,6 +71,9 @@ pub fn transfer_check_answers(
             )),
         );
     }
+    // The source backup can take hours: remember the target now, so a pause and a swap of it
+    // are caught when the check starts.
+    crate::job::watch_phone(to.0);
     let (s, ran) = match adb_backup_run_answers(from.0, from.1, dest, pick.clone(), answers, report)
     {
         Ok(s) => s,
@@ -90,6 +91,10 @@ pub fn transfer_check_answers(
     for line in scoped.iter().chain(&s.problems).chain(&s.notes) {
         said += "\n";
         said += line;
+    }
+    // The files check does not re-read the phone: a swap during the source backup is caught here.
+    if let Some(why) = crate::job::hold_phone(to.0) {
+        return (Some((s.root, ran)), Err(as_transfer(why.to_string())));
     }
     let found = restore_in(to, &s.root, pick, Some(&ran), None, true, true, report);
     // Another phone in the target's place ended the check: ask the source nothing more.
@@ -294,9 +299,52 @@ pub fn transfer_now_answers(
     to: (&dyn Device, &str),
     dest: &Path,
     checked: (&Path, &HashSet<PathBuf>),
+    pick: Pick,
+    safety: bool,
+    answers: &[FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<(String, usize), String> {
+    transfer_now_run(to, dest, checked, pick, safety, answers, None, report)
+}
+
+/// [`transfer_now_answers`] as the window runs a checked transfer: the safety backup asks about
+/// its folder first, as a plain backup does; then the phone is kept awake, and taken over only
+/// while files move back. `awake` and `marks` hold the marks that put those settings back.
+#[allow(clippy::too_many_arguments)]
+pub fn transfer_now_taken_over(
+    to: (&dyn Device, &str),
+    dest: &Path,
+    checked: (&Path, &HashSet<PathBuf>),
+    pick: Pick,
+    safety: bool,
+    answers: &[FolderAnswer],
+    awake: &Path,
+    marks: &Path,
+    report: &dyn Fn(Msg),
+) -> Result<(String, usize), String> {
+    transfer_now_run(
+        to,
+        dest,
+        checked,
+        pick,
+        safety,
+        answers,
+        Some((awake, marks)),
+        report,
+    )
+}
+
+/// The checked transfer. With `taken`, the window's marks: stay-awake after any folder question,
+/// and airplane mode only around the restore.
+#[allow(clippy::too_many_arguments)]
+fn transfer_now_run(
+    to: (&dyn Device, &str),
+    dest: &Path,
+    checked: (&Path, &HashSet<PathBuf>),
     mut pick: Pick,
     safety: bool,
     answers: &[FolderAnswer],
+    taken: Option<(&Path, &Path)>,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
     let (folder, ran) = checked;
@@ -308,9 +356,19 @@ pub fn transfer_now_answers(
         return Err(CHANGED.into());
     }
     let (mut said, mut missed) = (String::new(), 0);
-    if safety {
-        let s = adb_backup_answers(to.0, to.1, dest, Pick::default(), answers, report)
-            .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
+    let prepared = if safety {
+        Some(
+            crate::backup::prepare_backup(to.0, to.1, dest, answers, report)
+                .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?,
+        )
+    } else {
+        None
+    };
+    let _awake = taken.and_then(|(awake, _)| crate::phone::stay_awake(to.0, awake));
+    if let Some(prepared) = prepared {
+        let (s, _) =
+            crate::backup::adb_backup_prepared(to.0, to.1, dest, Pick::default(), prepared, report)
+                .map_err(|e| format!("Safety backup of {}: {e} Nothing was restored.", to.1))?;
         if !safety_ok(&s) {
             return Err(format!(
                 "Safety backup of {}: {} could not be copied, so nothing was restored. Review its report and retry.",
@@ -329,12 +387,16 @@ pub fn transfer_now_answers(
     for (k, off) in recall_unread(folder).into_iter().enumerate() {
         pick.personal[k] &= !off;
     }
-    match restore_in(to, folder, pick, Some(ran), None, true, false, report)
+    let restore = || match restore_in(to, folder, pick, Some(ran), None, true, false, report)
         .map(|(m, n)| (as_transfer(m), n))
         .map_err(as_transfer)
     {
-        Ok((m, n)) => Ok((said + &m, n + missed)),
-        Err(e) => Err(said + &e),
+        Ok((m, n)) => Ok((said.clone() + &m, n + missed)),
+        Err(e) => Err(said.clone() + &e),
+    };
+    match taken {
+        Some((_, marks)) => crate::restore::take_over(to.0, marks, true, report, restore),
+        None => restore(),
     }
 }
 

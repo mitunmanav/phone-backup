@@ -14,7 +14,7 @@ use phone_backup::phone::{Device, LINE, stay_awake};
 use phone_backup::restore::{
     Part, Row, SPACE_UNKNOWN, airplane_left_on, backup_files, backup_listing, has_personal, marked,
     restore_apps, restore_files, restore_version, take_over, transfer_check,
-    transfer_check_answers, transfer_now, transfer_now_answers,
+    transfer_check_answers, transfer_now, transfer_now_answers, transfer_now_taken_over,
 };
 use phone_backup::store::{is_sealed, plain_path, write_file};
 use phone_backup::tools::delete_copies;
@@ -2409,6 +2409,108 @@ fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
     let _ = failed;
 }
 
+/// A safety backup that stops to ask whose folder it is must not change airplane mode or
+/// stay-awake: a plain backup asks that question before it keeps the phone awake.
+#[test]
+fn a_safety_backup_asks_whose_folder_it_is_before_changing_the_phone() {
+    let dest = folder();
+    let marks = folder();
+    let awake = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::named("adb-new", SHARED_SERIAL);
+    new.set_android_id("");
+    new.refuse_id_file();
+    new.airplane_mode(false);
+    new.set_stay_on(Some(0));
+    let old_folder = dest.path().join(format!("New_{SHARED_SERIAL}"));
+    put(&old_folder, &[(phone_backup::backup::REPORT, "report")]);
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (source, ran) = made.unwrap();
+    let asked = std::cell::Cell::new(false);
+    let airplane_when_asked = std::cell::Cell::new(None);
+    let stay_when_asked = std::cell::Cell::new(None);
+    let report = |m: Msg| {
+        if matches!(m, Msg::AskFolder(_)) {
+            asked.set(true);
+            airplane_when_asked.set(new.airplane_on());
+            stay_when_asked.set(new.stay_on());
+        }
+    };
+
+    let failed = transfer_now_taken_over(
+        (&new, "New"),
+        dest.path(),
+        (&source, &ran),
+        files_only(),
+        true,
+        &[],
+        awake.path(),
+        marks.path(),
+        &report,
+    );
+
+    assert!(failed.is_err(), "the safety backup asks first");
+    assert!(asked.get());
+    assert_eq!(airplane_when_asked.get(), Some(false));
+    assert_eq!(stay_when_asked.get(), Some(0));
+    assert_eq!(new.airplane_on(), Some(false));
+    assert_eq!(new.stay_on(), Some(0));
+}
+
+/// Once the safety backup is done, the restore still takes the phone over.
+#[test]
+fn a_checked_transfer_turns_airplane_mode_on_while_files_go_back() {
+    let dest = folder();
+    let marks = folder();
+    let awake = folder();
+    let old = FakePhone::new();
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::new();
+    new.airplane_mode(false);
+    new.set_stay_on(Some(0));
+    let (made, checked) = transfer_check(
+        (&old, "Old"),
+        (&new, "New"),
+        dest.path(),
+        files_only(),
+        &quiet,
+    );
+    assert!(checked.is_ok(), "{checked:?}");
+    let (source, ran) = made.unwrap();
+
+    let (said, failed) = transfer_now_taken_over(
+        (&new, "New"),
+        dest.path(),
+        (&source, &ran),
+        files_only(),
+        true,
+        &[],
+        awake.path(),
+        marks.path(),
+        &quiet,
+    )
+    .unwrap_or_else(|e| panic!("the transfer goes on: {e}"));
+
+    assert!(said.contains("Copied 1 file back to the phone."), "{said}");
+    let _ = failed;
+    let pushes = new.airplane_during_pushes();
+    assert!(
+        !pushes.is_empty() && pushes.iter().all(|on| *on),
+        "{pushes:?}"
+    );
+    assert_eq!(new.airplane_on(), Some(false));
+    assert_eq!(new.stay_on(), Some(0));
+    assert!(!marked(marks.path(), new.serial()));
+}
+
 #[test]
 fn a_transfer_to_an_unplugged_phone_backs_up_nothing() {
     let dest = folder();
@@ -2428,6 +2530,43 @@ fn a_transfer_to_an_unplugged_phone_backs_up_nothing() {
     assert!(made.is_none(), "{checked:?}");
     assert!(checked.unwrap_err().contains("New"));
     assert_eq!(old.pulls(), 0);
+}
+
+/// Pause during the source backup, swap the target, resume: the check must see the other phone.
+#[test]
+fn another_target_after_a_pause_in_the_source_backup_ends_the_transfer_check() {
+    let dest = folder();
+    let old = FakePhone::named("adb-from", "FROM0001");
+    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
+    let new = FakePhone::named("adb-to", "TO000001");
+    let other = FakePhone::named("adb-to", "TO000002");
+    other.set_android_id("a1b2c3d4e5f60002");
+    let cancel = Cancel::new();
+    cancel.pause(true);
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+    let (made, checked) = std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let _job = cancel.enter();
+            let r = transfer_check(
+                (&old, "Old"),
+                (&new, "New"),
+                dest.path(),
+                files_only(),
+                &quiet,
+            );
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(&cancel, &done_rx);
+        new.swap_with(&other);
+        cancel.pause(false);
+        handle.join().expect("the transfer check thread")
+    });
+
+    let another = JobError::AnotherPhone.to_string();
+    let said = checked.as_ref().err().cloned().unwrap_or_default();
+    assert!(said.contains(&another), "{checked:?} {made:?}");
 }
 
 /// A phone with a contact, two calls, a single and a weekly event, two texts and a picture

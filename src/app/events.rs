@@ -362,11 +362,7 @@ impl App {
                         Some(Rerun::Backup(Box::new(BackupRerun { answers }))),
                     ));
                 } else if self.job == Job::Restore
-                    && let Some(run) = self
-                        .transfer_run
-                        .as_ref()
-                        .filter(|r| !r.answers.is_empty())
-                        .cloned()
+                    && let Some(run) = self.transfer_run.clone()
                 {
                     self.offer_ask(Ask::unlock(root, Some(Rerun::Transfer(Box::new(run)))));
                 } else {
@@ -1180,6 +1176,50 @@ mod tests {
         };
         assert_eq!(path, &root);
         assert_eq!(run.answers, vec![answer]);
+    }
+
+    #[test]
+    fn a_locked_folder_in_a_transfer_without_folder_answers_restarts_the_transfer() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel_shared");
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.transfer_run = Some(TransferRerun {
+            plan: None,
+            space_unknown_ok: false,
+            answers: Vec::new(),
+        });
+
+        app.on_msg(Msg::Locked(root.clone()));
+
+        let Some(Ask::Unlock(path, _, _, Some(Rerun::Transfer(run)), ..)) = &app.ask else {
+            panic!("the unlock question keeps the transfer");
+        };
+        assert_eq!(path, &root);
+        assert!(run.answers.is_empty());
+        assert!(run.plan.is_none());
+    }
+
+    #[test]
+    fn a_plain_restore_does_not_rerun_a_transfer_left_from_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel_1");
+        let mut app = app();
+        app.transfer_run = Some(TransferRerun {
+            plan: None,
+            space_unknown_ok: false,
+            answers: Vec::new(),
+        });
+        assert!(app.begin(Job::Restore));
+
+        app.on_msg(Msg::Locked(root.clone()));
+
+        assert!(app.transfer_run.is_none());
+        let Some(Ask::Unlock(path, _, _, Some(Rerun::Job(Job::Restore)), ..)) = &app.ask else {
+            panic!("a plain restore asks to unlock without restarting a transfer");
+        };
+        assert_eq!(path, &root);
+        app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]

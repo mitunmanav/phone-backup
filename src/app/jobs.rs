@@ -970,19 +970,17 @@ impl App {
                 let answers = answers.clone();
                 self.spawn_job(fail, move |report| {
                     let device = phone::AdbDevice::new(to);
-                    let _awake = phone::stay_awake(&device, &phone::awake_marks());
-                    let r =
-                        restore::take_over(&device, &restore::marks_dir(), true, report, || {
-                            restore::transfer_now_answers(
-                                (&device, &to_model),
-                                &dest,
-                                (&folder, &ran),
-                                pick,
-                                safety,
-                                &answers,
-                                report,
-                            )
-                        });
+                    let r = restore::transfer_now_taken_over(
+                        (&device, &to_model),
+                        &dest,
+                        (&folder, &ran),
+                        pick,
+                        safety,
+                        &answers,
+                        &phone::awake_marks(),
+                        &restore::marks_dir(),
+                        report,
+                    );
                     End::Msg(Msg::Restored(r))
                 });
             }
