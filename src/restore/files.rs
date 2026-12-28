@@ -2537,11 +2537,12 @@ mod tests {
         let p = dir.path().join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
+        // After 1980, so FAT32 and exFAT drives keep the distinct times instead of clamping them.
         fs::File::options()
             .write(true)
             .open(&p)
             .unwrap()
-            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(secs))
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
             .unwrap();
     }
 
@@ -3346,7 +3347,7 @@ mod tests {
                 .write(true)
                 .open(path)
                 .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(time))
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
                 .unwrap();
         }
         let rec = crate::library::Recorder::named(root, "r1", 1);
@@ -3363,7 +3364,7 @@ mod tests {
                 .write(true)
                 .open(path)
                 .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(time))
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
                 .unwrap();
         }
         let first = as_of(root, "r1").unwrap();

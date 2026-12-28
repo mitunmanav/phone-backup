@@ -572,6 +572,7 @@ jobs:
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
+              --skip restore::a_picked_file_that_is_a_link_now_is_named_and_counted
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
             lib-skip: >-
               --skip library::archive::tests::file_times_come_back_to_the_second
@@ -644,6 +645,12 @@ jobs:
               --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
               --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
               --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
+              --skip backup::checksums::tests::a_link_at_the_journals_place_is_not_written_through
+              --skip backup::tag::tests::a_link_to_an_old_backup_is_not_an_old_backup
+              --skip backup::tag::tests::the_phones_id_in_a_link_or_unpacking_folder_is_not_its_folder
+              --skip library::tests::a_link_to_another_backups_marks_makes_no_card_backup
+              --skip phone::setup::tests::a_linked_old_platform_tools_folder_is_left_as_it_was
+              --skip restore::files::tests::a_card_folder_that_became_a_link_adds_nothing_to_the_count_of_an_older_version
           - drive: exfat
             fs: exfat
             skip: >-
@@ -654,6 +661,7 @@ jobs:
               --skip disk::two_names_of_one_file_have_one_identity_and_a_copy_has_its_own
               --skip library::an_opened_archive_can_be_opened_by_no_other_account_on_the_computer
               --skip restore::a_folder_swapped_for_a_link_mid_restore_sends_nothing_from_elsewhere
+              --skip restore::a_picked_file_that_is_a_link_now_is_named_and_counted
               --skip restore::nothing_outside_the_backup_is_offered_through_a_link
             lib-skip: >-
               --skip store::tests::opened_copies_go_in_folders_only_this_user_can_open
@@ -725,6 +733,12 @@ jobs:
               --skip restore::scratch::tests::a_link_in_place_of_the_cache_folder_is_refused
               --skip restore::scratch::tests::a_plain_copy_the_drive_has_no_room_for_is_not_started
               --skip restore::scratch::tests::the_cache_folder_for_plain_copies_is_the_users_alone
+              --skip backup::checksums::tests::a_link_at_the_journals_place_is_not_written_through
+              --skip backup::tag::tests::a_link_to_an_old_backup_is_not_an_old_backup
+              --skip backup::tag::tests::the_phones_id_in_a_link_or_unpacking_folder_is_not_its_folder
+              --skip library::tests::a_link_to_another_backups_marks_makes_no_card_backup
+              --skip phone::setup::tests::a_linked_old_platform_tools_folder_is_left_as_it_was
+              --skip restore::files::tests::a_card_folder_that_became_a_link_adds_nothing_to_the_count_of_an_older_version
           - drive: ntfs
             fs: ntfs
             lib-skip: >-

@@ -865,6 +865,7 @@ fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
     let found = walk(root, |rel| rel == HISTORY);
     // A phone folder that is itself a link counts too: "files" holds phone files.
     let in_phone_folder = |p: &PathBuf| holds_phone_files(&format!("{}/", rel(root, p)));
+    let merged = format!("data/{MERGED}");
     Unlisted {
         unreadable: found.errors.len(),
         links: found.links.iter().filter(|p| in_phone_folder(p)).count(),
@@ -873,7 +874,7 @@ fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
             .into_iter()
             .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(f.rel.as_str()))
             // Fix contacts made it from contacts.vcf, and can make it again.
-            .filter(|f| plain_path(Path::new(&f.rel)) != Path::new("data").join(MERGED))
+            .filter(|f| plain_path(Path::new(&f.rel)) != Path::new(&merged))
             .map(|f| f.rel)
             .collect(),
     }

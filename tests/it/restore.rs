@@ -23,11 +23,12 @@ use std::fs;
 fn quiet(_: phone_backup::job::Msg) {}
 
 fn dated(path: &std::path::Path, secs: u64) {
+    // After 1980, so FAT32 and exFAT drives keep the distinct times instead of clamping them.
     fs::File::options()
         .write(true)
         .open(path)
         .unwrap()
-        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs))
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
         .unwrap();
 }
 
