@@ -20,25 +20,33 @@ use std::path::{Path, PathBuf};
 /// phone's copy, and all would stay there for no reason the user could see.
 pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<OnPhone>, String> {
     let sums = backup::load_sums(folder).map_err(|e| format!("Cannot read {e}"))?;
-    let jobs: Vec<_> = restore::saved_files(folder, None)?
-        .0
+    // Every copy of a phone file, as the picker lists them: the older of two can be the one the
+    // phone holds.
+    let listing = restore::backup_listing(folder, None)?;
+    let jobs: Vec<_> = listing
+        .files
         .into_iter()
-        .filter(|j| chosen.contains(&j.local))
+        .zip(listing.remotes)
+        .filter(|((local, ..), _)| chosen.contains(local))
+        .map(|((local, size, _), remote)| (local, size, remote))
         .collect();
     // The phone holds the file itself, so a sealed copy is opened and hashed, in the same read
     // that checks it is the copy the list names.
     let sums = job::par_map(
         &jobs,
-        |j| {
-            let listed = sums.get(backup::rel(folder, &j.local).as_str());
-            store::own_sum(&j.local, listed.map(String::as_str)).unwrap_or_default()
+        |(local, ..)| {
+            let listed = sums.get(backup::rel(folder, local).as_str());
+            store::own_sum(local, listed.map(String::as_str)).unwrap_or_default()
         },
         &mut |_| {},
     );
+    // Two copies that hold the same stand for one file on the phone.
+    let mut seen = HashSet::new();
     Ok(jobs
         .into_iter()
         .zip(sums)
-        .map(|(j, sum)| (j.remote, j.size, sum, j.local))
+        .map(|((local, size, remote), sum)| (remote, size, sum, local))
+        .filter(|(remote, _, sum, _)| seen.insert((remote.clone(), sum.clone())))
         .collect())
 }
 
@@ -415,6 +423,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let real = dir.path().canonicalize().unwrap();
         (dir, real)
+    }
+
+    /// The picker lists both copies; the phone may hold the older.
+    #[test]
+    fn each_ticked_copy_of_one_phone_file_is_compared_and_equal_ones_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (one, two) = (root.join("files/a_b.jpg"), root.join("files/a_b (2).jpg"));
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(
+            root.join("renamed.txt"),
+            "files/a_b.jpg\t/sdcard/a:b.jpg\nfiles/a_b (2).jpg\t/sdcard/a:b.jpg\n",
+        )
+        .unwrap();
+        for (second, want) in [("newer", 2), ("photo", 1)] {
+            fs::write(&one, "photo").unwrap();
+            fs::write(&two, second).unwrap();
+            let both = [one.clone(), two.clone()];
+            backup::update_sums(root, &both, &both, &|_| {}).unwrap();
+
+            for only in &both {
+                let found = chosen_on_phone(root, &HashSet::from([only.clone()])).unwrap();
+                assert_eq!(found.len(), 1);
+                assert_eq!((&found[0].0[..], &found[0].3), ("/sdcard/a:b.jpg", only));
+            }
+            let found = chosen_on_phone(root, &HashSet::from(both)).unwrap();
+            assert_eq!(found.len(), want, "{second}");
+        }
     }
 
     #[test]

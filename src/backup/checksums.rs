@@ -43,7 +43,7 @@ pub(crate) fn load_names_counted(
     list: &str,
 ) -> io::Result<(BTreeMap<BackupRel, String>, usize)> {
     let (mut map, mut bad) = names_in(&read_or_empty(&list_at(root, list)?)?);
-    for line in whole_lines(&read_or_empty(&list_at(root, journal_of(list))?)?) {
+    for line in journal_text(root, journal_of(list))?.lines() {
         match name_change(line) {
             Some((local, Some(remote))) => {
                 map.insert(local, remote.to_string());
@@ -75,12 +75,24 @@ fn journal_of(list: &str) -> &'static str {
     }
 }
 
-/// The lines of a journal that were written whole. A crash can cut only the last line short,
-/// and that line has no line break yet.
-fn whole_lines(text: &str) -> impl Iterator<Item = &str> {
-    text.split_inclusive('\n')
-        .filter_map(|l| l.strip_suffix('\n'))
-        .map(|l| l.trim_end_matches('\r'))
+/// The lines of the journal `journal` that were written whole, or "" without one. A crash can cut
+/// only the last line short, and that line has no line break yet; cut inside a letter, it is not
+/// even text.
+fn journal_text(root: &Path, journal: &str) -> io::Result<String> {
+    let path = list_at(root, journal)?;
+    let named = |e: io::Error| io::Error::new(e.kind(), format!("{}: {e}", path.display()));
+    let mut bytes = match fs::read(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(String::new()),
+        found => found.map_err(named)?,
+    };
+    bytes.truncate(whole_len(&bytes));
+    String::from_utf8(bytes).map_err(|e| named(io::Error::new(io::ErrorKind::InvalidData, e)))
+}
+
+/// How many of a journal's `bytes` are lines written whole.
+fn whole_len(bytes: &[u8]) -> usize {
+    let last = bytes.iter().rposition(|&b| b == b'\n');
+    last.map_or(0, |at| at.saturating_add(1))
 }
 
 /// A line of a list's journal: the path, and the phone path it now has, or None when it has
@@ -105,6 +117,8 @@ pub(crate) fn name_change_line(local: &str, remote: Option<&str>) -> String {
 /// A list's journal being added to.
 pub(crate) struct Journal {
     list: &'static str,
+    /// It ends in a whole line: this run's last write to it went well.
+    whole: bool,
 }
 
 impl Journal {
@@ -112,12 +126,8 @@ impl Journal {
     /// earlier run that did not end left in it. Err when it is there and cannot be read.
     pub(crate) fn open(root: &Path, list: &str) -> io::Result<Journal> {
         let list = journal_of(list);
-        match fs::read(list_at(root, list)?) {
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
-        Ok(Journal { list })
+        journal_text(root, list)?;
+        Ok(Journal { list, whole: false })
     }
 
     /// Adds `lines`, each ending in a line break, to the journal, synced to the drive before
@@ -125,23 +135,26 @@ impl Journal {
     /// a change, and a line break written after it must not turn it into one.
     pub(crate) fn add(&mut self, root: &Path, lines: &str) -> io::Result<()> {
         let path = list_at(root, self.list)?;
+        disk::no_link_to_write(root, &path).map_err(io::Error::other)?;
         let mut file = fs::OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
             .open(&path)?;
-        let mut old = Vec::new();
-        file.read_to_end(&mut old)?;
-        let keep = old
-            .iter()
-            .rposition(|&b| b == b'\n')
-            .map_or(0, |at| at.saturating_add(1));
-        if keep < old.len() {
-            file.set_len(keep as u64)?;
+        if !self.whole {
+            let mut old = Vec::new();
+            file.read_to_end(&mut old)?;
+            let keep = whole_len(&old);
+            if keep < old.len() {
+                file.set_len(keep as u64)?;
+            }
         }
-        file.seek(SeekFrom::Start(keep as u64))?;
-        disk::append_synced(&mut file, lines)
+        file.seek(SeekFrom::End(0))?;
+        self.whole = false;
+        disk::append_synced(&mut file, lines)?;
+        self.whole = true;
+        Ok(())
     }
 }
 
@@ -1423,6 +1436,36 @@ mod tests {
                 "cut {cut}"
             );
         }
+    }
+
+    /// A name of letters of several bytes, cut inside one: no text any more.
+    #[test]
+    fn a_journal_cut_inside_a_letter_is_read_without_its_last_line() {
+        let whole = name_change_line("files/_A.txt", Some("/sdcard/A:.txt"));
+        let line = name_change_line("files/_é.txt", Some("/sdcard/日:.txt"));
+        for cut in 0..line.len() {
+            let dir = tempfile::tempdir().unwrap();
+            let bytes = [whole.as_bytes(), &line.as_bytes()[..cut]].concat();
+            fs::write(dir.path().join(RENAMED_JOURNAL), bytes).unwrap();
+
+            let (read, bad) = load_renamed_counted(dir.path()).unwrap();
+
+            assert_eq!((read.len(), bad), (1, 0), "cut {cut}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_at_the_journals_place_is_not_written_through() {
+        let dir = tempfile::tempdir().unwrap();
+        let mine = tempfile::NamedTempFile::new().unwrap();
+        fs::write(mine.path(), "no line end").unwrap();
+        std::os::unix::fs::symlink(mine.path(), dir.path().join(RENAMED_JOURNAL)).unwrap();
+        let mut journal = Journal::open(dir.path(), RENAMED).unwrap();
+
+        assert!(journal.add(dir.path(), "-files/a.txt\n").is_err());
+
+        assert_eq!(fs::read_to_string(mine.path()).unwrap(), "no line end");
     }
 
     #[test]

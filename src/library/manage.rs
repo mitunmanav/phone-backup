@@ -418,6 +418,11 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let kept_apps = differing_apps(&from_side, &todo, &into_side);
     let (mut copied, mut same, mut renamed_n, mut data_renamed) = (0, 0, 0, 0);
     let mut damaged_targets = 0;
+    // Where the target holds a phone file under another path than the one it means by itself.
+    let mut held: HashMap<String, Vec<PathBuf>> = HashMap::new();
+    for (local, remote) in map.iter().chain(&card_map) {
+        held.entry(remote.clone()).or_default().push(into.at(local));
+    }
     let mut targets = Vec::new();
     // The sum of each copy, made while it was written, so no copy is read again for it.
     let mut made = HashMap::new();
@@ -477,6 +482,15 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         let mut target = first.clone();
         let mut k = 1;
         let mut met_same = false;
+        let elsewhere = source_s.as_ref().and_then(|s| held.get(s));
+        let mut there = elsewhere.into_iter().flatten().filter_map(|p| stored(p));
+        if there.any(|there| {
+            met_same = true;
+            same_content(&from_side, &f.path, &into_side, &there) == Same::Yes
+        }) {
+            same += 1;
+            continue;
+        }
         let free = loop {
             let here = crate::backup::rel(into, &target);
             let there = stored(&target);
@@ -586,6 +600,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 } else {
                     (&mut map, &mut renamed_fold)
                 };
+                held.entry(source.clone()).or_default().push(target.clone());
                 folded.insert(fold_case(&here), source.clone());
                 names.insert(key, source.clone());
             }
@@ -850,6 +865,37 @@ mod tests {
                 .map(String::as_str),
             Some("/sdcard/DCIM/a:b.jpg")
         );
+    }
+
+    #[test]
+    fn a_file_the_target_holds_under_another_path_is_found_by_its_phone_path() {
+        for (bytes, back) in [
+            ("photo", &["/sdcard/a:b.jpg"][..]),
+            // Another photo: as named, beside the target's own.
+            ("other", &["/sdcard/a:b.jpg", "/sdcard/a_b.jpg"][..]),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+            put(
+                &a,
+                &[
+                    ("files/a_b.jpg", bytes),
+                    (RENAMED, "files/a_b.jpg\t/sdcard/a:b.jpg\n"),
+                ],
+            );
+            put(
+                &b,
+                &[
+                    ("files/a_b (2).jpg", "photo"),
+                    (RENAMED, "files/a_b (2).jpg\t/sdcard/a:b.jpg\n"),
+                ],
+            );
+
+            merge_backups(&a, &b, &|_| {}).unwrap();
+
+            let listing = crate::restore::backup_listing(&b, None).unwrap();
+            assert_eq!(listing.remotes, back, "{bytes}");
+        }
     }
 
     /// The first file takes the numbered path the second has in its own backup.

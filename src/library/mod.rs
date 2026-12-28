@@ -128,8 +128,12 @@ fn has_files_in_history(path: &Path) -> bool {
 fn holds_a_file(dir: &Path) -> bool {
     fs::read_dir(dir).map_or(true, |entries| {
         entries.into_iter().any(|e| {
-            let found = e.and_then(|e| Ok((e.file_type()?.is_dir(), e.path())));
-            found.map_or(true, |(is_dir, at)| !is_dir || holds_a_file(&at))
+            let found = e.and_then(|e| Ok((e.file_type()?, e)));
+            found.map_or(true, |(kind, e)| {
+                // Links and half-written copies are left out of a restore too.
+                kind.is_file() && !is_staging(&e.file_name().to_string_lossy())
+                    || kind.is_dir() && holds_a_file(&e.path())
+            })
         })
     })
 }
@@ -375,6 +379,10 @@ mod tests {
             fs::create_dir_all(root.join(top).join("DCIM/Camera")).unwrap();
             let found = saved(&root).expect(top);
             assert!(!found.files && found.older_files, "{top}: empty folders");
+            // Half a copy left by a crash is no file of the backup.
+            let staging = root.join(top).join("DCIM/.phone-backup-9-0.part");
+            fs::write(&staging, "half").unwrap();
+            assert!(saved(&root).expect(top).older_files, "{top}: half a copy");
             fs::write(root.join(top).join("DCIM/Camera/b.jpg"), "photo").unwrap();
             let found = saved(&root).expect(top);
             assert!(found.files && !found.older_files, "{top}: a file again");
