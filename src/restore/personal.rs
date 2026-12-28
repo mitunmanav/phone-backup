@@ -3,7 +3,7 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
-use crate::job::{JobError, Msg, Waited, hold_phone_while, poll_until, stopped};
+use crate::job::{JobError, Msg, Waited, hold_phone, hold_phone_while, poll_until, stopped};
 use crate::library::AsOf;
 use crate::phone::Device;
 use crate::phone::conn::Failure;
@@ -234,6 +234,14 @@ pub(crate) fn restore_personal(
         return Ok((said.join("\n"), failed_all));
     }
     let say = |s: &str| report(Msg::Status(s.into()));
+    if let Some(why) = hold_phone(device) {
+        return Err(match why {
+            JobError::Stopped => STOPPED_DATA.into(),
+            JobError::AnotherPhone => why.to_string(),
+            JobError::Disconnected => DISCONNECTED_DATA.into(),
+            _ => LOST_DATA.to_string(),
+        });
+    }
     let helper = match device.helper(Put::Fresh, &say) {
         Ok(helper) => helper,
         Err(_) if stopped() => return Err(STOPPED_DATA.into()),
@@ -252,6 +260,7 @@ pub(crate) fn restore_personal(
             return Ok((said.join("\n"), failed_all + 1));
         }
     };
+    let _refresh = crate::job::RefreshPhone(device);
     let mut todo = Vec::new();
     let mut asked_permissions = false;
     // Contacts the phone has with fewer details than the backup; they are not changed.
@@ -322,6 +331,7 @@ pub(crate) fn restore_personal(
     let mut done = 0;
     let mut loan = SmsRoleLoan {
         helper,
+        device,
         phone,
         report,
         previous: None,
@@ -388,6 +398,8 @@ pub(crate) fn restore_personal(
         now: String::new(),
     });
     // Also after a Stop or a failed switch: the user may have said yes on the phone anyway.
+    // Refresh the cached answer first: the helper only has a serial.
+    let _ = crate::job::same_phone_now(device);
     said.extend(loan.give_back());
     match result {
         Ok(()) => Ok((said.join("\n"), failed_all)),
@@ -505,7 +517,9 @@ impl Adding<'_> {
             // did not answer leaves its copies in the helper's own folder, which goes when the
             // helper is removed, so nothing is said.
             let pushed: Vec<&str> = pushed.iter().map(String::as_str).collect();
-            self.device.shell_each("rm -f", &pushed);
+            if crate::job::same_phone_now(self.device) {
+                self.device.shell_each("rm -f", &pushed);
+            }
             match answer {
                 Ok((a, f)) => {
                     added += a;
@@ -657,7 +671,9 @@ impl Attachments {
         // A part that arrived cut short goes before the helper reads it: the helper then counts
         // its message failed instead of adding it with half a picture.
         let short_at: Vec<&str> = short.iter().map(|(_, at)| *at).collect();
-        device.shell_each("rm -f", &short_at);
+        if crate::job::same_phone_now(device) {
+            device.shell_each("rm -f", &short_at);
+        }
         // Any still there, or not known to be gone, keep their message from the helper.
         let left = device.shell_each("stat -c '%s %n'", &short_at);
         let still = sizes(&left.out);
@@ -716,6 +732,7 @@ enum Previous {
 /// restore through [`SmsRoleLoan::give_back`]; a panic drops the loan, which gives it back too.
 struct SmsRoleLoan<'a> {
     helper: Helper,
+    device: &'a dyn Device,
     phone: &'a str,
     report: &'a dyn Fn(Msg),
     /// The messages app before the helper was asked to take over, once it was asked.
@@ -738,6 +755,18 @@ impl SmsRoleLoan<'_> {
             return Vec::new();
         }
         let back = self.hand_back();
+        // The wait for the user can take minutes: check again before removing the helper.
+        if !crate::job::same_phone_now(self.device) {
+            // Unconfirmed is not proven another: Drop would still uninstall. Keep it, as when
+            // it is still the messages app. One a notice lent is the notice's to remove or name.
+            let owned = !self.helper.kept();
+            self.helper.keep();
+            let mut notes: Vec<String> = back.into_iter().collect();
+            if notes.is_empty() && owned {
+                notes.push(helper::NOT_REMOVED.to_string());
+            }
+            return notes;
+        }
         back.into_iter().chain(self.helper.remove()).collect()
     }
 
@@ -878,6 +907,162 @@ fn switch_back_to<'a>(previous: &'a Previous, now: Option<&helper::SmsRole>) -> 
 mod tests {
     use super::*;
     use crate::phone::AdbDevice;
+    use std::fs;
+    use std::path::PathBuf;
+
+    /// A phone whose identity a test can swap, and which records helper installs.
+    struct SwapRestore {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        tag_fails: std::sync::atomic::AtomicBool,
+        helper_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SwapRestore {
+        fn new() -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(Some("aaa111".into())),
+                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                tag_fails: std::sync::atomic::AtomicBool::new(false),
+                helper_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn swap(&self) {
+            *self.id.lock().unwrap() = "PHONEB".into();
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for SwapRestore {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            if self.tag_fails.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("no answer".into());
+            }
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn helper(&self, _: Put, _: &dyn Fn(&str)) -> Result<Helper, String> {
+            self.helper_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("no helper in this test".into())
+        }
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_install_the_helper_on_the_other_phone() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(
+            data.join("contacts.txt"),
+            "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/phone_v2, display_name=Ann, data1=555\n",
+        )
+        .unwrap();
+        let phone = SwapRestore::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        cancel.pause(true);
+        phone.swap();
+        cancel.pause(false);
+        let _ = restore_personal(
+            (&phone, "Pixel"),
+            dir.path(),
+            [true, false, false, false],
+            None,
+            false,
+            &|_| {},
+        );
+        assert_eq!(
+            phone
+                .helper_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    /// A helper on this computer that proves itself, then hears until the connection closes.
+    fn helper_until_closed() -> Helper {
+        use std::io::{BufRead, BufReader, Write};
+        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = server.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (phone, _) = server.accept().unwrap();
+            let mut lines = BufReader::new(phone.try_clone().unwrap());
+            let mut phone = phone;
+            let mut line = String::new();
+            lines.read_line(&mut line).unwrap();
+            writeln!(phone, r#"{{"id":1,"ok":true,"proto":1,"proof":"p"}}"#).unwrap();
+            while lines.read_line(&mut line).unwrap_or(0) > 0 {
+                line.clear();
+            }
+        });
+        Helper::connect(port, "t", "p").unwrap()
+    }
+
+    #[test]
+    fn give_back_when_the_phone_cannot_be_confirmed_does_not_remove_the_helper() {
+        let phone = SwapRestore::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let heard = seen.clone();
+        let helper = helper_until_closed().on_made_up_phone(Box::new(move |line| {
+            heard.lock().unwrap().push(line.to_string());
+            String::new()
+        }));
+        cancel.pause(true);
+        phone
+            .tag_fails
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        cancel.stop();
+        let loan = SmsRoleLoan {
+            helper,
+            device: &phone,
+            phone: "Pixel",
+            report: &|_| {},
+            previous: None,
+        };
+
+        let _ = loan.give_back();
+
+        let lines = seen.lock().unwrap();
+        assert!(
+            !lines.iter().any(|line| line == helper::UNINSTALL),
+            "{lines:?}"
+        );
+    }
 
     #[test]
     fn lines_say_what_was_added() {

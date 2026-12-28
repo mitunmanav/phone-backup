@@ -81,11 +81,16 @@ impl<'a> Changed<'a> {
         self.back()
     }
 
+    /// Leaves the setting as it is and keeps the mark, so the next connect puts it back.
+    pub fn leave(mut self) {
+        self.armed = false;
+    }
+
     fn back(&mut self) -> bool {
         if !std::mem::take(&mut self.armed) {
             return true;
         }
-        if crate::job::other_phone(self.device.serial()) {
+        if !crate::job::same_phone_now(self.device) {
             // Another phone is connected now: keep the mark for the right phone and write nothing
             // to this one.
             return false;
@@ -291,6 +296,112 @@ mod tests {
         });
 
         assert!(crashed.is_err());
+        assert!(!phone.on.load(Relaxed));
+        assert!(!mark.exists());
+    }
+
+    /// A phone whose identity a test can swap, with one setting.
+    struct SwapSwitch {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        on: AtomicBool,
+        wrote: AtomicBool,
+    }
+
+    impl SwapSwitch {
+        fn new() -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(Some("aaa111".into())),
+                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                on: false.into(),
+                wrote: false.into(),
+            }
+        }
+
+        fn swap(&self) {
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for SwapSwitch {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            self.wrote.store(true, Relaxed);
+            self.on.store(line == "on", Relaxed);
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    fn switch_off_swap(device: &dyn Device, note: &str) -> bool {
+        note == "was off" && device.shell("off").is_ok()
+    }
+
+    #[test]
+    fn drop_after_pause_swap_and_stop_leaves_the_new_phone_alone() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("adb-a");
+        let phone = SwapSwitch::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let changed = Changed::change(&phone, mark.clone(), "was off", switch_off_swap, || {
+            phone.shell("on").is_ok()
+        })
+        .unwrap();
+        phone.wrote.store(false, Relaxed);
+        cancel.pause(true);
+        phone.swap();
+        cancel.stop();
+        drop(changed);
+        assert!(!phone.wrote.load(Relaxed));
+        assert!(phone.on.load(Relaxed));
+        assert!(mark.exists());
+    }
+
+    #[test]
+    fn drop_after_pause_and_stop_on_the_same_phone_still_puts_the_setting_back() {
+        let marks = tempfile::tempdir().unwrap();
+        let mark = marks.path().join("adb-a");
+        let phone = SwapSwitch::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let changed = Changed::change(&phone, mark.clone(), "was off", switch_off_swap, || {
+            phone.shell("on").is_ok()
+        })
+        .unwrap();
+        cancel.pause(true);
+        cancel.stop();
+        drop(changed);
         assert!(!phone.on.load(Relaxed));
         assert!(!mark.exists());
     }

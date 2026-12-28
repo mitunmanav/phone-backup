@@ -1637,7 +1637,18 @@ fn restore_files_as(
         .copied()
         .chain(temps.iter().map(String::as_str))
         .collect();
-    device.shell_each("mkdir -p", &make);
+    // Another phone after a pause: do not make folders on it. Stop still skips the folders.
+    if let Some(why) = hold_phone(device) {
+        if why != JobError::Stopped {
+            return Err(if why == JobError::AnotherPhone {
+                why.into()
+            } else {
+                DISCONNECTED_RESTORE.into()
+            });
+        }
+    } else {
+        device.shell_each("mkdir -p", &make);
+    }
     // A folder the phone would not make (a read-only SD card) is named, and its files are not
     // sent. When the phone does not say, each push is still checked on the phone.
     let unmade = missing_dirs(device, &make).unwrap_or_default();
@@ -2380,6 +2391,97 @@ mod tests {
 
     fn listed(said: &str) -> Option<Vec<&str>> {
         phone_files(said).map(Iterator::collect)
+    }
+
+    /// A phone whose identity a test can swap, and which records `mkdir -p`.
+    struct MkPhone {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        made: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl MkPhone {
+        fn new() -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(Some("aaa111".into())),
+                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                made: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn swap(&self) {
+            *self.id.lock().unwrap() = "PHONEB".into();
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for MkPhone {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            if line == STORAGES {
+                return Ok("emulated\n__pb_end=0\n".into());
+            }
+            if line.contains("find ") {
+                return Ok("__pb_end=0\n".into());
+            }
+            if line.contains("stat -f") {
+                return Ok("100000 4096\n".into());
+            }
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            if line.contains("mkdir -p") {
+                self.made.lock().unwrap().push(line.to_string());
+            }
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_make_folders_on_the_other_phone() {
+        let dir = backup(&["files/DCIM/a.jpg"]);
+        let phone = MkPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        cancel.pause(true);
+        phone.swap();
+        cancel.pause(false);
+        let pick = Pick {
+            check_before_restore: false,
+            check_after_restore: false,
+            ..Pick::default()
+        };
+        let err = restore_files_as(&phone, dir.path(), None, None, false, &pick, &|_| {})
+            .expect_err("the restore wrote to the other phone");
+        assert!(phone.made.lock().unwrap().is_empty(), "{err}");
+        assert_eq!(err, JobError::AnotherPhone.to_string());
     }
 
     #[test]

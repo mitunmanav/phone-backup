@@ -266,6 +266,17 @@ impl Temps {
             .filter(|(other, _)| *other == id)
             .map(|(_, dir)| dir)
             .collect();
+        // Another phone, or one whose identity could not be confirmed, is left alone and the
+        // saved list stays as it was.
+        if !crate::job::same_phone_now(device) {
+            let mut all = earlier;
+            all.extend(folders);
+            return Temps {
+                root: root.to_path_buf(),
+                id,
+                folders: all,
+            };
+        }
         let mut all = remove_folders(device, &earlier);
         all.extend(folders);
         // Without the list the folders are still removed at the end; only a restore cut short
@@ -279,11 +290,16 @@ impl Temps {
     }
 
     /// Removes the folders. Returns those still on the phone, which stay listed for the next
-    /// restore, and whether that list was saved.
+    /// restore, and whether that list was saved. Another phone, or one whose identity could
+    /// not be confirmed, is left alone and the saved list stays as it was.
     pub(super) fn finish(self, device: &dyn Device) -> (Vec<String>, bool) {
-        let left = remove_folders(device, &self.folders);
-        let listed = save_pending(&self.root, &self.id, &left).is_ok();
-        (left, listed)
+        if crate::job::same_phone_now(device) {
+            let left = remove_folders(device, &self.folders);
+            let listed = save_pending(&self.root, &self.id, &left).is_ok();
+            (left, listed)
+        } else {
+            (self.folders, true)
+        }
     }
 }
 
@@ -295,6 +311,164 @@ mod tests {
     use crate::restore::restore_files;
     use proptest::prelude::*;
     use std::path::PathBuf;
+
+    /// A phone whose identity a test can swap, and which records folder removals.
+    struct CleanPhone {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        removed: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl CleanPhone {
+        fn new() -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(Some("aaa111".into())),
+                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                removed: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn swap(&self) {
+            *self.id.lock().unwrap() = "PHONEB".into();
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for CleanPhone {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            if line.contains("rm -rf") {
+                self.removed.lock().unwrap().push(line.to_string());
+            }
+            Ok(format!("{LINE}\n"))
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn finish_after_a_swap_removes_nothing_and_keeps_the_pending_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = CleanPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let pending = Temps::start(&phone, dir.path(), vec![folder.clone()]);
+        let listed = pending_lines(dir.path()).unwrap();
+        cancel.pause(true);
+        phone.swap();
+        cancel.stop();
+        let (left, saved) = pending.finish(&phone);
+        assert!(phone.removed.lock().unwrap().is_empty());
+        assert_eq!(pending_lines(dir.path()).unwrap(), listed);
+        assert_eq!(left, vec![folder]);
+        assert!(saved);
+    }
+
+    #[test]
+    fn start_after_a_swap_removes_nothing_and_keeps_the_pending_list() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = CleanPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let earlier = "/sdcard/.phone-backup-restore-old.part".to_string();
+        save_pending(dir.path(), "PHONEA", std::slice::from_ref(&earlier)).unwrap();
+        let listed = pending_lines(dir.path()).unwrap();
+        cancel.pause(true);
+        // Same serial and id, as two phones that share a serial: start still finds the list.
+        *phone.android_id.lock().unwrap() = Some("bbb222".into());
+        *phone.tag.lock().unwrap() = Some("tag-b".into());
+        cancel.stop();
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let _pending = Temps::start(&phone, dir.path(), vec![folder]);
+        assert!(phone.removed.lock().unwrap().is_empty());
+        assert_eq!(pending_lines(dir.path()).unwrap(), listed);
+    }
+
+    #[test]
+    fn finish_while_paused_does_not_wait() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = std::sync::Arc::new(CleanPhone::new());
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(phone.as_ref());
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let pending = Temps::start(phone.as_ref(), dir.path(), vec![folder]);
+        cancel.pause(true);
+        let worker_cancel = cancel.clone();
+        let worker_phone = std::sync::Arc::clone(&phone);
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            pending.finish(worker_phone.as_ref())
+        });
+        while !worker.is_finished() && cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        let waited = cancel.waiting() > 0;
+        cancel.pause(false);
+        let _ = worker.join();
+        assert!(!waited, "folder cleanup must not wait for Resume");
+        assert!(
+            phone
+                .removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(".phone-backup-restore-test.part"))
+        );
+    }
+
+    #[test]
+    fn start_on_the_same_phone_still_removes_earlier_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = CleanPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let earlier = "/sdcard/.phone-backup-restore-old.part".to_string();
+        save_pending(dir.path(), "PHONEA", std::slice::from_ref(&earlier)).unwrap();
+        cancel.pause(true);
+        cancel.stop();
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let _pending = Temps::start(&phone, dir.path(), vec![folder]);
+        assert!(
+            phone
+                .removed
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|line| line.contains(&earlier))
+        );
+    }
 
     /// The folders of one restore, each beside a file it may write: on the phone or its SD card.
     fn restore_folders() -> impl Strategy<Value = Vec<String>> {

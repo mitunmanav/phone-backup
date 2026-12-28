@@ -110,11 +110,29 @@ pub fn take_over(
 ) -> Result<(String, usize), String> {
     let say = |s: &str| report(Msg::Status(s.into()));
     let notice = device.notice(transfer, &say).ok();
+    let _refresh = crate::job::RefreshPhone(device);
     let airplane = turn_on(device, marks);
     let mut result = work();
     // Another phone is connected in this one's place: nothing is put back or cleaned up on it,
     // and the airplane-mode mark stays for the right phone. The guards skip their writes too.
-    if crate::job::other_phone(device.serial()) {
+    if !crate::job::same_phone_now(device) {
+        if crate::job::other_phone(device.serial()) {
+            return Err(crate::job::JobError::AnotherPhone.to_string());
+        }
+        // The phone could not be confirmed: leave it alone for real. Drop would re-read, may
+        // succeed, and write; disarm so the mark stays and a later connect puts airplane mode
+        // back. The notice would write on drop too.
+        if let Some(notice) = notice {
+            notice.leave();
+        }
+        if let Some(guard) = airplane {
+            guard.leave();
+            let (Ok((text, _)) | Err(text)) = &mut result;
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(STILL_ON);
+        }
         return result;
     }
     let note = notice.and_then(Notice::remove).filter(|note| {
@@ -492,5 +510,195 @@ mod tests {
         assert_eq!(phone.off_switches(), 1);
         assert!(!phone.is_on());
         assert!(!mark_of(marks.path(), "a-b").exists());
+    }
+
+    /// A phone with airplane mode whose identity a test can swap.
+    struct SwapPlane {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        tag_fails: std::sync::atomic::AtomicBool,
+        tag_fail_once: std::sync::atomic::AtomicBool,
+        on: std::sync::atomic::AtomicBool,
+        off_switches: std::sync::atomic::AtomicUsize,
+    }
+
+    impl SwapPlane {
+        fn new() -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(Some("aaa111".into())),
+                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                tag_fails: std::sync::atomic::AtomicBool::new(false),
+                tag_fail_once: std::sync::atomic::AtomicBool::new(false),
+                on: std::sync::atomic::AtomicBool::new(false),
+                off_switches: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+
+        fn swap(&self) {
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for SwapPlane {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            if self.tag_fails.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("no answer".into());
+            }
+            if self
+                .tag_fail_once
+                .swap(false, std::sync::atomic::Ordering::Relaxed)
+            {
+                return Err("no answer".into());
+            }
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            let Some(rest) = line.strip_prefix(AIRPLANE) else {
+                return Ok(String::new());
+            };
+            let on = self.on.load(std::sync::atomic::Ordering::Relaxed);
+            match rest.trim() {
+                "" => Ok(if on { "enabled" } else { "disabled" }.into()),
+                "enable" => {
+                    self.on.store(true, std::sync::atomic::Ordering::Relaxed);
+                    Ok(String::new())
+                }
+                "disable" => {
+                    self.on.store(false, std::sync::atomic::Ordering::Relaxed);
+                    self.off_switches
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    Ok(String::new())
+                }
+                _ => Ok("Unknown command: airplane-mode\n".into()),
+            }
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn take_over_after_pause_swap_and_stop_leaves_the_new_phone_alone() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = SwapPlane::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let result = take_over(&phone, marks.path(), false, &|_| {}, || {
+            cancel.pause(true);
+            phone.swap();
+            cancel.stop();
+            Ok(("done".into(), 0))
+        });
+        assert_eq!(result, Err(crate::job::JobError::AnotherPhone.to_string()));
+        assert_eq!(
+            phone
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(phone.on.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(mark_of(marks.path(), "adb-a").exists());
+    }
+
+    #[test]
+    fn take_over_when_the_phone_cannot_be_confirmed_still_says_airplane_mode_is_on() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = SwapPlane::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let result = take_over(&phone, marks.path(), false, &|_| {}, || {
+            cancel.pause(true);
+            phone
+                .tag_fails
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.stop();
+            Ok(("done".into(), 0))
+        });
+        let said = result.expect("cleanup still reports the restore");
+        assert!(said.0.contains(STILL_ON), "{}", said.0);
+        assert_eq!(
+            phone
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(phone.on.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(mark_of(marks.path(), "adb-a").exists());
+    }
+
+    #[test]
+    fn take_over_when_the_phone_answers_again_on_drop_still_leaves_airplane_mode_on() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = SwapPlane::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let result = take_over(&phone, marks.path(), false, &|_| {}, || {
+            cancel.pause(true);
+            phone
+                .tag_fail_once
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            cancel.stop();
+            Ok(("done".into(), 0))
+        });
+        let said = result.expect("cleanup still reports the restore");
+        assert!(said.0.contains(STILL_ON), "{}", said.0);
+        assert_eq!(
+            phone
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(phone.on.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(mark_of(marks.path(), "adb-a").exists());
+    }
+
+    #[test]
+    fn take_over_after_pause_and_stop_on_the_same_phone_still_turns_airplane_mode_off() {
+        let marks = tempfile::tempdir().unwrap();
+        let phone = SwapPlane::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let result = take_over(&phone, marks.path(), false, &|_| {}, || {
+            cancel.pause(true);
+            cancel.stop();
+            Ok(("done".into(), 0))
+        });
+        assert_eq!(result, Ok(("done".into(), 0)));
+        assert_eq!(
+            phone
+                .off_switches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(!phone.on.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!mark_of(marks.path(), "adb-a").exists());
     }
 }

@@ -27,11 +27,12 @@ struct Buttons {
     phones: Mutex<HashMap<String, Watched>>,
 }
 
-/// Own serial, Android ID, ID file, pause count at the last check, and its answer.
+/// Own serial, Android ID, ID file (`None` if the first read failed), pause count at the last
+/// check, and its answer.
 type Watched = (
     String,
     Option<String>,
-    Option<String>,
+    Option<Option<String>>,
     usize,
     Option<JobError>,
 );
@@ -52,11 +53,12 @@ impl Cancel {
         self.0.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Presses Pause (true) or Resume (false).
+    /// Presses Pause (true) or Resume (false). Pause is raised first, then the pause count,
+    /// so a check that overlaps the press always sees either the flag or a changed count.
     pub fn pause(&self, on: bool) {
         if on {
-            self.0.pauses.fetch_add(1, Ordering::SeqCst);
             self.0.pause.store(true, Ordering::SeqCst);
+            self.0.pauses.fetch_add(1, Ordering::SeqCst);
         } else {
             self.0.pause.store(false, Ordering::SeqCst);
         }
@@ -77,23 +79,101 @@ impl Cancel {
         self.0.waiting.load(Ordering::Relaxed)
     }
 
-    /// Checks at each pause since the last check, holding the lock so threads share the answer.
-    fn check_phone(&self, device: &dyn Device) -> Option<JobError> {
+    /// Waits while paused, calling `on_wait` so a restore helper's connection stays alive.
+    fn wait_while_paused(&self, on_wait: &mut dyn FnMut()) {
+        if !(self.paused() && !self.stopped()) {
+            return;
+        }
+        self.0.waiting.fetch_add(1, Ordering::Relaxed);
+        on_wait();
+        while self.paused() && !self.stopped() {
+            std::thread::sleep(Duration::from_millis(200));
+            on_wait();
+        }
+        self.0.waiting.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// Checks at each pause since the last check. One identity check per phone at a time;
+    /// threads share the cached answer. The lock is held during the check, never while
+    /// waiting out a pause. An answer is kept only when no pause started during the check.
+    /// `AnotherPhone` is never replaced. A pause that began during the check is waited out
+    /// (unless Stop was pressed), then the phone is checked again.
+    fn check_phone(&self, device: &dyn Device, on_wait: &mut dyn FnMut()) -> Option<JobError> {
+        self.check_phone_with(device, on_wait, true)
+    }
+
+    /// [`Self::check_phone`], optionally without waiting out a pause: cleanup and `Drop` must
+    /// never block on Pause.
+    fn check_phone_with(
+        &self,
+        device: &dyn Device,
+        on_wait: &mut dyn FnMut(),
+        wait: bool,
+    ) -> Option<JobError> {
         let serial = device.serial().to_string();
-        let mut phones = self.0.phones.lock().unwrap_or_else(|e| e.into_inner());
-        let phone = phones.get(&serial)?;
-        if phone.4 == Some(JobError::AnotherPhone) {
-            return Some(JobError::AnotherPhone);
+        loop {
+            if wait {
+                self.wait_while_paused(on_wait);
+            }
+            let mut phones = self.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+            let phone = phones.get(&serial)?;
+            if phone.4 == Some(JobError::AnotherPhone) {
+                return Some(JobError::AnotherPhone);
+            }
+            // Pause may have started after the wait. Only a check that starts with pause
+            // off may be cached; Stop still reads identity. Stop first, then the pause count.
+            let stopped = self.stopped();
+            let count = self.0.pauses.load(Ordering::SeqCst);
+            let paused = self.paused();
+            if wait && paused && !stopped {
+                drop(phones);
+                continue;
+            }
+            if phone.3 == count && !paused {
+                let confirmed_same = phone.4.is_none() || phone.4 == Some(JobError::Stopped);
+                // A failed read is not a confirmed answer: the next check must read again.
+                let unread = matches!(
+                    phone.4,
+                    Some(JobError::Disconnected) | Some(JobError::Stalled)
+                );
+                if (!stopped || confirmed_same) && !unread {
+                    return if stopped {
+                        Some(JobError::Stopped)
+                    } else {
+                        phone.4.clone()
+                    };
+                }
+            }
+            let mut start = phone.clone();
+            let answer = check_phone(device, self, &mut start);
+            let pause_started =
+                self.0.pauses.load(Ordering::SeqCst) != count || (!paused && self.paused());
+            if let Some(phone) = phones.get_mut(&serial)
+                && phone.2.is_none()
+            {
+                phone.2 = start.2.clone();
+            }
+            if answer == Some(JobError::AnotherPhone) {
+                if let Some(phone) = phones.get_mut(&serial) {
+                    phone.3 = count;
+                    phone.4 = Some(JobError::AnotherPhone);
+                }
+                return Some(JobError::AnotherPhone);
+            }
+            if !pause_started {
+                // A check that began while paused must not cache "same phone": Pause stays
+                // on after Stop, and a later swap would then skip the identity read.
+                if !paused && let Some(phone) = phones.get_mut(&serial) {
+                    if phone.4 != Some(JobError::AnotherPhone) {
+                        phone.3 = count;
+                        phone.4 = answer.clone();
+                    } else {
+                        return Some(JobError::AnotherPhone);
+                    }
+                }
+                return answer;
+            }
         }
-        let count = self.0.pauses.load(Ordering::SeqCst);
-        if phone.3 == count {
-            return phone.4.clone();
-        }
-        let answer = check_phone(device, self, &phone.clone());
-        let phone = phones.get_mut(&serial)?;
-        phone.3 = count;
-        phone.4 = answer.clone();
-        answer
     }
 
     /// Waits while paused; true when the job was stopped, before or during the wait.
@@ -157,21 +237,50 @@ pub fn hold_phone(device: &dyn Device) -> Option<JobError> {
 
 pub fn hold_phone_while(device: &dyn Device, on_wait: &mut dyn FnMut()) -> Option<JobError> {
     let cancel = Cancel::current();
-    if other_phone(device.serial()) {
-        return Some(JobError::AnotherPhone);
-    }
-    if cancel.stopped() {
-        return Some(JobError::Stopped);
-    }
-    if cancel.paused() {
-        cancel.0.waiting.fetch_add(1, Ordering::Relaxed);
-        while cancel.paused() && !cancel.stopped() {
-            std::thread::sleep(Duration::from_millis(200));
-            on_wait();
+    {
+        let phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(phone) = phones.get(device.serial()) {
+            if phone.4 == Some(JobError::AnotherPhone) {
+                return Some(JobError::AnotherPhone);
+            }
+            // Stop first, then the pause count, so Pause then Stop cannot skip the recheck.
+            let stopped = cancel.stopped();
+            let confirmed_same = phone.3 == cancel.0.pauses.load(Ordering::SeqCst)
+                && (phone.4.is_none() || phone.4 == Some(JobError::Stopped));
+            if stopped && confirmed_same {
+                return Some(JobError::Stopped);
+            }
+        } else if cancel.stopped() {
+            return Some(JobError::Stopped);
         }
-        cancel.0.waiting.fetch_sub(1, Ordering::Relaxed);
     }
-    cancel.check_phone(device)
+    cancel.wait_while_paused(on_wait);
+    cancel.check_phone(device, on_wait)
+}
+
+/// True only when this phone is confirmed the same as at the last check. If a pause happened
+/// since then, or the phone is unconfirmed, reads its identity now under the same lock and
+/// caching as [`hold_phone`], without waiting for a pause to end. False for another phone or
+/// one that cannot be confirmed. Outside a job, or when the phone was never watched: true.
+pub fn same_phone_now(device: &dyn Device) -> bool {
+    let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) else {
+        return true;
+    };
+    match cancel.check_phone_with(device, &mut || {}, false) {
+        None | Some(JobError::Stopped) => true,
+        Some(_) => false,
+    }
+}
+
+/// Refreshes the cached phone answer when dropped, so cleanup that only has a serial still
+/// sees a swap. Declare it after the helper or notice, so this drops first.
+#[must_use = "the phone is checked again only while this is kept"]
+pub struct RefreshPhone<'a>(pub &'a dyn Device);
+
+impl Drop for RefreshPhone<'_> {
+    fn drop(&mut self) {
+        let _ = same_phone_now(self.0);
+    }
 }
 
 /// True when `serial` was found to be another phone after a pause in this job.
@@ -190,7 +299,7 @@ pub fn any_other_phone() -> bool {
     phones.values().any(|p| p.4 == Some(JobError::AnotherPhone))
 }
 
-fn watch(device: &dyn Device, answers: impl FnOnce() -> (String, Option<String>, Option<String>)) {
+pub fn watch_phone(device: &dyn Device) {
     let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) else {
         return;
     };
@@ -199,44 +308,62 @@ fn watch(device: &dyn Device, answers: impl FnOnce() -> (String, Option<String>,
     if phones.contains_key(&serial) {
         return;
     }
+    let at = pause_mark();
+    let id = device.id();
+    let android_id = device.android_id();
+    // A failed ID-file read is not "no ID file": Stop must not treat the phone as confirmed.
+    let (tag, answer) = match device.tag() {
+        Ok(tag) => (Some(tag), None),
+        Err(_) => (None, Some(JobError::Disconnected)),
+    };
+    phones.insert(serial, (id, android_id, tag, at, answer));
+}
+
+/// The pause count a later check may treat as already done: the current count, or one less
+/// while paused, so a pause still going is checked again after Resume. Take this before
+/// reading a phone's identity, then pass it to [`watch_phone_known`].
+pub fn pause_mark() -> usize {
+    let cancel = Cancel::current();
     let count = cancel.0.pauses.load(Ordering::SeqCst);
-    let at = if cancel.paused() {
+    if cancel.paused() {
         count.saturating_sub(1)
     } else {
         count
+    }
+}
+
+pub fn watch_phone_known(
+    phone: &dyn Device,
+    id: String,
+    aid: Option<String>,
+    tag: Option<String>,
+    at: usize,
+) {
+    let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) else {
+        return;
     };
-    let (id, android_id, tag) = answers();
-    phones.insert(serial, (id, android_id, tag, at, None));
-}
-
-pub fn watch_phone(device: &dyn Device) {
-    watch(device, || {
-        (
-            device.id(),
-            device.android_id(),
-            device.tag().ok().flatten(),
-        )
-    });
-}
-
-pub fn watch_phone_known(phone: &dyn Device, id: String, aid: Option<String>, tag: Option<String>) {
-    watch(phone, || (id, aid, tag));
+    let serial = phone.serial().to_string();
+    let mut phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+    if phones.contains_key(&serial) {
+        return;
+    }
+    phones.insert(serial, (id, aid, Some(tag), at, None));
 }
 
 pub fn phone_tag_written(device: &dyn Device, tag: &str) {
     if let Some(cancel) = CURRENT.with(|c| c.borrow().clone()) {
         let mut phones = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(phone) = phones.get_mut(device.serial()) {
-            phone.2 = Some(tag.to_string());
+            phone.2 = Some(Some(tag.to_string()));
         }
     }
 }
 
-fn check_phone(device: &dyn Device, cancel: &Cancel, start: &Watched) -> Option<JobError> {
-    if cancel.stopped() {
-        return Some(JobError::Stopped);
-    }
-    if let Some(why) = device.interrupted() {
+fn check_phone(device: &dyn Device, cancel: &Cancel, start: &mut Watched) -> Option<JobError> {
+    // Stop does not cut the identity read short: a swap must still be told from Stop.
+    if let Some(why) = device.interrupted()
+        && why != JobError::Stopped
+    {
         return Some(why);
     }
     let (id, android_id) = (device.id(), device.android_id());
@@ -244,14 +371,31 @@ fn check_phone(device: &dyn Device, cancel: &Cancel, start: &Watched) -> Option<
         // A phone that stopped answering is disconnected, never another phone.
         return Some(JobError::Disconnected);
     };
-    if let Some(why) = device.interrupted() {
+    if let Some(why) = device.interrupted()
+        && why != JobError::Stopped
+    {
         return Some(why);
     }
-    let (start_id, start_android, start_tag, ..) = start;
+    // The first good ID-file read after a failed one is the baseline, not a swap: that first
+    // read never saw the file. Serial and Android ID still catch a swap.
+    let tag_changed = match &start.2 {
+        None => {
+            start.2 = Some(tag.clone());
+            false
+        }
+        Some(known) => tag != *known,
+    };
+    let (start_id, start_android, ..) = start;
     let changed = id != *start_id && !(id == device.serial() && *start_id != device.serial())
         || android_id != *start_android
-        || tag != *start_tag;
-    changed.then_some(JobError::AnotherPhone)
+        || tag_changed;
+    if changed {
+        Some(JobError::AnotherPhone)
+    } else if cancel.stopped() {
+        Some(JobError::Stopped)
+    } else {
+        None
+    }
 }
 
 /// The time a wait goes by. `Real` sleeps; `Test` only counts, so a scenario test of a
@@ -750,6 +894,361 @@ mod awake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A phone whose id, Android ID and ID file a test can swap, as when another phone takes
+    /// the same serial during a pause.
+    struct Phone {
+        serial: String,
+        id: Mutex<String>,
+        android_id: Mutex<Option<String>>,
+        tag: Mutex<Option<String>>,
+        /// When set, the next `id` read presses Pause on these buttons.
+        pause_on_id: Mutex<Option<Cancel>>,
+        /// When set, the next `tag` read presses Pause, swaps the phone, then Stop.
+        pause_swap_stop_on_tag: Mutex<Option<Cancel>>,
+        /// When true, the ID file cannot be read.
+        tag_fails: AtomicBool,
+        /// How many times `id` or `tag` was read, so a test can see an identity check.
+        reads: AtomicUsize,
+    }
+
+    impl Phone {
+        fn new(serial: &str, id: &str, android_id: &str, tag: &str) -> Arc<Self> {
+            Arc::new(Self {
+                serial: serial.into(),
+                id: Mutex::new(id.into()),
+                android_id: Mutex::new(Some(android_id.into())),
+                tag: Mutex::new(Some(tag.into())),
+                pause_on_id: Mutex::new(None),
+                pause_swap_stop_on_tag: Mutex::new(None),
+                tag_fails: AtomicBool::new(false),
+                reads: AtomicUsize::new(0),
+            })
+        }
+
+        fn swap(&self, id: &str, android_id: &str, tag: &str) {
+            *self.id.lock().unwrap() = id.into();
+            *self.android_id.lock().unwrap() = Some(android_id.into());
+            *self.tag.lock().unwrap() = Some(tag.into());
+        }
+    }
+
+    impl Device for Phone {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if let Some(cancel) = self.pause_on_id.lock().unwrap().take() {
+                cancel.pause(true);
+            }
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.tag_fails.load(Ordering::Relaxed) {
+                return Err("no answer".into());
+            }
+            let held = self.tag.lock().unwrap().clone();
+            if let Some(cancel) = self.pause_swap_stop_on_tag.lock().unwrap().take() {
+                cancel.pause(true);
+                self.swap("PHONEB", "bbb222", "tag-b");
+                cancel.stop();
+            }
+            Ok(held)
+        }
+        fn shell(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, _: &str) -> Result<String, String> {
+            Ok(String::new())
+        }
+        fn pull(&self, _: &[&str], _: &std::path::Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Ok(())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Ok(())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn a_pause_during_a_phone_check_still_catches_a_swap_after_resume() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        // Worker saw not paused, then Pause: the check runs before the wait, as in the race.
+        cancel.pause(true);
+        let worker_cancel = cancel.clone();
+        let worker_phone = Arc::clone(&phone);
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            worker_cancel.check_phone(worker_phone.as_ref(), &mut || {})
+        });
+        while !worker.is_finished() && cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.pause(false);
+        let _ = worker.join().unwrap();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn a_pause_in_the_middle_of_a_phone_check_still_catches_a_swap_after_resume() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.pause(false);
+        *phone.pause_on_id.lock().unwrap() = Some(cancel.clone());
+        let worker_cancel = cancel.clone();
+        let worker_phone = Arc::clone(&phone);
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            hold_phone(worker_phone.as_ref())
+        });
+        while !cancel.paused() {
+            std::thread::yield_now();
+        }
+        while !worker.is_finished() && cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.pause(false);
+        assert_eq!(worker.join().unwrap(), Some(JobError::AnotherPhone));
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn pause_swap_and_stop_during_a_phone_check_is_another_phone() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.pause(false);
+        *phone.pause_swap_stop_on_tag.lock().unwrap() = Some(cancel.clone());
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn a_pause_that_starts_during_a_check_still_calls_on_wait() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.pause(false);
+        *phone.pause_on_id.lock().unwrap() = Some(cancel.clone());
+        let worker_cancel = cancel.clone();
+        let worker_phone = Arc::clone(&phone);
+        let waits = Arc::new(AtomicUsize::new(0));
+        let worker_waits = Arc::clone(&waits);
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            hold_phone_while(worker_phone.as_ref(), &mut || {
+                worker_waits.fetch_add(1, Ordering::Relaxed);
+            })
+        });
+        while !cancel.paused() {
+            std::thread::yield_now();
+        }
+        while !worker.is_finished() && cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        cancel.pause(false);
+        let _ = worker.join().unwrap();
+        assert!(waits.load(Ordering::Relaxed) > 0);
+    }
+
+    #[test]
+    fn stop_after_a_disconnect_still_checks_whether_the_phone_was_swapped() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.pause(false);
+        phone.tag_fails.store(true, Ordering::Relaxed);
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::Disconnected));
+        phone.tag_fails.store(false, Ordering::Relaxed);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.stop();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn pause_then_swap_then_stop_is_another_phone_not_stopped() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.stop();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn pause_then_stop_on_the_same_phone_is_still_stopped() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        let reads = phone.reads.load(Ordering::Relaxed);
+        cancel.pause(true);
+        cancel.stop();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::Stopped));
+        assert!(
+            phone.reads.load(Ordering::Relaxed) > reads,
+            "Stop after Pause must read the phone, not skip the check"
+        );
+    }
+
+    #[test]
+    fn pause_then_stop_then_a_swap_is_another_phone() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.stop();
+        // The check begins while still paused: Pause stayed on when Stop was pressed.
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::Stopped));
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn a_failed_first_tag_read_is_not_confirmed_for_stop() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        phone.tag_fails.store(true, Ordering::Relaxed);
+        watch_phone(phone.as_ref());
+        phone.tag_fails.store(false, Ordering::Relaxed);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.stop();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn a_failed_first_tag_read_then_the_real_tag_is_still_the_same_phone() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        phone.tag_fails.store(true, Ordering::Relaxed);
+        watch_phone(phone.as_ref());
+        phone.tag_fails.store(false, Ordering::Relaxed);
+        assert_eq!(hold_phone(phone.as_ref()), None);
+    }
+
+    #[test]
+    fn a_pause_after_the_wait_but_before_the_lock_still_catches_a_swap() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        let worker_cancel = cancel.clone();
+        let worker_phone = Arc::clone(&phone);
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            worker_cancel.check_phone(worker_phone.as_ref(), &mut || {})
+        });
+        while cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        // Hold the lock so the check cannot start until Pause is on again.
+        let held = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
+        cancel.pause(false);
+        while cancel.waiting() != 0 {
+            std::thread::yield_now();
+        }
+        cancel.pause(true);
+        drop(held);
+        while !worker.is_finished() && cancel.waiting() == 0 {
+            std::thread::yield_now();
+        }
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.pause(false);
+        let _ = worker.join().unwrap();
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn identity_read_then_pause_swap_resume_before_watch_still_catches_the_swap() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        // Mark first, then read, then a whole pause, then register with that mark.
+        let at = pause_mark();
+        let id = phone.id();
+        let android_id = phone.android_id();
+        let tag = phone.tag().ok().flatten();
+        cancel.pause(true);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.pause(false);
+        watch_phone_known(phone.as_ref(), id, android_id, tag, at);
+        assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
+    }
+
+    #[test]
+    fn same_phone_now_after_pause_swap_and_stop_is_false_and_caches_another_phone() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        cancel.stop();
+        assert!(!same_phone_now(phone.as_ref()));
+        assert!(other_phone("adb-a"));
+    }
+
+    #[test]
+    fn same_phone_now_after_pause_and_stop_on_the_same_phone_is_true() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        cancel.stop();
+        assert!(same_phone_now(phone.as_ref()));
+        assert!(!other_phone("adb-a"));
+    }
+
+    #[test]
+    fn same_phone_now_while_paused_does_not_wait() {
+        let cancel = Cancel::new();
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        let _job = cancel.enter();
+        watch_phone(phone.as_ref());
+        cancel.pause(true);
+        assert!(same_phone_now(phone.as_ref()));
+        assert_eq!(cancel.waiting(), 0);
+        phone.swap("PHONEB", "bbb222", "tag-b");
+        assert!(!same_phone_now(phone.as_ref()));
+        assert!(other_phone("adb-a"));
+    }
+
+    #[test]
+    fn same_phone_now_outside_a_job_or_never_watched_is_true() {
+        let phone = Phone::new("adb-a", "PHONEA", "aaa111", "tag-a");
+        assert!(same_phone_now(phone.as_ref()));
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        assert!(same_phone_now(phone.as_ref()));
+    }
 
     #[test]
     fn a_reason_put_in_an_io_error_is_found_again() {

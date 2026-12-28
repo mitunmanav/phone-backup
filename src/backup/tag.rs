@@ -367,7 +367,11 @@ pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<
     if !same_model(&held_model, model) {
         return None;
     }
+    if !crate::job::same_phone_now(phone) {
+        return None;
+    }
     phone.put_tag(&tag).ok()?;
+    crate::job::phone_tag_written(phone, &tag);
     Some(ID_PUT_BACK)
 }
 

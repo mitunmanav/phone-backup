@@ -24,7 +24,7 @@ use crate::disk::{
 };
 use crate::export::mms_tables;
 use crate::job::{
-    FolderQuestion, JobError, Msg, hold_phone, par_map, phone_tag_written, stopped,
+    FolderQuestion, JobError, Msg, hold_phone, par_map, pause_mark, phone_tag_written, stopped,
     watch_phone_known,
 };
 use crate::library::{Recorder, gone_from};
@@ -697,13 +697,14 @@ pub fn prepare_backup(
     if !phone.connected() {
         return Err(JobError::Disconnected.into());
     }
+    let at = pause_mark();
     let id = phone.id();
     let name = backup_folder_of(phone, &id, model)?;
     let android_id = phone.android_id();
     let on_phone = phone
         .tag()
         .map_err(|e| phone.interrupted().map_or(e, String::from))?;
-    watch_phone_known(phone, id.clone(), android_id.clone(), on_phone.clone());
+    watch_phone_known(phone, id.clone(), android_id.clone(), on_phone.clone(), at);
     let shared = shared_serial(&id);
     let phone_key = phone.serial().to_string();
     let answers: Vec<(PathBuf, bool)> = answers
@@ -777,6 +778,9 @@ pub fn adb_backup_prepared(
     let status = |s: String| report(Msg::Status(s));
     let root = chosen.root;
     if held_early {
+        if let Some(why) = hold_phone(phone) {
+            return Err(why.into());
+        }
         if phone.put_tag(&chosen.tag).is_err() {
             return Err(NEW_FOLDER_NEEDS_ID.into());
         }
@@ -823,6 +827,9 @@ pub fn adb_backup_prepared(
     // The folder takes the ID only once the phone holds it: an ID only the folder holds would
     // keep the phone out of it.
     let wrote_tag = !held_early && chosen.to_phone;
+    if wrote_tag && let Some(why) = hold_phone(phone) {
+        return Err(why.into());
+    }
     let held = held_early || !chosen.to_phone || phone.put_tag(&chosen.tag).is_ok();
     if wrote_tag && held {
         phone_tag_written(phone, &chosen.tag);
@@ -871,6 +878,7 @@ pub fn adb_backup_prepared(
     } else {
         Personal::default()
     };
+    let _refresh = crate::job::RefreshPhone(phone);
 
     let mut plan = Plan::default();
     if pick.files {
@@ -1099,6 +1107,8 @@ pub fn adb_backup_prepared(
         if !pick.keep_helper {
             status(helper::REMOVING.into());
         }
+        // Refresh the cached answer first: the helper only has a serial.
+        let _ = crate::job::same_phone_now(phone);
         notes.extend(helper.remove());
     }
     let copied: Vec<PathBuf> = copy.arrived.iter().map(|j| j.local.clone()).collect();
@@ -1842,6 +1852,8 @@ fn personal_first(
         write_sums(root, &sums).map_err(cannot)?;
     }
     let data = save_personal(phone, root, rec, picked, report);
+    // Drops before `data`, so a helper in `data` sees a swap before it is dropped.
+    let _refresh = crate::job::RefreshPhone(phone);
     // Nothing was copied: only the personal data's sums change.
     let mut step = Copied {
         arrived: Vec::new(),
@@ -1898,6 +1910,12 @@ fn save_personal(
     }
     // shortcut: a helper that starts and then fails a list gives no reason; show one when a test phone does this.
     let put = phone.helper_put(keep_helper);
+    if let Some(why) = hold_phone(phone) {
+        return Personal {
+            stop: Some(why),
+            ..Personal::default()
+        };
+    }
     let (helper, why) = match phone.helper(put, &status) {
         Ok(mut helper) => {
             if keep_helper {
@@ -1910,6 +1928,8 @@ fn save_personal(
         }
         Err(why) => (None, Some(why)),
     };
+    // After the helper, so this drops first and refreshes the cached answer the helper reads.
+    let _refresh = crate::job::RefreshPhone(phone);
     let dir = root.at(&BackupRel::fixed(DATA));
     let mut out = Personal::default();
     // A kind left out is not read, and keeps its last copy in the backup.
@@ -2191,6 +2211,291 @@ mod tests {
         assert_eq!(
             phone.put.lock().unwrap().as_slice(),
             ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
+    }
+
+    /// A phone whose identity a test can swap, and which records every ID file write.
+    struct SwapPhone {
+        serial: String,
+        id: std::sync::Mutex<String>,
+        android_id: std::sync::Mutex<Option<String>>,
+        tag: std::sync::Mutex<Option<String>>,
+        put: std::sync::Mutex<Vec<String>>,
+        helper_calls: std::sync::atomic::AtomicUsize,
+        /// Pause, swap and Resume when the helper is about to go on.
+        swap_on_helper_put: std::sync::Mutex<Option<crate::job::Cancel>>,
+        /// Pause, swap and Stop on the first personal-data query.
+        stop_on_query: std::sync::Mutex<Option<crate::job::Cancel>>,
+    }
+
+    impl SwapPhone {
+        fn new(android_id: Option<&str>, tag: Option<&str>) -> Self {
+            Self {
+                serial: "adb-a".into(),
+                id: std::sync::Mutex::new("PHONEA".into()),
+                android_id: std::sync::Mutex::new(android_id.map(str::to_string)),
+                tag: std::sync::Mutex::new(tag.map(str::to_string)),
+                put: std::sync::Mutex::new(Vec::new()),
+                helper_calls: std::sync::atomic::AtomicUsize::new(0),
+                swap_on_helper_put: std::sync::Mutex::new(None),
+                stop_on_query: std::sync::Mutex::new(None),
+            }
+        }
+
+        fn swap(&self) {
+            *self.id.lock().unwrap() = "PHONEB".into();
+            *self.android_id.lock().unwrap() = Some("bbb222".into());
+            *self.tag.lock().unwrap() = Some("tag-b".into());
+        }
+    }
+
+    impl Device for SwapPhone {
+        fn serial(&self) -> &str {
+            &self.serial
+        }
+        fn id(&self) -> String {
+            self.id.lock().unwrap().clone()
+        }
+        fn android_id(&self) -> Option<String> {
+            self.android_id.lock().unwrap().clone()
+        }
+        fn tag(&self) -> Result<Option<String>, String> {
+            Ok(self.tag.lock().unwrap().clone())
+        }
+        fn put_tag(&self, tag: &str) -> Result<(), String> {
+            self.put.lock().unwrap().push(tag.into());
+            *self.tag.lock().unwrap() = Some(tag.into());
+            Ok(())
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            if line.contains("content query")
+                && let Some(cancel) = self.stop_on_query.lock().unwrap().take()
+            {
+                cancel.pause(true);
+                self.swap();
+                cancel.stop();
+            }
+            Ok(String::new())
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+        fn helper_put(&self, _: bool) -> helper::Put {
+            if let Some(cancel) = self.swap_on_helper_put.lock().unwrap().take() {
+                cancel.pause(true);
+                self.swap();
+                cancel.pause(false);
+            }
+            helper::Put::Fresh
+        }
+        fn helper(&self, _: helper::Put, _: &dyn Fn(&str)) -> Result<Helper, String> {
+            self.helper_calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Err("no helper in this test".into())
+        }
+    }
+
+    fn empty_pick() -> Pick {
+        Pick {
+            files: false,
+            apps: false,
+            data: false,
+            ..Pick::default()
+        }
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_write_the_id_file_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), None);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &[], &|_| {}).unwrap();
+        cancel.pause(true);
+        phone.swap();
+        cancel.stop();
+        let err = match adb_backup_prepared(
+            &phone,
+            "Pixel",
+            dest.path(),
+            empty_pick(),
+            prepared,
+            &|_| {},
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("the backup wrote to the other phone"),
+        };
+        assert!(phone.put.lock().unwrap().is_empty(), "{err}");
+        assert_eq!(err, JobError::AnotherPhone.to_string());
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_write_the_id_file_early_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(None, None);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let answers = [tag::FolderAnswer {
+            phone: "adb-a".into(),
+            model: "Pixel".into(),
+            android_id: None,
+            phone_id: None,
+            folder: dest.path().join("Pixel_PHONEA"),
+            yes: false,
+        }];
+        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &answers, &|_| {}).unwrap();
+        cancel.pause(true);
+        phone.swap();
+        cancel.stop();
+        let err = match adb_backup_prepared(
+            &phone,
+            "Pixel",
+            dest.path(),
+            empty_pick(),
+            prepared,
+            &|_| {},
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("the backup wrote to the other phone"),
+        };
+        assert!(phone.put.lock().unwrap().is_empty(), "{err}");
+        assert_eq!(err, JobError::AnotherPhone.to_string());
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_put_the_id_file_back_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("Pixel_PHONEA");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(crate::backup::tag::PHONE_TAG),
+            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), None);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        cancel.pause(true);
+        *phone.android_id.lock().unwrap() = Some("bbb222".into());
+        cancel.stop();
+        let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
+        assert!(phone.put.lock().unwrap().is_empty(), "{said:?}");
+        assert_eq!(said, None);
+    }
+
+    #[test]
+    fn pause_then_stop_on_the_same_phone_still_puts_the_id_file_back() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("Pixel_PHONEA");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(crate::backup::tag::PHONE_TAG),
+            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), None);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        cancel.pause(true);
+        cancel.stop();
+        let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
+        assert_eq!(said, Some(crate::backup::tag::ID_PUT_BACK));
+        assert_eq!(
+            phone.put.lock().unwrap().as_slice(),
+            ["aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]
+        );
+    }
+
+    #[test]
+    fn give_back_then_a_pause_still_sees_the_same_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let root = dest.path().join("Pixel_PHONEA");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(
+            root.join(crate::backup::tag::PHONE_TAG),
+            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+        )
+        .unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), None);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
+        assert_eq!(said, Some(crate::backup::tag::ID_PUT_BACK));
+        cancel.pause(true);
+        cancel.pause(false);
+        assert!(crate::job::same_phone_now(&phone));
+        assert!(!crate::job::other_phone("adb-a"));
+    }
+
+    fn personal_pick() -> Pick {
+        Pick {
+            files: false,
+            apps: false,
+            data: true,
+            personal: [true, false, false, false],
+            ..Pick::default()
+        }
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_install_the_helper_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &[], &|_| {}).unwrap();
+        *phone.swap_on_helper_put.lock().unwrap() = Some(cancel.clone());
+        let _ = adb_backup_prepared(
+            &phone,
+            "Pixel",
+            dest.path(),
+            personal_pick(),
+            prepared,
+            &|_| {},
+        );
+        assert_eq!(
+            phone
+                .helper_calls
+                .load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+    }
+
+    #[test]
+    fn pause_swap_and_stop_during_personal_backup_refreshes_before_the_helper_drops() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &[], &|_| {}).unwrap();
+        *phone.stop_on_query.lock().unwrap() = Some(cancel.clone());
+        let err = match adb_backup_prepared(
+            &phone,
+            "Pixel",
+            dest.path(),
+            personal_pick(),
+            prepared,
+            &|_| {},
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("the backup went on after Stop"),
+        };
+        assert!(
+            crate::job::other_phone(phone.serial()),
+            "the helper would drop before the swap was cached: {err}"
         );
     }
 

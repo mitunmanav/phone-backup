@@ -435,6 +435,16 @@ impl Notice {
         self.installed.remove()
     }
 
+    /// Leaves the notice and the helper on the phone, writing nothing.
+    pub fn leave(mut self) {
+        self.installed.keep = true;
+        let serial = self.installed.serial.clone();
+        SHOWING
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(s, _)| *s != serial);
+    }
+
     /// Takes the phone off the list of those showing a notice. A helper that stays as the
     /// messages app is told to close it; removing the helper closes it otherwise. Done once.
     fn close(&mut self) {
@@ -979,6 +989,12 @@ impl Helper {
     /// Where on the phone pushed files wait for the helper to read them.
     pub fn inbox(&self) -> String {
         format!("/sdcard/Android/data/{PACKAGE}/files/in")
+    }
+
+    /// True when this job does not remove the helper itself: a notice on screen lent it, which
+    /// removes it, or it was kept already.
+    pub fn kept(&self) -> bool {
+        self.installed.as_ref().is_none_or(|i| i.keep)
     }
 
     /// Leaves the helper on the phone after this job.

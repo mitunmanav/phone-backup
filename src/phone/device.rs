@@ -34,9 +34,9 @@ pub trait Device: Send + Sync {
 
     /// Android's own ID for the phone (`android_id`). It tells apart two phones that give the same
     /// serial number, and changes only when the phone is reset to its factory settings. None when
-    /// the phone does not give it.
+    /// the phone does not give it. Asked to the end, so Stop does not cut the identity read short.
     fn android_id(&self) -> Option<String> {
-        let said = self.shell("settings get secure android_id").ok()?;
+        let said = self.shell_to_end("settings get secure android_id").ok()?;
         let id = said.trim();
         let real = !id.is_empty() && id != "null" && id.chars().all(|c| c.is_ascii_alphanumeric());
         real.then(|| id.to_string())
