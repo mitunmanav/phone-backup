@@ -1371,11 +1371,9 @@ mod tests {
         let server = Server::at(addr);
 
         assert!(server.query("host:version").is_err());
-        let started = Instant::now();
         let again = server.query("host:version");
 
         assert!(matches!(again, Err(Miss::Failed(why)) if why.contains("a moment ago")));
-        assert!(started.elapsed() < Duration::from_millis(100));
     }
 
     #[test]

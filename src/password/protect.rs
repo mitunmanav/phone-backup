@@ -659,14 +659,24 @@ mod tests {
         run(root, "r1", &[("data/sms.txt", "one")]);
         let plain = root.join("data/sms.txt");
         fs::write(&plain, "onX").unwrap();
-        set_time(&plain, 1_600_000_000);
+        set_time(&plain, 1_700_000_100);
         set_password(root, "pw", Scope::Data).unwrap();
-        // A newer copy, sealed, as a backup after a stopped Lock leaves it.
-        crate::store::write_file(root, &plain, b"two").unwrap();
+        // A newer copy, sealed, beside the older damaged plain copy, as a backup after a stopped Lock leaves it.
+        let sealed = root.join("data/sms.txt.pbenc");
+        fs::write(
+            &sealed,
+            crate::store::stored_bytes(Some(&key(root).unwrap()), &sealed, b"two").unwrap(),
+        )
+        .unwrap();
+        set_time(&sealed, 1_700_000_200);
 
         let said = protect(root, &|_| {}).unwrap();
 
         assert!(said.contains("Verify will keep listing it."), "{said}");
+        let older = file_as_of(root, Some("r1"), "data/sms.txt")
+            .unwrap()
+            .unwrap();
+        assert_eq!(*read_text(&older).unwrap(), "onX");
     }
 
     #[test]
@@ -897,7 +907,7 @@ mod tests {
         set_password(root, "pw", Scope::All).unwrap();
         set_pending(root, Some(Pending::Protect)).unwrap();
         // A backup during the stopped change wrote the newer copy sealed beside the old one.
-        set_time(&root.join("files/db.crypt14"), 1_000);
+        set_time(&root.join("files/db.crypt14"), 1_700_000_100);
         fs::write(
             root.join("files/db.crypt14.pbenc"),
             crate::store::stored_bytes(
@@ -908,7 +918,7 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        set_time(&root.join("files/db.crypt14.pbenc"), 2_000);
+        set_time(&root.join("files/db.crypt14.pbenc"), 1_700_000_200);
 
         let said = protect(root, &|_| {}).unwrap();
 
@@ -937,8 +947,8 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        set_time(&root.join("data/sms.txt.pbenc"), 1_000);
-        set_time(&root.join("data/sms.txt"), 2_000);
+        set_time(&root.join("data/sms.txt.pbenc"), 1_700_000_100);
+        set_time(&root.join("data/sms.txt"), 1_700_000_200);
 
         protect(root, &|_| {}).unwrap();
 
@@ -1285,12 +1295,12 @@ mod tests {
         run(root, "r1", &[("files/db.crypt14", "monday")]);
         set_password(root, "pw", Scope::All).unwrap();
         set_pending(root, Some(Pending::Protect)).unwrap();
-        set_time(&root.join("files/db.crypt14"), 1_000);
+        set_time(&root.join("files/db.crypt14"), 1_700_000_100);
         let sealed = root.join("files/db.crypt14.pbenc");
         let newer =
             crate::store::stored_bytes(Some(&key(root).unwrap()), &sealed, b"tuesday").unwrap();
         fs::write(&sealed, newer).unwrap();
-        set_time(&sealed, 2_000);
+        set_time(&sealed, 1_700_000_200);
         b
     }
 

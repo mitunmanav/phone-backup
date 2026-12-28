@@ -766,6 +766,9 @@ mod tests {
         password::set_password(root, "pw", password::Scope::All).unwrap();
         let src = put(root, "files/x.heic", b"heic");
         let dst = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_time(&src, made);
+        set_time(&dst, made);
 
         let before = converted_before(root, &src, &dst);
         password::forget(root);
@@ -780,12 +783,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let src = put(root, "files/x.heic", b"heic");
+        let made = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+        set_time(&src, made);
         let dst = root.join("jpg/files/x.jpg");
-        put(root, "jpg/files/x.jpg.part", b"\xff\xd8jpg\xff\xd9");
+        let part = put(root, "jpg/files/x.jpg.part", b"\xff\xd8jpg\xff\xd9");
+        set_time(&part, made);
         assert_eq!(converted_before(root, &src, &dst), Ok(false));
-        put(root, "jpg/files/x.jpg", b"\xff\xd8jp");
+        let half = put(root, "jpg/files/x.jpg", b"\xff\xd8jp");
+        set_time(&half, made);
         assert_eq!(converted_before(root, &src, &dst), Ok(false));
-        put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        let whole = put(root, "jpg/files/x.jpg", b"\xff\xd8jpg\xff\xd9");
+        set_time(&whole, made);
         assert_eq!(converted_before(root, &src, &dst), Ok(true));
         put(root, "jpg/files/y.jpg", b"\xff");
         assert!(!ends_whole(&root.join("jpg/files/y.jpg")));

@@ -1277,7 +1277,11 @@ mod tests {
 
         assert!(copy_plain(&at, &out.path().join("sms.txt"), None).is_err());
 
-        assert_eq!(fs::read_dir(out.path()).unwrap().count(), 0);
+        let left: Vec<_> = fs::read_dir(out.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(left.is_empty(), "{left:?}");
     }
 
     #[test]

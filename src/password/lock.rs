@@ -1583,7 +1583,7 @@ mod tests {
             .write(true)
             .open(&main)
             .unwrap()
-            .set_modified(SystemTime::now())
+            .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
             .unwrap();
         let when = fs::metadata(&main).unwrap().modified().unwrap();
         let mut other = lock_of(root).unwrap().unwrap();

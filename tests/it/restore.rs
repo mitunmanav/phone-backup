@@ -296,6 +296,9 @@ fn picked_twins_with_the_same_phone_name_keep_their_own_paths() {
     .unwrap();
     let every =
         ["files/DCIM/a.jpg", "files/DCIM/b.jpg", "files/DCIM/c.jpg"].map(|rel| root.join(rel));
+    for path in &every {
+        dated(path, 100);
+    }
     update_sums(root, &[], &every, &quiet).unwrap();
     let only = |rels: &[&str]| -> std::collections::HashSet<_> {
         rels.iter().map(|rel| root.join(rel)).collect()
@@ -895,6 +898,9 @@ fn the_other_copy_of_a_file_goes_back_when_the_first_has_no_checksum() {
             &[(rels[0], "cut"), (rels[1], "whole"), ("files/b.txt", "b")],
         );
         let both = rels.map(|rel| root.join(rel));
+        for path in &both {
+            dated(path, 100);
+        }
         let mut summed = vec![root.join("files/b.txt")];
         summed.extend(whole.then(|| both[1].clone()));
         update_sums(root, &[], &summed, &quiet).unwrap();

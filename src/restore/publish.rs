@@ -920,16 +920,25 @@ mod tests {
             });
             steps.unwrap()
         };
-        std::thread::scope(|s| {
-            let tries = [false, true].map(|waits| {
-                [["MINE"].as_slice(), &["OTHER", "MINE"]]
-                    .map(|next| s.spawn(move || sweep(waits, next)))
-            });
-            for steps in tries.into_iter().flatten().map(|t| t.join().unwrap()) {
-                // Folders made, files pushed in halves and moved, folders removed, and two lists.
-                assert!(steps > 15, "only {steps} steps were tried");
-            }
+        let cases = [false, true].into_iter().flat_map(|waits| {
+            [["MINE"].as_slice(), &["OTHER", "MINE"]].map(move |next| (waits, next))
         });
+        let counts: Vec<usize> = if std::env::var_os("PB_DRIVE_FS").is_some_and(|v| v == "ntfs-3g")
+        {
+            // ntfs-3g turns a deleted file into .fuse_hidden while a forked child still holds its fd.
+            cases.map(|(waits, next)| sweep(waits, next)).collect()
+        } else {
+            std::thread::scope(|s| {
+                let threads: Vec<_> = cases
+                    .map(|(waits, next)| s.spawn(move || sweep(waits, next)))
+                    .collect();
+                threads.into_iter().map(|t| t.join().unwrap()).collect()
+            })
+        };
+        for steps in counts {
+            // Folders made, files pushed in halves and moved, folders removed, and two lists.
+            assert!(steps > 15, "only {steps} steps were tried");
+        }
     }
 
     #[test]

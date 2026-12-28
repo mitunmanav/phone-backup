@@ -2741,7 +2741,9 @@ mod tests {
 
     #[test]
     fn a_card_file_saved_both_ways_goes_back_once() {
-        let dir = backup(&["sdcard_1234-AB/DCIM/b.jpg", "storage_SD card/DCIM/b.jpg"]);
+        let dir = tempfile::tempdir().unwrap();
+        put_at_time(&dir, "sdcard_1234-AB/DCIM/b.jpg", "bytes", 100);
+        put_at_time(&dir, "storage_SD card/DCIM/b.jpg", "bytes", 100);
 
         let (jobs, _) = saved_files(dir.path(), Some("1234-AB")).unwrap();
 
@@ -3252,12 +3254,18 @@ mod tests {
         put_at_time(&dir, "storage_SD card/DCIM/a.jpg", "phot0", 100);
         set_password(dir.path(), "pw", Scope::All).unwrap();
         for rel in ["sdcard_1234-AB/DCIM/a.jpg", "storage_SD card/DCIM/a.jpg"] {
-            crate::store::write_file(
+            let written = crate::store::write_file(
                 dir.path(),
                 &dir.path().join(rel),
                 &fs::read(dir.path().join(rel)).unwrap(),
             )
             .unwrap();
+            fs::File::options()
+                .write(true)
+                .open(&written)
+                .unwrap()
+                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_100))
+                .unwrap();
         }
         let sealed = |rel: &str| {
             dir.path()
