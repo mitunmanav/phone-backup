@@ -250,13 +250,46 @@ Also there: tests of Transfer, of a backup by itself and of File transfer mode f
 verifies, unlocks, restores and goes on with them, and loses nothing. File transfer backups of 2.0.0 to
 2.1.0 get one more copy of a card file whose name Windows refuses, as B2 says.
 
-A review of `c0e7d1e8` found 7 faults, not fixed yet (pause and swapped phones in `src/job.rs`,
-Transfer's target phone, shared-serial marks, a locked Transfer that does not start again on unlock,
-Transfer changing phone settings before its folder question, Android names that differ only in
-capitals on Windows). Part D (#191) is added and not started.
+A review of `c0e7d1e8` found 7 faults. They were put in four fixes:
 
-Next: the 7 faults, then Part D, then B3 alone, then all tests, the phone tests on GitHub, and a
-review of everything.
+1. Pause safety (faults 1 and 2), done in `425be4c7`: after a pause each phone is checked again,
+   also after Stop, and a phone found to be another, or one that cannot be confirmed, gets no write
+   and no cleanup (folders, ID file, airplane mode, stay awake, the helper, the messages app).
+2. Transfer (faults 3, 5, 6), done in `25fbcdd3`: the new phone is noted before the old one's backup,
+   a locked Transfer starts again after the unlock, and airplane mode comes on only for the restore.
+3. Shared-serial marks (fault 4), not started: a mark left by a restore names the phone by serial
+   only, so a second phone with the same serial can clear it and get the setting. Marks saved by
+   2.1.0 to 2.1.2 must still be read.
+4. Letter case on Windows (fault 7), not started: `plain_holder` (`src/library/manage.rs`) can take
+   two Android paths that differ only in capitals for one file when merging.
+
+All 2,380 tests pass at `25fbcdd3`. Review work stopped there at Mitun's word (28 December); these
+findings were checked or reported and are not fixed yet:
+
+- Transfer, checked in the code: the transfer itself (`transfer_now_run`) notes the new phone only
+  after its first look at the backup's files, and does not check it again between the safety backup
+  and the restore. A pause and a swap there send the restore, the helper and airplane mode to the
+  replacement. Fix: note the phone first, and check it before `take_over`.
+- From a second review, not checked in the code yet: the personal-data part of a backup reads the
+  phone without a check after a pause; a restore shows the notice and changes stay awake and airplane
+  mode before the phone is noted; a backup's last copy and its end note a swap but still end well; a
+  restore's end checks can find a swap and still end well; a helper the notice leaves on a phone that
+  cannot be confirmed is not named in the end message. Where, as reported at `425be4c7`:
+  `src/backup/adb.rs` ~1905, 1941, 1977 and `src/backup/data.rs` ~79-91 (personal data);
+  `src/restore/takeover.rs` ~112-114 and `src/app/jobs.rs` ~781 (notice and stay awake first);
+  `src/backup/pull.rs` ~201-206 and `src/backup/adb.rs` ~881, 1010, 1083, 1106-1113 (backup end);
+  `src/restore/publish.rs` ~295-302, `src/restore/files.rs` ~1829-1854, `src/restore/personal.rs`
+  ~398-403 and ~753-770, and the end of `restore_apps` (restore end); `src/restore/takeover.rs`
+  ~123-128 (the notice's helper not named).
+
+Known and left as they are: File transfer mode never checks the phone again after a pause, in every
+release; the screen for choosing the messages app again can open on a phone that cannot be
+confirmed, which changes nothing on it.
+
+Part D (#191) is added and not started.
+
+Next: check the second review's findings in the code, then the Transfer pair, then fixes 3 and 4,
+then B3 alone, then Part D, then all tests, the phone tests on GitHub, and a review of everything.
 
 ## Order
 
@@ -265,9 +298,10 @@ review of everything.
 3. A8, A4, A5, A6 (the phone and its jobs), then the tests still to write.
 4. B5, B9, B10, B8, B1, B2, B7 (finding and reading backups).
 5. B6, then B4 with B11.
-6. The 7 faults the review of `c0e7d1e8` found.
-7. D1 to D5 (#191), D1 first.
-8. B3 alone, with a test for a cut-off at every write.
+6. The 7 faults the review of `c0e7d1e8` found: fixes 1 and 2 done, then the open findings above,
+   then fixes 3 and 4.
+7. B3 alone, with a test for a cut-off at every write.
+8. D1 to D5 (#191), D1 first.
 9. All tests, the phone tests on GitHub, then a review of everything.
 
 ## Looked at and left out
