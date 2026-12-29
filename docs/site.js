@@ -553,8 +553,10 @@
     };
     const search = () => {
       const typed = field.value.trim(), words = split(typed), main = words.filter(w => !SMALL.has(w)), ask = [...new Set(main.length ? main : words)].map(w => [w, stem(w)]);
-      for (const a of all) { a.home.append(a.d); a.d.open = false; }
       const on = typed.length > 1;
+      if (!on && found.hidden) return;
+      // A search closes every answer; clearing it opens again those that were open before it.
+      for (const a of all) { if (found.hidden) a.was = a.d.open; a.home.append(a.d); a.d.open = !on && a.was; }
       found.hidden = !on;
       for (const r of rest) r.hidden = on;
       globalThis.CSS?.highlights?.delete("found");
