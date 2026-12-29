@@ -1686,7 +1686,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     if line.contains("echo DEL:") {
         return line
             .split("; ")
-            .filter(|step| step.starts_with("mv "))
+            .filter(|step| step.contains("echo DEL:") && step.contains("mv "))
             .filter_map(|step| delete_if_same(s, step))
             .collect();
     }
@@ -1887,7 +1887,8 @@ fn publish(s: &mut State, line: &str) -> String {
 /// Returns what the step prints.
 fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     let w = words(step);
-    let (path, aside) = (w.get(1)?.clone(), w.get(2)?.clone());
+    let mv = w.iter().position(|word| word == "mv")?;
+    let (path, aside) = (w.get(mv + 1)?.clone(), w.get(mv + 2)?.clone());
     let (_, after) = step.split_once("= '")?;
     let (sum, _) = after.split_once('\'')?;
     let (_, n) = step.split_once("echo DEL:")?;

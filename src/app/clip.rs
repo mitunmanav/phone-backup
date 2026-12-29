@@ -42,6 +42,9 @@ pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
 /// How long a copied recovery key stays on the clipboard.
 const KEEP_FOR: Duration = Duration::from_secs(60);
 
+/// How long to wait before trying again to take a copied key off the clipboard.
+const CLEAR_RETRY: Duration = Duration::from_secs(1);
+
 /// The clipboard's sequence number just after a recovery key was copied, and when. Windows
 /// counts every change of the clipboard, so the same number means it still holds the key. On
 /// Linux the number is unused: what the clipboard holds is compared with the key instead.
@@ -69,10 +72,26 @@ pub(crate) fn clear_secret_when_due(ctx: &eframe::egui::Context) {
     match copied.map(|c| next(c, Instant::now())) {
         None => {}
         Some(Next::Wait(left)) => ctx.request_repaint_after(left),
-        Some(Next::Clear(sequence)) => {
-            *copied = None;
-            clear_if_still(sequence);
+        Some(Next::Clear(_)) => {
+            if let Some(wait) = clear_due(&mut copied, clear_if_still) {
+                ctx.request_repaint_after(wait);
+            }
         }
+    }
+}
+
+/// Clears the copied key now that its time is up. A clear that failed leaves the key noted, to
+/// try again; returns how long to wait before then, or None when there is nothing left to clear.
+fn clear_due(
+    copied: &mut Option<(u32, Instant)>,
+    clear: impl FnOnce(u32) -> bool,
+) -> Option<Duration> {
+    let (sequence, _) = (*copied)?;
+    if clear(sequence) {
+        *copied = None;
+        None
+    } else {
+        Some(CLEAR_RETRY)
     }
 }
 
@@ -94,21 +113,30 @@ pub(crate) fn secret_waiting() -> bool {
 
 /// Takes a copied recovery key off the clipboard now, as the app closes.
 pub(crate) fn clear_secret_now() {
-    let copied = COPIED.lock().unwrap_or_else(PoisonError::into_inner).take();
-    if let Some((sequence, _)) = copied {
-        clear_if_still(sequence);
+    let mut copied = COPIED.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((sequence, _)) = *copied
+        && clear_if_still(sequence)
+    {
+        *copied = None;
     }
 }
 
 /// Empties the clipboard when it still holds what it held at `sequence` (on Linux: the copied
-/// key itself): anything copied since is kept.
-fn clear_if_still(sequence: u32) {
-    #[cfg(windows)]
-    windows::clear_if_still(sequence);
-    #[cfg(not(windows))]
-    let _ = sequence;
-    #[cfg(target_os = "linux")]
-    linux::clear_if_still();
+/// key itself): anything copied since is kept. True when the key is gone or was already
+/// replaced; false when it still holds it and could not be emptied, so it needs trying again.
+#[cfg(windows)]
+fn clear_if_still(sequence: u32) -> bool {
+    windows::clear_if_still(sequence)
+}
+
+#[cfg(target_os = "linux")]
+fn clear_if_still(_sequence: u32) -> bool {
+    linux::clear_if_still()
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+fn clear_if_still(_sequence: u32) -> bool {
+    true
 }
 
 /// True when `now`, the text on the clipboard, is the key whose SHA-256 is `kept`. Only the hash
@@ -120,10 +148,10 @@ fn still_the_key(kept: &[u8], now: Option<&str>) -> bool {
 }
 
 /// On the open clipboard: empties it with `empty` when `now`, its sequence number, is still
-/// `kept`. True when it was emptied.
+/// `kept`. True when it was emptied, or already changed by something copied since.
 #[cfg_attr(not(windows), allow(dead_code))]
 fn empty_if_still(kept: u32, now: u32, empty: impl FnOnce() -> bool) -> bool {
-    now == kept && empty()
+    now != kept || empty()
 }
 
 #[cfg(target_os = "linux")]
@@ -162,19 +190,30 @@ mod linux {
     }
 
     /// Empties the clipboard when it still holds the key last copied; anything copied since is
-    /// kept. Touches no clipboard when no key was copied.
-    pub(super) fn clear_if_still() {
-        let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-            return;
+    /// kept. Touches no clipboard when no key was copied. True when the key is gone or was
+    /// already replaced; false when it still holds it and could not be emptied.
+    pub(super) fn clear_if_still() -> bool {
+        let Some(kept) = KEPT.lock().unwrap_or_else(|e| e.into_inner()).clone() else {
+            return true;
         };
         let mut slot = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(clipboard) = slot.as_mut() else {
-            return;
+        let Some(clipboard) = super::held(&mut slot, || Clipboard::new().ok()) else {
+            return false;
         };
-        let now = clipboard.get_text().ok();
-        if super::still_the_key(&kept, now.as_deref()) {
-            let _ = clipboard.clear();
+        let now = match clipboard.get_text() {
+            Ok(text) => Some(text),
+            Err(arboard::Error::ContentNotAvailable | arboard::Error::ConversionFailure) => None,
+            Err(_) => {
+                *slot = None;
+                return false;
+            }
+        };
+        if super::still_the_key(&kept, now.as_deref()) && clipboard.clear().is_err() {
+            *slot = None;
+            return false;
         }
+        *KEPT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        true
     }
 }
 
@@ -381,11 +420,33 @@ mod tests {
             true
         };
 
-        // Something copied since moved the sequence number on: it is kept.
-        assert!(!empty_if_still(7, 9, empty));
+        // Something copied since moved the sequence number on: it is kept, and counts as done.
+        assert!(empty_if_still(7, 9, empty));
         assert!(!emptied.get());
+        // Still the same copy, and emptying it failed: not done, so it is tried again.
+        assert!(!empty_if_still(7, 7, || false));
         assert!(empty_if_still(7, 7, empty));
         assert!(emptied.get());
+    }
+
+    #[test]
+    fn a_failed_clear_stays_pending_and_is_tried_again() {
+        let mut copied = Some((7, Instant::now()));
+
+        assert_eq!(
+            clear_due(&mut copied, |sequence| {
+                assert_eq!(sequence, 7);
+                false
+            }),
+            Some(CLEAR_RETRY)
+        );
+        assert_eq!(copied.map(|(sequence, _)| sequence), Some(7));
+        assert_eq!(clear_due(&mut copied, |_| true), None);
+        assert!(copied.is_none());
+        assert_eq!(
+            clear_due(&mut copied, |_| panic!("nothing left to clear")),
+            None
+        );
     }
 
     #[test]

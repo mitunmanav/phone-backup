@@ -10,7 +10,7 @@
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
-use crate::store::{copy_hashed, copy_plain, copy_read_hashed, is_sealed};
+use crate::store::{copy_hashed, copy_plain, copy_read_hashed, copy_read_hashed_inside, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +35,7 @@ const STALE: Duration = Duration::from_secs(24 * 60 * 60);
 pub(crate) struct Scratch {
     dir: PathBuf,
     next: usize,
+    closed: bool,
 }
 
 impl Scratch {
@@ -92,7 +93,26 @@ impl Scratch {
         let name = format!("{PREFIX}{}-{random}", std::process::id());
         let dir = temp.at(&BackupRel::new(&name).ok_or(std::io::ErrorKind::InvalidInput)?);
         make_new_folder(&dir)?;
-        Ok(Self { dir, next: 0 })
+        Ok(Self {
+            dir,
+            next: 0,
+            closed: false,
+        })
+    }
+
+    /// Where the folder is, so a caller can say where anything left in it is.
+    pub(crate) fn path(&self) -> &Path {
+        &self.dir
+    }
+
+    /// Deletes the folder now, saying why when it could not be removed. A folder already gone
+    /// is fine.
+    pub(crate) fn close(mut self) -> std::io::Result<()> {
+        self.closed = true;
+        match fs::remove_dir_all(&self.dir) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// A new empty sub-folder, for one batch of files that must keep their own names.
@@ -163,11 +183,37 @@ impl Scratch {
         sum: &str,
         stop: &dyn Fn() -> bool,
     ) -> std::io::Result<Option<PathBuf>> {
+        Self::opened_if_whole_with(local, name, into, sum, |copy| {
+            copy_read_hashed(local, copy, stop)
+        })
+    }
+
+    /// [`Scratch::opened_if_whole_until`], opening `local` through `inside`, never through a
+    /// link.
+    pub(crate) fn opened_if_whole_until_inside(
+        inside: &crate::disk::Inside,
+        local: &Path,
+        name: &str,
+        into: Option<&Path>,
+        sum: &str,
+        stop: &dyn Fn() -> bool,
+    ) -> std::io::Result<Option<PathBuf>> {
+        Self::opened_if_whole_with(local, name, into, sum, |copy| {
+            copy_read_hashed_inside(local, copy, inside, stop)
+        })
+    }
+
+    fn opened_if_whole_with(
+        local: &Path,
+        name: &str,
+        into: Option<&Path>,
+        sum: &str,
+        read: impl FnOnce(&Path) -> std::io::Result<String>,
+    ) -> std::io::Result<Option<PathBuf>> {
         let into = into.ok_or(std::io::ErrorKind::NotFound)?;
         let copy = into.at(&BackupRel::new(name).ok_or(std::io::ErrorKind::InvalidInput)?);
         room_for(local, into)?;
-        let read = copy_read_hashed(local, &copy, stop)?;
-        if read.eq_ignore_ascii_case(sum) {
+        if read(&copy)?.eq_ignore_ascii_case(sum) {
             return Ok(Some(copy));
         }
         fs::remove_file(&copy)?;
@@ -177,7 +223,9 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.dir);
+        if !self.closed {
+            let _ = fs::remove_dir_all(&self.dir);
+        }
     }
 }
 
@@ -227,25 +275,37 @@ fn make_new_folder(dir: &Path) -> std::io::Result<()> {
     builder.create(dir)
 }
 
+/// The process that made the scratch folder `name`, when its name is one this app shipped:
+/// `<pid>-<n>` from 2.0 to 2.1, or `<pid>-<32 hex digits>` since. None for any other name.
+fn scratch_owner(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(PREFIX)?;
+    let (pid, suffix) = rest.split_once('-')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let hex = suffix.len() == 32
+        && suffix
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !digits(pid) || suffix.contains('-') || !(digits(suffix) || hex) {
+        return None;
+    }
+    pid.parse().ok()
+}
+
 /// Removes scratch folders in `temp` whose app is no longer running, and any not changed for a
-/// day before `now`. Runs before each restore and at app start, so plain copies a crash left
-/// never wait for the next restore.
+/// day before `now`. Only folders with one of this app's scratch names are touched. Runs before
+/// each restore and at app start, so plain copies a crash left never wait for the next restore.
 pub fn sweep(temp: &Path, now: SystemTime) {
     let me = std::process::id();
     for entry in fs::read_dir(temp).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(pid) = scratch_owner(&name) else {
+            continue;
+        };
         let old = entry
             .metadata()
             .and_then(|m| m.modified())
             .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age > STALE));
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(rest) = name.strip_prefix(PREFIX) else {
-            continue;
-        };
-        let owner_gone = rest
-            .split('-')
-            .next()
-            .and_then(|pid| pid.parse::<u32>().ok())
-            .is_some_and(|pid| pid != me && !crate::disk::process_alive(pid));
+        let owner_gone = pid != me && !crate::disk::process_alive(pid);
         if (owner_gone || old) && entry.file_type().is_ok_and(|t| t.is_dir()) {
             let _ = fs::remove_dir_all(entry.path());
         }
@@ -291,6 +351,51 @@ mod tests {
         fs::create_dir(temp.path().join(&name)).unwrap();
         sweep(temp.path(), SystemTime::now());
         assert_eq!(names(temp.path()), [name]);
+    }
+
+    #[test]
+    fn folders_not_named_like_a_scratch_folder_are_never_swept() {
+        let temp = tempfile::tempdir().unwrap();
+        let kept = [
+            "phone-backup-push-notes",
+            "phone-backup-push-1-notes",
+            "phone-backup-push-1-2-3",
+        ];
+        for name in kept {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+
+        sweep(temp.path(), SystemTime::now() + 2 * STALE);
+
+        let mut expected = kept.to_vec();
+        expected.sort_unstable();
+        assert_eq!(names(temp.path()), expected);
+    }
+
+    #[test]
+    fn shipped_scratch_names_are_swept_when_stale_or_their_process_is_gone() {
+        let temp = tempfile::tempdir().unwrap();
+        let hex = "0123456789abcdef0123456789abcdef";
+        let gone = u32::MAX - 2;
+        let mine = std::process::id();
+        let mut live = [
+            format!("phone-backup-push-{mine}-1"),
+            format!("phone-backup-push-{mine}-{hex}"),
+        ];
+        live.sort();
+        let dead = [
+            format!("phone-backup-push-{gone}-1"),
+            format!("phone-backup-push-{gone}-{hex}"),
+        ];
+        for name in live.iter().chain(&dead) {
+            fs::create_dir(temp.path().join(name)).unwrap();
+        }
+
+        sweep(temp.path(), SystemTime::now());
+        assert_eq!(names(temp.path()), live);
+
+        sweep(temp.path(), SystemTime::now() + 2 * STALE);
+        assert_eq!(names(temp.path()), Vec::<String>::new());
     }
 
     #[test]

@@ -352,8 +352,22 @@ pub(crate) fn safe_name(name: &[u8]) -> bool {
         && parts.all(|part| !part.is_empty() && part != b"..")
 }
 
-/// Where the test archive is made on the phone: a folder the adb shell may always write to.
-const PROBE_DIR: &str = "/data/local/tmp/pb-tar-probe";
+/// Start of the test archive folder's name on the phone: a folder the adb shell may always
+/// write to, made new for each probe.
+const PROBE_PREFIX: &str = "/data/local/tmp/pb-tar-probe-";
+
+/// A new folder name for one probe, so no two probes can remove each other's test files.
+fn probe_dir() -> String {
+    let mut random = [0u8; 8];
+    if getrandom::fill(&mut random).is_ok() {
+        let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
+        return format!("{PROBE_PREFIX}{random}");
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let next = NEXT.fetch_add(1, Ordering::Relaxed) & 0xffff_ffff;
+    format!("{PROBE_PREFIX}{:08x}{next:08x}", std::process::id())
+}
 
 /// The test archive's files, as (name, the word it holds on a line), and the one the shell
 /// may not read.
@@ -369,8 +383,9 @@ const PROBE_FILES: [(&str, &str); 4] = [
 const PROBE_UNREADABLE: &str = "b";
 
 /// The shell line that makes the test archive and sends it, as a backup's `tar` line does: with
-/// `-C` and plain names. Its folder is made new and removed again. The line's own error output
-/// goes to `/dev/null`, as the archive comes on the same stream.
+/// `-C` and plain names. Its folder is made new and removed again only when it was made, even
+/// when the shell is cut off. The line's own error output goes to `/dev/null`, as the archive
+/// comes on the same stream.
 pub(crate) fn probe_line() -> String {
     let quote = crate::phone::sh_quote;
     let made: Vec<String> = PROBE_FILES
@@ -378,8 +393,9 @@ pub(crate) fn probe_line() -> String {
         .map(|(name, held)| format!("echo {} > {}", quote(held), quote(name)))
         .collect();
     let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
+    let dir = probe_dir();
     format!(
-        "exec 2>/dev/null; d={PROBE_DIR}; rm -rf $d; mkdir $d && cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {}; cd /; rm -rf $d",
+        "exec 2>/dev/null; d={dir}; if mkdir $d; then trap 'rm -rf $d' EXIT; trap 'exit 1' HUP INT TERM PIPE; ( cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {} ); fi",
         made.join(" && "),
         names.join(" "),
     )
@@ -834,13 +850,59 @@ mod tests {
         }
     }
 
+    fn probe_dir_of(line: &str) -> &str {
+        let rest = line
+            .strip_prefix("exec 2>/dev/null; d=")
+            .expect("the probe sets d");
+        let rest = rest.split_once(';').unwrap().0;
+        rest.strip_suffix(";").unwrap_or(rest)
+    }
+
+    #[test]
+    fn each_probe_uses_a_new_folder() {
+        let first = probe_line();
+        let second = probe_line();
+
+        assert_ne!(first, second);
+        for line in [&first, &second] {
+            let dir = probe_dir_of(line);
+            let random = dir
+                .strip_prefix("/data/local/tmp/pb-tar-probe-")
+                .unwrap_or_else(|| panic!("{dir}"));
+            assert_eq!(random.len(), 16, "{dir}");
+            assert!(
+                random
+                    .bytes()
+                    .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+                "{dir}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_probe_line_removes_its_folder_only_after_making_it() {
+        let line = probe_line();
+        let mkdir = line.find("mkdir $d").expect("mkdir $d");
+        let remove = line.find("rm -rf $d").expect("rm -rf $d");
+        let fi_at = line.rfind("; fi").expect("; fi");
+
+        assert!(line.contains("if mkdir $d; then"), "{line}");
+        assert!(mkdir < remove, "{line}");
+        assert!(line.contains("trap 'rm -rf $d' EXIT"), "{line}");
+        assert!(line.contains("trap 'exit 1' HUP INT TERM PIPE"), "{line}");
+        assert_eq!(line.matches("rm -rf $d").count(), 1, "{line}");
+        assert!(remove < fi_at, "{line}");
+        assert!(line.ends_with("; fi"), "{line}");
+    }
+
     #[test]
     fn the_probe_line_makes_each_file_and_quotes_each_name() {
         let line = probe_line();
 
-        assert!(line.starts_with("exec 2>/dev/null; "));
+        assert!(line.starts_with("exec 2>/dev/null; d=/data/local/tmp/pb-tar-probe-"));
         assert!(line.contains("chmod 0 b && tar -cf - -C $d 'a' 'b' 'é' 'pb-long-name-"));
-        assert!(line.ends_with("; cd /; rm -rf $d"));
+        assert!(line.contains("trap 'rm -rf $d' EXIT"));
+        assert!(line.ends_with("; fi"));
     }
 
     #[test]

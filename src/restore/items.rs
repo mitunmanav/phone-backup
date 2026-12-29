@@ -12,12 +12,12 @@
     )
 )]
 
-use crate::backup::{SavedFile, saved_attachments};
-use crate::disk::{BackupRel, BackupRoot};
+use crate::backup::{SavedFile, saved_attachments_inside};
+use crate::disk::{BackupRel, BackupRoot, Inside};
 use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
-use crate::store::{plain_path, read_text, stored};
+use crate::store::{plain_path, read_text_inside, stored};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,10 +53,20 @@ pub(super) fn saved_items(
     version: Option<&AsOf>,
     kind: &str,
 ) -> Option<(Vec<Value>, bool)> {
+    saved_items_inside(&Inside::new(root), version, kind)
+}
+
+/// [`saved_items`], opening the backup's files through `inside`: never through a link.
+pub(super) fn saved_items_inside(
+    inside: &Inside<'_>,
+    version: Option<&AsOf>,
+    kind: &str,
+) -> Option<(Vec<Value>, bool)> {
+    let root = inside.root();
     let read = |name: &str| -> Option<Option<zeroize::Zeroizing<String>>> {
         match data_path(root, version, name) {
             None => Some(None),
-            Some(at) => read_text(&at).map(Some),
+            Some(at) => read_text_inside(inside, &at).map(Some),
         }
     };
     let text = read(data_file(kind))?.unwrap_or_default();
@@ -89,7 +99,7 @@ pub(super) fn saved_items(
         "calllog" => items(&CALL_KEYS),
         "calendar" => live_events(items(&EVENT_KEYS)),
         "sms" => items(&SMS_KEYS),
-        "mms" => mms_items(&attachments(root, version), &text),
+        "mms" => mms_items(&attachments_inside(inside, version), &text),
         _ => Vec::new(),
     };
     Some((items, json_unused))
@@ -114,7 +124,12 @@ pub(super) fn has_rows(root: &Path, name: &str) -> bool {
 
 /// The attachments saved in data/mms as of run `version`, by part id (see `saved_attachments`).
 pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, SavedFile> {
-    saved_attachments(root, version).0
+    attachments_inside(&Inside::new(root), version)
+}
+
+/// [`attachments`], opening the backup's files through `inside`: never through a link.
+fn attachments_inside(inside: &Inside<'_>, version: Option<&AsOf>) -> HashMap<String, SavedFile> {
+    saved_attachments_inside(inside, version).0
 }
 
 /// Leaves out events the phone deleted or cancelled, a cancelled single occurrence of a
@@ -367,7 +382,8 @@ fn event_length(item: &Value) -> Option<String> {
     })
 }
 
-/// An event's key without its length: the title, start, repeat, all-day, place and notes.
+/// An event's key without its length: the title, start, repeat, all-day, place and notes, each
+/// with its length so a `|` in a field cannot look like the next field's start.
 fn event_key(item: &Value) -> String {
     let fields = [
         "title",
@@ -377,7 +393,14 @@ fn event_key(item: &Value) -> String {
         "eventLocation",
         "description",
     ];
-    fields.map(|k| text_of(item, k)).join("|")
+    fields
+        .iter()
+        .map(|k| {
+            let v = text_of(item, k);
+            format!("{}:{v}", v.len())
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// A message box or type that a messages app could send again (outbox 4, queued 6) as failed
@@ -956,6 +979,21 @@ mod tests {
         let (_, new) = missing("calendar", &events, &on_phone);
 
         assert_eq!(new, [&events[1]]);
+    }
+
+    #[test]
+    fn events_differing_only_by_a_bar_in_their_fields_stay_apart() {
+        let first = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":"A|B","description":"C"});
+        let second = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":"A","description":"B|C"});
+        let saved = [first.clone(), second.clone()];
+        let on_phone = [first.clone()];
+        let (_, new) = missing("calendar", &saved, &on_phone);
+        assert_eq!(new, [&saved[1]]);
+        // The phone holds the second event: the first is not already there under another split.
+        let saved = [first];
+        let on_phone = [second];
+        let (_, new) = missing("calendar", &saved, &on_phone);
+        assert_eq!(new, [&saved[0]]);
     }
 
     #[test]

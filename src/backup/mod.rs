@@ -41,8 +41,8 @@ pub(crate) use checksums::{
     card_names_damage_note, load_names_counted, load_renamed_counted, renamed_damage_note,
     save_names, update_sums_with,
 };
-pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
-pub(crate) use data::{SavedFile, saved_attachments};
+pub(crate) use checksums::{load_sum_file, load_sum_file_inside, read_inside, sign_sums};
+pub(crate) use data::{SavedFile, saved_attachments, saved_attachments_inside};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
 pub use mtp::{mtp_backup, mtp_backup_answers, mtp_folders};

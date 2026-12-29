@@ -202,15 +202,31 @@ fn aside(run: &str, i: usize, path: &str) -> String {
     format!("{dir}/.phone-backup-del-{run}-{i}.part")
 }
 
-/// The shell step for file number `i` at `path`: it moves the file aside to `aside`, hashes
-/// that very file and deletes it only when its SHA-256 is still `sum`, saying `DEL:<i>`. A file
-/// that changed goes back to `path`; if a new file took `path` meanwhile, the old one stays
-/// under the private name and the step says `KEPT:<i>`.
+/// The shell step for file number `i` at `path`: it moves the file aside to `aside` only when
+/// no file or link already has that name, hashes that very file and deletes it only when its
+/// SHA-256 is still `sum`, saying `DEL:<i>`. A file that changed goes back to `path`; if a file
+/// or link took `path` meanwhile, the old one stays under the private name and the step says
+/// `KEPT:<i>`.
 fn delete_step(i: usize, path: &str, aside: &str, sum: &str) -> String {
     let (p, q) = (phone::sh_quote(path), phone::sh_quote(aside));
     let sum = sum.to_ascii_lowercase();
     format!(
-        "mv {p} {q} && {{ [ \"$(sha256sum < {q} | cut -d' ' -f1)\" = '{sum}' ] && rm -f {q} && [ ! -e {q} ] && echo DEL:{i} || {{ [ -e {p} ] && echo KEPT:{i} || mv {q} {p}; }}; }}"
+        "[ ! -e {q} ] && [ ! -L {q} ] && mv {p} {q} && {{ [ \"$(sha256sum < {q} | cut -d' ' -f1)\" = '{sum}' ] && rm -f {q} && [ ! -e {q} ] && echo DEL:{i} || {{ [ -e {p} ] || [ -L {p} ] && echo KEPT:{i} || mv {q} {p}; }}; }}"
+    )
+}
+
+/// A name for one run of deletes, different on every call even within the same second.
+fn delete_run_id() -> String {
+    let mut random = [0u8; 8];
+    if getrandom::fill(&mut random).is_ok() {
+        return format!("{}-{}", std::process::id(), hex(&random));
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
 
@@ -258,13 +274,7 @@ fn delete_from_phone_with(
         .filter(|(p, ..)| safe_to_delete(p))
         .cloned()
         .collect();
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    );
+    let id = delete_run_id();
     let asides: Vec<String> = safe
         .iter()
         .enumerate()
@@ -693,6 +703,52 @@ mod tests {
     }
 
     #[test]
+    fn two_deletes_in_one_second_use_different_staging_names() {
+        let (_dir, dir) = real_dir();
+        let run_once = || {
+            let file = saved(&dir, "/sdcard/a.jpg", "photo");
+            let lines = std::sync::Mutex::new(Vec::new());
+            let phone = ShellOnly {
+                run: |line: &str| {
+                    if line.contains("echo DEL:") {
+                        lines.lock().unwrap().push(line.to_string());
+                    }
+                    Some(String::new())
+                },
+                there: || true,
+            };
+            delete_from_phone(&phone, &dir, &[file]).unwrap();
+            let lines = lines.into_inner().unwrap();
+            let line = lines.first().expect("a delete line was sent");
+            let start = line.find(".phone-backup-del-").unwrap();
+            let rest = &line[start..];
+            let end = rest.find(".part").unwrap() + ".part".len();
+            rest[..end].to_string()
+        };
+
+        let first = run_once();
+        let second = run_once();
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_delete_step_does_not_overwrite_an_existing_staging_file() {
+        let path = "/sdcard/a.jpg";
+        let aside = aside("9-1", 0, path);
+        let step = delete_step(0, path, &aside, "AB");
+
+        assert!(
+            step.contains("[ ! -e '/sdcard/.phone-backup-del-9-1-0.part' ] && [ ! -L '/sdcard/.phone-backup-del-9-1-0.part' ] && mv '/sdcard/a.jpg'"),
+            "{step}"
+        );
+        assert!(
+            step.contains("[ -e '/sdcard/a.jpg' ] || [ -L '/sdcard/a.jpg' ] && echo KEPT:0 || mv '/sdcard/.phone-backup-del-9-1-0.part' '/sdcard/a.jpg'"),
+            "{step}"
+        );
+    }
+
+    #[test]
     fn the_delete_step_quotes_awkward_names() {
         let path = "/sdcard/it's $x.txt";
 
@@ -700,7 +756,7 @@ mod tests {
 
         assert_eq!(
             step,
-            "mv '/sdcard/it'\\''s $x.txt' '/sdcard/.phone-backup-del-9-1-3.part' && { [ \"$(sha256sum < '/sdcard/.phone-backup-del-9-1-3.part' | cut -d' ' -f1)\" = 'ab' ] && rm -f '/sdcard/.phone-backup-del-9-1-3.part' && [ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && echo DEL:3 || { [ -e '/sdcard/it'\\''s $x.txt' ] && echo KEPT:3 || mv '/sdcard/.phone-backup-del-9-1-3.part' '/sdcard/it'\\''s $x.txt'; }; }"
+            "[ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && [ ! -L '/sdcard/.phone-backup-del-9-1-3.part' ] && mv '/sdcard/it'\\''s $x.txt' '/sdcard/.phone-backup-del-9-1-3.part' && { [ \"$(sha256sum < '/sdcard/.phone-backup-del-9-1-3.part' | cut -d' ' -f1)\" = 'ab' ] && rm -f '/sdcard/.phone-backup-del-9-1-3.part' && [ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && echo DEL:3 || { [ -e '/sdcard/it'\\''s $x.txt' ] || [ -L '/sdcard/it'\\''s $x.txt' ] && echo KEPT:3 || mv '/sdcard/.phone-backup-del-9-1-3.part' '/sdcard/it'\\''s $x.txt'; }; }"
         );
     }
 

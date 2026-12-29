@@ -964,7 +964,7 @@ pub(crate) mod fake {
     /// What the phone's `tar` sends for `line`, when `line` runs it.
     fn tar_answer(line: &str, phone: &Phone, tar: Tar) -> Option<Vec<u8>> {
         use crate::phone::tar::write::{Unreadable, end, file, header};
-        if line == crate::phone::tar::probe_line() {
+        if line.starts_with("exec 2>/dev/null; d=/data/local/tmp/pb-tar-probe-") {
             return Some(match tar {
                 Tar::Missing => Vec::new(),
                 Tar::Old => crate::phone::tar::write::probe_answer(Unreadable::HeaderOnly),

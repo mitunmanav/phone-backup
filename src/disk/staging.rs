@@ -646,14 +646,102 @@ pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. Never replaces a file that took `to`, even on a drive without hard links.
+#[cfg(windows)]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    patiently(std::time::Duration::from_millis(100), || {
+        rename_new(from, to)
+    })
+}
+
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A rename that refuses to replace is atomic; a drive that cannot do one falls
+/// back to a hard link, and then to claiming the name before renaming over it.
+#[cfg(target_os = "linux")]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    match rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(e) if e == rustix::io::Errno::EXIST => {
+            Err(io::Error::from_raw_os_error(e.raw_os_error()))
+        }
+        Err(e)
+            if matches!(
+                e,
+                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP
+            ) =>
+        {
+            match fs::hard_link(from, to) {
+                Ok(()) => fs::remove_file(from),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+                // A filesystem such as FUSE may support neither: claim `to` as a new empty
+                // file, then rename over it, removing the claim if the rename fails.
+                Err(_) => {
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create_new(true)
+                        .open(to)?;
+                    if let Err(e) = fs::rename(from, to) {
+                        let _ = fs::remove_file(to);
+                        return Err(e);
+                    }
+                    Ok(())
+                }
+            }
+        }
+        Err(e) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+    }
+}
+
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A hard link gives the name only if it is free.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) => Err(e),
+    }
+}
+
+/// `path` made absolute and in Windows' verbatim form, so names longer than 260 characters work.
+#[cfg(windows)]
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs = std::path::absolute(path)?;
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let bs = u16::from(b'\\');
+    let double = [bs, bs];
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    if raw.starts_with(&[bs, bs, u16::from(b'?'), bs])
+        || raw.starts_with(&[bs, bs, u16::from(b'.'), bs])
+    {
+        out.extend_from_slice(&raw);
+    } else if let Some(rest) = raw.strip_prefix(&double) {
+        out.extend("\\\\?\\UNC\\".encode_utf16());
+        out.extend_from_slice(rest);
+    } else {
+        out.extend("\\\\?\\".encode_utf16());
+        out.extend_from_slice(&raw);
+    }
+    out.push(0);
+    Ok(out)
+}
+
 /// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
 /// left as it is.
 #[cfg(windows)]
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (verbatim(from)?, verbatim(to)?);
     // SAFETY: both names are NUL-terminated and outlive the call. Without
     // MOVEFILE_REPLACE_EXISTING, Windows refuses a name that is taken.
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
@@ -949,6 +1037,51 @@ mod tests {
         remove_stale_staging(dir.path());
 
         assert!(theirs.exists());
+    }
+
+    #[test]
+    fn moving_a_file_refuses_to_replace_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "moving").unwrap();
+        fs::write(&to, "already there").unwrap();
+
+        let e = move_if_free(&from, &to).unwrap_err();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "moving");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "already there");
+
+        fs::remove_file(&to).unwrap();
+        move_if_free(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "moving");
+    }
+
+    /// Windows' older APIs stop at 260 characters; `move_if_free` must reach farther.
+    #[cfg(windows)]
+    #[test]
+    fn moving_a_file_with_a_long_path_refuses_to_replace_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("d".repeat(240));
+        fs::create_dir_all(&deep).unwrap();
+        let from = deep.join("from");
+        let to = deep.join("to");
+        assert!(from.to_string_lossy().len() > 260);
+        fs::write(&from, "moving").unwrap();
+        fs::write(&to, "already there").unwrap();
+
+        let e = move_if_free(&from, &to).unwrap_err();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "moving");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "already there");
+
+        fs::remove_file(&to).unwrap();
+        move_if_free(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "moving");
     }
 
     #[test]

@@ -401,15 +401,10 @@ fn cut_end(name: &str, bytes: usize) -> &str {
     &name[..end]
 }
 
-/// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile. A hard
-/// link gives the name only if it is free; a drive without hard links is checked first.
+/// Moves the copy at `at` back to `path`, never over a file that took `path` meanwhile, even
+/// on a drive without hard links.
 fn put_back(at: &Path, path: &Path) -> std::io::Result<()> {
-    match disk::link(at, path) {
-        Ok(()) => fs::remove_file(at),
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
-        Err(_) if path.exists() => Err(std::io::ErrorKind::AlreadyExists.into()),
-        Err(_) => disk::rename_patiently(at, path),
-    }
+    disk::move_if_free(at, path)
 }
 
 fn copies(n: usize) -> String {
@@ -825,5 +820,18 @@ mod tests {
             "{msg}"
         );
         assert!(a.exists() && b.exists());
+    }
+
+    #[test]
+    fn put_back_refuses_to_replace_a_file_that_took_the_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let at = put(dir.path(), "files/.phone-backup-1-0.part", "being moved");
+        let path = put(dir.path(), "files/b.jpg", "new photo");
+
+        let e = put_back(&at, &path).unwrap_err();
+
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&at).unwrap(), "being moved");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "new photo");
     }
 }

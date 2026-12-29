@@ -23,7 +23,7 @@ pub(crate) use files::{all_saved_files, backup_sums, rescan, storage_of};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use items::fuzz_items;
-pub(crate) use personal::saved_counts;
+pub(crate) use personal::saved_counts_inside;
 pub use personal::{PERSONAL, PICTURE_MESSAGES, has_personal};
 pub use preview::{EXAMPLES, Part, Row};
 pub(crate) use scratch::Scratch;

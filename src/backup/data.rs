@@ -2,13 +2,13 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Inside, Staged, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
-use crate::store::{self, plain_size, read_text};
+use crate::store::{self, plain_size, read_text_inside};
 use crate::tools::folded;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -162,17 +162,29 @@ pub(crate) fn saved_attachments(
     root: &Path,
     version: Option<&AsOf>,
 ) -> (HashMap<String, SavedFile>, bool) {
-    let list = file_in(root, version, &format!("data/mms/{PARTS}")).and_then(|at| read_text(&at));
-    if let Some(list) = list {
-        let files = parts_list(&list)
-            .into_iter()
-            .filter_map(|(id, p)| {
-                let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
-                let len = fs::metadata(&at).ok()?.len();
-                (plain_size(&at, len) == Some(p.size)).then_some(())?;
-                Some((id.to_string(), SavedFile { at, of: Some(p) }))
+    saved_attachments_inside(&Inside::new(root), version)
+}
+
+/// [`saved_attachments`], opening the backup's files through `inside`: never through a link.
+pub(crate) fn saved_attachments_inside(
+    inside: &Inside<'_>,
+    version: Option<&AsOf>,
+) -> (HashMap<String, SavedFile>, bool) {
+    let root = inside.root();
+    if let Some(at) = file_in(root, version, &format!("data/mms/{PARTS}")) {
+        let files = read_text_inside(inside, &at)
+            .map(|list| {
+                parts_list(&list)
+                    .into_iter()
+                    .filter_map(|(id, p)| {
+                        let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
+                        let len = inside.open(&at).and_then(|f| f.metadata()).ok()?.len();
+                        (plain_size(&at, len) == Some(p.size)).then_some(())?;
+                        Some((id.to_string(), SavedFile { at, of: Some(p) }))
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         return (files, true);
     }
     let dir = root
@@ -912,6 +924,19 @@ mod tests {
         let (files, listed) = saved_attachments(root.path(), None);
 
         assert_eq!((files.len(), listed), (0, true));
+    }
+
+    #[test]
+    fn an_unreadable_attachment_list_stays_a_listed_backup() {
+        let (root, dir, _rec) = backup();
+        saved_before(&dir, "old photo", "4", "100");
+        fs::write(dir.join(PARTS), b"\xff\xfe").unwrap();
+        fs::write(dir.join("1_old.jpg"), "stale").unwrap();
+
+        let (files, listed) = saved_attachments(root.path(), None);
+
+        assert!(files.is_empty(), "{:?}", files.keys().collect::<Vec<_>>());
+        assert!(listed);
     }
 
     #[test]

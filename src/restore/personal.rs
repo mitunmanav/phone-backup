@@ -10,7 +10,7 @@ use crate::phone::conn::Failure;
 use crate::phone::helper::{self, Helper, Put};
 use crate::restore::items::{
     as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
-    unsendable,
+    saved_items_inside, unsendable,
 };
 use crate::restore::preview::{self, Part, Row};
 use crate::restore::scratch::Scratch;
@@ -53,14 +53,18 @@ pub fn has_personal(folder: &Path) -> [bool; 4] {
 /// How many items each kind of personal data in the backup at `root` holds, read the way a
 /// restore reads them: (name, count), or None for a kind whose copy could not be read. Kinds
 /// the backup does not hold are left out.
-pub(crate) fn saved_counts(root: &Path) -> Vec<(&'static str, Option<usize>)> {
+pub(crate) fn saved_counts_inside(
+    inside: &crate::disk::Inside<'_>,
+) -> Vec<(&'static str, Option<usize>)> {
     KINDS
         .iter()
-        .filter_map(|(kind, name, _)| match saved_items(root, None, kind) {
-            None => Some((*name, None)),
-            Some((items, _)) if items.is_empty() => None,
-            Some((items, _)) => Some((*name, Some(items.len()))),
-        })
+        .filter_map(
+            |(kind, name, _)| match saved_items_inside(inside, None, kind) {
+                None => Some((*name, None)),
+                Some((items, _)) if items.is_empty() => None,
+                Some((items, _)) => Some((*name, Some(items.len()))),
+            },
+        )
         .collect()
 }
 

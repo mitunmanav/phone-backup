@@ -118,13 +118,14 @@ pub(crate) fn sort_photos(
         let copied = loop {
             tries = tries.saturating_add(1);
             let one = match crate::disk::no_link_below(root, &dir) {
-                true => target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)).and_then(
-                    |(target, there)| match there {
-                        true => Ok(()),
-                        false => fs::create_dir_all(&dir)
-                            .and_then(|()| copy_out(&inside, path, &target, time, want)),
-                    },
-                ),
+                true => target(&dir, path, *size, time, &mut taken, &|p| {
+                    fs::symlink_metadata(p)
+                })
+                .and_then(|(target, there)| match there {
+                    true => Ok(()),
+                    false => fs::create_dir_all(&dir)
+                        .and_then(|()| copy_out(&inside, path, &target, time, want)),
+                }),
                 false => Err(io::Error::other(crate::disk::LINK_IN_THE_WAY)),
             };
             match one {
@@ -202,6 +203,7 @@ fn target(
                 if m.is_file()
                     && m.len() == size
                     && same_time(m.modified().ok(), time)
+                    && !same_file_id(path, &target)
                     && same_photo(path, &target) =>
             {
                 return Ok((target, true));
@@ -224,6 +226,14 @@ fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
             gap.is_ok_and(|d| d <= Duration::from_secs(2))
         }
         (None, Some(_)) => false,
+    }
+}
+
+/// True when `a` and `b` are the same file, as two hard links to one file.
+fn same_file_id(a: &Path, b: &Path) -> bool {
+    match (crate::disk::file_id(a), crate::disk::file_id(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -865,6 +875,60 @@ mod tests {
         exported.write_all(b" edited").unwrap();
 
         assert_eq!(fs::read_to_string(camera.join("a.jpg")).unwrap(), "one");
+    }
+
+    #[test]
+    fn an_export_that_is_a_hard_link_to_the_backup_is_not_taken_as_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let back = root.path().join("files/DCIM/a.jpg");
+        fs::create_dir_all(back.parent().unwrap()).unwrap();
+        fs::write(&back, "one").unwrap();
+        set_time(&back, 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        let month = to.join("2026/01");
+        fs::remove_file(month.join("a.jpg")).unwrap();
+        fs::hard_link(&back, month.join("a.jpg")).unwrap();
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
+        let copy = month.join("a (2).jpg");
+        assert_ne!(
+            crate::disk::file_id(&copy).ok(),
+            crate::disk::file_id(&back).ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_that_is_a_link_to_the_backup_is_not_taken_as_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let back = root.path().join("files/DCIM/a.jpg");
+        fs::create_dir_all(back.parent().unwrap()).unwrap();
+        fs::write(&back, "one").unwrap();
+        set_time(&back, 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        let month = to.join("2026/01");
+        fs::remove_file(month.join("a.jpg")).unwrap();
+        std::os::unix::fs::symlink(&back, month.join("a.jpg")).unwrap();
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
+        assert!(
+            fs::symlink_metadata(month.join("a.jpg"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(
+            !fs::symlink_metadata(month.join("a (2).jpg"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 
     #[test]

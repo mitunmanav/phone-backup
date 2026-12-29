@@ -1741,14 +1741,23 @@ impl App {
                 let root = path.clone();
                 self.hold_password_dialog(&path);
                 self.later(
-                    move || {
-                        password::lock_of(&root).is_ok_and(|l| {
-                            l.is_some_and(|l| l.pending == Some(password::Pending::Remove))
-                        })
+                    move || -> Result<Option<password::Pending>, String> {
+                        password::lock_of(&root).map(|l| l.and_then(|l| l.pending))
                     },
                     move |app, r| {
                         app.release_password_dialog();
-                        app.protect_now(path, r.unwrap_or(false));
+                        match r.and_then(|r| r) {
+                            Ok(Some(password::Pending::Remove)) => app.protect_now(path, true),
+                            Ok(Some(password::Pending::Protect)) => app.protect_now(path, false),
+                            Ok(None) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err("No unfinished password change was found for this backup. Check that its drive is connected, then try again.".into()));
+                            }
+                            Err(e) => {
+                                app.job = Job::Protect;
+                                app.tidy_msg = Some(Err(e));
+                            }
+                        }
                     },
                 );
             }
@@ -2461,6 +2470,36 @@ mod tests {
         assert!(app.ask.is_none(), "not read yet");
         next_result(&mut app);
         assert!(matches!(&app.ask, Some(Ask::History(_, runs, None)) if runs.is_empty()));
+    }
+
+    #[test]
+    fn a_password_file_that_cannot_be_read_is_said_and_starts_no_job() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(password::LOCK), "{not json").unwrap();
+        let mut app = app();
+
+        app.password_step(dir.path().to_path_buf(), PwStep::Finish);
+        next_result(&mut app);
+
+        assert!(!app.ask_busy && app.ask.is_none());
+        assert!(matches!(app.tidy_msg, Some(Err(_))));
+        assert!(!app.running());
+    }
+
+    #[test]
+    fn a_finish_with_no_password_change_waiting_says_so_and_starts_no_job() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app();
+
+        app.password_step(dir.path().to_path_buf(), PwStep::Finish);
+        next_result(&mut app);
+
+        assert!(!app.ask_busy && app.ask.is_none());
+        assert_eq!(
+            app.tidy_msg,
+            Some(Err("No unfinished password change was found for this backup. Check that its drive is connected, then try again.".into()))
+        );
+        assert!(!app.running());
     }
 
     #[test]
