@@ -11,7 +11,9 @@ use crate::password::crypt;
 use crate::password::lock::{
     Pending, Scope, drop_password, hex, key, lock_of, locked, set_pending,
 };
-use crate::store::{copy_hashed, is_scratch_folder, is_sealed, plain_path, plain_sha256, protects};
+use crate::store::{
+    copy_hashed, is_scratch_folder, is_sealed, plain_path, plain_rel, plain_sha256, protects,
+};
 use crate::words::{changed_since_backup, count, files, were};
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -203,7 +205,7 @@ fn convert(
             out.failed
                 .iter()
                 .take(3)
-                .cloned()
+                .map(String::as_str)
                 .collect::<Vec<_>>()
                 .join("; ")
         ));
@@ -444,10 +446,7 @@ fn rename_lists(
             return now;
         }
         // Only the one ending the password added: "x.pbenc.pbenc" is the sealed "x.pbenc".
-        let plain = rel
-            .strip_suffix(&format!(".{}", crypt::EXT))
-            .unwrap_or(rel)
-            .to_string();
+        let plain = plain_rel(rel).to_string();
         match scope {
             Some(s) if protects(s, &plain) => format!("{plain}.{}", crypt::EXT),
             _ => plain,
@@ -581,7 +580,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{CHECKSUMS, update_sums, verify};
+    use crate::backup::{CHECKSUMS, verify};
     use crate::disk::{After, Killable, cut_off, is_staging};
     use crate::library::file_as_of;
     use crate::password::lock::{forget, has_password, set_password, set_scope, unlock};
@@ -625,24 +624,7 @@ mod tests {
     /// One backup run named `name`, writing `files` into the latest folder and keeping the
     /// copies it replaces.
     fn run(root: &Path, name: &str, files: &[(&str, &str)]) {
-        let rec = Recorder::named(root, name, 0);
-        let mut written = Vec::new();
-        for (path, text) in files {
-            let p = root.join(path);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            if p.exists() {
-                rec.keep_old(&p).unwrap();
-            } else {
-                rec.added(&p, text.len() as u64);
-            }
-            // Renamed over the old copy, as a backup does: history keeps the old file itself.
-            let mut staged = crate::disk::Staged::new(&p).unwrap();
-            std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
-            staged.commit().unwrap();
-            written.push(p);
-        }
-        update_sums(root, &written, &written, &|_| {}).unwrap();
-        rec.finish();
+        crate::library::backup(root, name, 0, files);
     }
 
     fn set_time(path: &Path, secs: u64) {

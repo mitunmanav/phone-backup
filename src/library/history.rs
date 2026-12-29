@@ -12,7 +12,7 @@ use crate::disk::{
 use crate::password::{
     ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed, sign_missing,
 };
-use crate::store::{plain_path, protects, stored};
+use crate::store::{plain_path, plain_rel, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -456,13 +456,6 @@ fn kept_in(dir: &Path) -> Vec<(BackupRel, u64)> {
         .collect()
 }
 
-/// A path inside the backup without `.pbenc`: versions are matched by the file's own name, so
-/// a copy sealed or opened since still counts as the same file.
-fn plain_rel(path: &str) -> &str {
-    path.strip_suffix(&format!(".{}", crypt::EXT)[..])
-        .unwrap_or(path)
-}
-
 /// The backup as it was right after one run: the latest folder, with `swap` files taken from
 /// a later run's history instead, and `skip` files left out because they came later. Both
 /// are keyed by the file's own name, without `.pbenc`.
@@ -514,14 +507,14 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     let at = runs.iter().position(|r| r.name == name)?;
     // The first later run to touch a file decides: it replaced the copy this version had, or
     // added a file this version did not have.
-    let mut decided = HashSet::new();
+    let mut decided: HashSet<&str> = HashSet::new();
     for later in &runs[at + 1..] {
         let Some(dir) = run_dir(root, &later.name) else {
             continue;
         };
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
-            if decided.insert(plain.to_string()) {
+            if decided.insert(plain) {
                 let copy = plain_path(&dir.at(&r.path));
                 if let Some(sum) = &r.sum {
                     v.sums.insert(copy.clone(), sum.clone());
@@ -531,7 +524,7 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
         }
         for (path, _) in &later.added {
             let plain = plain_rel(path);
-            if decided.insert(plain.to_string()) {
+            if decided.insert(plain) {
                 v.skip.insert(plain.to_string());
             }
         }
@@ -703,7 +696,8 @@ pub fn rename_in_runs(
         };
         let before = run.clone();
         // A name that is not one a backup can hold stays as it was: the app never makes one.
-        let renamed = |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or(p.clone());
+        let renamed =
+            |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or_else(|| p.clone());
         for (p, _) in &mut run.added {
             *p = renamed(root, p);
         }
@@ -1070,11 +1064,7 @@ impl Recorder {
                 keys.push((false, key));
             }
             let plain = plain_path(path);
-            let olds = if plain == *path {
-                vec![*path]
-            } else {
-                vec![*path, plain.as_path()]
-            };
+            let olds = std::iter::once(*path).chain((plain != *path).then_some(plain.as_path()));
             for old in olds {
                 let Ok(meta) = fs::metadata(old) else {
                     continue;
@@ -1356,7 +1346,6 @@ fn stamp_now() -> String {
 }
 
 /// Unix seconds as "2026-11-10_143205" (UTC).
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn stamp(secs: i64) -> String {
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's days-to-civil.
@@ -1377,10 +1366,39 @@ pub(crate) fn stamp(secs: i64) -> String {
     )
 }
 
+/// Puts a new file with `text` at `path` the way a backup does: renamed over the old one.
+#[cfg(test)]
+fn replace(path: &Path, text: &str) {
+    let mut staged = Staged::new(path).unwrap();
+    std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
+    staged.commit().unwrap();
+}
+
+/// One backup run for tests: writes `files` (path, text) into the latest folder, keeping
+/// replaced copies in history, and lists their checksums.
+#[cfg(test)]
+pub(crate) fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {
+    let rec = Recorder::named(root, name, when);
+    let mut written = Vec::new();
+    for (path, text) in files {
+        let p = root.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if p.exists() {
+            rec.keep_old(&p).unwrap();
+        } else {
+            rec.added(&p, text.len() as u64);
+        }
+        replace(&p, text);
+        written.push(p);
+    }
+    crate::backup::update_sums(root, &written, &written, &|_| {}).unwrap();
+    rec.finish();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{keep_data, update_sums};
+    use crate::backup::keep_data;
     use crate::disk::{After, cut_off};
     use crate::library::prune::{prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
@@ -1506,32 +1524,6 @@ mod tests {
                 pruning_changes_no_kept_version(runs, keep, months, now)?;
             }
         }
-    }
-
-    /// One run: writes `files` (path, text) into the latest folder, keeping replaced copies.
-    fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {
-        let rec = Recorder::named(root, name, when);
-        let mut written = Vec::new();
-        for (path, text) in files {
-            let p = root.join(path);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            if p.exists() {
-                rec.keep_old(&p).unwrap();
-            } else {
-                rec.added(&p, text.len() as u64);
-            }
-            replace(&p, text);
-            written.push(p.clone());
-        }
-        update_sums(root, &written, &written, &|_| {}).unwrap();
-        rec.finish();
-    }
-
-    /// Puts a new file with `text` at `path` the way a backup does: renamed over the old one.
-    fn replace(path: &Path, text: &str) {
-        let mut staged = Staged::new(path).unwrap();
-        std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
-        staged.commit().unwrap();
     }
 
     /// Three runs: a.txt "one" then "two" then "three"; b.txt in run 1, c.txt in run 3.

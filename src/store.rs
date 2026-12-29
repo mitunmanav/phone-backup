@@ -70,6 +70,13 @@ pub fn plain_path(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` inside a backup without `.pbenc`: the file's own name.
+pub(crate) fn plain_rel(path: &str) -> &str {
+    path.strip_suffix(crypt::EXT)
+        .and_then(|p| p.strip_suffix('.'))
+        .unwrap_or(path)
+}
+
 /// Where the copy of `path` is kept: `path` itself, or its sealed copy. None when neither is.
 pub fn stored(path: &Path) -> Option<PathBuf> {
     if path.exists() {
@@ -335,21 +342,10 @@ pub fn same_contents(a: &StoredFile, b: &StoredFile) -> bool {
     {
         return false;
     }
-    let (Ok(mut a), Ok(mut b)) = (a.open(), b.open()) else {
+    let (Ok(a), Ok(b)) = (a.open(), b.open()) else {
         return false;
     };
-    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    loop {
-        let Ok(n) = a.read(&mut ba) else {
-            return false;
-        };
-        if n == 0 {
-            return b.read(&mut bb[..1]).is_ok_and(|m| m == 0);
-        }
-        if b.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
-            return false;
-        }
-    }
+    disk::same_bytes(a, b)
 }
 
 /// The sum `checksums.sha256` lists for the file at `path` when it is the sum of the file's

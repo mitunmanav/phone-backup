@@ -599,25 +599,39 @@ fn storage_property(
     Some(out)
 }
 
+/// The folder in /sys that describes the block device holding `path` (or the nearest folder
+/// of it that exists), or None when no folder above it can be asked.
+#[cfg(target_os = "linux")]
+fn block_path(path: &Path) -> Option<std::path::PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dev = path.ancestors().find_map(|p| fs::metadata(p).ok())?.dev();
+    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
+    Some(Path::new("/sys/dev/block").join(format!("{major}:{minor}")))
+}
+
+/// The disk folder of the block device `block` in /sys, with a partition moved up to its disk,
+/// and the block devices below it (`slaves`), if any. None when `block` cannot be looked at.
+#[cfg(target_os = "linux")]
+fn block_and_slaves(block: &Path) -> Option<(std::path::PathBuf, Vec<std::path::PathBuf>)> {
+    let real = block.canonicalize().ok()?;
+    let disk = if real.join("partition").exists() {
+        real.parent().unwrap_or(&real).to_path_buf()
+    } else {
+        real
+    };
+    let under: Vec<std::path::PathBuf> = fs::read_dir(disk.join("slaves"))
+        .map(|d| d.flatten().map(|e| e.path()).collect())
+        .unwrap_or_default();
+    Some((disk, under))
+}
+
 /// True when the drive holding `path` (or the nearest folder of it that exists) is inside the
 /// computer, not removable and does not spin, as the system describes it in /sys. A drive the
 /// system does not describe there, such as a btrfs volume or a network share, counts as one that
 /// does not say.
 #[cfg(target_os = "linux")]
 fn internal_ssd(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Some(dev) = path
-        .ancestors()
-        .find_map(|p| fs::metadata(p).ok())
-        .map(|m| m.dev())
-    else {
-        return false;
-    };
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    block_is_internal_ssd(
-        &Path::new("/sys/dev/block").join(format!("{major}:{minor}")),
-        0,
-    )
+    block_path(path).is_some_and(|block| block_is_internal_ssd(&block, 0))
 }
 
 /// True when the block device whose folder in /sys is `block` (or a link to it) is an internal
@@ -626,16 +640,9 @@ fn internal_ssd(path: &Path) -> bool {
 #[cfg(target_os = "linux")]
 fn block_is_internal_ssd(block: &Path, depth: usize) -> bool {
     const UNDER_MOST: usize = 4;
-    let Ok(real) = block.canonicalize() else {
+    let Some((disk, under)) = block_and_slaves(block) else {
         return false;
     };
-    let disk = match real.join("partition").exists() {
-        true => real.parent().unwrap_or(&real),
-        false => &real,
-    };
-    let under: Vec<std::path::PathBuf> = fs::read_dir(disk.join("slaves"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
     if !under.is_empty() {
         return depth < UNDER_MOST && under.iter().all(|u| block_is_internal_ssd(u, depth + 1));
     }
@@ -1322,10 +1329,8 @@ pub fn file_id(path: &Path) -> io::Result<FileId> {
 #[cfg(windows)]
 pub fn file_id(path: &Path) -> io::Result<FileId> {
     use std::os::windows::fs::OpenOptionsExt;
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_READ_ATTRIBUTES, GetFileInformationByHandle,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
     };
     // Only its details are read, and others may read, write or delete it meanwhile.
     let file = fs::OpenOptions::new()
@@ -1333,15 +1338,10 @@ pub fn file_id(path: &Path) -> io::Result<FileId> {
         .share_mode(7)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    // SAFETY: an all-zero BY_HANDLE_FILE_INFORMATION is valid (plain numbers).
-    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
-    // SAFETY: the handle is open for the whole call and `info` outlives it.
-    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let (drive, file) = open_file_id(&file)?;
     Ok(FileId {
-        drive: u64::from(info.dwVolumeSerialNumber),
-        file: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+        drive: u64::from(drive),
+        file,
     })
 }
 
@@ -1361,7 +1361,7 @@ pub fn same_file(a: &Path, b: &Path) -> bool {
 }
 
 /// True when `a` and `b` give the same bytes to their ends.
-fn same_bytes(mut a: impl Read, mut b: impl Read) -> bool {
+pub(crate) fn same_bytes(mut a: impl Read, mut b: impl Read) -> bool {
     let (mut ba, mut bb) = (vec![0u8; 65536], vec![0u8; 65536]);
     loop {
         let Ok(n) = a.read(&mut ba) else {

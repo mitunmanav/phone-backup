@@ -947,6 +947,27 @@ mod tests {
         // The copy would answer only for a damaged file, so it is left as it was.
     }
 
+    /// Saves `root`'s password file changed by hand with a new salt, signed with its data key,
+    /// the same size as before, and with its time put back to `when`.
+    fn save_same_size_edit(root: &Path, when: SystemTime) -> Lock {
+        let main = root.join(LOCK);
+        let mut other = lock_of(root).unwrap().unwrap();
+        other.salt[0] ^= 1;
+        other.sign(&key(root).unwrap());
+        assert_eq!(
+            other.to_json().len(),
+            fs::read_to_string(&main).unwrap().len()
+        );
+        fs::write(&main, other.to_json()).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(&main)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+        other
+    }
+
     #[test]
     fn an_old_password_file_opens_and_is_signed_when_unlocked() {
         let root = Folder::new();
@@ -1550,23 +1571,9 @@ mod tests {
         let root = Folder::new();
         let root = root.path();
         set_password(root, "pw", Scope::Data).unwrap();
-        let main = root.join(LOCK);
-        let when = fs::metadata(&main).unwrap().modified().unwrap();
-        let mut other = lock_of(root).unwrap().unwrap();
+        let when = fs::metadata(root.join(LOCK)).unwrap().modified().unwrap();
         // Another copy of the app saves a change of the same size within the same second.
-        other.salt[0] ^= 1;
-        other.sign(&key(root).unwrap());
-        assert_eq!(
-            other.to_json().len(),
-            fs::read_to_string(&main).unwrap().len()
-        );
-        fs::write(&main, other.to_json()).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&main)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
+        let other = save_same_size_edit(root, when);
 
         make_recovery(root).unwrap();
 
@@ -1586,23 +1593,10 @@ mod tests {
             .set_modified(SystemTime::now() + std::time::Duration::from_secs(60))
             .unwrap();
         let when = fs::metadata(&main).unwrap().modified().unwrap();
-        let mut other = lock_of(root).unwrap().unwrap();
-        let before = other.salt.clone();
+        let before = lock_of(root).unwrap().unwrap().salt.clone();
         // Another program saves a change of the same size and puts the time back, as a FAT
         // drive does for a save within the same 2-second step.
-        other.salt[0] ^= 1;
-        other.sign(&key(root).unwrap());
-        assert_eq!(
-            other.to_json().len(),
-            fs::read_to_string(&main).unwrap().len()
-        );
-        fs::write(&main, other.to_json()).unwrap();
-        fs::File::options()
-            .write(true)
-            .open(&main)
-            .unwrap()
-            .set_modified(when)
-            .unwrap();
+        let other = save_same_size_edit(root, when);
 
         let seen = lock_of(root).unwrap().unwrap();
         assert_ne!(seen.salt, before);

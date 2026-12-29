@@ -35,7 +35,7 @@ use crate::phone::{
     storage_names,
 };
 use crate::restore::PERSONAL;
-use crate::store::plain_path;
+use crate::store::{plain_path, plain_rel};
 use crate::words::{self, size};
 use serde_json::Value;
 use std::cell::Cell;
@@ -1317,7 +1317,7 @@ pub(crate) const PIECES: &str = "pieces.txt";
 
 /// True for the path in a backup (with `/`) of an app's piece list, sealed or not.
 pub(crate) fn is_piece_list(rel: &str) -> bool {
-    let rel = rel.strip_suffix(&format!(".{}", crypt::EXT)).unwrap_or(rel);
+    let rel = plain_rel(rel);
     let mut parts = rel.split('/');
     matches!(
         (parts.next(), parts.next(), parts.next(), parts.next()),
@@ -1903,7 +1903,7 @@ fn personal_first(
 /// letter case: Windows takes `Contacts.txt` for the same file.
 fn of_kinds(file: &BackupRel, kinds: [bool; 4]) -> bool {
     let file = fold_case(file.as_str());
-    let plain = file.strip_suffix(".pbenc").unwrap_or(&file);
+    let plain = plain_rel(&file);
     let Some(name) = plain.strip_prefix("data/") else {
         return false;
     };

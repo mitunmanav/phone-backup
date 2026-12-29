@@ -16,6 +16,8 @@ mod survey;
 #[doc(hidden)]
 pub use archive::fuzz_zip;
 pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+#[cfg(test)]
+pub(crate) use history::backup;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use history::fuzz_run;
@@ -35,6 +37,18 @@ use crate::password::{LOCK, has_password};
 use crate::restore::has_personal;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+/// The phone path a file inside a backup means by itself: `files/…` goes to `/sdcard/…` and
+/// `sdcard_<card>/…` to `/storage/<card>/…`. None for any other folder or a path without one.
+pub(crate) fn default_phone_path(rel: &str) -> Option<String> {
+    let (top, inner) = rel.split_once('/')?;
+    match top {
+        "files" => Some(format!("/sdcard/{inner}")),
+        _ => top
+            .strip_prefix("sdcard_")
+            .map(|card| format!("/storage/{card}/{inner}")),
+    }
+}
 
 /// A phone's backup folder, as the Restore tab lists it.
 pub struct Saved {

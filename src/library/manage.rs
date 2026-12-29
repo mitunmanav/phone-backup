@@ -54,7 +54,7 @@ pub fn rename_backup(path: &Path, name: &str) -> Result<PathBuf, String> {
     // capitals for the folder itself and leaves the rename undone: it goes by another name.
     #[cfg(target_os = "linux")]
     let renamed = match itself {
-        true => rename_in_two(path, &new),
+        true => rename_in_two(path, &new, &mut only_run),
         false => crate::disk::rename_patiently(path, &new),
     };
     #[cfg(not(target_os = "linux"))]
@@ -86,7 +86,11 @@ fn same_folder(a: &Path, b: &Path) -> bool {
 /// Renames the folder `path` to `new`, its own name in other capitals, through a name of its
 /// own beside it, which a crash in between leaves as a backup anyone can see and rename.
 #[cfg(target_os = "linux")]
-fn rename_in_two(path: &Path, new: &Path) -> io::Result<()> {
+fn rename_in_two(
+    path: &Path,
+    new: &Path,
+    only_run: &mut crate::disk::BackupLock,
+) -> io::Result<()> {
     let mut between = path.as_os_str().to_os_string();
     between.push(" (renaming)");
     let between = PathBuf::from(between);
@@ -97,15 +101,23 @@ fn rename_in_two(path: &Path, new: &Path) -> io::Result<()> {
         )));
     }
     crate::disk::rename_patiently(path, &between)?;
-    crate::disk::rename_patiently(&between, new).inspect_err(|_| {
-        let _ = crate::disk::rename_patiently(&between, path);
-    })
+    match crate::disk::rename_patiently(&between, new) {
+        Ok(()) => Ok(()),
+        Err(e) => match crate::disk::rename_patiently(&between, path) {
+            Ok(()) => Err(e),
+            Err(back) => {
+                only_run.moved_to(&between);
+                Err(io::Error::other(format!(
+                    "{e}; putting it back failed too ({back}), so the backup is still at {}",
+                    between.display()
+                )))
+            }
+        },
+    }
 }
 
-/// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
-/// drive has none, Windows asks before deleting it for good. On Linux it goes to the Trash, and
-/// stays where it is when it cannot.
-pub fn delete_backup(path: &Path) -> Result<String, String> {
+/// Refuses anything but a backup of this app, and forgets its unlocked key, before deleting it.
+fn check_deletable(path: &Path) -> Result<(), String> {
     // Never anything but a backup, whatever the caller passes.
     if saved(path).is_none() {
         return Err("This folder is not a phone backup, so it was left alone.".into());
@@ -115,6 +127,14 @@ pub fn delete_backup(path: &Path) -> Result<String, String> {
     }
     // A key unlocked for it would otherwise stay in memory until the app closes.
     crate::password::forget(path);
+    Ok(())
+}
+
+/// Moves a backup folder to the Recycle Bin. When the folder is too big for the bin, or its
+/// drive has none, Windows asks before deleting it for good. On Linux it goes to the Trash, and
+/// stays where it is when it cannot.
+pub fn delete_backup(path: &Path) -> Result<String, String> {
+    check_deletable(path)?;
     #[cfg(target_os = "linux")]
     let trashed = crate::disk::move_to_trash(path)?;
     #[cfg(not(target_os = "linux"))]
@@ -162,13 +182,7 @@ pub fn has_no_trash(said: &str) -> bool {
 /// Deletes a backup folder for good, once the user said so because its drive has no Trash.
 /// Never anything but a backup of this app, as for [`delete_backup`].
 pub fn delete_for_good(path: &Path) -> Result<String, String> {
-    if saved(path).is_none() {
-        return Err("This folder is not a phone backup, so it was left alone.".into());
-    }
-    if !is_ours(path) {
-        return Err(NOT_OURS.into());
-    }
-    crate::password::forget(path);
+    check_deletable(path)?;
     fs::remove_dir_all(path).map_err(|e| {
         format!(
             "Could not delete all of {}: {e}. What is left of it is still there.",
@@ -312,13 +326,34 @@ fn phone_path(rel: &str, names: &BTreeMap<BackupRel, String>) -> Option<String> 
     if let Some(remote) = names.get(rel) {
         return Some(remote.clone());
     }
-    let (top, inner) = rel.split_once('/')?;
-    match top {
-        "files" => Some(format!("/sdcard/{inner}")),
-        _ => top
-            .strip_prefix("sdcard_")
-            .map(|card| format!("/storage/{card}/{inner}")),
-    }
+    super::default_phone_path(rel)
+}
+
+/// The owner of the file at `path` in `names` (or `names_fold`, by folded path): its exact
+/// entry, then its entry in another letter case. With `default`, a file with no entry belongs
+/// to the phone path `path` means by itself (or its own path for a card).
+fn owner_lookup(
+    is_card: bool,
+    path: &str,
+    folded: &str,
+    default: bool,
+    names: &BTreeMap<BackupRel, String>,
+    names_fold: &HashMap<String, String>,
+) -> Option<String> {
+    names
+        .get(path)
+        .cloned()
+        .or_else(|| names_fold.get(folded).cloned())
+        .or_else(|| {
+            if !default {
+                return None;
+            }
+            if is_card {
+                Some(path.to_string())
+            } else {
+                super::default_phone_path(path)
+            }
+        })
 }
 
 /// The path in `into` that means `phone` by itself, when no other name claims that path:
@@ -476,15 +511,12 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     // only where the path does not mean the phone path by itself and the target holds none of
     // that phone file yet; with one, the copy restores as named, " (2)".
     let end = |targets: &[PathBuf],
-               made: &HashMap<PathBuf, String>,
+               made: HashMap<PathBuf, String>,
                names: &BTreeMap<BackupRel, String>,
                cards: &BTreeMap<BackupRel, String>| {
         let names =
             save_names(into, RENAMED, names).and_then(|()| save_names(into, CARD_NAMES, cards));
-        (
-            names,
-            update_sums_with(into, &[], targets, made.clone(), report),
-        )
+        (names, update_sums_with(into, &[], targets, made, report))
     };
     let save_notes = |names: io::Result<()>, sums: io::Result<usize>| {
         let mut note = String::new();
@@ -507,7 +539,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let saved = end(&targets, &made, &map, &card_map);
+            let saved = end(&targets, made, &map, &card_map);
             return Err(format!(
                 "You stopped copying. {} copied so far stay in the backup.{}",
                 files(copied + renamed_n),
@@ -527,7 +559,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             continue;
         }
         let Some(rel) = BackupRel::new(&plain_rel) else {
-            let saved = end(&targets, &made, &map, &card_map);
+            let saved = end(&targets, made, &map, &card_map);
             return Err(format!(
                 "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.{}",
                 files(copied + renamed_n),
@@ -570,6 +602,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             same += 1;
             continue;
         }
+        let mut numbered_stem: Option<(String, Option<String>)> = None;
         let free = loop {
             let here = crate::backup::rel(into, &target);
             let there = stored(&target);
@@ -593,18 +626,13 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                                 .map_or(&here, String::as_str)
                         };
                         let folded = fold_case(actual_here);
-                        let owner = if is_card {
-                            card_map
-                                .get(actual_here)
-                                .cloned()
-                                .or_else(|| cards_fold.get(&folded).cloned())
-                                .or_else(|| Some(actual_here.to_string()))
+                        let (names, names_fold) = if is_card {
+                            (&card_map, &cards_fold)
                         } else {
-                            map.get(actual_here)
-                                .cloned()
-                                .or_else(|| renamed_fold.get(&folded).cloned())
-                                .or_else(|| phone_path(actual_here, &no_names))
+                            (&map, &renamed_fold)
                         };
+                        let owner =
+                            owner_lookup(is_card, actual_here, &folded, true, names, names_fold);
                         if owner.as_ref() == source_s.as_ref() {
                             match same_content(&from_side, &f.path, &into_side, &there) {
                                 Same::Yes => break false,
@@ -638,31 +666,23 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                                     return false;
                                 }
                                 let old_fold = fold_case(old_rel);
-                                let old_owner = if is_card {
-                                    card_map
-                                        .get(old_rel.as_str())
-                                        .cloned()
-                                        .or_else(|| cards_fold.get(&old_fold).cloned())
-                                        .or_else(|| Some(old_rel.clone()))
+                                let (names, names_fold) = if is_card {
+                                    (&card_map, &cards_fold)
                                 } else {
-                                    map.get(old_rel.as_str())
-                                        .cloned()
-                                        .or_else(|| renamed_fold.get(&old_fold).cloned())
-                                        .or_else(|| phone_path(old_rel, &no_names))
+                                    (&map, &renamed_fold)
                                 };
+                                let old_owner = owner_lookup(
+                                    is_card, old_rel, &old_fold, true, names, names_fold,
+                                );
                                 met_same || old_owner.as_ref() != source_s.as_ref()
                             })
                         });
-                        let owner = if is_card {
-                            card_map
-                                .get(here.as_str())
-                                .cloned()
-                                .or_else(|| cards_fold.get(&folded).cloned())
+                        let (names, names_fold) = if is_card {
+                            (&card_map, &cards_fold)
                         } else {
-                            map.get(here.as_str())
-                                .cloned()
-                                .or_else(|| renamed_fold.get(&folded).cloned())
+                            (&map, &renamed_fold)
                         };
+                        let owner = owner_lookup(is_card, &here, &folded, false, names, names_fold);
                         if !blocked
                             && (owner.is_none() || owner.as_ref() == source_s.as_ref() && !met_same)
                         {
@@ -672,9 +692,18 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 }
             }
             k += 1;
-            let stem = first.file_stem().unwrap_or_default().to_string_lossy();
-            target = first.with_file_name(match first.extension() {
-                Some(ext) => format!("{stem} ({k}).{}", ext.to_string_lossy()),
+            let (stem, ext) = numbered_stem.get_or_insert_with(|| {
+                (
+                    first
+                        .file_stem()
+                        .unwrap_or_default()
+                        .to_string_lossy()
+                        .into_owned(),
+                    first.extension().map(|e| e.to_string_lossy().into_owned()),
+                )
+            });
+            target = first.with_file_name(match ext {
+                Some(ext) => format!("{stem} ({k}).{ext}"),
                 None => format!("{stem} ({k})"),
             });
         };
@@ -685,7 +714,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let saved = end(&targets, &made, &map, &card_map);
+            let saved = end(&targets, made, &map, &card_map);
             let note = save_notes(saved.0, saved.1);
             let note = if note.is_empty() {
                 note
@@ -716,7 +745,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 (real_at, here)
             }
             Err(e) => {
-                let saved = end(&targets, &made, &map, &card_map);
+                let saved = end(&targets, made, &map, &card_map);
                 let note = save_notes(saved.0, saved.1);
                 let note = if note.is_empty() {
                     note
@@ -756,7 +785,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             }
         }
     }
-    let (names, sums) = end(&targets, &made, &map, &card_map);
+    let (names, sums) = end(&targets, made, &map, &card_map);
     let mut msg = format!(
         "Copied {}. {} {} already there.",
         files(copied + renamed_n),

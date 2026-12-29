@@ -21,7 +21,7 @@ use crate::restore::preview::{self, EXAMPLES, Part, Row};
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{
-    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_size,
+    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel, plain_size,
     same_contents,
 };
 use crate::words::{count, files, or_list, size, were};
@@ -363,10 +363,7 @@ fn scan(
             if !wanted {
                 continue;
             }
-            let plain_rel = f
-                .rel
-                .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
-                .unwrap_or(&f.rel);
+            let plain_rel = plain_rel(&f.rel);
             // First of all: an older copy of a damaged file goes back under this name too.
             let remote = match restore_destination(
                 &out.renamed,
@@ -793,12 +790,6 @@ fn leftovers(root: &Path, scan: &Scan, only: &HashSet<PathBuf>, jobs: &[Job]) ->
         .collect();
     found.sort();
     found
-}
-
-/// `path` inside the backup without `.pbenc`.
-fn plain_rel(path: &str) -> &str {
-    path.strip_suffix(&format!(".{}", crate::password::crypt::EXT)[..])
-        .unwrap_or(path)
 }
 
 /// True for a path in a phone storage that lies in an app folder (Android/data, Android/obb).

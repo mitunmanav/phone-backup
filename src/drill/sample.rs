@@ -146,13 +146,13 @@ mod tests {
         let mut paths: Vec<(String, u64)> = (0..500)
             .map(|i| (format!("files/DCIM/{i}.jpg"), 10))
             .collect();
-        paths.push(("files/Movies/trip.mp4".into(), 4_000_000_000));
+        paths.push(("files/DCIM/trip.mp4".into(), 4_000_000_000));
 
         for seed in 1..20 {
             assert!(
                 pick(&paths, seed)
                     .files
-                    .contains(&"files/Movies/trip.mp4".to_string())
+                    .contains(&"files/DCIM/trip.mp4".to_string())
             );
         }
     }

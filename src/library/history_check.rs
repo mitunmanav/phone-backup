@@ -5,7 +5,7 @@ use crate::disk::{BackupRoot, Inside};
 use crate::job::{Msg, par_map, stopped};
 use crate::library::history::{HISTORY, RUN, Replaced, record_changed, run_dir, try_runs};
 use crate::store::StoredFile;
-use crate::words::{count, files};
+use crate::words::files;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -163,10 +163,7 @@ pub fn verify_history(root: &Path, report: &dyn Fn(Msg)) -> HistoryCheck {
             found.lines.push(format!(
                 "Version {}: its record lists {} that would lead outside the backup, so {} left out.",
                 run.title(),
-                match run.bad_paths {
-                    1 => "1 file".to_string(),
-                    n => format!("{} files", count(n)),
-                },
+                files(run.bad_paths),
                 if run.bad_paths == 1 { "it was" } else { "they were" }
             ));
         }

@@ -79,13 +79,19 @@ pub fn tool_dirs() -> Vec<PathBuf> {
     tools_dir().into_iter().collect()
 }
 
+/// The user's data folder: `$XDG_DATA_HOME`, or `~/.local/share` when that is not set. A
+/// relative setting depends on where the app was started from, so it is not used.
+#[cfg(any(target_os = "linux", test))]
+pub(super) fn data_home(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("share")))
+}
+
 /// `$XDG_DATA_HOME/Phone Backup/tools`, or `~/.local/share/Phone Backup/tools` when that is not
 /// set. A relative setting depends on where the app was started from, so it is not used.
 #[cfg(any(target_os = "linux", test))]
 fn pick_data_tools_dir(env: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
-    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let data = set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("share")));
-    data.map(|d| d.join("Phone Backup").join("tools"))
+    data_home(env).map(|d| d.join("Phone Backup").join("tools"))
 }
 
 #[cfg(any(not(target_os = "linux"), test))]

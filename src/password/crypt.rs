@@ -109,7 +109,6 @@ pub const ARGON_P: u32 = 1;
 pub struct Key(Zeroizing<[u8; 32]>);
 
 impl Key {
-    /// A new random key.
     pub fn random() -> Key {
         Key(Zeroizing::new(random()))
     }

@@ -898,14 +898,7 @@ mod tests {
         for part in parts {
             let at = root.path().join(part);
             fs::create_dir_all(at.parent().unwrap()).unwrap();
-            let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
-            zip.start_file(
-                "AndroidManifest.xml",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            io::Write::write_all(&mut zip, b"manifest").unwrap();
-            zip.finish().unwrap();
+            write_installer(&at);
             checksums += &format!("{}  {part}\n", crate::backup::sha256(&at).unwrap());
         }
         fs::write(root.path().join(crate::backup::CHECKSUMS), checksums).unwrap();
@@ -947,14 +940,7 @@ mod tests {
     fn a_zip_with_a_manifest_opens_as_an_installer_and_text_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let apk = dir.path().join("base.apk");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&apk).unwrap());
-        zip.start_file(
-            "AndroidManifest.xml",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        io::Write::write_all(&mut zip, b"manifest").unwrap();
-        zip.finish().unwrap();
+        write_installer(&apk);
         let text = dir.path().join("split.apk");
         fs::write(&text, "not an installer").unwrap();
 
@@ -1244,6 +1230,18 @@ mod tests {
         crate::backup::sha256(&at).unwrap()
     }
 
+    /// Writes a minimal Android app installer (a zip holding a manifest) at `path`.
+    fn write_installer(path: &Path) {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        zip.start_file(
+            "AndroidManifest.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        io::Write::write_all(&mut zip, b"manifest").unwrap();
+        zip.finish().unwrap();
+    }
+
     struct SealedTemp(tempfile::TempDir);
 
     impl SealedTemp {
@@ -1470,14 +1468,7 @@ mod tests {
         let rel = "apps/com.a/base.apk";
         let at = root.path().join(rel);
         fs::create_dir_all(at.parent().unwrap()).unwrap();
-        let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
-        zip.start_file(
-            "AndroidManifest.xml",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        io::Write::write_all(&mut zip, b"manifest").unwrap();
-        zip.finish().unwrap();
+        write_installer(&at);
         let sum = crate::backup::sha256(&at).unwrap();
         let into = tempfile::tempdir().unwrap();
         let copy = into.path().join("0-base.apk");
