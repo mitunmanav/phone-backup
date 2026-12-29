@@ -343,7 +343,9 @@ pub(crate) fn is_junk(path: &str) -> bool {
         || (path.contains("/Android/data/") && path.contains("/cache/"))
         || (path.contains("/WhatsApp/Media/") && path.contains("/WhatsApp Stickers/"))
         // Phone Backup's own ID file, which a restore must never put on another phone.
-        || path.ends_with(&format!("/{}", tag::ON_PHONE))
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == tag::ON_PHONE)
 }
 
 /// What identifies the phone whose backup folder is chosen: its serial or MTP location, model,

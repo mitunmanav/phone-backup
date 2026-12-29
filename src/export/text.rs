@@ -210,7 +210,7 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             .chain(more.iter().copied())
             .collect::<Vec<_>>()
             .join("\n");
-        values(&text, keys)
+        values(&text, keys, &delimiters, last_delimiter.as_deref())
     };
     // The lines numbered for each row, in order, so each step looks only at its own row's lines:
     // looking through every candidate for each row slowed a 100,000-message phone to minutes.
@@ -220,30 +220,17 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             lines_for.push(i);
         }
     }
-    let mut starts: Vec<Option<usize>> = vec![None; count];
+    let mut rows: Vec<Option<Vec<String>>> = vec![None; count];
     let mut before = lines.len();
-    for want in (0..count).rev() {
-        let all = by_row.get(want).map_or(&[][..], Vec::as_slice);
-        let (numbered, _) = all.split_at(all.partition_point(|&i| i < before));
+    for (row, lines_for) in rows.iter_mut().rev().zip(by_row.iter().rev()) {
+        let (numbered, _) = lines_for.split_at(lines_for.partition_point(|&i| i < before));
         let Some(start) = numbered.iter().rev().copied().find(|&i| valid(i, before)) else {
             continue;
         };
-        if let Some(at) = starts.get_mut(want) {
-            *at = Some(start);
-        }
+        *row = record(start, before);
         before = start;
     }
-    (0..count)
-        .filter_map(|k| {
-            let start = starts.get(k).copied().flatten()?;
-            let end = starts
-                .iter()
-                .skip(k.saturating_add(1))
-                .find_map(|s| *s)
-                .unwrap_or(lines.len());
-            record(start, end)
-        })
-        .collect()
+    rows.into_iter().flatten().collect()
 }
 
 /// Keys whose values are never free text, so they are found from the record's end: text before
@@ -251,19 +238,25 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
 const FROM_END: [&str; 1] = ["rrule"];
 
 /// One record, "a=1, b=x, y" without its "Row: n ", as its values in `keys` order. NULL is "".
-fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
-    let (first, mut middle) = keys.split_first()?;
+/// `delimiters` are the `, key=` separators of the middle keys, and `last_delimiter` that of a
+/// key found from the end.
+fn values(
+    record: &str,
+    keys: &[&str],
+    delimiters: &[String],
+    last_delimiter: Option<&str>,
+) -> Option<Vec<String>> {
+    let (first, _) = keys.split_first()?;
     let mut rest = record.strip_prefix(*first)?.strip_prefix('=')?;
     let mut tail = None;
-    if let Some((last, before)) = middle.split_last()
-        && FROM_END.contains(last)
-    {
-        let (r, t) = rest.rsplit_once(&format!(", {last}="))?;
-        (rest, tail, middle) = (r, Some(t), before);
+    if let Some(last) = last_delimiter {
+        let (r, t) = rest.rsplit_once(last)?;
+        rest = r;
+        tail = Some(t);
     }
     let mut values = Vec::new();
-    for key in middle {
-        let (value, next) = rest.split_once(&format!(", {key}="))?;
+    for delimiter in delimiters {
+        let (value, next) = rest.split_once(delimiter.as_str())?;
         values.push(value);
         rest = next;
     }
@@ -316,12 +309,13 @@ pub fn people(text: &str) -> Vec<Person> {
         if value.is_empty() {
             continue;
         }
-        let entry = by_id
-            .entry(id)
-            .or_insert_with(|| (name.clone(), Vec::new()));
-        let field = (kind, value.clone());
-        if !entry.1.contains(&field) {
-            entry.1.push(field);
+        let entry = by_id.entry(id).or_insert_with(|| (name, Vec::new()));
+        if !entry
+            .1
+            .iter()
+            .any(|(k, v)| *k == kind && v.as_str() == value.as_str())
+        {
+            entry.1.push((kind, value));
         }
     }
     by_id.into_values().collect()
@@ -334,8 +328,11 @@ pub(crate) fn number_key(number: &str) -> String {
     let phone = number
         .chars()
         .all(|c| c.is_ascii_digit() || "+-(). ".contains(c));
+    if !phone {
+        return number.to_lowercase();
+    }
     let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
-    if !phone || digits.is_empty() {
+    if digits.is_empty() {
         return number.to_lowercase();
     }
     digits
@@ -355,7 +352,9 @@ pub(crate) fn names(contacts: &[Person]) -> BTreeMap<String, String> {
     for (name, fields) in contacts {
         for (kind, value) in fields {
             if *kind == "TEL" && !name.is_empty() {
-                names.entry(number_key(value)).or_insert(name.clone());
+                names
+                    .entry(number_key(value))
+                    .or_insert_with(|| name.clone());
             }
         }
     }

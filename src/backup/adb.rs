@@ -2,7 +2,7 @@
 
 use crate::backup::checksums::{
     Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
-    load_sum_file, read_sums, renamed_damage_note, save_renamed, unhashed, update_sums_before,
+    load_sum_file, renamed_damage_note, save_renamed, saved_or_read, unhashed, update_sums_before,
     update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
@@ -22,7 +22,7 @@ use crate::backup::{
 };
 use crate::disk::{
     BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, fold_case, free_on, name_count, safe_name,
-    stale_staging_note, write_whole,
+    stale_staging_note,
 };
 use crate::export::mms_tables;
 use crate::job::{
@@ -193,6 +193,22 @@ const NO_CARD_CHECK: &str =
 const NOT_MEASURED: &str =
     "The sizes on the phone could not be read. Unlock the phone and keep it unlocked.";
 
+/// Runs commands on `phone`, refusing to start or finish one when Stop was pressed or the
+/// phone went away: a reading cut short is never taken for a smaller size.
+fn ask_until_stopped(phone: &dyn Device) -> impl Fn(&str) -> Result<String, String> + '_ {
+    let ended = || match stopped() {
+        true => Err(JobError::Stopped.into()),
+        false => phone
+            .interrupted()
+            .map_or(Ok(()), |why| Err(String::from(why))),
+    };
+    move |cmd: &str| -> Result<String, String> {
+        ended()?;
+        let out = phone.shell(cmd).unwrap_or_default();
+        ended().map(|()| out)
+    }
+}
+
 /// What the phone holds, to show the size of each choice before a backup: every file as
 /// (path inside its storage, size) when `files` is true, and the total size of the installed
 /// apps. Without files it asks only for the apps, so no storage is listed. A reading the phone
@@ -200,17 +216,7 @@ const NOT_MEASURED: &str =
 /// `job::Cancel::enter`): a job that starts presses its Stop, which kills the phone command
 /// running and asks nothing more, so the phone is never read twice at once.
 pub fn read_sizes(phone: &dyn Device, files: bool) -> Result<(Vec<(String, u64)>, u64), String> {
-    let ended = || match stopped() {
-        true => Err(JobError::Stopped.into()),
-        false => phone
-            .interrupted()
-            .map_or(Ok(()), |why| Err(String::from(why))),
-    };
-    let ask = |cmd: &str| -> Result<String, String> {
-        ended()?;
-        let out = phone.shell(cmd).unwrap_or_default();
-        ended().map(|()| out)
-    };
+    let ask = ask_until_stopped(phone);
     let mut list = Vec::new();
     if files {
         let storages_said = ask(STORAGES)?;
@@ -248,17 +254,7 @@ fn tops_command(root: &str) -> String {
 /// not in any folder, as in `Pick::folders`. It takes a moment, where [`read_sizes`] reads the
 /// whole phone and can take minutes, so the folders can be chosen before their sizes are known.
 pub fn read_folders(phone: &dyn Device) -> Result<FolderList, String> {
-    let ended = || match stopped() {
-        true => Err(JobError::Stopped.into()),
-        false => phone
-            .interrupted()
-            .map_or(Ok(()), |why| Err(String::from(why))),
-    };
-    let ask = |cmd: &str| -> Result<String, String> {
-        ended()?;
-        let out = phone.shell(cmd).unwrap_or_default();
-        ended().map(|()| out)
-    };
+    let ask = ask_until_stopped(phone);
     let said = ask(STORAGES)?;
     let (found, checked) = storages(&|_| said.clone());
     if !checked {
@@ -583,12 +579,7 @@ pub(crate) fn next_folder_state(
 
 /// Saves the phone's Android ID `id` in its backup folder `root`, unless it is there already.
 fn mark(root: &Path, id: &str) -> std::io::Result<()> {
-    let path = root.at(&BackupRel::fixed(PHONE_ID));
-    if path.exists() {
-        return Ok(());
-    }
-    fs::create_dir_all(root)?;
-    write_whole(&path, format!("{id}\n").as_bytes())
+    tag::mark_file(root, &BackupRel::fixed(PHONE_ID), &format!("{id}\n"))
 }
 
 /// Adds `size` bytes to tile `k` of `tiles` (photos, videos, music, documents, other files,
@@ -1056,16 +1047,9 @@ pub fn adb_backup_prepared(
         .filter(|top| top == "apps" || pick.limits().is_empty())
         .collect();
     // Only for the run's record: sums that cannot be read note nothing as gone.
-    let read;
-    let sums = match &saved_sums {
-        Some(sums) => sums,
-        None => {
-            read = read_sums(&root);
-            &read
-        }
-    };
+    let sums = saved_or_read(&saved_sums, &root);
     let everything = seen_paths(listed, kept_lists, left_out.paths);
-    rec.gone(gone_from(&root, sums, &tops, &everything));
+    rec.gone(gone_from(&root, &sums, &tops, &everything));
     problems.extend(rec.finish());
 
     // The backup is done: the notice closes and the helper leaves the phone, unless the user
@@ -2124,7 +2108,7 @@ mod tests {
     fn at(root: &Path, path: &str) -> PathBuf {
         root.at(&BackupRel::new(path).unwrap())
     }
-    use crate::backup::checksums::sha256;
+    use crate::backup::checksums::{read_sums, sha256};
     use crate::backup::pull::tests::{FakePhone, job};
 
     /// A [`FakePhone`] that holds no ID file and keeps the one it is given.
@@ -2188,10 +2172,7 @@ mod tests {
             &self.serial
         }
         fn id(&self) -> String {
-            let mut ids = self.ids.lock().unwrap();
-            ids.pop_front()
-                .or_else(|| ids.back().cloned())
-                .unwrap_or_default()
+            self.ids.lock().unwrap().pop_front().unwrap_or_default()
         }
         fn android_id(&self) -> Option<String> {
             None
@@ -2353,66 +2334,35 @@ mod tests {
         }
     }
 
-    #[test]
-    fn pause_then_swap_does_not_write_the_id_file_on_the_other_phone() {
-        let dest = tempfile::tempdir().unwrap();
-        let phone = SwapPhone::new(Some("aaa111"), None);
+    /// Prepares a backup of `phone`, then pauses, swaps the phone for another, presses Stop and
+    /// runs the backup: returns its error after checking no ID was written to the other phone.
+    fn backup_stopped_after_swap(
+        dest: &Path,
+        phone: &SwapPhone,
+        answers: &[tag::FolderAnswer],
+    ) -> String {
         let cancel = crate::job::Cancel::new();
         let _job = cancel.enter();
-        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &[], &|_| {}).unwrap();
+        let prepared = prepare_backup(phone, "Pixel", dest, answers, &|_| {}).unwrap();
         cancel.pause(true);
         phone.swap();
         cancel.stop();
-        let err = match adb_backup_prepared(
-            &phone,
-            "Pixel",
-            dest.path(),
-            empty_pick(),
-            prepared,
-            &|_| {},
-        ) {
+        let err = match adb_backup_prepared(phone, "Pixel", dest, empty_pick(), prepared, &|_| {}) {
             Err(e) => e,
             Ok(_) => panic!("the backup wrote to the other phone"),
         };
         assert!(phone.put.lock().unwrap().is_empty(), "{err}");
-        assert_eq!(err, JobError::AnotherPhone.to_string());
+        err
     }
 
-    #[test]
-    fn pause_then_swap_does_not_write_the_id_file_early_on_the_other_phone() {
-        let dest = tempfile::tempdir().unwrap();
-        let phone = SwapPhone::new(None, None);
-        let cancel = crate::job::Cancel::new();
-        let _job = cancel.enter();
-        let answers = [tag::FolderAnswer {
-            phone: "adb-a".into(),
-            model: "Pixel".into(),
-            android_id: None,
-            phone_id: None,
-            folder: dest.path().join("Pixel_PHONEA"),
-            yes: false,
-        }];
-        let prepared = prepare_backup(&phone, "Pixel", dest.path(), &answers, &|_| {}).unwrap();
-        cancel.pause(true);
-        phone.swap();
-        cancel.stop();
-        let err = match adb_backup_prepared(
-            &phone,
-            "Pixel",
-            dest.path(),
-            empty_pick(),
-            prepared,
-            &|_| {},
-        ) {
-            Err(e) => e,
-            Ok(_) => panic!("the backup wrote to the other phone"),
-        };
-        assert!(phone.put.lock().unwrap().is_empty(), "{err}");
-        assert_eq!(err, JobError::AnotherPhone.to_string());
-    }
-
-    #[test]
-    fn pause_then_swap_does_not_put_the_id_file_back_on_the_other_phone() {
+    /// A tagged Pixel folder, its phone and a job watching it, ready for the identity checks.
+    fn watched_pixel() -> (
+        tempfile::TempDir,
+        PathBuf,
+        SwapPhone,
+        crate::job::Cancel,
+        crate::job::Entered,
+    ) {
         let dest = tempfile::tempdir().unwrap();
         let root = dest.path().join("Pixel_PHONEA");
         fs::create_dir_all(&root).unwrap();
@@ -2423,8 +2373,42 @@ mod tests {
         .unwrap();
         let phone = SwapPhone::new(Some("aaa111"), None);
         let cancel = crate::job::Cancel::new();
-        let _job = cancel.enter();
+        let entered = cancel.enter();
         crate::job::watch_phone(&phone);
+        (dest, root, phone, cancel, entered)
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_write_the_id_file_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(Some("aaa111"), None);
+
+        let err = backup_stopped_after_swap(dest.path(), &phone, &[]);
+
+        assert_eq!(err, JobError::AnotherPhone.to_string());
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_write_the_id_file_early_on_the_other_phone() {
+        let dest = tempfile::tempdir().unwrap();
+        let phone = SwapPhone::new(None, None);
+        let answers = [tag::FolderAnswer {
+            phone: "adb-a".into(),
+            model: "Pixel".into(),
+            android_id: None,
+            phone_id: None,
+            folder: dest.path().join("Pixel_PHONEA"),
+            yes: false,
+        }];
+
+        let err = backup_stopped_after_swap(dest.path(), &phone, &answers);
+
+        assert_eq!(err, JobError::AnotherPhone.to_string());
+    }
+
+    #[test]
+    fn pause_then_swap_does_not_put_the_id_file_back_on_the_other_phone() {
+        let (_dest, root, phone, cancel, _job) = watched_pixel();
         cancel.pause(true);
         *phone.android_id.lock().unwrap() = Some("bbb222".into());
         cancel.stop();
@@ -2435,18 +2419,7 @@ mod tests {
 
     #[test]
     fn pause_then_stop_on_the_same_phone_still_puts_the_id_file_back() {
-        let dest = tempfile::tempdir().unwrap();
-        let root = dest.path().join("Pixel_PHONEA");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join(crate::backup::tag::PHONE_TAG),
-            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        )
-        .unwrap();
-        let phone = SwapPhone::new(Some("aaa111"), None);
-        let cancel = crate::job::Cancel::new();
-        let _job = cancel.enter();
-        crate::job::watch_phone(&phone);
+        let (_dest, root, phone, cancel, _job) = watched_pixel();
         cancel.pause(true);
         cancel.stop();
         let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
@@ -2459,18 +2432,7 @@ mod tests {
 
     #[test]
     fn give_back_then_a_pause_still_sees_the_same_phone() {
-        let dest = tempfile::tempdir().unwrap();
-        let root = dest.path().join("Pixel_PHONEA");
-        fs::create_dir_all(&root).unwrap();
-        fs::write(
-            root.join(crate::backup::tag::PHONE_TAG),
-            format!("{}\nPixel\n", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-        )
-        .unwrap();
-        let phone = SwapPhone::new(Some("aaa111"), None);
-        let cancel = crate::job::Cancel::new();
-        let _job = cancel.enter();
-        crate::job::watch_phone(&phone);
+        let (_dest, root, phone, cancel, _job) = watched_pixel();
         let said = crate::backup::tag::give_back(&phone, "Pixel", &root);
         assert_eq!(said, Some(crate::backup::tag::ID_PUT_BACK));
         cancel.pause(true);

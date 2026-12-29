@@ -89,8 +89,11 @@ impl Scratch {
         sweep(temp, SystemTime::now());
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|e| std::io::Error::other(e.to_string()))?;
-        let random: String = random.iter().map(|b| format!("{b:02x}")).collect();
-        let name = format!("{PREFIX}{}-{random}", std::process::id());
+        let name = format!(
+            "{PREFIX}{}-{}",
+            std::process::id(),
+            crate::password::hex(&random)
+        );
         let dir = temp.at(&BackupRel::new(&name).ok_or(std::io::ErrorKind::InvalidInput)?);
         make_new_folder(&dir)?;
         Ok(Self {

@@ -9,14 +9,15 @@ pub(crate) type Parts = [u16; 6];
 
 /// Phone time in ms as "2026-10-31 14:05" in this computer's time zone; the raw text if it is not a time.
 pub(crate) fn when(ms: &str) -> String {
-    ms.parse().map_or(ms.to_string(), when_ms)
+    ms.parse().map_or_else(|_| ms.to_string(), when_ms)
 }
 
 /// [`when`] for a time already read as a number; the number itself if it is not a date.
 pub(crate) fn when_ms(ms: i64) -> String {
-    local(ms).map_or(ms.to_string(), |[y, mo, d, h, mi, _]| {
-        format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}")
-    })
+    local(ms).map_or_else(
+        || ms.to_string(),
+        |[y, mo, d, h, mi, _]| format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}"),
+    )
 }
 
 /// This computer's time zone as Windows gives it, None when it could not be read.
@@ -590,21 +591,6 @@ mod tests {
             assert_eq!(local(1_784_116_800_000), Some([2026, 7, 15, 14, 0, 0]));
             assert_eq!(pc_utc_offset_minutes_at(1_784_116_800), Some(120));
         }
-
-        /// The zone is asked for once while it is held, so an export does not ask for each time.
-        #[test]
-        fn the_zone_is_read_once_while_it_is_held() {
-            let reads = || ZONE_READS.with(std::cell::Cell::get);
-            let before = reads();
-            let held = hold_zone();
-            for ms in [0, 1_767_225_600_000] {
-                local(ms);
-            }
-            assert_eq!(reads() - before, 1);
-            drop(held);
-            local(0);
-            assert_eq!(reads() - before, 2);
-        }
     }
 
     #[test]
@@ -634,14 +620,17 @@ mod tests {
     }
 
     /// The zone is asked for once while it is held, so an export does not ask for each time.
-    #[cfg(windows)]
+    #[cfg(any(target_os = "linux", windows))]
     #[test]
     fn the_zone_is_read_once_while_it_is_held() {
         let reads = || ZONE_READS.with(std::cell::Cell::get);
         let before = reads();
         let held = hold_zone();
         for ms in [0, 1_767_225_600_000, 1_782_864_000_000] {
+            #[cfg(windows)]
             assert!(local(ms).is_some());
+            #[cfg(target_os = "linux")]
+            let _ = local(ms);
         }
         assert_eq!(reads() - before, 1);
         drop(held);

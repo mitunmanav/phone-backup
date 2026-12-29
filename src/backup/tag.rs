@@ -56,10 +56,7 @@ pub(crate) fn answer(said: &str) -> Option<Option<String>> {
 
 /// A new ID: 32 random hex digits.
 pub(crate) fn new_tag() -> String {
-    crypt::random::<16>()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect()
+    crate::password::hex(&crypt::random::<16>())
 }
 
 /// `text` as an ID, when it is one: 32 hex digits, around which spaces and line ends are left.
@@ -375,15 +372,25 @@ pub(crate) fn give_back(phone: &dyn Device, model: &str, root: &Path) -> Option<
     Some(ID_PUT_BACK)
 }
 
-/// Saves the ID `tag` and the phone's `model` in its backup folder `root`, unless it holds an
-/// ID already.
-pub(crate) fn mark(root: &Path, tag: &str, model: &str) -> std::io::Result<()> {
-    let path = root.at(&BackupRel::fixed(PHONE_TAG));
+/// Saves `text` in the backup file `name` of `root`, unless it is there already. The name is
+/// checked as a path inside a backup, so it can never lead out of `root`.
+pub(crate) fn mark_file(root: &Path, name: &BackupRel, text: &str) -> std::io::Result<()> {
+    let path = root.at(name);
     if path.exists() {
         return Ok(());
     }
     fs::create_dir_all(root)?;
-    write_whole(&path, format!("{tag}\n{model}\n").as_bytes())
+    write_whole(&path, text.as_bytes())
+}
+
+/// Saves the ID `tag` and the phone's `model` in its backup folder `root`, unless it holds an
+/// ID already.
+pub(crate) fn mark(root: &Path, tag: &str, model: &str) -> std::io::Result<()> {
+    mark_file(
+        root,
+        &BackupRel::fixed(PHONE_TAG),
+        &format!("{tag}\n{model}\n"),
+    )
 }
 
 #[cfg(test)]

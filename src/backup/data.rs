@@ -281,7 +281,7 @@ fn save_attachments(
             return out;
         }
     };
-    let before = list.clone();
+    let mut before: HashMap<u64, Option<SavedPart>> = HashMap::new();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
     match fs::read_dir(dir) {
         Ok(entries) => {
@@ -375,21 +375,25 @@ fn save_attachments(
             out.written.push(at.clone());
         }
         out.held.push(at);
-        list.insert(
-            id,
-            SavedPart {
-                mid: mid.to_string(),
-                date: date.to_string(),
-                size: bytes.len() as u64,
-                file: file.into_owned(),
-            },
-        );
+        let part = SavedPart {
+            mid: mid.to_string(),
+            date: date.to_string(),
+            size: bytes.len() as u64,
+            file: file.into_owned(),
+        };
+        if list.get(&id) != Some(&part) {
+            let prev = list.insert(id, part);
+            before.entry(id).or_insert(prev);
+        }
     }
     if out.stop.is_none() && total > 0 {
         saving(total, total);
     }
     // Also after a Stop: the list must name the files saved so far.
-    if list != before {
+    if before
+        .iter()
+        .any(|(id, prev)| list.get(id) != prev.as_ref())
+    {
         match keep_data(rec, &list_path, &parts_text(&list)) {
             Ok(at) => out.written.push(at),
             Err(_) => out.all_saved = false,
@@ -1021,6 +1025,20 @@ mod tests {
         assert!(listed);
     }
 
+    /// Saves message 9's part 1 with "new photo", replacing the saved copy, and finishes `rec`.
+    fn save_new_photo(dir: &Path, rec: Recorder) {
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        save_attachments(
+            parts,
+            MMS,
+            dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &|_, _| {},
+        );
+        rec.finish();
+    }
+
     #[test]
     fn an_older_version_gives_the_attachment_listed_then() {
         let root = tempfile::tempdir().unwrap();
@@ -1029,16 +1047,7 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         Recorder::named(root.path(), "r1", 1).finish();
         let rec = Recorder::named(root.path(), "r2", 2);
-        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
-        rec.finish();
+        save_new_photo(&dir, rec);
         let first = crate::library::as_of(root.path(), "r1").unwrap();
 
         let (files, _) = saved_attachments(root.path(), Some(&first));
@@ -1052,17 +1061,8 @@ mod tests {
     fn the_replaced_attachment_goes_to_history() {
         let (root, dir, rec) = backup();
         saved_before(&dir, "old photo", "4", "100");
-        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
-        rec.finish();
+        save_new_photo(&dir, rec);
 
         let runs = crate::library::runs(root.path());
         let kept: Vec<&str> = runs[0].replaced.iter().map(|r| r.path.as_str()).collect();

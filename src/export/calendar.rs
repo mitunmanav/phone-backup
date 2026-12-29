@@ -48,12 +48,7 @@ pub(crate) struct Event {
 pub(crate) fn checked_events(text: &str, json: Option<&str>) -> Option<Vec<Event>> {
     match json.filter(|j| !j.is_empty()) {
         Some(json) => items(json, text).map(|items| items.iter().map(from_item).collect()),
-        None => Some(
-            rows(text, &EVENT_KEYS)
-                .iter()
-                .map(|r| from_row(r))
-                .collect(),
-        ),
+        None => Some(rows(text, &EVENT_KEYS).into_iter().map(from_row).collect()),
     }
 }
 
@@ -65,18 +60,15 @@ fn items(json: &str, text: &str) -> Option<Vec<Value>> {
         })
 }
 
-fn from_row(row: &[String]) -> Event {
-    let [title, start, end, all_day, place, about, rrule] = row else {
-        return Event::default();
-    };
+fn from_row([title, start, end, all_day, place, about, rrule]: [String; 7]) -> Event {
     Event {
-        title: title.clone(),
-        start: start.clone(),
-        end: end.clone(),
+        title,
+        start,
+        end,
         all_day: all_day == "1",
-        place: place.clone(),
-        about: about.clone(),
-        rrule: rrule.clone(),
+        place,
+        about,
+        rrule,
         ..Event::default()
     }
 }
@@ -111,7 +103,8 @@ pub fn fuzz_calendar(input: &str) {
         Some((text, json)) => (text, Some(json)),
         None => (input, None),
     };
-    // As the export reads it: without calendar.json when it does not fit.
+    // The text alone too, as a backup without calendar.json reads it, so the fuzzer reaches
+    // those inputs; the export keeps its earlier calendar when a JSON does not fit.
     let events = checked_events(text, json)
         .or_else(|| checked_events(text, None))
         .unwrap_or_default();
@@ -121,7 +114,8 @@ pub fn fuzz_calendar(input: &str) {
 /// Android's event length ("P3600S", "PT1H", "P1D", "P1W") in ms. Android writes seconds
 /// without the "T" the standard asks for, so "M" after either is minutes.
 pub(crate) fn duration_ms(text: &str) -> Option<i64> {
-    let rest = text.trim().strip_prefix('+').unwrap_or(text.trim());
+    let trimmed = text.trim();
+    let rest = trimmed.strip_prefix('+').unwrap_or(trimmed);
     let rest = rest.strip_prefix('P')?;
     let (mut total, mut number, mut any) = (0i64, String::new(), false);
     for c in rest.chars() {
@@ -262,16 +256,12 @@ fn uid(e: &Event) -> String {
         h.update(part.as_bytes());
         h.update([0]);
     }
-    let hex: String = h
-        .finalize()
-        .iter()
-        .take(12)
-        .map(|b| format!("{b:02x}"))
-        .collect();
+    let digest: [u8; 32] = h.finalize().into();
+    let hex = crate::password::hex(digest.get(..12).unwrap_or(&digest));
     format!("{hex}@phone-backup")
 }
 
-/// `uid`, or `uid` with "-2", "-3"... when another event in this file already has it.
+/// `uid`, or "2-uid", "3-uid"... when another event in this file already has it.
 fn unique(seen: &mut HashSet<String>, uid: String) -> String {
     let mut n: usize = 1;
     let mut candidate = uid.clone();

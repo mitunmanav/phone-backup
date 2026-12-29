@@ -112,10 +112,10 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
             }
         })
         .collect();
-    contacts.sort_by_key(|c| c[0].to_lowercase());
+    contacts.sort_by_cached_key(|c| c[0].to_lowercase());
 
     let mut calls = calls(&read("call_log.txt")?, &names);
-    calls.sort_by_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
+    calls.sort_by_cached_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
     let calls: Vec<[String; 2]> = call_rows(&calls)
         .map(|[date, number, name, kind, duration]| {
             let title = match who(&number, &name) {
@@ -134,7 +134,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     let note = events.is_none().then(|| DAMAGED_CALENDAR.to_string());
     let mut events = events.unwrap_or_default();
     events.retain(|e| !e.hidden);
-    events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
+    events.sort_by_cached_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
@@ -227,10 +227,14 @@ pub(crate) fn picture_messages(
 /// [title, "2026-10-31 14:05, place, Repeats, description"], on one line.
 pub(crate) fn event_row(e: &Event) -> [String; 2] {
     // All-day events are stored as UTC midnights, so local time could show the day before.
-    let date = e.start.parse().ok().and_then(utc).filter(|_| e.all_day);
-    let start = date.map_or(when(&e.start), |[y, m, d, ..]| {
-        format!("{y}-{m:02}-{d:02}, all day")
-    });
+    let start = if e.all_day {
+        e.start.parse().ok().and_then(utc).map_or_else(
+            || when(&e.start),
+            |[y, m, d, ..]| format!("{y}-{m:02}-{d:02}, all day"),
+        )
+    } else {
+        when(&e.start)
+    };
     let about = e.about.split_whitespace().collect::<Vec<_>>().join(" ");
     let repeats = if e.rrule.is_empty() { "" } else { "Repeats" };
     let details = [start.as_str(), &e.place, repeats, &about]

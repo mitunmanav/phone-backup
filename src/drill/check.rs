@@ -266,7 +266,7 @@ fn read_back_inside(
 fn copy_reads_whole(copy: &Path, want: &str, stop: &dyn Fn() -> bool) -> bool {
     plain_sha256_until(copy, stop)
         .ok()
-        .is_some_and(|read| hex_text(&read).eq_ignore_ascii_case(want))
+        .is_some_and(|read| crate::password::hex(&read).eq_ignore_ascii_case(want))
 }
 
 /// Checks the made copy at `copy` against the backup's file at `path`, whose checksum line is
@@ -310,13 +310,8 @@ fn check_copy(
 fn whole_in_backup(inside: &Inside, path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> bool {
     plain_sha256_inside_until(inside, path, stop)
         .ok()
-        .is_some_and(|own| hex_text(&own).eq_ignore_ascii_case(sum))
+        .is_some_and(|own| crate::password::hex(&own).eq_ignore_ascii_case(sum))
         && own_sum_inside_until(inside, path, Some(sum), stop).is_some()
-}
-
-/// SHA-256 bytes as 64 lower-case hex digits, as `checksums.sha256` holds them.
-fn hex_text(hash: &[u8; 32]) -> String {
-    hash.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// What an error from making the test copy says about the backup. [`read_back`] turns Missing

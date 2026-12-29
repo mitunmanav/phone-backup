@@ -804,6 +804,39 @@ impl Drop for Staged {
     }
 }
 
+/// A test process that runs until dropped, then is killed and reaped, even when an assertion
+/// panics first. Used by the staging and pull-folder tests as another live process.
+#[cfg(test)]
+pub(crate) struct LiveChild {
+    child: std::process::Child,
+}
+
+#[cfg(test)]
+impl LiveChild {
+    /// Starts a process that waits until its input closes: `cmd` on Windows, `cat` elsewhere.
+    pub(crate) fn start() -> Self {
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self { child }
+    }
+
+    /// The process number, for staging or pull-folder names.
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -996,11 +1029,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         // Another process that runs until its input closes.
-        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let other = LiveChild::start();
         let live = [
             format!(".phone-backup-{}-0.part", other.id()),
             format!(".phone-backup-write-{}-0.part", other.id()),
@@ -1011,8 +1040,6 @@ mod tests {
         }
 
         let left = remove_stale_staging(dir.path());
-        let _ = other.kill();
-        let _ = other.wait();
 
         assert!(left.is_empty(), "{left:?}");
         assert!(live.iter().all(|name| at(name).exists()));
@@ -1024,11 +1051,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         // A running process that took the number of the one that crashed.
-        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let other = LiveChild::start();
         let old = at(&format!(".phone-backup-{}-0.part", other.id()));
         let fresh = at(&format!(".phone-backup-{}-1.part", other.id()));
         fs::write(&old, "x").unwrap();
@@ -1043,8 +1066,6 @@ mod tests {
             .unwrap();
 
         let left = remove_stale_staging(dir.path());
-        let _ = other.kill();
-        let _ = other.wait();
 
         assert!(left.is_empty(), "{left:?}");
         assert!(!old.exists());

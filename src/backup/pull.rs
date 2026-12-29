@@ -869,11 +869,15 @@ pub(crate) mod tests {
         new
     }
 
-    /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
-    /// or an unplugged one makes it: a flush among them. Each file is then its older copy or
-    /// the whole new one, and only a file the pull says arrived is new.
-    #[test]
-    fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+    /// Runs `operation` with a fault at every step, alone or with every step after it, as a
+    /// full drive or an unplugged one makes it. Each file is then its older copy or the whole
+    /// new one, only a file the operation says arrived is new, and a clean run stops after
+    /// `steps` steps with every file new. `check` sees each cut-off run.
+    fn cut_off_every_step(
+        operation: impl Fn(&Path) -> Pulled,
+        steps: usize,
+        mut check: impl FnMut(crate::disk::After, usize, &str),
+    ) {
         use crate::disk::{After, cut_off};
         for after in [After::Works, After::Fails] {
             for n in 0.. {
@@ -882,34 +886,28 @@ pub(crate) mod tests {
                 four_old(root);
                 let at = format!("step {n}, {after:?}");
 
-                let (got, cut) = cut_off(n, after, || pull_four(root));
+                let (got, cut) = cut_off(n, after, || operation(root));
 
                 let new = each_old_or_whole_and_new(root, &at);
                 assert_eq!(new, got.arrived.len(), "{at}");
                 assert!(!pulling(root).exists(), "{at}");
                 if !cut {
                     assert_eq!(new, FOUR.len());
-                    // A flush and a rename for each file.
-                    assert_eq!(n, 2 * FOUR.len());
+                    assert_eq!(n, steps, "{at}");
                     break;
                 }
-                if after == After::Works {
-                    assert_eq!(new, FOUR.len() - 1, "{at}");
-                }
+                check(after, new, &at);
             }
         }
     }
 
-    /// A pull killed at any step, as a crash would end it: each file is its older copy or the
-    /// whole new one, and the next backup removes the staging folder it left.
-    #[test]
-    fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        let app = crate::disk::Killable::new(
-            "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
-            |root| {
-                pull_four(root);
-            },
-        );
+    /// Kills `operation` in a process of its own at every step, as a crash would end it: each
+    /// file is its older copy or the whole new one, and the next backup removes the staging
+    /// folder it left. A clean run stops after `steps` steps with every file new.
+    fn killed_at_every_step(operation: impl Fn(&Path) -> Pulled, steps: usize, test: &'static str) {
+        let app = crate::disk::Killable::new(test, |root| {
+            let _ = operation(root);
+        });
         for n in 0.. {
             let dir = tempfile::tempdir().unwrap();
             let root = dir.path();
@@ -927,10 +925,33 @@ pub(crate) mod tests {
             assert!(left.is_empty(), "step {n}: {left:?}");
             if !killed {
                 assert_eq!(new, FOUR.len());
-                assert_eq!(n, 2 * FOUR.len());
+                assert_eq!(n, steps);
                 break;
             }
         }
+    }
+
+    /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
+    /// or an unplugged one makes it: a flush among them. Each file is then its older copy or
+    /// the whole new one, and only a file the pull says arrived is new.
+    #[test]
+    fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        cut_off_every_step(pull_four, 2 * FOUR.len(), |after, new, at| {
+            if after == crate::disk::After::Works {
+                assert_eq!(new, FOUR.len() - 1, "{at}");
+            }
+        });
+    }
+
+    /// A pull killed at any step, as a crash would end it: each file is its older copy or the
+    /// whole new one, and the next backup removes the staging folder it left.
+    #[test]
+    fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        killed_at_every_step(
+            pull_four,
+            2 * FOUR.len(),
+            "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+        );
     }
 
     /// The same for small files that come in one `tar` stream: each step of the pull fails in
@@ -939,59 +960,17 @@ pub(crate) mod tests {
     /// arrived is new. A copy that a failed step spoiled is made again alone.
     #[test]
     fn a_streamed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        use crate::disk::{After, cut_off};
-        for after in [After::Works, After::Fails] {
-            for n in 0.. {
-                let dir = tempfile::tempdir().unwrap();
-                let root = dir.path();
-                four_old(root);
-                let at = format!("step {n}, {after:?}");
-
-                let (got, cut) = cut_off(n, after, || pull_four_streamed(root));
-
-                let new = each_old_or_whole_and_new(root, &at);
-                assert_eq!(new, got.arrived.len(), "{at}");
-                assert!(!pulling(root).exists(), "{at}");
-                if !cut {
-                    assert_eq!(new, FOUR.len());
-                    // A new file, a flush and a rename for each file.
-                    assert_eq!(n, 3 * FOUR.len());
-                    break;
-                }
-            }
-        }
+        cut_off_every_step(pull_four_streamed, 3 * FOUR.len(), |_, _, _| {});
     }
 
     /// The same, killed at any step as a crash would end it.
     #[test]
     fn a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        let app = crate::disk::Killable::new(
+        killed_at_every_step(
+            pull_four_streamed,
+            3 * FOUR.len(),
             "backup::pull::tests::a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
-            |root| {
-                pull_four_streamed(root);
-            },
         );
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            four_old(root);
-
-            let killed = app.run(n, root);
-
-            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
-            crate::backup::local::remove_stale_pulling(root);
-            let left: Vec<_> = fs::read_dir(root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .filter(|n| n != "files" && n != "kept")
-                .collect();
-            assert!(left.is_empty(), "step {n}: {left:?}");
-            if !killed {
-                assert_eq!(new, FOUR.len());
-                assert_eq!(n, 3 * FOUR.len());
-                break;
-            }
-        }
     }
 
     /// A [`FakePhone`] that says on `pulled` each time a pull has ended.
