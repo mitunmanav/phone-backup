@@ -1801,6 +1801,27 @@ mod tests {
     }
 
     #[test]
+    fn the_helper_declares_every_sms_app_permission() {
+        let manifest = include_str!("../../companion/src/main/AndroidManifest.xml");
+        // The six permissions of Android's SMS role (roles.xml); SmsApplication's
+        // DEFAULT_APP_EXCLUSIVE_APPOPS checks all but RECEIVE_MMS (plus WRITE_SMS from the role).
+        for name in [
+            "READ_SMS",
+            "RECEIVE_SMS",
+            "RECEIVE_MMS",
+            "RECEIVE_WAP_PUSH",
+            "SEND_SMS",
+            "READ_CELL_BROADCASTS",
+        ] {
+            let wanted = format!("<uses-permission android:name=\"android.permission.{name}\" />");
+            assert!(
+                manifest.lines().any(|line| line.trim() == wanted),
+                "AndroidManifest.xml does not declare {wanted}"
+            );
+        }
+    }
+
+    #[test]
     fn the_helper_is_started_the_way_its_android_wants() {
         assert_eq!(start_verb("23\n"), "startservice");
         assert_eq!(start_verb("26\n"), "start-foreground-service");

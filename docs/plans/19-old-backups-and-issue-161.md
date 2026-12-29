@@ -212,10 +212,14 @@ builds such as LineageOS. D1 finds out.
 then a restore adds messages and the test finds them on the phone. If it passes today, stop: the
 cause is then only on some phones, and the plan is looked at again before any change.
 
-**D2. The fix.** `<uses-permission android:name="android.permission.RECEIVE_WAP_PUSH" />` in the
-helper's manifest, and its `versionCode` from 10 to 11. Nothing else in the helper changes.
+**D2. The fix.** `RECEIVE_WAP_PUSH`, `SEND_SMS` and `READ_CELL_BROADCASTS` in the helper's
+manifest, and its `versionCode` from 10 to 12. Android's `SmsApplication.DEFAULT_APP_EXCLUSIVE_APPOPS`
+check requires those three alongside `READ_SMS`, `RECEIVE_SMS` and the role-granted `WRITE_SMS` op;
+with `RECEIVE_MMS` already declared, the helper has all six permissions of Android's SMS role
+(`roles.xml`). Nothing else in the helper changes; the extra permissions are never requested at
+runtime.
 
-**D3. Helpers already on phones.** A helper of 10 or lower, kept between backups or left as the
+**D3. Helpers already on phones.** A helper of 11 or lower, kept between backups or left as the
 messages app by a restore that failed like this one, is installed over: `put_for` gives `Over` for an
 older version, also when its reading permissions are granted (a test says so). On the emulator: an
 install over keeps the helper as the messages app, and a restore then goes on. `reads_granted` stays
@@ -233,23 +237,23 @@ asked to switch back. A made-up phone test: the helper says no, the list names i
 emulator with the helper as the messages app, and found on the phone, as part of Part C.
 
 Must stay true: the helper asks the user before it becomes the messages app, and hands the role
-back at the end. When the version branches on GitHub join, each needs the manifest line, and its
-own helper `versionCode` must stay above every older one. Done when the tester of #191 says the
-messages came back; until then the reply says "should be fixed".
+back at the end. When the version branches on GitHub join, each needs the three manifest lines
+(`RECEIVE_WAP_PUSH`, `SEND_SMS`, `READ_CELL_BROADCASTS`), and its own helper `versionCode` must
+stay above every older one. Done when the tester of #191 says the messages came back; until then
+the reply says "should be fixed".
 
-## Where it stands (28 December 2026)
+## Where it stands (29 December 2026)
 
-Done, with all local tests passing (including `cargo medium` and the WSL helper v11 build): the
+Done, with all local tests passing (including `cargo medium` and the WSL helper v12 build): the
 samples, the tests that take them through 2.2, all of Part A (#161), all of Part B (including B3,
-whose test is no longer skipped), review fixes 1–4, and Part D (#191 helper `RECEIVE_WAP_PUSH` at
-version 11, `switch_back_to` / `holds_sms_role`, fake-phone test, and the `on_phone` emulator tests
-for D1, D3 and D5). An independent review found 10 real defects across those fixes; all 10 are
-fixed and covered by tests.
+whose test is no longer skipped), review fixes 1–4, and Part D (#191 helper `RECEIVE_WAP_PUSH`,
+`SEND_SMS` and `READ_CELL_BROADCASTS` at version 12, `switch_back_to` / `holds_sms_role`,
+fake-phone test, and the `on_phone` emulator tests for D1, D3 and D5). An independent review found
+10 real defects across those fixes; all 10 are fixed and covered by tests.
 
-Not tried yet: pushing to GitHub so Linux CI and the Android 6 and 14 emulators run (including D1,
-D3 and D5 for #191, and the Linux part of A6), a real download by "Get adb", the display settings
-button and the changed command for the list of folders on a real phone, and a final 2.1.2
-going-back run before merging to Development.
+Not tried yet: pushing v12 to GitHub so Linux CI and the Android 6 and 14 emulators run on it (v11
+passed both on `dev/2.2.0`), a real download by "Get adb", the display settings button and the
+changed command for the list of folders on a real phone, and a final 2.1.2 going-back run.
 
 Also there: tests of Transfer, of a backup by itself and of File transfer mode for all five releases
 (2.0.0 to 2.1.0 written by hand). 2.1.2 was run once on backups that today's code went on with: it lists,

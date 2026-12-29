@@ -13,6 +13,9 @@
     <uses-permission android:name="android.permission.RECEIVE_SMS" />
     <uses-permission android:name="android.permission.RECEIVE_MMS" />
     <uses-permission android:name="android.permission.RECEIVE_WAP_PUSH" />
+    <!-- SmsApplication's default-SMS check requires these; the helper never sends texts or reads emergency alerts. -->
+    <uses-permission android:name="android.permission.SEND_SMS" />
+    <uses-permission android:name="android.permission.READ_CELL_BROADCASTS" />
 
     <!-- Lets sms_role name the phone's messages app. -->
     <queries>
