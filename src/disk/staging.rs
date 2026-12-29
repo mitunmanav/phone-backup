@@ -664,35 +664,42 @@ pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
         rustix::fs::RenameFlags::NOREPLACE,
     ) {
         Ok(()) => Ok(()),
-        Err(e) if e == rustix::io::Errno::EXIST => {
-            Err(io::Error::from_raw_os_error(e.raw_os_error()))
-        }
-        Err(e)
-            if matches!(
-                e,
-                rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP
-            ) =>
-        {
+        Err(e @ rustix::io::Errno::EXIST) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
             match fs::hard_link(from, to) {
                 Ok(()) => fs::remove_file(from),
                 Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
                 // A filesystem such as FUSE may support neither: claim `to` as a new empty
-                // file, then rename over it, removing the claim if the rename fails.
-                Err(_) => {
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create_new(true)
-                        .open(to)?;
-                    if let Err(e) = fs::rename(from, to) {
-                        let _ = fs::remove_file(to);
-                        return Err(e);
-                    }
-                    Ok(())
-                }
+                // file or folder, then rename over it, removing the claim if the rename fails.
+                Err(_) => claim_and_rename(from, to),
             }
         }
         Err(e) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
     }
+}
+
+/// Claims `to` as a new empty file or folder, then renames `from` over it, removing the claim
+/// if the rename fails.
+#[cfg(target_os = "linux")]
+fn claim_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    let is_dir = fs::symlink_metadata(from)?.is_dir();
+    if is_dir {
+        fs::create_dir(to)?;
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+    }
+    if let Err(e) = fs::rename(from, to) {
+        let _ = if is_dir {
+            fs::remove_dir(to)
+        } else {
+            fs::remove_file(to)
+        };
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
@@ -818,6 +825,43 @@ mod tests {
             fs::metadata(&page).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claiming_a_free_name_moves_a_folder_or_a_file_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), b"data").unwrap();
+        let moved_folder = dir.path().join("moved-folder");
+        claim_and_rename(&folder, &moved_folder).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read(moved_folder.join("inside.txt")).unwrap(), b"data");
+
+        let file = dir.path().join("file.txt");
+        fs::write(&file, b"old").unwrap();
+        let moved_file = dir.path().join("moved-file.txt");
+        claim_and_rename(&file, &moved_file).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read(&moved_file).unwrap(), b"old");
+
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"new").unwrap();
+        let taken = dir.path().join("taken.txt");
+        fs::write(&taken, b"keep").unwrap();
+        let err = claim_and_rename(&source, &taken).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+
+        let source_folder = dir.path().join("source-folder");
+        fs::create_dir(&source_folder).unwrap();
+        let taken_folder = dir.path().join("taken-folder");
+        fs::create_dir(&taken_folder).unwrap();
+        let err = claim_and_rename(&source_folder, &taken_folder).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(source_folder.exists());
     }
 
     #[test]
