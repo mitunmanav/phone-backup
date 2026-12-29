@@ -328,6 +328,11 @@ fn save_attachments(
             .map(|_| form);
         if let Some(there) = held {
             out.held.push(there.clone());
+            for other in by_id.get(&id).into_iter().flatten() {
+                if !same_alias(other, &plain, &sealed) && rec.move_old(other).is_err() {
+                    out.all_saved = false;
+                }
+            }
             continue;
         }
         let said = match read(id) {
@@ -351,8 +356,8 @@ fn save_attachments(
         };
         // Files of an earlier message that had this part id leave the latest folder.
         for other in by_id.get(&id).into_iter().flatten() {
-            if *other != plain && *other != sealed {
-                let _ = rec.move_old(other);
+            if !same_alias(other, &plain, &sealed) && rec.move_old(other).is_err() {
+                out.all_saved = false;
             }
         }
         if written {
@@ -388,6 +393,20 @@ pub fn sums_lost(e: &std::io::Error) -> String {
     format!(
         "The checksum file could not be saved ({e}), so Verify may report this backup's new files as problems."
     )
+}
+
+/// True when `other` is the part's own plain or sealed file, even under another spelling of its
+/// name that reaches the same file on disk, as a change of letter case does on Windows.
+fn same_alias(other: &Path, plain: &Path, sealed: &Path) -> bool {
+    if other == plain || other == sealed {
+        return true;
+    }
+    let Ok(id) = crate::disk::file_id(other) else {
+        return false;
+    };
+    [plain, sealed]
+        .iter()
+        .any(|&path| crate::disk::file_id(path).is_ok_and(|own| own == id))
 }
 
 /// One line of the listing of picture message parts.
@@ -787,6 +806,58 @@ mod tests {
     }
 
     #[test]
+    fn another_name_of_the_same_part_is_not_moved_into_history() {
+        let (_root, dir, rec) = backup();
+        saved_before(&dir, "saved before", "4", "100");
+        let alias = dir.join("1_alias.jpg");
+        crate::disk::link(&dir.join("1_a.jpg"), &alias).unwrap();
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        let got = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec.finish();
+
+        assert!(got.all_saved);
+        assert!(alias.exists());
+        assert_eq!(fs::read_to_string(alias).unwrap(), "saved before");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_differing_only_in_letter_case_is_the_same_part_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("1_a.jpg");
+        fs::write(&plain, "photo").unwrap();
+        let alias = dir.path().join("1_A.JPG");
+        assert!(same_alias(
+            &alias,
+            &plain,
+            &dir.path().join("1_a.jpg.pbenc")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_differing_in_letter_case_are_different_parts_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("1_a.jpg");
+        let other = dir.path().join("1_A.JPG");
+        fs::write(&plain, "photo").unwrap();
+        fs::write(&other, "other").unwrap();
+        assert!(!same_alias(
+            &other,
+            &plain,
+            &dir.path().join("1_a.jpg.pbenc")
+        ));
+    }
+
+    #[test]
     fn an_unchanged_part_is_not_read_again() {
         let (_root, dir, rec) = backup();
         saved_before(&dir, "saved before", "4", "100");
@@ -997,6 +1068,66 @@ mod tests {
         assert!(got.all_saved);
         assert!(!dir.join("1_old.jpg").exists());
         assert!(dir.join("1_a.jpg").exists());
+    }
+
+    #[test]
+    fn a_stale_attachment_that_cannot_be_moved_is_not_all_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mms = root.join("data/mms");
+        fs::create_dir_all(&mms).unwrap();
+        fs::create_dir_all(root.join("history")).unwrap();
+        fs::write(root.join("history/r1"), "not a folder").unwrap();
+        fs::write(mms.join("1_old.jpg"), "old photo").unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, MMS, &mms, &rec, &|_| Ok(whole(b"new")), &|_, _| {});
+        rec.finish();
+
+        assert!(!got.all_saved);
+        assert!(mms.join("1_old.jpg").exists());
+        assert_eq!(fs::read_to_string(mms.join("1_a.jpg")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_held_attachment_still_moves_stale_ones_out_of_the_latest_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data/mms");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.path().join("history")).unwrap();
+        saved_before(&dir, "saved before", "4", "100");
+        fs::write(dir.join("1_old.jpg"), "stale").unwrap();
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        fs::write(root.path().join("history/r1"), "not a folder").unwrap();
+        let rec1 = Recorder::named(root.path(), "r1", 1);
+
+        let first = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec1,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec1.finish();
+
+        assert!(!first.all_saved);
+        assert!(dir.join("1_old.jpg").exists());
+        let rec2 = Recorder::named(root.path(), "r2", 2);
+        let second = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec2,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec2.finish();
+
+        assert!(second.all_saved);
+        assert!(!dir.join("1_old.jpg").exists());
+        assert!(root.path().join("history/r2/data/mms/1_old.jpg").exists());
     }
 
     #[test]

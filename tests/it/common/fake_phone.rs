@@ -1684,11 +1684,15 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         return publish(s, line);
     }
     if line.contains("echo DEL:") {
-        return line
+        let mut out: String = line
             .split("; ")
             .filter(|step| step.contains("echo DEL:") && step.contains("mv "))
             .filter_map(|step| delete_if_same(s, step))
             .collect();
+        if let Some((_, end)) = line.rsplit_once("echo ") {
+            out += &format!("{}\n", end.trim());
+        }
+        return out;
     }
     if line == "ls /storage; echo __pb_end=$?" {
         let cards: BTreeSet<&str> = s

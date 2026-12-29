@@ -187,6 +187,8 @@ enum Deleted {
     Differs,
     /// Not the same, and a new file took its name meanwhile: it is kept at this name beside it.
     SetAside(PathBuf),
+    /// Could not be deleted, and a new file took its name meanwhile: kept at this name beside it.
+    LeftAside(PathBuf),
     /// Outside the backup, or the same file as the copy that stays.
     Outside,
     /// Another name (hard link) of the copy that stays.
@@ -206,6 +208,7 @@ fn delete_copies_with(
     let (mut gone, mut bytes, mut failed, mut differ, mut outside) = (0, 0, 0, 0, 0);
     let mut same = 0;
     let mut aside = Vec::new();
+    let mut left = Vec::new();
     for (path, n, keep) in paths {
         match delete_one(inside.as_deref(), path, keep, between, just_before) {
             Deleted::Gone => {
@@ -214,13 +217,16 @@ fn delete_copies_with(
             }
             Deleted::Differs => differ += 1,
             Deleted::SetAside(at) => aside.push(at),
+            Deleted::LeftAside(at) => left.push(at),
             Deleted::Outside => outside += 1,
             Deleted::SameFile => same += 1,
             Deleted::Failed => failed += 1,
         }
     }
     // Drops the sums of files no longer in the folder; hashes only the copies kept aside.
-    let sums = backup::update_sums(folder, &[], &aside, &|_| {});
+    let mut kept_aside = aside.clone();
+    kept_aside.extend(left.iter().cloned());
+    let sums = backup::update_sums(folder, &[], &kept_aside, &|_| {});
     let mut msg = format!(
         "Deleted {} from the backup, freeing {}.",
         copies(gone),
@@ -249,6 +255,15 @@ fn delete_copies_with(
             } else {
                 "they are"
             },
+            first.display()
+        );
+    }
+    if let Some(first) = left.first() {
+        msg += &format!(
+            " {} could not be deleted, and a new file took {} name, so {} kept under another name, for example {}.",
+            copies(left.len()),
+            if left.len() == 1 { "its" } else { "their" },
+            if left.len() == 1 { "it is" } else { "they are" },
             first.display()
         );
     }
@@ -331,8 +346,11 @@ fn delete_one(
         if fs::remove_file(&at).is_ok() {
             return Deleted::Gone;
         }
-        let _ = put_back(&at, path);
-        return Deleted::Failed;
+        return match put_back(&at, path) {
+            Ok(()) => Deleted::Failed,
+            // A staging name would be swept away by a later backup, so it gets a plain one.
+            Err(_) => Deleted::LeftAside(keep_visible(&at, path).unwrap_or(at)),
+        };
     }
     match put_back(&at, path) {
         Ok(()) => Deleted::Differs,
@@ -706,6 +724,75 @@ mod tests {
             .filter_map(|p| fs::read_to_string(p).ok())
             .collect();
         assert_eq!(left, ["same"]);
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_and_whose_name_was_taken_is_kept_under_another_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let a = put(&folder, "files/a.jpg", "same");
+        let b = put(&folder, "files/b.jpg", "same");
+        let b_copy = b.clone();
+        let just_before = move |_: &Path| {
+            let aside = fs::read_dir(b_copy.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| disk::is_staging(&p.file_name().unwrap().to_string_lossy()))
+                .unwrap();
+            // A folder cannot be removed with remove_file, and a new file takes `b`.
+            fs::remove_file(&aside).unwrap();
+            fs::create_dir(&aside).unwrap();
+            fs::write(aside.join("inside.txt"), "still here").unwrap();
+            fs::write(&b_copy, "a new photo").unwrap();
+        };
+
+        let got = delete_one(Some(&folder), &b, &a, &|_, _| {}, &just_before);
+
+        match got {
+            Deleted::LeftAside(at) => {
+                assert!(at.exists(), "{}", at.display());
+                assert!(
+                    at.file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .contains("kept by duplicate finder"),
+                    "{}",
+                    at.display()
+                );
+            }
+            _ => panic!("a copy that could not be removed was not kept under a visible name"),
+        }
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
+    }
+
+    #[test]
+    fn a_copy_that_cannot_be_removed_and_whose_name_was_taken_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().canonicalize().unwrap();
+        let a = put(&folder, "files/a.jpg", "same");
+        let b = put(&folder, "files/b.jpg", "same");
+        let b_copy = b.clone();
+        let just_before = move |_: &Path| {
+            let aside = fs::read_dir(b_copy.parent().unwrap())
+                .unwrap()
+                .map(|e| e.unwrap().path())
+                .find(|p| disk::is_staging(&p.file_name().unwrap().to_string_lossy()))
+                .unwrap();
+            fs::remove_file(&aside).unwrap();
+            fs::create_dir(&aside).unwrap();
+            fs::write(aside.join("inside.txt"), "still here").unwrap();
+            fs::write(&b_copy, "a new photo").unwrap();
+        };
+
+        let msg =
+            delete_copies_with(&folder, &[(b.clone(), 4, a)], &|_, _| {}, &just_before).unwrap();
+
+        assert!(
+            msg.contains("1 copy could not be deleted, and a new file took its name"),
+            "{msg}"
+        );
+        assert!(!msg.contains("changed while being deleted"), "{msg}");
+        assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
     }
 
     #[test]

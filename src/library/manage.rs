@@ -486,12 +486,32 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             update_sums_with(into, &[], targets, made.clone(), report),
         )
     };
+    let save_notes = |names: io::Result<()>, sums: io::Result<usize>| {
+        let mut note = String::new();
+        if let Err(e) = names {
+            note += &format!(
+                concat!(
+                    " The list of renamed files could not be saved ({}), so a restore may use ",
+                    crate::by_system!("the Windows names", "the names the backup gave the files"),
+                    "."
+                ),
+                e
+            );
+        }
+        match sums {
+            Ok(0) => {}
+            Ok(n) => note += &format!(" {}", unhashed(n)),
+            Err(e) => note += &format!(" {}", sums_lost(&e)),
+        }
+        note
+    };
     for (n, f) in todo.iter().enumerate() {
         if stopped() {
-            let _ = end(&targets, &made, &map, &card_map);
+            let saved = end(&targets, &made, &map, &card_map);
             return Err(format!(
-                "You stopped copying. {} copied so far stay in the backup.",
-                files(copied + renamed_n)
+                "You stopped copying. {} copied so far stay in the backup.{}",
+                files(copied + renamed_n),
+                save_notes(saved.0, saved.1)
             ));
         }
         // Sealed files are copied by their own name, sealed again or not as `into` needs.
@@ -507,10 +527,11 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             continue;
         }
         let Some(rel) = BackupRel::new(&plain_rel) else {
-            let _ = end(&targets, &made, &map, &card_map);
+            let saved = end(&targets, &made, &map, &card_map);
             return Err(format!(
-                "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.",
-                files(copied + renamed_n)
+                "{plain_rel} has a name a backup cannot hold, so the copying stopped there. {} copied so far stay in the backup.{}",
+                files(copied + renamed_n),
+                save_notes(saved.0, saved.1)
             ));
         };
         let is_card = plain_rel.starts_with("storage_");
@@ -664,8 +685,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         if let Some(dir) = target.parent()
             && let Err(e) = fs::create_dir_all(dir)
         {
-            let _ = end(&targets, &made, &map, &card_map);
-            return Err(format!("Cannot write in {}: {e}", dir.display()));
+            let saved = end(&targets, &made, &map, &card_map);
+            let note = save_notes(saved.0, saved.1);
+            let note = if note.is_empty() {
+                note
+            } else {
+                format!(".{note}")
+            };
+            return Err(format!("Cannot write in {}: {e}{note}", dir.display()));
         }
         // Written under a staging name and renamed whole: a failed copy leaves nothing.
         let copy =
@@ -689,8 +716,14 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
                 (real_at, here)
             }
             Err(e) => {
-                let _ = end(&targets, &made, &map, &card_map);
-                return Err(format!("Could not copy {}: {e}", f.path.display()));
+                let saved = end(&targets, &made, &map, &card_map);
+                let note = save_notes(saved.0, saved.1);
+                let note = if note.is_empty() {
+                    note
+                } else {
+                    format!(".{note}")
+                };
+                return Err(format!("Could not copy {}: {e}{note}", f.path.display()));
             }
         };
         if let Some(source) = &source_s {
@@ -784,21 +817,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
             if n == 1 { "it" } else { "them" }
         );
     }
-    if let Err(e) = names {
-        msg += &format!(
-            concat!(
-                " The list of renamed files could not be saved ({}), so a restore may use ",
-                crate::by_system!("the Windows names", "the names the backup gave the files"),
-                "."
-            ),
-            e
-        );
-    }
-    match sums {
-        Ok(0) => {}
-        Ok(n) => msg += &format!(" {}", unhashed(n)),
-        Err(e) => msg += &format!(" {}", sums_lost(&e)),
-    }
+    msg += &save_notes(names, sums);
     if let Some(note) = damaged {
         msg += &format!(" {note}");
     }
@@ -893,6 +912,35 @@ mod tests {
     }
 
     #[test]
+    fn an_early_stop_that_cannot_save_its_lists_says_so() {
+        for (blocked, warning) in [
+            (RENAMED, "The list of renamed files could not be saved"),
+            (CHECKSUMS, "The checksum file could not be saved"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+            put(&a, &[("files/a.jpg", "one"), ("files/b.jpg", "two")]);
+            put(&b, &[("files/keep.txt", "keep")]);
+            let cancel = crate::job::Cancel::new();
+            let _job = cancel.enter();
+
+            let said = merge_backups(&a, &b, &|m| {
+                if matches!(m, Msg::Progress { done: 0, .. }) {
+                    // A folder where the list must be saved, made after it was read.
+                    fs::remove_file(b.join(blocked)).ok();
+                    fs::create_dir(b.join(blocked)).unwrap();
+                    fs::write(b.join(blocked).join("x"), "").unwrap();
+                    cancel.stop();
+                }
+            });
+
+            let e = said.unwrap_err();
+            assert!(e.starts_with("You stopped copying. 1 file"), "{e}");
+            assert!(e.contains(warning), "{blocked}: {e}");
+        }
+    }
+
+    #[test]
     fn a_stopped_merge_keeps_the_sums_of_the_files_it_copied() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
@@ -973,6 +1021,28 @@ mod tests {
                 .get("files/DCIM/a_b.jpg")
                 .map(String::as_str),
             Some("/sdcard/DCIM/a:b.jpg")
+        );
+    }
+
+    #[test]
+    fn an_error_after_saving_lists_has_a_period_before_its_note() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
+        put(&a, &[("files/z/y.jpg", "blocked")]);
+        put(&b, &[("files/z", "a file")]);
+
+        let said = merge_backups(&a, &b, &|m| {
+            if matches!(m, Msg::Progress { done: 0, .. }) {
+                fs::create_dir(b.join(RENAMED)).unwrap();
+                fs::write(b.join(RENAMED).join("x"), "").unwrap();
+            }
+        });
+
+        let e = said.unwrap_err();
+        assert!(e.starts_with("Cannot write in "), "{e}");
+        assert!(
+            e.contains("). The list of renamed files could not be saved"),
+            "{e}"
         );
     }
 

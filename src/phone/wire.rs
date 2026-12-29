@@ -259,6 +259,8 @@ pub(crate) struct Unpack {
     left: usize,
     /// The exit code, once the phone sent it.
     pub(crate) exit: Option<i32>,
+    /// The exit byte being received, until its whole packet arrived.
+    pending_exit: Option<u8>,
 }
 
 impl Unpack {
@@ -270,7 +272,13 @@ impl Unpack {
             id: 0,
             left: 0,
             exit: None,
+            pending_exit: None,
         }
+    }
+
+    /// True when no whole header or packet is still being waited for.
+    pub(crate) fn complete(&self) -> bool {
+        self.left == 0 && self.have == 0
     }
 
     /// Adds the command's own output in `bytes` to `out`. Err on a packet no phone sends.
@@ -284,10 +292,15 @@ impl Unpack {
                 let (body, rest) = bytes.split_at(self.left.min(bytes.len()));
                 match self.id {
                     STDOUT => out.extend_from_slice(body),
-                    EXIT if self.exit.is_none() => self.exit = body.first().map(|&c| c.into()),
+                    EXIT if self.exit.is_none() && self.pending_exit.is_none() => {
+                        self.pending_exit = body.first().copied();
+                    }
                     _ => {}
                 }
                 self.left = self.left.saturating_sub(body.len());
+                if self.left == 0 && self.exit.is_none() {
+                    self.exit = self.pending_exit.take().map(i32::from);
+                }
                 bytes = rest;
                 continue;
             }
@@ -614,6 +627,8 @@ pub(crate) mod fake {
         BadPacket,
         /// Cuts a shell answer off half way.
         CutShell,
+        /// Sends an EXIT packet declaring two bytes with only one byte, then closes.
+        CutExit,
         /// Takes a `SEND` and then reads no more of it, as a phone that stalled.
         Stalls,
         /// Ends a connection following the list of devices as soon as it has sent the list.
@@ -958,6 +973,9 @@ pub(crate) mod fake {
         if fault == Fault::CutShell {
             return Ok(());
         }
+        if fault == Fault::CutExit {
+            return socket.write_all(&[EXIT, 2, 0, 0, 0, 0]);
+        }
         socket.write_all(&packet(EXIT, &[0]))
     }
 
@@ -1206,6 +1224,21 @@ mod tests {
 
         assert_eq!(String::from_utf8(out).unwrap(), "hello\n");
         assert_eq!(unpack.exit, Some(0));
+    }
+
+    #[test]
+    fn an_exit_packet_is_set_only_when_the_whole_packet_arrived() {
+        let mut out = Vec::new();
+        let mut unpack = Unpack::new(true);
+
+        unpack.feed(&[EXIT, 2, 0, 0, 0], &mut out).unwrap();
+        unpack.feed(&[7], &mut out).unwrap();
+
+        assert_eq!(unpack.exit, None);
+        assert!(!unpack.complete());
+        unpack.feed(&[0], &mut out).unwrap();
+        assert_eq!(unpack.exit, Some(7));
+        assert!(unpack.complete());
     }
 
     #[test]

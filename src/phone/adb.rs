@@ -648,12 +648,13 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
             Err(_) => break,
         }
     }
-    // A command can end by itself once the reader stops taking its output.
+    // Wait for all the output before checking whether there was too much: a command can end
+    // with its last bytes still in the pipe.
+    let out = reader.join().unwrap_or_default();
     stalled |= printed.load(Ordering::Relaxed) > watch.most;
     if stalled && let Some(serial) = &serial {
         stall(serial);
     }
-    let out = reader.join().unwrap_or_default();
     tell();
     Ran {
         out,
@@ -848,10 +849,34 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
             }
         }
     };
+    // A child the command started may still hold its output open: wait for both readers only
+    // while the time limit allows.
+    while ending.is_some() {
+        if too_long.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the answer was too long",
+            ));
+        }
+        if started.elapsed() >= limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no answer in time",
+            ));
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        nap = wait(&mut ending, nap.min(left));
+    }
     let (stdout, stderr) = (
         stdout.join().unwrap_or_default(),
         stderr.join().unwrap_or_default(),
     );
+    if started.elapsed() >= limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "no answer in time",
+        ));
+    }
     if too_long.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -1946,6 +1971,60 @@ mod tests {
 
         assert!(ran.stalled);
         assert_eq!(ran.out.len(), 10_000);
+    }
+
+    /// A command that exits at once, while a child it started prints "hello" later.
+    #[cfg(windows)]
+    fn printing_after_exit() -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg("/c start /b cmd /c \"ping -n 2 127.0.0.1 >nul & echo hello\"");
+        c
+    }
+
+    /// A command that exits at once, while a child it started prints "hello" later.
+    #[cfg(not(windows))]
+    fn printing_after_exit() -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", "(sleep 0.2; echo hello) &"]);
+        c
+    }
+
+    #[test]
+    fn output_printed_after_a_quick_command_exits_still_counts_as_cut() {
+        let ran = run_with(&mut printing_after_exit(), Watch { most: 3, ..COPY });
+
+        assert_eq!(ran.code, Some(0));
+        assert!(ran.stalled);
+        assert_eq!(ran.out.as_slice(), b"hel");
+    }
+
+    /// A command that exits at once while a child keeps its output open for about a second.
+    #[cfg(windows)]
+    fn holding_output_after_exit() -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg("/c start /b cmd /c \"ping -n 2 127.0.0.1\"");
+        c
+    }
+
+    /// A command that exits at once while a child keeps its output open for about a second.
+    #[cfg(not(windows))]
+    fn holding_output_after_exit() -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", "(sleep 1) &"]);
+        c
+    }
+
+    #[test]
+    fn a_child_still_holding_the_output_past_the_limit_times_out() {
+        let out = output_within(
+            &mut holding_output_after_exit(),
+            Duration::from_millis(150),
+            64 << 10,
+        );
+
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

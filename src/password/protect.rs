@@ -166,7 +166,7 @@ fn convert(
         count_changed(root, &alone, changed, &mut out);
         let mut history: Option<Recorder> = None;
         for f in both {
-            if hold_while(paused) || stop() {
+            if hold_while(&|| paused() && !stop()) || stop() {
                 break;
             }
             report(Msg::Progress {
@@ -229,7 +229,9 @@ fn change_side_by_side(
     par_map(
         files,
         |f| {
-            if hold_while(&|| held.load(Ordering::Relaxed)) || halt.load(Ordering::Relaxed) {
+            if hold_while(&|| held.load(Ordering::Relaxed) && !halt.load(Ordering::Relaxed))
+                || halt.load(Ordering::Relaxed)
+            {
                 return None;
             }
             let seal = (!is_sealed(f)).then_some(key);
@@ -708,6 +710,49 @@ mod tests {
         assert!(!changed_while_paused.get());
         assert!(root.join("data/a.txt.pbenc").exists());
         assert!(root.join("data/b.txt.pbenc").exists());
+    }
+
+    #[test]
+    fn a_custom_stop_ends_a_paused_change_without_resuming() {
+        let b = Backup::new();
+        let root = b.path().to_path_buf();
+        run(&root, "r1", &[("data/a.txt", "a"), ("data/b.txt", "b")]);
+        set_password(&root, "pw", Scope::Data).unwrap();
+        let cancel = Cancel::new();
+        cancel.pause(true);
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let worker_root = root.clone();
+        let worker_stop = std::sync::Arc::clone(&stop);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let _job = worker_cancel.enter();
+            let report = |m: Msg| {
+                if matches!(m, Msg::Progress { .. }) {
+                    let _ = started_tx.send(());
+                }
+            };
+            let r = protect_until(&worker_root, &report, &|| {
+                worker_stop.load(Ordering::Relaxed)
+            });
+            let _ = done_tx.send(r);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the change did not begin");
+        stop.store(true, Ordering::Relaxed);
+        assert!(cancel.paused());
+        let r = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the change did not stop while paused");
+        worker.join().unwrap();
+
+        let e = r.unwrap_err();
+        assert!(e.starts_with("You stopped it"), "{e}");
+        assert!(root.join("data/a.txt").exists());
+        assert!(!root.join("data/a.txt.pbenc").exists());
     }
 
     #[test]

@@ -62,7 +62,7 @@ function Measure-Once([string]$Exe, [string]$Backend, [string]$Fixture, [bool]$M
                 elseif ($c.Path -like "*dedicated usage") { $de += $c.CookedValue }
                 elseif ($c.Path -like "*total committed") { $co += $c.CookedValue }
             }
-            foreach ($k in $tick.Keys) { if (-not $engines[$k]) { $engines[$k] = @() }; $engines[$k] += $tick[$k] }
+            foreach ($k in $tick.Keys) { if (-not $engines.ContainsKey($k)) { $engines[$k] = @() }; $engines[$k] += $tick[$k] }
             $shared += $sh; $dedicated += $de; $committed += $co
         }
         $p.Refresh()
@@ -112,7 +112,8 @@ function Get-Redraws($m, [string]$Fixture) {
 
 function Get-Median([double[]]$Values) {
     $sorted = $Values | Sort-Object
-    $sorted[[int][math]::Floor($sorted.Count / 2)]
+    $mid = [int][math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 0) { ($sorted[$mid - 1] + $sorted[$mid]) / 2.0 } else { $sorted[$mid] }
 }
 
 # Shown(pid): the process's first visible top-level window that has a title, the one the user

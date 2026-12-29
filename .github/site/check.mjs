@@ -27,9 +27,12 @@ const ids = Object.fromEntries(pages.map(p => [p, new Set([...readFileSync(join(
 
 // A link as the site serves it (cleanUrls): "guide" is guide.html, "./" is index.html.
 function target(from, href) {
-  const [path] = href.split("#");
-  let p = path.startsWith("/") ? path.slice(1) : posix.join(posix.dirname(from), path);
-  p = posix.normalize(p || from).replace(/^\.\/?/, "");
+  const path = href.split(/[?#]/)[0];
+  if (!path) return from;
+  const resolved = path.startsWith("/")
+    ? posix.normalize(path.slice(1))
+    : posix.normalize(posix.join(posix.dirname(from), path));
+  let p = resolved.replace(/^\.\/?/, "");
   if (p === "" || p === "." || p.endsWith("/")) p = posix.join(p, "index.html");
   if (!posix.extname(p)) p += ".html";
   return p;
@@ -42,6 +45,7 @@ for (const f of files) {
   if (/\.(md|sh|py)$/.test(f) && live(f)) fail(f, "is a note or script but docs/.vercelignore puts it live");
 }
 for (const f of ["vercel.json", "index.html", "404.html", "site.css", "theme.js", "robots.txt", "sitemap.xml"]) {
+  if (!files.includes(f)) fail(f, "is missing from docs/");
   if (!live(f)) fail(f, "must go live but docs/.vercelignore keeps it off");
 }
 console.log(`Going live: ${files.filter(live).length} of ${files.length} files in docs/.`);
@@ -57,7 +61,13 @@ for (const page of pages) {
       if (/^https?:\/\//.test(u)) {
         if (/^https:\/\/phonebackup\.oddlybuilt\.in\//.test(u)) {
           const p = target("index.html", u.replace(/^https:\/\/phonebackup\.oddlybuilt\.in/, ""));
-          if (!files.includes(p)) fail(page, `${u} has no file ${p}`);
+          if (!files.includes(p)) {
+            fail(page, `${u} has no file ${p}`);
+          } else {
+            if (!live(p)) fail(page, `${u} is kept off the site by docs/.vercelignore`);
+            const hash = u.split("#")[1];
+            if (hash && p.endsWith(".html") && !ids[p]?.has(hash)) fail(page, `${p} has no part with id "${hash}"`);
+          }
         } else if (attr !== "href") fail(page, `loads ${u} from another site; keep every file on this site`);
         continue;
       }

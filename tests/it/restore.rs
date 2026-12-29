@@ -2554,6 +2554,7 @@ fn another_target_after_a_pause_in_the_source_backup_ends_the_transfer_check() {
 
     let (made, checked) = std::thread::scope(|s| {
         let handle = s.spawn(|| {
+            let done_tx = done_tx;
             let _job = cancel.enter();
             let r = transfer_check(
                 (&old, "Old"),
@@ -4275,6 +4276,7 @@ fn restore_paused<T: Send>(
     cancel.pause(true);
     std::thread::scope(|s| {
         let handle = s.spawn(|| {
+            let done_tx = done_tx;
             let _job = cancel.enter();
             let r = job();
             let _ = done_tx.send(());
@@ -4376,6 +4378,7 @@ fn a_phone_that_does_not_answer_at_resume_counts_as_disconnected() {
 
     let ended = std::thread::scope(|s| {
         let handle = s.spawn(|| {
+            let done_tx = done_tx;
             let _job = cancel.enter();
             let r = restore_files(&phone, &root, None, None, false, &quiet);
             let _ = done_tx.send(());
@@ -4413,6 +4416,7 @@ fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
 
     let ended = std::thread::scope(|s| {
         let handle = s.spawn(|| {
+            let done_tx = done_tx;
             let _job = cancel.enter();
             let r = restore_files(&phone, &root, None, None, false, &report);
             let _ = done_tx.send(());
@@ -4420,7 +4424,22 @@ fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
         });
         wait_until_paused(&cancel, &done_rx);
         cancel.pause(false);
-        paused_rx.recv().unwrap();
+        loop {
+            match paused_rx.try_recv() {
+                Ok(()) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    panic!("the job ended before it paused again");
+                }
+            }
+            if !matches!(
+                done_rx.try_recv(),
+                Err(std::sync::mpsc::TryRecvError::Empty)
+            ) {
+                panic!("the job ended before it paused again");
+            }
+            std::thread::yield_now();
+        }
         wait_until_paused(&cancel, &done_rx);
         phone.swap_with(&other);
         cancel.pause(false);

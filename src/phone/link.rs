@@ -262,9 +262,9 @@ impl Link {
                 break End::Late;
             }
             match socket.read(&mut buf) {
-                // Protocol v2 ends with the exit code; a connection that closes before it
-                // was cut.
-                Ok(0) if v2 && unpack.exit.is_none() => break End::Cut,
+                // Protocol v2 ends with the exit code; a connection that closes before it,
+                // or in the middle of a packet or header, was cut.
+                Ok(0) if !unpack.complete() || (v2 && unpack.exit.is_none()) => break End::Cut,
                 Ok(0) => break End::Done,
                 Ok(n) => {
                     heard = Instant::now();
@@ -1222,6 +1222,23 @@ pub(crate) mod tests {
             assert!(quick.is_err(), "{fault:?}: {quick:?}");
             assert_eq!(link.took_over(), 0, "{fault:?}");
         }
+    }
+
+    #[test]
+    fn a_quick_answer_with_a_truncated_exit_packet_is_cut_off() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::CutExit);
+        let link = link(&fake);
+
+        let quick = link.quick(
+            SERIAL,
+            Line::Shell("echo 0123456789"),
+            QUICK,
+            MAX_QUICK_OUTPUT,
+        );
+
+        assert_eq!(quick.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(link.took_over(), 0);
     }
 
     #[test]

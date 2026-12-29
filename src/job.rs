@@ -447,6 +447,7 @@ pub fn poll_until<T>(
         let nap = every.min(limit - gone);
         match clock {
             Clock::Real => std::thread::sleep(nap),
+            Clock::Test if nap.is_zero() => counted = limit,
             Clock::Test => counted += nap,
         }
     }
@@ -1016,12 +1017,17 @@ mod tests {
             let _job = worker_cancel.enter();
             hold_phone(worker_phone.as_ref())
         });
-        while !cancel.paused() {
+        while !worker.is_finished() && !cancel.paused() {
             std::thread::yield_now();
         }
+        assert!(cancel.paused(), "the worker ended before it paused");
         while !worker.is_finished() && cancel.waiting() == 0 {
             std::thread::yield_now();
         }
+        assert!(
+            cancel.waiting() > 0,
+            "the worker ended before it waited in the pause"
+        );
         phone.swap("PHONEB", "bbb222", "tag-b");
         cancel.pause(false);
         assert_eq!(worker.join().unwrap(), Some(JobError::AnotherPhone));
@@ -1059,12 +1065,17 @@ mod tests {
                 worker_waits.fetch_add(1, Ordering::Relaxed);
             })
         });
-        while !cancel.paused() {
+        while !worker.is_finished() && !cancel.paused() {
             std::thread::yield_now();
         }
+        assert!(cancel.paused(), "the worker ended before it paused");
         while !worker.is_finished() && cancel.waiting() == 0 {
             std::thread::yield_now();
         }
+        assert!(
+            cancel.waiting() > 0,
+            "the worker ended before it waited in the pause"
+        );
         cancel.pause(false);
         let _ = worker.join().unwrap();
         assert!(waits.load(Ordering::Relaxed) > 0);
@@ -1165,20 +1176,32 @@ mod tests {
             let _job = worker_cancel.enter();
             worker_cancel.check_phone(worker_phone.as_ref(), &mut || {})
         });
-        while cancel.waiting() == 0 {
+        while !worker.is_finished() && cancel.waiting() == 0 {
             std::thread::yield_now();
         }
+        assert!(
+            cancel.waiting() > 0,
+            "the worker ended before it waited in the pause"
+        );
         // Hold the lock so the check cannot start until Pause is on again.
         let held = cancel.0.phones.lock().unwrap_or_else(|e| e.into_inner());
         cancel.pause(false);
-        while cancel.waiting() != 0 {
+        while !worker.is_finished() && cancel.waiting() != 0 {
             std::thread::yield_now();
         }
+        assert!(
+            !worker.is_finished(),
+            "the worker ended while the phone lock was held"
+        );
         cancel.pause(true);
         drop(held);
         while !worker.is_finished() && cancel.waiting() == 0 {
             std::thread::yield_now();
         }
+        assert!(
+            cancel.waiting() > 0,
+            "the worker ended before it waited in the pause again"
+        );
         phone.swap("PHONEB", "bbb222", "tag-b");
         cancel.pause(false);
         let _ = worker.join().unwrap();
@@ -1418,6 +1441,23 @@ mod tests {
         );
         assert_eq!(waited, Waited::TimedOut);
         assert_eq!(asked, 181);
+    }
+
+    #[test]
+    fn a_wait_with_no_gap_on_the_test_clock_times_out_with_one_more_check() {
+        let mut asked = 0;
+        let waited: Waited<()> = poll_until(
+            Clock::Test,
+            Duration::from_secs(5),
+            Duration::ZERO,
+            || false,
+            || {
+                asked += 1;
+                None
+            },
+        );
+        assert_eq!(waited, Waited::TimedOut);
+        assert_eq!(asked, 2);
     }
 
     #[test]

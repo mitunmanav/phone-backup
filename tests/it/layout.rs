@@ -155,6 +155,20 @@ fn every_scenario_file_belongs_to_a_feature() {
     }
 }
 
+/// True when a `;`-delimited chunk of a feature `mod.rs` is a wildcard re-export, looking past
+/// leading doc comment lines and attributes.
+fn reexports_wildcard(chunk: &str) -> bool {
+    let mut statement = chunk.trim();
+    while statement.starts_with("//") || statement.starts_with("#[") {
+        statement = statement
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim();
+    }
+    (statement.starts_with("pub use") || statement.starts_with("pub(crate) use"))
+        && statement.contains('*')
+}
+
 #[test]
 fn every_feature_mod_starts_with_a_doc_line_and_names_its_api() {
     for f in features() {
@@ -165,14 +179,26 @@ fn every_feature_mod_starts_with_a_doc_line_and_names_its_api() {
             "{rel} must start with a `//!` line saying what the feature does."
         );
         for statement in text.split(';') {
-            let statement = statement.trim();
-            if statement.starts_with("pub use") || statement.starts_with("pub(crate) use") {
-                assert!(
-                    !statement.contains('*'),
-                    "{rel} re-exports with `*`: `{statement};`. Name each item instead, so the file shows what the feature offers."
-                );
-            }
+            assert!(
+                !reexports_wildcard(statement),
+                "{rel} re-exports with `*`: `{};`. Name each item instead, so the file shows what the feature offers.",
+                statement.trim()
+            );
         }
+    }
+}
+
+#[test]
+fn a_wildcard_reexport_is_found_after_a_doc_comment_or_an_attribute() {
+    for statement in [
+        "/// doc\npub use foo::*",
+        "#[cfg(test)]\npub use foo::*",
+        "//! docs\n#[cfg(test)]\npub(crate) use foo::*",
+    ] {
+        assert!(reexports_wildcard(statement), "{statement}");
+    }
+    for statement in ["pub use foo::Bar", "/// doc\npub use foo::Bar"] {
+        assert!(!reexports_wildcard(statement), "{statement}");
     }
 }
 
@@ -326,17 +352,25 @@ fn every_workflow_names_its_rust_version() {
 
 /// Whether a toolchain is a fixed version (`1.100.0`) or a dated nightly (`nightly-2026-12-01`).
 fn names_a_rust_version(toolchain: &str) -> bool {
-    let numbers = |s: &str, parts: usize| {
-        let split: Vec<&str> = s.split(['.', '-']).collect();
-        split.len() == parts
+    let numbers = |s: &str, separator: char| {
+        let split: Vec<&str> = s.split(separator).collect();
+        split.len() == 3
             && split
                 .iter()
                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     };
-    numbers(toolchain, 3)
+    numbers(toolchain, '.')
         || toolchain
             .strip_prefix("nightly-")
-            .is_some_and(|date| numbers(date, 3))
+            .is_some_and(|date| numbers(date, '-'))
+}
+
+#[test]
+fn a_rust_version_is_three_dot_numbers_or_a_dated_nightly() {
+    assert!(names_a_rust_version("1.95.0"));
+    assert!(names_a_rust_version("nightly-2026-12-01"));
+    assert!(!names_a_rust_version("1-2.3"));
+    assert!(!names_a_rust_version("nightly-2026.12.01"));
 }
 
 /// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
@@ -1657,19 +1691,115 @@ const CHECKED: [&str; 3] = [
     "clippy::cast_possible_truncation",
 ];
 
+/// The lints named inside a `warn(...)`, `deny(...)` or `forbid(...)` group of an inner
+/// attribute, leaving out `allow(...)` and lint names in comments.
+fn add_checked_lints(attr: &str, out: &mut String) {
+    for level in ["warn", "deny", "forbid"] {
+        let mut at = 0;
+        while let Some(found) = attr[at..].find(level) {
+            let i = at + found;
+            at = i + level.len();
+            let boundary = i == 0
+                || !(attr.as_bytes()[i - 1].is_ascii_alphanumeric()
+                    || attr.as_bytes()[i - 1] == b'_');
+            let Some(rest) = attr[at..].strip_prefix('(') else {
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut end = None;
+            for (j, b) in rest.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(j) = end {
+                if boundary {
+                    out.push_str(&rest[..j]);
+                    out.push('\n');
+                }
+                at = at + 1 + j;
+            }
+        }
+    }
+}
+
+/// `text` without its `/* ... */` block comments.
+fn without_block_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("/*") {
+        out.push_str(before);
+        match after.split_once("*/") {
+            Some((_, after)) => rest = after,
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The checks in `CHECKED` that a module's own lint attribute, the `#![...]` before its first
 /// item, leaves out.
 fn unchecked(text: &str) -> Vec<&'static str> {
     let head: String = text
         .lines()
         .take_while(|l| !l.starts_with("use ") && !l.starts_with("pub ") && !l.starts_with("mod "))
+        .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n");
-    let attr = head.split_once("#![").map_or("", |(_, a)| a);
+    let head = without_block_comments(&head);
+    let mut checked = String::new();
+    let mut rest = head.as_str();
+    while let Some((_, after)) = rest.split_once("#![") {
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        add_checked_lints(&after[..end], &mut checked);
+        rest = &after[end + 1..];
+    }
+    let checked: Vec<&str> = checked
+        .split(|c: char| c == ',' || c.is_whitespace() || c == '(' || c == ')')
+        .filter(|token| !token.is_empty())
+        .collect();
     CHECKED
         .into_iter()
-        .filter(|lint| !attr.contains(lint))
+        .filter(|lint| !checked.iter().any(|token| token == lint))
         .collect()
+}
+
+#[test]
+fn a_checked_lint_counts_only_in_a_deny_warn_or_forbid_header_attribute() {
+    assert_eq!(
+        unchecked("// clippy::arithmetic_side_effects\npub fn x() {}\n"),
+        CHECKED.to_vec()
+    );
+    assert_eq!(
+        unchecked(
+            "#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\npub fn x() {}\n"
+        ),
+        CHECKED.to_vec()
+    );
+    assert!(unchecked("#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
+    assert!(unchecked("#![warn(clippy::arithmetic_side_effects)]\n#![forbid(clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
+    assert!(unchecked("#![cfg_attr(not(test), warn(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation))]\n").is_empty());
+    assert_eq!(
+        unchecked(
+            "#![deny(/* clippy::indexing_slicing */ clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]\n"
+        ),
+        vec!["clippy::indexing_slicing"]
+    );
+    assert_eq!(
+        unchecked("#![deny(clippy::indexing_slicing_extra)]\n"),
+        CHECKED.to_vec()
+    );
 }
 
 #[test]

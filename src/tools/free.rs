@@ -231,12 +231,19 @@ fn delete_run_id() -> String {
 }
 
 /// The numbers of the files the phone said it deleted, and of those it kept under their
-/// private name. Anything else it printed is ignored.
-fn deleted(out: &str, count: usize) -> (HashSet<usize>, HashSet<usize>) {
+/// private name, in one reply for the files numbered `indices`. Anything else it printed is
+/// ignored, and so is a last line the phone was cut off midway through.
+fn deleted_in(reply: &str, indices: &[usize]) -> (HashSet<usize>, HashSet<usize>) {
+    let complete = if reply.ends_with('\n') {
+        reply
+    } else {
+        reply.rsplit_once('\n').map_or("", |(before, _)| before)
+    };
     let said = |tag: &str| -> HashSet<usize> {
-        out.lines()
+        complete
+            .lines()
             .filter_map(|l| l.trim().strip_prefix(tag)?.parse().ok())
-            .filter(|&i| i < count)
+            .filter(|i| indices.contains(i))
             .collect()
     };
     (said("DEL:"), said("KEPT:"))
@@ -286,10 +293,12 @@ fn delete_from_phone_with(
         .enumerate()
         .map(|(i, ((path, _, sum, _), q))| delete_step(i, path, q, sum))
         .collect();
-    let mut out = String::new();
     // The files whose step was sent, those whose copy in the backup did not match, and those
     // never reached.
     let (mut sent, mut unmatched, mut not_reached) = (Vec::new(), 0, 0);
+    let (mut gone, mut kept) = (HashSet::new(), HashSet::new());
+    // Files in a delete line whose reply did not end with the end marker, so their fate is unknown.
+    let mut unanswered = HashSet::new();
     // Whether the backup's drive has written out everything it kept in memory.
     #[cfg(target_os = "linux")]
     let mut flushed = false;
@@ -340,19 +349,33 @@ fn delete_from_phone_with(
             .collect();
         unmatched += range.len() - good.len();
         let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
-        for (_, line) in step_lines(&these, DELETED) {
+        for (sub, line) in step_lines(&these, DELETED) {
             // A cable pulled mid-line must not stop a file half way, moved aside and not back.
             // Each step hashes its file again, so a line of big videos can take the phone
             // minutes: it runs as long as the phone answers, and is never cut off with files
             // deleted unsaid.
-            out += &phone
+            let reply = phone
                 .shell_through(&format!("trap '' HUP PIPE; {line}"))
                 .unwrap_or_default();
+            let ended = reply
+                .lines()
+                .last()
+                .is_some_and(|l| l.trim_end_matches('\r') == DELETED);
+            let batch = &good[sub];
+            if !ended {
+                unanswered.extend(batch.iter().copied());
+            }
+            let (deleted, left) = deleted_in(&reply, batch);
+            gone.extend(deleted);
+            kept.extend(left);
         }
         sent.extend(good);
         drop(held);
     }
-    let (gone, kept) = deleted(&out, safe.len());
+    let cut_short = unanswered
+        .iter()
+        .filter(|&&i| !gone.contains(&i) && !kept.contains(&i))
+        .count();
     // A phone unplugged midway answers nothing; files may be gone that it did not report.
     if !phone.connected() {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
@@ -407,12 +430,21 @@ fn delete_from_phone_with(
             names[0]
         );
     }
-    let phone_kept = sent.len().saturating_sub(gone.len() + kept.len());
+    let phone_kept = sent
+        .len()
+        .saturating_sub(gone.len() + kept.len() + cut_short);
     if phone_kept > 0 {
         let it = if phone_kept == 1 { "it" } else { "they" };
         msg += &format!(
             " {} stayed on the phone because {it} changed there or could not be deleted.",
             files(phone_kept)
+        );
+    }
+    if cut_short > 0 {
+        let it = if cut_short == 1 { "it" } else { "they" };
+        msg += &format!(
+            " The phone's answer was cut short for {}, so {it} may already have been deleted from the phone. Check the phone again to see what is left.",
+            files(cut_short)
         );
     }
     if !gone.is_empty() && !rescanned {
@@ -763,9 +795,17 @@ mod tests {
     #[test]
     fn only_files_the_phone_reports_count_as_deleted() {
         let out = "DEL:0\nDEL:2\nsha256sum: x: No such file\nDEL:9\nDEL:x\n  DEL:1  \nKEPT:7\n";
-        assert_eq!(deleted(out, 3).0, HashSet::from([0, 1, 2]));
-        assert!(deleted(out, 3).1.is_empty());
-        assert!(deleted("", 3).0.is_empty());
+        let all = [0, 1, 2];
+        assert_eq!(deleted_in(out, &all).0, HashSet::from([0, 1, 2]));
+        assert!(deleted_in(out, &all).1.is_empty());
+        assert!(deleted_in("", &all).0.is_empty());
+        // A reply for one batch cannot report a file that is not in it.
+        assert_eq!(deleted_in(out, &[2]).0, HashSet::from([2]));
+        // A last line cut off midway is not trusted.
+        assert_eq!(
+            deleted_in("DEL:1\nDEL:13", &[1, 13]),
+            (HashSet::from([1]), HashSet::new())
+        );
     }
 
     /// A phone where every shell line works, but checking or deleting big files takes it past
@@ -893,6 +933,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_off_delete_answer_is_not_counted_as_left_on_the_phone() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/DCIM/a.jpg", "photo");
+        let phone = ShellOnly {
+            run: |line: &str| {
+                Some(if line.contains("mv ") {
+                    "phone-backup-del".to_string()
+                } else {
+                    String::new()
+                })
+            },
+            there: || true,
+        };
+
+        let msg = delete_from_phone(&phone, &dir, &[file]).unwrap();
+
+        assert!(!msg.contains("stayed on the phone"), "{msg}");
+        assert!(msg.contains("answer was cut short"), "{msg}");
+        assert!(msg.contains("may already have been deleted"), "{msg}");
+        assert!(msg.contains("Check the phone again"), "{msg}");
+    }
+
+    #[test]
     fn a_phone_that_does_not_answer_deletes_nothing() {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
@@ -900,7 +963,11 @@ mod tests {
         let msg = delete_from_phone(&silent(), &dir, &[file]).unwrap();
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
-        assert!(msg.contains("1 file stayed on the phone"), "{msg}");
+        assert!(
+            msg.contains("The phone's answer was cut short for 1 file"),
+            "{msg}"
+        );
+        assert!(!msg.contains("stayed on the phone"), "{msg}");
     }
 
     /// Windows keeps the hold; elsewhere any program can still change a file.

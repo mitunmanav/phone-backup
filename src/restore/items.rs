@@ -676,26 +676,175 @@ pub(super) fn missing<'a>(
         }
     }
     let mut taken = vec![false; on_phone.len()];
-    let mut take = |key: &str| {
-        let list = free.get_mut(key)?;
-        while let Some(i) = list.pop() {
-            if taken
-                .get_mut(i)
-                .is_some_and(|t| !std::mem::replace(t, true))
-            {
-                return Some(i);
-            }
-        }
-        None
-    };
     let keys: Vec<(Vec<String>, bool)> = saved.iter().map(|i| saved_keys(kind, i)).collect();
     let mut found = vec![false; saved.len()];
     // Exact keys first, so a looser one never takes the phone item an exact one needs.
-    for loose in [false, true] {
+    {
+        let mut take = |key: &str| {
+            let list = free.get_mut(key)?;
+            while let Some(i) = list.pop() {
+                if taken
+                    .get_mut(i)
+                    .is_some_and(|t| !std::mem::replace(t, true))
+                {
+                    return Some(i);
+                }
+            }
+            None
+        };
         for ((keys, is_loose), found) in keys.iter().zip(found.iter_mut()) {
-            if *is_loose == loose {
+            if !*is_loose {
                 *found = keys.iter().any(|key| take(key).is_some());
             }
+        }
+    }
+    // Phones still free, grouped by the keys they match: phones that match the same keys are
+    // interchangeable, so a class holds a capacity rather than one by one candidates.
+    let mut class_of: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut capacity: Vec<usize> = Vec::new();
+    let mut key_classes: HashMap<String, Vec<usize>> = HashMap::new();
+    for (phone, item) in on_phone.iter().enumerate() {
+        if taken.get(phone).is_some_and(|t| *t) {
+            continue;
+        }
+        let mut sig = phone_keys(kind, item);
+        sig.sort_unstable();
+        sig.dedup();
+        let class = match class_of.get(&sig) {
+            Some(&class) => class,
+            None => {
+                let class = capacity.len();
+                for key in &sig {
+                    key_classes.entry(key.clone()).or_default().push(class);
+                }
+                class_of.insert(sig, class);
+                capacity.push(0);
+                class
+            }
+        };
+        if let Some(n) = capacity.get_mut(class) {
+            *n = n.saturating_add(1);
+        }
+    }
+    let loose_saved: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, is_loose))| *is_loose)
+        .map(|(i, _)| i)
+        .collect();
+    let candidates: Vec<Vec<usize>> = loose_saved
+        .iter()
+        .map(|&i| {
+            let mut classes: Vec<usize> = keys
+                .get(i)
+                .map_or(&[][..], |(saved, _)| saved.as_slice())
+                .iter()
+                .filter_map(|key| key_classes.get(key))
+                .flatten()
+                .copied()
+                .collect();
+            classes.sort_unstable();
+            classes.dedup();
+            classes
+        })
+        .collect();
+    // Which loose items each class currently holds, and where each item came from on a path.
+    let mut occupants: Vec<Vec<usize>> = vec![Vec::new(); capacity.len()];
+    let mut left_seen = vec![0u32; loose_saved.len()];
+    let mut right_seen = vec![0u32; capacity.len()];
+    let mut from_left = vec![0usize; capacity.len()];
+    let mut from_class = vec![0usize; loose_saved.len()];
+    let mut generation = 0u32;
+    for local in 0..loose_saved.len() {
+        let Some(classes) = candidates.get(local) else {
+            continue;
+        };
+        // A free phone item for this one is taken at once.
+        if let Some(&class) = classes.iter().find(|&&class| {
+            occupants
+                .get(class)
+                .zip(capacity.get(class))
+                .is_some_and(|(held, cap)| held.len() < *cap)
+        }) {
+            if let Some(held) = occupants.get_mut(class) {
+                held.push(local);
+            }
+            if let Some(found) = loose_saved.get(local).and_then(|&i| found.get_mut(i)) {
+                *found = true;
+            }
+            continue;
+        }
+        // None is free: look for an augmenting path to one, without recursion.
+        generation = generation.wrapping_add(1);
+        let mut queue: Vec<usize> = vec![local];
+        if let Some(seen) = left_seen.get_mut(local) {
+            *seen = generation;
+        }
+        let mut end: Option<usize> = None;
+        let mut next = 0usize;
+        while next < queue.len() && end.is_none() {
+            let Some(&left) = queue.get(next) else {
+                break;
+            };
+            next = next.saturating_add(1);
+            let Some(classes) = candidates.get(left) else {
+                continue;
+            };
+            for &class in classes {
+                if right_seen.get(class).copied() == Some(generation) {
+                    continue;
+                }
+                if let Some(seen) = right_seen.get_mut(class) {
+                    *seen = generation;
+                }
+                if let Some(entry) = from_left.get_mut(class) {
+                    *entry = left;
+                }
+                let full = occupants
+                    .get(class)
+                    .zip(capacity.get(class))
+                    .is_some_and(|(held, cap)| held.len() >= *cap);
+                if !full {
+                    end = Some(class);
+                    break;
+                }
+                let Some(held) = occupants.get(class) else {
+                    continue;
+                };
+                for &other in held {
+                    if left_seen.get(other).copied() != Some(generation) {
+                        if let Some(seen) = left_seen.get_mut(other) {
+                            *seen = generation;
+                        }
+                        if let Some(entry) = from_class.get_mut(other) {
+                            *entry = class;
+                        }
+                        queue.push(other);
+                    }
+                }
+            }
+        }
+        let Some(mut class) = end else {
+            continue;
+        };
+        // Move each item on the path to the class that was free before it, freeing its own.
+        while let Some(&item) = from_left.get(class) {
+            if let Some(held) = occupants.get_mut(class) {
+                held.push(item);
+            }
+            if item == local {
+                break;
+            }
+            let old = from_class.get(item).copied().unwrap_or(class);
+            if let Some(held) = occupants.get_mut(old)
+                && let Some(at) = held.iter().position(|&x| x == item)
+            {
+                held.swap_remove(at);
+            }
+            class = old;
+        }
+        if let Some(found) = loose_saved.get(local).and_then(|&i| found.get_mut(i)) {
+            *found = true;
         }
     }
     let new = saved.iter().zip(found).filter(|(_, f)| !f).map(|(i, _)| i);
@@ -1133,6 +1282,33 @@ mod tests {
         let on_phone = [
             look(&[("image/jpeg", "a.jpg")], &[]),
             look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+        ];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    #[test]
+    fn many_identical_loose_items_are_matched_without_deep_recursion() {
+        let event = json!({"title":"Gym","dtstart":"100000","dtend":"NULL","rrule":"FREQ=WEEKLY"});
+        let saved = vec![event.clone(); 500];
+        let on_phone = vec![event; 500];
+
+        let (_, new) = missing("calendar", &saved, &on_phone);
+
+        assert!(new.is_empty(), "{} left over", new.len());
+    }
+
+    #[test]
+    fn two_partly_saved_picture_messages_can_take_the_phone_copies_they_fit() {
+        let saved = [
+            look(&[("image/jpeg", "a.jpg")], &[("image/jpeg", "b.jpg")]),
+            look(&[("image/jpeg", "b.jpg")], &[("image/jpeg", "a.jpg")]),
+        ];
+        let on_phone = [
+            look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+            look(&[("image/jpeg", "a.jpg")], &[]),
         ];
 
         let (_, new) = missing("mms", &saved, &on_phone);

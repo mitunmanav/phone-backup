@@ -180,8 +180,12 @@ class BridgeService : Service() {
         val writer = socket.getOutputStream().bufferedWriter()
         val protocol = Protocol(androidPhone, starts.token, starts.proof) { message, flush -> writer.send(message, flush) }
         return protocol.connection(reader) {
-            socket.soTimeout = IDLE_MS
-            starts.greeted(socket)
+            if (starts.greeted(socket)) {
+                socket.soTimeout = IDLE_MS
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -353,23 +357,20 @@ class BridgeService : Service() {
     /** One raw contact in the phone's own (local) account, with every detail the PC sends. */
     private fun addContact(item: JSONObject): Boolean {
         val rows = contactRows(item) ?: return false
+        // A group the phone will not make leaves the contact out of it, not off the phone.
+        val values = contactValues(rows) { title ->
+            try { groupId(title) } catch (_: Exception) { null }
+        } ?: return false
         val ops = arrayListOf(
             ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
                 .build(),
         )
-        for (row in rows) {
+        for (row in values) {
             val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                 .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-            val title = row[GROUP_TITLE] as? String
-            if (title != null) {
-                // A group the phone will not make leaves the contact out of it, not off the phone.
-                val group = try { groupId(title) } catch (_: Exception) { null } ?: continue
-                op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
-            } else {
-                for ((key, value) in row) op.withValue(key, value)
-            }
+            for ((key, value) in row) op.withValue(key, value)
             ops += op.build()
         }
         contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)

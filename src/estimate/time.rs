@@ -57,7 +57,7 @@ pub fn learned(bytes: u64, spent: Duration) -> Option<u64> {
 /// The speed to keep after a backup reached `new`: half the old one and half the new one, so
 /// one slow run (a busy phone, a second program on the drive) does not undo the rest.
 pub fn mixed(old: Option<u64>, new: u64) -> u64 {
-    old.map_or(new, |old| old / 2 + new / 2)
+    old.map_or(new, |old| old.midpoint(new))
 }
 
 /// The speed measured for this phone over `way`, or the guess for that way.
@@ -97,6 +97,12 @@ mod tests {
     fn one_slow_backup_only_halves_its_pull_on_the_speed() {
         assert_eq!(mixed(None, 30_000_000), 30_000_000);
         assert_eq!(mixed(Some(30_000_000), 10_000_000), 20_000_000);
+    }
+
+    #[test]
+    fn mixing_equal_speeds_keeps_them_the_same() {
+        assert_eq!(mixed(Some(101), 101), 101);
+        assert_eq!(mixed(Some(u64::MAX), u64::MAX), u64::MAX);
     }
 
     #[test]

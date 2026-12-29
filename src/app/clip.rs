@@ -15,10 +15,10 @@ pub(crate) fn copy_secret(ctx: &eframe::egui::Context, text: &str) -> bool {
     #[cfg(windows)]
     {
         let _ = ctx;
-        let copied = windows::copy_unkept(text);
-        if copied {
+        let (copied, sequence) = windows::copy_unkept(text);
+        if let Some(sequence) = sequence {
             *COPIED.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((windows::sequence(), Instant::now()));
+                Some((sequence, Instant::now()));
         }
         copied
     }
@@ -139,6 +139,16 @@ fn clear_if_still(_sequence: u32) -> bool {
     true
 }
 
+/// The sequence number to track for a key just copied, from what was read on reopening the
+/// clipboard: only when it still holds the key.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn copied_sequence(still: Option<(u32, bool)>) -> Option<u32> {
+    match still {
+        Some((sequence, true)) => Some(sequence),
+        _ => None,
+    }
+}
+
 /// True when `now`, the text on the clipboard, is the key whose SHA-256 is `kept`. Only the hash
 /// is kept, so the key itself is not held in memory for the minute it waits.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
@@ -244,15 +254,15 @@ const OPEN_TRIES: u32 = 3;
 const OPEN_WAIT: Duration = Duration::from_millis(10);
 
 /// Opens the clipboard with `open`, trying up to `tries` times `wait` apart, then runs `put` on
-/// it and closes it with `close`. False when it never opened, or `put` failed.
+/// it and closes it with `close`. Returns what `put` gave, or None when it never opened.
 #[cfg_attr(not(windows), allow(dead_code))]
-fn on_clipboard(
+fn on_clipboard<T>(
     tries: u32,
     wait: Duration,
     mut open: impl FnMut() -> bool,
-    put: impl FnOnce() -> bool,
+    put: impl FnOnce() -> Option<T>,
     close: impl FnOnce(),
-) -> bool {
+) -> Option<T> {
     for n in 1..=tries {
         if open() {
             let done = put();
@@ -263,39 +273,49 @@ fn on_clipboard(
             std::thread::sleep(wait);
         }
     }
-    false
+    None
 }
 
 #[cfg(windows)]
 mod windows {
-    use super::{OPEN_TRIES, OPEN_WAIT, UNKEPT, empty_if_still, on_clipboard};
+    use super::{OPEN_TRIES, OPEN_WAIT, UNKEPT, copied_sequence, empty_if_still, on_clipboard};
     use windows_sys::Win32::Foundation::GlobalFree;
     use windows_sys::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
-        RegisterClipboardFormatW, SetClipboardData,
+        CloseClipboard, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
     use windows_sys::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
     };
     use zeroize::Zeroizing;
 
     pub(super) const CF_UNICODETEXT: u32 = 13;
 
-    /// True once `text` is on the clipboard with every mark in `UNKEPT`. Its copies made here
-    /// are wiped when dropped.
-    pub(super) fn copy_unkept(text: &str) -> bool {
+    /// True once `text` is on the clipboard with every mark in `UNKEPT`, and the sequence number
+    /// read after closing while the clipboard still held `text` (None when it could not be read
+    /// again, or another program already replaced it). Its copies made here are wiped when dropped.
+    pub(super) fn copy_unkept(text: &str) -> (bool, Option<u32>) {
         let wide = Zeroizing::new(text.encode_utf16().chain([0]).collect::<Vec<u16>>());
         let bytes = Zeroizing::new(
             wide.iter()
                 .flat_map(|u| u.to_le_bytes())
                 .collect::<Vec<u8>>(),
         );
-        on_clipboard(
-            OPEN_TRIES,
-            OPEN_WAIT,
+        let open = || {
             // SAFETY: the clipboard is opened for this window-less thread, and `on_clipboard`
             // always closes it again; nothing else is touched while it is open.
-            || unsafe { OpenClipboard(std::ptr::null_mut()) } != 0,
+            (unsafe { OpenClipboard(std::ptr::null_mut()) }) != 0
+        };
+        let close = || {
+            // SAFETY: opened above.
+            unsafe {
+                CloseClipboard();
+            }
+        };
+        let copied = on_clipboard(
+            OPEN_TRIES,
+            OPEN_WAIT,
+            open,
             || {
                 // SAFETY: the clipboard is open.
                 let put = unsafe { EmptyClipboard() } != 0
@@ -307,14 +327,49 @@ mod windows {
                 if !put {
                     // SAFETY: the clipboard is still open; half a copy is not left on it.
                     unsafe { EmptyClipboard() };
+                    return None;
                 }
-                put
+                Some(())
             },
-            // SAFETY: opened above.
-            || unsafe {
-                CloseClipboard();
-            },
+            close,
         )
+        .is_some();
+        if !copied {
+            return (false, None);
+        }
+        // Closing the clipboard moves the sequence number on, so it is read once it is open
+        // again; only reading it leaves it as it is on close.
+        let still = on_clipboard(
+            OPEN_TRIES,
+            OPEN_WAIT,
+            open,
+            || Some((sequence(), current_text().is_some_and(|on| on == text))),
+            close,
+        );
+        (true, copied_sequence(still))
+    }
+
+    /// The text on the open clipboard, or None when it holds none.
+    fn current_text() -> Option<String> {
+        // SAFETY: the clipboard is open; the handle belongs to it and is locked only to read.
+        unsafe {
+            let handle = GetClipboardData(CF_UNICODETEXT);
+            if handle.is_null() {
+                return None;
+            }
+            let ptr = GlobalLock(handle).cast::<u16>();
+            if ptr.is_null() {
+                return None;
+            }
+            let chars = GlobalSize(handle) / 2;
+            let mut len = 0;
+            while len < chars && *ptr.add(len) != 0 {
+                len += 1;
+            }
+            let text = String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len));
+            GlobalUnlock(handle);
+            Some(text)
+        }
     }
 
     /// The clipboard's sequence number: Windows adds one with every change of what it holds.
@@ -326,18 +381,28 @@ mod windows {
     /// Empties the clipboard when its sequence number is still `kept`. Checked with the
     /// clipboard open, so nothing can be copied in between.
     pub(super) fn clear_if_still(kept: u32) -> bool {
+        if sequence() != kept {
+            return true;
+        }
         on_clipboard(
             OPEN_TRIES,
             OPEN_WAIT,
             // SAFETY: as in `copy_unkept`.
             || unsafe { OpenClipboard(std::ptr::null_mut()) } != 0,
             // SAFETY: the clipboard is open.
-            || empty_if_still(kept, sequence(), || unsafe { EmptyClipboard() } != 0),
+            || {
+                Some(empty_if_still(
+                    kept,
+                    sequence(),
+                    || unsafe { EmptyClipboard() } != 0,
+                ))
+            },
             // SAFETY: opened above.
             || unsafe {
                 CloseClipboard();
             },
         )
+        .is_some_and(|emptied| emptied)
     }
 
     /// The clipboard format registered under `name`, or 0 when it could not be.
@@ -468,14 +533,33 @@ mod tests {
             },
             || {
                 put.set(true);
-                true
+                Some(7)
             },
             || closed.set(true),
         );
 
-        assert!(copied);
+        assert_eq!(copied, Some(7));
         assert_eq!(asked.get(), 3);
         assert!(put.get() && closed.get());
+    }
+
+    #[test]
+    fn the_sequence_is_read_before_the_clipboard_closes() {
+        let closed = Cell::new(false);
+
+        let got = on_clipboard(
+            1,
+            Duration::ZERO,
+            || true,
+            || {
+                assert!(!closed.get());
+                Some(9)
+            },
+            || closed.set(true),
+        );
+
+        assert_eq!(got, Some(9));
+        assert!(closed.get());
     }
 
     #[test]
@@ -497,7 +581,7 @@ mod tests {
     fn a_clipboard_that_never_opens_is_a_failed_copy() {
         let asked = Cell::new(0);
 
-        let copied = on_clipboard(
+        let copied: Option<bool> = on_clipboard(
             OPEN_TRIES,
             Duration::ZERO,
             || {
@@ -508,8 +592,15 @@ mod tests {
             || panic!("a clipboard that is not open is not closed"),
         );
 
-        assert!(!copied);
+        assert_eq!(copied, None);
         assert_eq!(asked.get(), OPEN_TRIES);
+    }
+
+    #[test]
+    fn the_sequence_is_tracked_only_while_the_clipboard_still_holds_the_key() {
+        assert_eq!(copied_sequence(Some((9, true))), Some(9));
+        assert_eq!(copied_sequence(Some((9, false))), None);
+        assert_eq!(copied_sequence(None), None);
     }
 
     #[cfg(windows)]
@@ -525,9 +616,10 @@ mod tests {
             return;
         }
 
-        let copied = windows::copy_unkept("ABCD-EFGH");
+        let (copied, seq) = windows::copy_unkept("ABCD-EFGH");
 
         assert!(copied);
+        assert_eq!(seq, Some(windows::sequence()));
         let mut formats = vec![windows::CF_UNICODETEXT];
         formats.extend(UNKEPT.iter().map(|(name, _)| windows::format_of(name)));
         // SAFETY: only asks whether each format is there.

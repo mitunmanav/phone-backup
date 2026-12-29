@@ -36,8 +36,7 @@ pub fn state_dir() -> PathBuf {
 fn pick_state_dir(env: impl Fn(&str) -> Option<OsString>, temp: &Path) -> PathBuf {
     // A relative state or home folder would depend on where the app was started from.
     let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let base = env("LOCALAPPDATA")
-        .map(PathBuf::from)
+    let base = set("LOCALAPPDATA")
         .or_else(|| set("XDG_STATE_HOME"))
         .or_else(|| {
             set("HOME").map(|home| match cfg!(target_os = "macos") {
@@ -162,6 +161,7 @@ mod tests {
         }
     }
 
+    #[cfg(windows)]
     #[test]
     fn app_state_lives_in_the_local_app_folder_on_windows() {
         let temp = Path::new("/tmp");
@@ -169,6 +169,18 @@ mod tests {
         assert_eq!(
             pick_state_dir(env, temp),
             Path::new(LOCAL).join("Phone Backup")
+        );
+    }
+
+    #[test]
+    fn an_absolute_local_app_folder_is_used_for_state() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let local = format!("{root}home/ann/local");
+        let temp = Path::new(root).join("tmp");
+        let vars = [("LOCALAPPDATA", local.as_str()), ("XDG_STATE_HOME", "/s")];
+        assert_eq!(
+            pick_state_dir(env_of(&vars), &temp),
+            Path::new(&local).join("Phone Backup")
         );
     }
 
@@ -193,6 +205,22 @@ mod tests {
             pick_state_dir(env_of(&[]), &temp),
             temp.join("Phone Backup")
         );
+    }
+
+    #[test]
+    fn an_empty_or_relative_local_app_folder_falls_through() {
+        let root = if cfg!(windows) { "C:/" } else { "/" };
+        let state = format!("{root}home/ann/state");
+        let temp = Path::new(root).join("tmp");
+        let expected = Path::new(&state).join("Phone Backup");
+        for local in ["", "Local"] {
+            let vars = [("LOCALAPPDATA", local), ("XDG_STATE_HOME", state.as_str())];
+            let env = env_of(&vars);
+            assert_eq!(pick_state_dir(env, &temp), expected, "{local:?}");
+        }
+        let vars = [("LOCALAPPDATA", ""), ("XDG_STATE_HOME", "state")];
+        let env = env_of(&vars);
+        assert_eq!(pick_state_dir(env, &temp), temp.join("Phone Backup"));
     }
 
     #[test]

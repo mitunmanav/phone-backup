@@ -69,7 +69,7 @@ pub fn wait_until_paused(cancel: &phone_backup::job::Cancel, done: &std::sync::m
         if cancel.waiting() > 0 {
             return;
         }
-        if done.try_recv().is_ok() {
+        if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             panic!("the job ended before it waited in the pause");
         }
         std::thread::yield_now();

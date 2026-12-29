@@ -253,6 +253,8 @@ pub(super) struct Temps {
     root: std::path::PathBuf,
     id: String,
     folders: Vec<String>,
+    /// Whether the saved list holds these folders.
+    saved: bool,
 }
 
 impl Temps {
@@ -269,23 +271,26 @@ impl Temps {
         // Another phone, or one whose identity could not be confirmed, is left alone and the
         // saved list stays as it was.
         if !crate::job::same_phone_now(device) {
+            let saved = folders.is_empty();
             let mut all = earlier;
             all.extend(folders);
             return Temps {
                 root: root.to_path_buf(),
                 id,
                 folders: all,
+                saved,
             };
         }
         let mut all = remove_folders(device, &earlier);
         all.extend(folders);
         // Without the list the folders are still removed at the end; only a restore cut short
         // would then leave them.
-        let _ = save_pending(root, &id, &all);
+        let saved = save_pending(root, &id, &all).is_ok();
         Temps {
             root: root.to_path_buf(),
             id,
             folders: all,
+            saved,
         }
     }
 
@@ -298,7 +303,7 @@ impl Temps {
             let listed = save_pending(&self.root, &self.id, &left).is_ok();
             (left, listed)
         } else {
-            (self.folders, true)
+            (self.folders, self.saved)
         }
     }
 }
@@ -391,6 +396,24 @@ mod tests {
         assert_eq!(pending_lines(dir.path()).unwrap(), listed);
         assert_eq!(left, vec![folder]);
         assert!(saved);
+    }
+
+    #[test]
+    fn finish_after_a_failed_list_save_and_a_swap_says_the_list_was_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = CleanPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        fs::write(dir.path().join(PENDING), b"\xff").unwrap();
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let pending = Temps::start(&phone, dir.path(), vec![folder.clone()]);
+        cancel.pause(true);
+        phone.swap();
+        cancel.stop();
+        let (left, saved) = pending.finish(&phone);
+        assert_eq!(left, vec![folder]);
+        assert!(!saved);
     }
 
     #[test]

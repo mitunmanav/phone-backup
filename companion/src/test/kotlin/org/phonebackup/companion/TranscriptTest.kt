@@ -78,6 +78,18 @@ class TranscriptTest {
         assertEquals(true, said.single().optBoolean("ok"))
     }
 
+    @Test
+    fun aConnectionNoLongerServedStopsAfterHello() {
+        val phone = MemoryPhone(JSONObject().put("app", "0.1").put("sdk", 34).put("perms", JSONObject()))
+        val said = mutableListOf<JSONObject>()
+        val protocol = Protocol(phone, "t", "p") { message, _ -> said += message }
+        val lines = "{\"id\": 1, \"op\": \"hello\", \"token\": \"t\"}\n{\"id\": 2, \"op\": \"list\", \"kind\": \"contacts\"}\n"
+
+        assertTrue(protocol.connection(lines.reader()) { false })
+
+        assertEquals(1, said.size)
+    }
+
     /** Sends `text` one letter a read, calling `each` after every letter, then ends. */
     private class Trickle(private val text: String, private val each: () -> Unit) : Reader() {
         var sent = 0

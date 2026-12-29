@@ -3366,7 +3366,8 @@ mod tests {
         rec.keep_old(&sdcard).unwrap();
         rec.keep_old(&storage).unwrap();
         rec.finish();
-        for (path, bytes, time) in [(&sdcard, "new card", 300u64), (&storage, "new other", 400)] {
+        for (path, bytes, time) in [(&sdcard, "new card", 400u64), (&storage, "new other", 300)] {
+            fs::remove_file(path).unwrap();
             fs::write(path, bytes).unwrap();
             fs::File::options()
                 .write(true)
@@ -3383,6 +3384,10 @@ mod tests {
         assert_eq!(
             scan.jobs[0].local,
             root.join("history/r2/storage_SD card/DCIM/a.jpg")
+        );
+        assert_eq!(
+            fs::read_to_string(&scan.jobs[0].local).unwrap(),
+            "old other"
         );
     }
 

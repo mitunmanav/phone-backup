@@ -89,7 +89,7 @@ pub fn stored(path: &Path) -> Option<PathBuf> {
 ///
 /// ```compile_fail
 /// let key = phone_backup::password::crypt::Key::random();
-/// let sealed = phone_backup::password::crypt::encrypt_bytes(&key, b"messages");
+/// let sealed = phone_backup::password::crypt::encrypt_bytes(&key, "files/a.jpg", b"messages");
 /// ```
 pub struct Sealing(());
 

@@ -30,7 +30,7 @@ commit() { # commit <who> <message>
 mkdir -p .github/workflows companion src
 printf '[dependencies]\nzeroize = "1.9.1"\n' >Cargo.toml
 printf 'name = "zeroize"\nversion = "1.9.1"\n' >Cargo.lock
-printf 'steps:\n  - uses: actions/upload-artifact@%s # v4.6.2\n  - run: echo hi\n' "$(printf 'a%.0s' {1..40})" >.github/workflows/ci.yml
+printf 'steps:\n  - uses: actions/upload-artifact@%s # v4.6.2\n  - uses: actions/checkout@%s # v5.0.0\n  - uses: org/tool1@%s # v1.0.0\n  - run: echo hi\n  timeout-minutes: 30\n' "$(printf 'a%.0s' {1..40})" "$(printf 'c%.0s' {1..40})" "$(printf 'd%.0s' {1..40})" >.github/workflows/ci.yml
 printf 'plugins {\n    id("com.android.application") version "9.3.1"\n}\n' >companion/build.gradle.kts
 printf 'fn main() {}\n' >src/main.rs
 git add -A
@@ -75,6 +75,41 @@ sed -i "s/@a\{40\} # v4.6.2/@$(printf 'b%.0s' {1..40}) # v7.0.2/" .github/workfl
 commit dependabot "Bump actions/upload-artifact from 4.6.2 to 7.0.2"
 expect pass "Dependabot moving an action's pin"
 
+sed -i 's/timeout-minutes: 30/timeout-minutes: 60/' .github/workflows/ci.yml
+commit dependabot "Raise workflow timeout"
+expect fail "Dependabot changing a numeric workflow setting"
+
+sed -i 's#org/tool1@#org/tool2@#' .github/workflows/ci.yml
+commit dependabot "Move from org/tool1 to org/tool2"
+expect fail "Dependabot changing an action's name"
+
+{
+  printf 'steps:\n  timeout-minutes: 30\n'
+  for _ in $(seq 1 5000); do
+    printf '  - uses: actions/cache@%s # v1.0.0\n' "$(printf 'e%.0s' {1..40})"
+  done
+} >.github/workflows/big.yml
+git add .github/workflows/big.yml
+commit owner "Add a big workflow"
+sed -i "s/timeout-minutes: 30/timeout-minutes: 60/; s/@e\{40\}/@$(printf 'f%.0s' {1..40})/" .github/workflows/big.yml
+commit dependabot "Raise timeout in a large workflow diff"
+expect fail "Dependabot changing a workflow setting in a big diff"
+
+real_git="$(command -v git)"
+mkdir -p .git/fakebin
+cat >.git/fakebin/git <<EOF
+#!/usr/bin/env bash
+for a in "\$@"; do
+  if [ "\$a" = "-U0" ]; then echo "diff failed" >&2; exit 128; fi
+done
+exec "$real_git" "\$@"
+EOF
+chmod +x .git/fakebin/git
+if PATH="$repo/.git/fakebin:$PATH" OWNER="$OWNER" bash "$here/check-commits.sh" HEAD~1..HEAD >/dev/null 2>&1; then
+  echo "FAILED: a failed git diff was accepted instead of failing"
+  failures=1
+fi
+
 sed -i 's/9\.3\.1/9.4.0/' companion/build.gradle.kts
 commit dependabot "Bump com.android.application from 9.3.1 to 9.4.0"
 expect pass "Dependabot bumping a Gradle plugin"
@@ -91,6 +126,15 @@ printf 'fn main() { println!("z"); }\n' >src/main.rs
 sed -i 's/1\.9\.2/1.9.3/' Cargo.lock
 commit dependabot "Bump zeroize from 1.9.2 to 1.9.3"
 expect fail "Dependabot changing app code with a bump"
+
+printf '[dependencies]\nother = "1.1"\nzeroize = "1.9.3"\n' >Cargo.toml
+commit dependabot "Bump zeroize and other while swapping their lines"
+expect fail "Dependabot swapping the order of dependency lines"
+
+if OWNER="$OWNER" bash "$here/check-commits.sh" HEAD~1..no-such-revision >/dev/null 2>&1; then
+  echo "FAILED: a bad range was accepted instead of failing"
+  failures=1
+fi
 
 # A merge of main brings main's own commits in again, and the squash GitHub makes on main is
 # signed with the account's own address. Left out when the caller names main (^main), they pass.

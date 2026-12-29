@@ -105,6 +105,11 @@ impl Scratch {
         &self.dir
     }
 
+    /// The drive holding this folder, in words for the user, for asking them to free space.
+    pub(crate) fn drive_words(&self) -> &'static str {
+        drive_words_for(&self.dir, |key| std::env::var_os(key))
+    }
+
     /// Deletes the folder now, saying why when it could not be removed. A folder already gone
     /// is fine.
     pub(crate) fn close(mut self) -> std::io::Result<()> {
@@ -240,13 +245,45 @@ pub fn homes() -> Vec<PathBuf> {
 }
 
 /// `$XDG_CACHE_HOME/Phone Backup`, or `~/.cache/Phone Backup` when that is not set, as the XDG
-/// base directory rules say. A relative setting depends on where the app was started from, so it
-/// is not used.
+/// base directory rules say, with words for the drive it is on. A relative setting depends on
+/// where the app was started from, so it is not used.
+#[cfg(target_os = "linux")]
+fn cache_source(
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> Option<(&'static str, PathBuf)> {
+    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    if let Some(cache) = set("XDG_CACHE_HOME") {
+        return Some((
+            "the drive that holds your cache folder",
+            cache.join("Phone Backup"),
+        ));
+    }
+    set("HOME").map(|home| {
+        (
+            "the drive that holds your home folder",
+            home.join(".cache").join("Phone Backup"),
+        )
+    })
+}
+
+/// `$XDG_CACHE_HOME/Phone Backup`, or `~/.cache/Phone Backup` when that is not set.
 #[cfg(target_os = "linux")]
 fn cache_home(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let cache = set("XDG_CACHE_HOME").or_else(|| set("HOME").map(|h| h.join(".cache")))?;
-    Some(cache.join("Phone Backup"))
+    cache_source(env).map(|(_, cache)| cache)
+}
+
+/// The drive holding `dir`, in words for the user: the configured cache folder, its home folder
+/// fallback, or the system drive for the temporary folder.
+fn drive_words_for(dir: &Path, env: impl Fn(&str) -> Option<std::ffi::OsString>) -> &'static str {
+    #[cfg(target_os = "linux")]
+    if let Some((words, cache)) = cache_source(env)
+        && dir.starts_with(cache)
+    {
+        return words;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = (dir, env);
+    "the system drive"
 }
 
 /// Err, before anything is copied, when the drive of `into` has no room for a plain copy of
@@ -490,6 +527,55 @@ mod tests {
         assert_eq!(cache_home(relative), at("/home/ann/.cache/Phone Backup"));
         assert_eq!(cache_home(env(&[("HOME", "ann")])), None);
         assert!(homes().contains(&std::env::temp_dir()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_scratch_folder_names_the_drive_it_is_really_on() {
+        let env = |pairs: &'static [(&str, &str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| std::ffi::OsString::from(v))
+            }
+        };
+        let dir = |p: &str| PathBuf::from(p);
+
+        let cache = env(&[("XDG_CACHE_HOME", "/home/ann/cache"), ("HOME", "/home/ann")]);
+        assert_eq!(
+            drive_words_for(
+                &dir("/home/ann/cache/Phone Backup/phone-backup-push-1-x"),
+                cache
+            ),
+            "the drive that holds your cache folder"
+        );
+        let home = env(&[("HOME", "/home/ann")]);
+        assert_eq!(
+            drive_words_for(
+                &dir("/home/ann/.cache/Phone Backup/phone-backup-push-1-x"),
+                home
+            ),
+            "the drive that holds your home folder"
+        );
+        let relative = env(&[("XDG_CACHE_HOME", "cache"), ("HOME", "/home/ann")]);
+        assert_eq!(
+            drive_words_for(
+                &dir("/home/ann/.cache/Phone Backup/phone-backup-push-1-x"),
+                relative
+            ),
+            "the drive that holds your home folder"
+        );
+        let neither = env(&[]);
+        assert_eq!(
+            drive_words_for(&dir("/tmp/phone-backup-push-1-x"), neither),
+            "the system drive"
+        );
+        let with_cache = env(&[("XDG_CACHE_HOME", "/home/ann/cache")]);
+        assert_eq!(
+            drive_words_for(&dir("/tmp/phone-backup-push-1-x"), with_cache),
+            "the system drive"
+        );
     }
 
     /// The cache folder is made for the user alone, and one made open to others is closed.

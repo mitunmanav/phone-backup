@@ -54,6 +54,8 @@ struct Found {
     no_copy: Vec<(String, bool)>,
     /// A test copy or its folder that could not be deleted.
     temp_left: Option<PathBuf>,
+    /// The drive holding the test copies, in words for the user.
+    scratch_drive: &'static str,
 }
 
 /// What a test restore says when Stop ends it.
@@ -121,7 +123,10 @@ fn drill_in(
     if files.is_empty() && data.is_empty() && apps.is_empty() {
         return Err("This backup holds no files, personal data or apps to read back.".into());
     }
-    let into = scratch.batch().map_err(no_room)?;
+    let into = match scratch.batch() {
+        Ok(into) => into,
+        Err(e) => return Err(no_room_on(e, scratch.drive_words())),
+    };
     let mut found = Found::default();
     let all: Vec<(&String, bool)> = files
         .iter()
@@ -166,6 +171,7 @@ fn drill_in(
             None => found.unread_kinds.push(name),
         }
     }
+    found.scratch_drive = scratch.drive_words();
     let dir = scratch.path().to_path_buf();
     if scratch.close().is_ok() {
         found.temp_left = None;
@@ -184,8 +190,12 @@ const SCRATCH_DRIVE: &str = if cfg!(target_os = "linux") {
 };
 
 fn no_room(e: io::Error) -> String {
+    no_room_on(e, SCRATCH_DRIVE)
+}
+
+fn no_room_on(e: io::Error, drive: &str) -> String {
     format!(
-        "No temporary folder could be made on this computer ({e}). Free some space on {SCRATCH_DRIVE}, then try again."
+        "No temporary folder could be made on this computer ({e}). Free some space on {drive}, then try again."
     )
 }
 
@@ -534,10 +544,16 @@ fn no_room_words(found: &Found) -> String {
         said += &format!(" The other {other} came back exactly as they were backed up.");
     }
     said += &read_fine(found);
+    let drive = match found.scratch_drive {
+        "" => "the system drive",
+        drive => drive,
+    };
     if found.no_copy.is_empty() {
-        said + " Free some space on the system drive, then try again. The backup was not changed."
+        said + &format!(" Free some space on {drive}, then try again. The backup was not changed.")
     } else {
-        said + " Free some space on the system drive and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        said + &format!(
+            " Free some space on {drive} and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        )
     }
 }
 
@@ -1002,6 +1018,29 @@ mod tests {
             "The test restore could not finish: this computer has no room for test copies of 2 files, for example files/DCIM/a.mp4, files/DCIM/b.mp4. The other 50 files and 2 apps came back exactly as they were backed up. Free some space on the system drive, then try again. The backup was not changed."
         );
         assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn no_room_names_the_drive_the_test_copies_are_on() {
+        let said = |drive| {
+            words(&Found {
+                files: 1,
+                no_room: vec![("files/DCIM/film.mp4".into(), false)],
+                scratch_drive: drive,
+                ..Found::default()
+            })
+            .unwrap_err()
+        };
+
+        assert!(
+            said("the drive that holds your home folder").contains(
+                "Free some space on the drive that holds your home folder, then try again."
+            )
+        );
+        assert!(
+            said("the system drive")
+                .contains("Free some space on the system drive, then try again.")
+        );
     }
 
     #[test]

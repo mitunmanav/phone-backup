@@ -75,12 +75,20 @@ internal class Starts {
         if (waiting.size > MAX_WAITING) closeQuietly(waiting.removeFirst())
     }
 
-    /** A connection proved the token and is served now; one served before it is closed. */
-    fun greeted(connection: Closeable) = synchronized(lock) {
-        waiting.remove(connection)
+    /**
+     * A waiting connection proved the token and is served now; one served before it is closed.
+     * False for one a new start or time-up already took away: it is closed and changes nothing.
+     */
+    fun greeted(connection: Closeable): Boolean = synchronized(lock) {
+        val wasWaiting = waiting.remove(connection)
+        if (timedOut || !wasWaiting) {
+            closeQuietly(connection)
+            return false
+        }
         client?.takeIf { it !== connection }?.let(::closeQuietly)
         client = connection
         startedAgain = false
+        true
     }
 
     /** The connection's serving ended. */

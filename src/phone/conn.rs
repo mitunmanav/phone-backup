@@ -159,29 +159,46 @@ impl<W: Write, R: Wire> Conn<W, R> {
             }
             // On the socket that reads: on Windows a cloned socket may not share it.
             self.reader.get_ref().wait_at_most(left.min(LOOK));
-            let room = self
-                .most
-                .saturating_add(1)
-                .saturating_sub(self.partial.len() as u64);
-            let read = (&mut self.reader)
-                .take(room)
-                .read_until(b'\n', &mut self.partial);
-            match read {
-                Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
-                Err(e) if e.kind() == ErrorKind::Interrupted => {}
-                Ok(_)
-                    if self.partial.last() == Some(&b'\n')
-                        && self.partial.len() as u64 <= self.most =>
-                {
-                    let line = std::mem::take(&mut self.partial);
-                    return serde_json::from_slice(&line).map_err(|_| Failure::Lost);
-                }
-                // Too long (its rest would read as the next line), cut, closed or failed.
-                _ => {
-                    self.broken = true;
-                    self.partial.clear();
-                    return Err(Failure::Lost);
-                }
+            let (take, newline) = {
+                let chunk = match self.reader.fill_buf() {
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) | Ok([]) => {
+                        self.broken = true;
+                        self.partial.clear();
+                        return Err(Failure::Lost);
+                    }
+                    Ok(chunk) => chunk,
+                };
+                let room = self
+                    .most
+                    .saturating_add(1)
+                    .saturating_sub(self.partial.len() as u64);
+                let room = usize::try_from(room).unwrap_or(usize::MAX);
+                let limit = chunk.len().min(room);
+                let found = chunk
+                    .get(..limit)
+                    .and_then(|bytes| bytes.iter().position(|&b| b == b'\n'));
+                let take = found.map_or(limit, |at| at.saturating_add(1));
+                self.partial
+                    .extend_from_slice(chunk.get(..take).unwrap_or_default());
+                (take, found.is_some())
+            };
+            self.reader.consume(take);
+            if newline && (self.partial.len() as u64) <= self.most {
+                let line = std::mem::take(&mut self.partial);
+                return serde_json::from_slice(&line).map_err(|_| Failure::Lost);
+            }
+            if (self.partial.len() as u64) > self.most {
+                self.broken = true;
+                self.partial.clear();
+                return Err(Failure::Lost);
             }
         }
     }
@@ -268,5 +285,49 @@ mod tests {
             Err(Failure::Lost)
         ));
         drop(phone);
+    }
+
+    static LOOPBACK_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    fn loopback_trickled() -> bool {
+        LOOPBACK_BYTES.load(std::sync::atomic::Ordering::Relaxed) > 0
+    }
+
+    /// A loopback stream that counts the bytes read from its peer.
+    struct Counted(TcpStream);
+
+    impl Read for Counted {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let n = self.0.read(buf)?;
+            LOOPBACK_BYTES.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+
+    impl Wire for Counted {
+        fn wait_at_most(&self, most: Duration) {
+            let _ = self.0.set_read_timeout(Some(most));
+        }
+    }
+
+    #[test]
+    fn stop_ends_a_read_in_the_middle_of_a_trickling_loopback_line() {
+        LOOPBACK_BYTES.store(0, std::sync::atomic::Ordering::Relaxed);
+        let server = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let ours = TcpStream::connect(server.local_addr().unwrap()).unwrap();
+        let (mut phone, _) = server.accept().unwrap();
+        let peer = std::thread::spawn(move || {
+            phone.write_all(b"x").unwrap();
+        });
+        let mut conn = Conn::over(Vec::new(), Counted(ours));
+        conn.most = 4096;
+        conn.stopped = loopback_trickled;
+
+        let result = conn.next(deadline(Duration::from_secs(5)), true);
+        peer.join().unwrap();
+
+        assert_eq!(result, Err(Failure::Stopped));
+        assert!(!conn.broken);
+        assert_eq!(conn.partial, b"x");
     }
 }
