@@ -287,16 +287,16 @@ impl PwStep {
     }
 
     /// The menu of a backup that has a password, as its lock file says now.
-    fn menu(path: &Path) -> PwStep {
-        let lock = password::lock_of(path).ok().flatten();
-        PwStep::Menu {
+    fn menu(path: &Path) -> Result<PwStep, String> {
+        let lock = password::lock_of(path)?;
+        Ok(PwStep::Menu {
             all: lock
                 .as_ref()
                 .is_some_and(|l| l.scope == password::Scope::All),
             pending: lock.as_ref().and_then(|l| l.pending),
             recovery: password::has_recovery(path),
             finish: password::to_finish_signing(path),
-        }
+        })
     }
 }
 
@@ -490,6 +490,8 @@ struct App {
     scan_id: u64,
     /// The backup folder is being listed.
     scanning: bool,
+    /// Why the last listing of the backup folder failed, until one works again.
+    scan_err: Option<String>,
     /// A worker is adding up backup folder sizes; another walk waits for it.
     sizing: bool,
     /// The folders were listed again while sizes were being added up: add up once more.
@@ -546,7 +548,12 @@ struct App {
     /// The number of the newest question whether the backup folder's drive says it is failing;
     /// only its answer is taken.
     drive_asked: u64,
+    /// The folder "Find another…" picked, while its listing is asked for: going to another page
+    /// and back must not list the folder shown before instead.
+    pending_scan: Option<PathBuf>,
     dest: PathBuf,
+    /// The backup folder a new user starts with: missing is not an error until one is chosen.
+    default_dest: PathBuf,
     pick: Pick,
     /// What `backup::read_sizes` found on a phone, by serial; None while it runs. Measured's
     /// files are None when only apps were measured, until files are read too.
@@ -691,8 +698,10 @@ struct App {
     /// The rows of the last restore check, for the preview table, with the plan checked.
     rows: Option<(Plan, Vec<restore::Row>)>,
     backups: Vec<library::Saved>,
-    /// The folder `backups` was read from.
+    /// The folder the Restore and Tools pages show and list.
     scanned: PathBuf,
+    /// The folder `backups` was last read from successfully.
+    backups_dir: Option<PathBuf>,
     chosen: Option<PathBuf>,
     restore_files: bool,
     restore_apps: bool,
@@ -1042,6 +1051,7 @@ impl App {
             force_close: false,
             scan_id: 0,
             scanning: false,
+            scan_err: None,
             sizing: false,
             size_again: false,
             size_cache: HashMap::new(),
@@ -1069,7 +1079,9 @@ impl App {
             cable: None,
             drive_failing: None,
             drive_asked: 0,
+            pending_scan: None,
             dest: prefs.dest,
+            default_dest: prefs::default_dest(),
             pick: prefs.pick,
             sizes: None,
             tally: None,
@@ -1143,6 +1155,7 @@ impl App {
             rows: None,
             backups: Vec::new(),
             scanned: PathBuf::new(),
+            backups_dir: None,
             chosen: None,
             restore_files: true,
             restore_apps: true,

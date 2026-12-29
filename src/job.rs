@@ -998,7 +998,7 @@ mod tests {
         }
         phone.swap("PHONEB", "bbb222", "tag-b");
         cancel.pause(false);
-        let _ = worker.join().unwrap();
+        assert_eq!(worker.join().unwrap(), Some(JobError::AnotherPhone));
         assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
     }
 
@@ -1204,7 +1204,7 @@ mod tests {
         );
         phone.swap("PHONEB", "bbb222", "tag-b");
         cancel.pause(false);
-        let _ = worker.join().unwrap();
+        assert_eq!(worker.join().unwrap(), Some(JobError::AnotherPhone));
         assert_eq!(hold_phone(phone.as_ref()), Some(JobError::AnotherPhone));
     }
 

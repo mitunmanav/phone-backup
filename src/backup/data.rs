@@ -283,11 +283,22 @@ fn save_attachments(
     };
     let before = list.clone();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(id) = name.split_once('_').and_then(|(id, _)| id.parse().ok()) {
-            by_id.entry(id).or_default().push(entry.path());
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(id) = name.split_once('_').and_then(|(id, _)| id.parse().ok()) {
+                            by_id.entry(id).or_default().push(entry.path());
+                        }
+                    }
+                    Err(_) => out.all_saved = false,
+                }
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => out.all_saved = false,
     }
     // Each picture is counted as it is reached, whether it is read or already saved.
     let total = parts
@@ -1208,6 +1219,31 @@ mod tests {
 
         assert!(!got.all_saved);
         assert_eq!(got.held[0], dir.join("2_b.png"));
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_unreadable_attachments_folder_is_not_all_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, dir, rec) = backup();
+        // Execute without read: the known PARTS file is absent, but listing the folder fails.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+        assert!(fs::read_dir(&dir).is_err());
+        let got = save_attachments(
+            "No result\n\n__pb_end=0\n",
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("nothing to read"),
+            &|_, _| {},
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!got.all_saved);
     }
 
     #[test]

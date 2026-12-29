@@ -65,26 +65,36 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
         )
         .collect();
     all.sort_by(|a, b| (&a.0, a.1.0).cmp(&(&b.0, b.1.0)));
-    let mut threads: Vec<(i64, Thread)> = all
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|chat| {
-            let (_, last, _) = chat.last()?;
-            let who = match who(&last.1, &last.2) {
+    let mut threads: Vec<(i64, Thread)> = Vec::new();
+    let mut rows = all.into_iter().peekable();
+    while let Some((key, message, files)) = rows.next() {
+        let mut chat = vec![(message, files)];
+        while rows.peek().is_some_and(|(k, _, _)| k == &key) {
+            if let Some((_, message, files)) = rows.next() {
+                chat.push((message, files));
+            }
+        }
+        let Some((last, _)) = chat.last() else {
+            continue;
+        };
+        let (at, who) = (
+            last.0,
+            match who(&last.1, &last.2) {
                 w if w.is_empty() => "Unknown number".to_string(),
                 w => w,
-            };
-            let messages = chat
-                .iter()
-                .map(|(_, (ms, _, _, me, text), files)| Said {
-                    when: when_ms(*ms),
-                    me: *me,
-                    text: text.clone(),
-                    files: files.clone(),
-                })
-                .collect();
-            Some((last.0, Thread { who, messages }))
-        })
-        .collect();
+            },
+        );
+        let messages = chat
+            .into_iter()
+            .map(|((ms, _, _, me, text), files)| Said {
+                when: when_ms(ms),
+                me,
+                text,
+                files,
+            })
+            .collect();
+        threads.push((at, Thread { who, messages }));
+    }
     threads.sort_by_key(|t| std::cmp::Reverse(t.0));
     let threads: Vec<Thread> = threads.into_iter().map(|t| t.1).collect();
 

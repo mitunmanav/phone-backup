@@ -398,7 +398,7 @@ impl App {
             if find.clicked() {
                 self.find_another();
             }
-            if self.backups.is_empty() {
+            if self.backups.is_empty() && !self.scanning && self.scan_err.is_none() {
                 wrapped(
                     ui,
                     txt(
@@ -409,10 +409,16 @@ impl App {
                     ),
                 );
             }
+            if let Some(e) = &self.scan_err {
+                wrapped(ui, txt(e, 12.0, 400.0, t.error));
+            }
         }
         ui.add_space(10.0);
 
-        let folder = self.chosen.clone().filter(|_| !self.backups.is_empty());
+        let folder = self
+            .chosen
+            .clone()
+            .filter(|c| self.backups.iter().any(|b| &b.path == c));
         let can = folder.is_some() && !running;
         let many = self.many_phones();
         let hint = |ui: &mut egui::Ui, title: &str, note: &str| {
@@ -1378,6 +1384,63 @@ mod tests {
     fn contact_buttons(app: &mut crate::App) -> Vec<String> {
         let nodes = contact_nodes(app).into_iter();
         nodes.map(|(label, _)| label).collect()
+    }
+
+    /// All text the Tools page draws.
+    fn page_text(app: &mut crate::App) -> String {
+        let ctx = app.ctx.clone();
+        let mut fonts = egui::FontDefinitions::default();
+        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
+        for name in ["semibold", "icons"] {
+            fonts
+                .families
+                .insert(egui::FontFamily::Name(name.into()), plain.clone());
+        }
+        ctx.set_fonts(fonts);
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        fn add_text(shape: &egui::Shape, text: &mut String) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    text.push_str(t.galley.text());
+                    text.push('\n');
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
+                _ => {}
+            }
+        }
+        let mut text = String::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.tools_page(ui, &t));
+            out.textures_delta.clear();
+            text.clear();
+            for clipped in &out.shapes {
+                add_text(&clipped.shape, &mut text);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_stale_choice_is_not_used_and_a_listing_error_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = dir.path().join("listed");
+        let stale = dir.path().join("stale");
+        contacts_backup(&listed);
+        let mut app = contacts_app(&stale, &[&listed]);
+        app.scan_err = Some("Cannot open the folder: the drive went away".into());
+
+        let text = page_text(&mut app);
+
+        assert!(text.contains("Choose a backup first"), "{text}");
+        assert!(
+            text.contains("Cannot open the folder: the drive went away"),
+            "{text}"
+        );
+        assert_eq!(contact_merge_is_off(&mut app), Some(true));
     }
 
     /// Whether "Merge duplicates" is off, or None when it is not drawn.

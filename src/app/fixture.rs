@@ -61,6 +61,7 @@ impl App {
         self.result = None;
         self.wifi_msg = None;
         self.verified = None;
+        self.backups_dir = None;
         match f {
             Fixture::Real => {
                 self.phones = None;
@@ -247,6 +248,7 @@ impl App {
         self.preview = None;
         if f != Fixture::Real {
             self.scanned = self.dest.clone();
+            self.backups_dir = Some(self.scanned.clone());
         }
     }
 

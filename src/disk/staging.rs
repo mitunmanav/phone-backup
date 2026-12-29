@@ -200,37 +200,31 @@ impl Staged {
 
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.
     /// On error the destination is unchanged and the staging file is removed.
-    pub fn commit(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
-            .and_then(|()| self.sync())
-            .and_then(|()| rename_patiently(&self.part, &self.dest));
-        if result.is_err() {
-            self.file = None;
-            let _ = fs::remove_file(&self.part);
-        }
-        // Renamed or removed: nothing left for Drop.
-        self.part = PathBuf::new();
-        result
+    pub fn commit(self) -> io::Result<()> {
+        self.finish(rename_patiently)
     }
 
     /// [`Staged::commit`] for a destination that must not be there: when a file has the name,
     /// even one that took it a moment ago, it is left as it is and this fails with
     /// `AlreadyExists`. On any error the staging file is removed.
-    pub fn commit_new(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
+    pub fn commit_new(self) -> io::Result<()> {
+        self.finish(|part, dest| {
+            reach(Step::Rename)?;
+            patiently(std::time::Duration::from_millis(100), || {
+                rename_new(part, dest)
+            })
+        })
+    }
+
+    /// Syncs the staging file and renames it into place with `rename`, then disarms Drop so the
+    /// copy stays once renamed. On any error Drop closes and removes the staging file.
+    fn finish(mut self, rename: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+        reach(Step::Sync)
             .and_then(|()| self.sync())
-            .and_then(|()| reach(Step::Rename))
-            .and_then(|()| {
-                patiently(std::time::Duration::from_millis(100), || {
-                    rename_new(&self.part, &self.dest)
-                })
-            });
-        if result.is_err() {
-            self.file = None;
-            let _ = fs::remove_file(&self.part);
-        }
+            .and_then(|()| rename(&self.part, &self.dest))?;
+        // Renamed: nothing left for Drop.
         self.part = PathBuf::new();
-        result
+        Ok(())
     }
 
     /// Syncs the staging file, opening it first when an outside tool wrote it by path.

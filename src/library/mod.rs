@@ -19,11 +19,11 @@ pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpac
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use history::fuzz_run;
-pub(crate) use history::sign_records;
 pub use history::{
     AsOf, HISTORY, Recorder, Replaced, Run, as_of, changed_records, file_as_of, file_in, gone_from,
     keeps_run, rename_in_runs, runs, versions,
 };
+pub(crate) use history::{sign_records, try_changed_records};
 pub use history_check::{HistoryCheck, verify_history};
 pub use manage::{delete_backup, delete_for_good, has_no_trash, merge_backups, rename_backup};
 pub use prune::prune;
@@ -58,17 +58,23 @@ pub struct Saved {
 
 /// The folder itself when it is a backup, else the backups inside it, newest first.
 pub fn saved_backups(folder: &Path) -> Vec<Saved> {
-    if let Some(one) = saved(folder) {
-        return vec![one];
+    try_saved_backups(folder).unwrap_or_default()
+}
+
+/// Like [`saved_backups`], but Err when the folder cannot be read.
+pub fn try_saved_backups(folder: &Path) -> std::io::Result<Vec<Saved>> {
+    if let Some(one) = try_saved(folder, true)? {
+        return Ok(vec![one]);
     }
-    let mut found: Vec<Saved> = fs::read_dir(folder)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| saved(&e.path()))
-        .collect();
+    let mut found = Vec::new();
+    for e in fs::read_dir(folder)? {
+        let e = e?;
+        if let Some(s) = try_saved(&e.path(), false)? {
+            found.push(s);
+        }
+    }
     found.sort_by_key(|s| s.age_days.unwrap_or(u64::MAX));
-    found
+    Ok(found)
 }
 
 /// True when `path` holds a file only this app writes at the top of a backup, or a run in its
@@ -156,20 +162,37 @@ fn is_card_backup(path: &Path, dirs: &[String]) -> bool {
 }
 
 pub(crate) fn saved(path: &Path) -> Option<Saved> {
+    try_saved(path, false).ok().flatten()
+}
+
+/// Like [`saved`], but propagates directory read errors (ignoring unrelated permission-denied
+/// subfolders like Windows' System Volume Information when listing a parent drive).
+fn try_saved(path: &Path, top: bool) -> std::io::Result<Option<Saved>> {
     // An archive still being unpacked, or one a crash cut short, is not a backup.
-    if is_staging(&path.file_name()?.to_string_lossy()) {
-        return None;
+    let Some(name) = path.file_name() else {
+        return Ok(None);
+    };
+    if is_staging(&name.to_string_lossy()) {
+        return Ok(None);
     }
     // A link to a folder is not a backup: deleting or merging "it" would reach elsewhere.
     if !disk::is_plain_dir(path) {
-        return None;
+        return Ok(None);
     }
-    let dirs: Vec<String> = fs::read_dir(path)
-        .ok()?
-        .flatten()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let entries = match fs::read_dir(path) {
+        Ok(entries) => entries,
+        Err(e) if !top && e.kind() == std::io::ErrorKind::PermissionDenied && !is_ours(path) => {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    };
+    let mut dirs = Vec::new();
+    for e in entries {
+        let e = e?;
+        if e.file_type()?.is_dir() {
+            dirs.push(e.file_name().to_string_lossy().into_owned());
+        }
+    }
     let files = dirs
         .iter()
         .any(|n| n == "files" || n.starts_with("sdcard_"))
@@ -186,7 +209,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
     // A backup of contacts, messages, calls or calendar alone has only `data`.
     let personal = has_personal(path);
     if !files && !older_files && !apps && !personal.contains(&true) {
-        return None;
+        return Ok(None);
     }
     // Backups made before reports existed have errors.log instead.
     let stamp = fs::metadata(path.at(&BackupRel::fixed(REPORT)))
@@ -194,8 +217,8 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
         .or_else(|_| fs::metadata(path))
         .and_then(|m| m.modified())
         .ok();
-    let folder = path.file_name()?.to_string_lossy().into_owned();
-    Some(Saved {
+    let folder = name.to_string_lossy().into_owned();
+    Ok(Some(Saved {
         path: path.to_path_buf(),
         name: model_of(
             &folder,
@@ -211,7 +234,7 @@ pub(crate) fn saved(path: &Path) -> Option<Saved> {
             .map(|d| d.as_secs() / 86_400),
         bytes: None,
         password: has_password(path),
-    })
+    }))
 }
 
 /// The phone model in a backup folder's name "<model>_<id>", or "<model>_<id>_<n>" for a second
@@ -453,5 +476,35 @@ mod tests {
         fs::create_dir_all(half.join("files/DCIM")).unwrap();
         assert!(saved_backups(dir.path()).is_empty());
         assert!(saved_backups(&half).is_empty());
+    }
+
+    #[test]
+    fn try_saved_backups_reports_a_folder_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("gone").join("backups");
+        let e = try_saved_backups(&missing).err().unwrap();
+        assert_eq!(e.kind(), std::io::ErrorKind::NotFound);
+        assert!(saved_backups(&missing).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn try_saved_backups_reports_an_unreadable_folder() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let e = try_saved_backups(&locked);
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert_eq!(
+            e.err().unwrap().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
     }
 }

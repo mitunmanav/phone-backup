@@ -32,6 +32,10 @@ internal class Starts {
     @Volatile var proof: String? = null
         private set
 
+    /** Tells the PC which start a state file note belongs to; never the token or the proof. */
+    @Volatile var note: String? = null
+        private set
+
     private var serving = false
 
     /** A start came while listening and no connection has come since: listen again if it ends. */
@@ -47,15 +51,16 @@ internal class Starts {
     private var timedOut = false
 
     /**
-     * A start from the PC with its `token` and `proof`. A new token closes every connection made
-     * before it: that PC has gone, perhaps without the phone noticing, and the next one connects
-     * after its start. A start with no token changes nothing while listening.
+     * A start from the PC with its `token`, `proof` and `note` ID. A new token closes every
+     * connection made before it: that PC has gone, perhaps without the phone noticing, and the
+     * next one connects after its start. A start with no token changes nothing while listening.
      */
-    fun start(token: String?, proof: String?): Then = synchronized(lock) {
+    fun start(token: String?, proof: String?, note: String? = null): Then = synchronized(lock) {
         if (timedOut) return Then.STOP
         if (token.isNullOrEmpty()) return if (serving) Then.SERVING else Then.STOP
         this.token = token
         this.proof = proof
+        this.note = note
         closeAll()
         if (serving) {
             startedAgain = true

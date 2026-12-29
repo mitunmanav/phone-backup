@@ -197,10 +197,11 @@ fn start_with(
         put_on(serial, put, say)?;
     }
     let key = borrowed.unwrap_or_else(self::token);
+    let note_id = self::token();
 
     say(STARTING);
     let am = start_verb(&shell(serial, "getprop ro.build.version.sdk"));
-    let start = service_start(am, &key, Some((token, proof)));
+    let start = service_start(am, &key, Some((token, proof, &note_id)));
     let started = logged(adb().args(["-s", serial, "shell", &start]));
     if let Some(e) = interrupted(serial) {
         return Err(e.into());
@@ -220,7 +221,7 @@ fn start_with(
         .map_err(|_| NO_FORWARD.to_string())?;
     let mut helper = match Helper::connect(installed.port, token, proof) {
         Ok(helper) => helper,
-        Err(e) if e == SILENT => return Err(silent_why(serial)),
+        Err(e) if e == SILENT => return Err(silent_why(serial, &note_id)),
         Err(e) => return Err(e),
     };
     helper.installed = Some(installed);
@@ -229,14 +230,14 @@ fn start_with(
 }
 
 /// The shell line that starts the helper's service with `am`, giving it the `key` its screens
-/// are opened with and, to serve a job, the `token` it checks and the `proof` it echoes. Only
-/// adb's shell may start the service, so only this computer can give the key: another app on
-/// the phone that opens a screen without it is ignored. Without a token the service keeps the
-/// key and stops at once.
-fn service_start(am: &str, key: &str, serve: Option<(&str, &str)>) -> String {
+/// are opened with and, to serve a job, the `token` it checks, the `proof` it echoes and the
+/// `note` ID its state file notes carry. Only adb's shell may start the service, so only this
+/// computer can give the key: another app on the phone that opens a screen without it is ignored.
+/// Without a token the service keeps the key and stops at once.
+fn service_start(am: &str, key: &str, serve: Option<(&str, &str, &str)>) -> String {
     let mut line = format!("am {am} -n {PACKAGE}/.BridgeService --es key {key}");
-    if let Some((token, proof)) = serve {
-        line += &format!(" --es token {token} --es proof {proof}");
+    if let Some((token, proof, note)) = serve {
+        line += &format!(" --es token {token} --es proof {proof} --es note {note}");
     }
     line
 }
@@ -530,8 +531,9 @@ fn state_file() -> String {
 }
 
 /// Why the helper did not answer, asked of the phone: the helper's own note that another app
-/// holds its port or that Android stopped it for the day, or the helper no longer running. The plain "did not answer" otherwise.
-fn silent_why(serial: &str) -> String {
+/// holds its port or that Android stopped it for the day, tagged with this start's note ID, or
+/// the helper no longer running. The plain "did not answer" otherwise.
+fn silent_why(serial: &str, note: &str) -> String {
     let ask = format!(
         "cat {} 2>/dev/null; echo; pidof {PACKAGE} >/dev/null; echo __pb_end=$?",
         state_file()
@@ -539,14 +541,14 @@ fn silent_why(serial: &str) -> String {
     let said = logged(adb().args(["-s", serial, "shell", &ask]))
         .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
         .unwrap_or_default();
-    silent_words(&said).into()
+    silent_words(&said, note).into()
 }
 
 /// `silent_why` from what the phone printed.
-fn silent_words(said: &str) -> &'static str {
-    if said.contains("port_in_use") {
+fn silent_words(said: &str, note: &str) -> &'static str {
+    if note_says(said, "port_in_use", note) {
         "Another app on the phone is using the connection Phone Backup Helper needs. Restart the phone, then try again."
-    } else if said.contains("time_limit") {
+    } else if note_says(said, "time_limit", note) {
         // Android 15 and later give the helper's kind of work 6 hours a day, counted again once
         // the app is opened.
         "Android paused Phone Backup Helper after hours of work today. Open Phone Backup Helper on the phone once, then try again."
@@ -556,6 +558,21 @@ fn silent_words(said: &str) -> &'static str {
     } else {
         SILENT
     }
+}
+
+/// Whether a note line names `why` for this start: a plain note from an older helper still counts,
+/// while a note tagged with another start's note ID must not explain this one.
+fn note_says(said: &str, why: &str, note: &str) -> bool {
+    said.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        if words.next() != Some(why) {
+            return false;
+        }
+        match words.next() {
+            None => true,
+            Some(tag) => !note.is_empty() && tag == note && words.next().is_none(),
+        }
+    })
 }
 
 impl Helper {
@@ -745,7 +762,7 @@ pub(crate) fn refused_why(said: &str) -> &'static str {
 }
 
 /// 128 random bits as hex, from the operating system's random source: the token the helper
-/// checks, and the proof it echoes back.
+/// checks, the proof it echoes back, and the note ID its state file notes carry.
 pub(crate) fn token() -> String {
     hex(&crypt::random::<16>())
 }
@@ -1697,10 +1714,17 @@ mod tests {
 
     #[test]
     fn every_screen_is_opened_with_the_key_the_service_was_given() {
-        let start = service_start("start-foreground-service", "k3y", Some(("t0k", "pr0")));
+        let start = service_start(
+            "start-foreground-service",
+            "k3y",
+            Some(("t0k", "pr0", "n0t3")),
+        );
 
         assert!(start.contains(".BridgeService --es key k3y"), "{start}");
-        assert!(start.contains("--es token t0k --es proof pr0"), "{start}");
+        assert!(
+            start.contains("--es token t0k --es proof pr0 --es note n0t3"),
+            "{start}"
+        );
         for screen in [
             sms_role_screen("k3y", "ask-1"),
             notice_line("k3y", Shown::Transfer, false),
@@ -1869,12 +1893,25 @@ mod tests {
 
     #[test]
     fn a_silent_helper_says_why_when_the_phone_knows() {
-        assert!(silent_words("port_in_use\n__pb_end=0\n").starts_with("Another app"));
-        assert!(silent_words("time_limit\n__pb_end=1\n").contains("Open Phone Backup Helper"));
-        assert!(silent_words("\n__pb_end=1\n").contains("battery saver"));
+        assert!(silent_words("port_in_use\n__pb_end=0\n", "p1").starts_with("Another app"));
+        assert!(
+            silent_words("time_limit\n__pb_end=1\n", "p1").contains("Open Phone Backup Helper")
+        );
+        assert!(silent_words("\n__pb_end=1\n", "p1").contains("battery saver"));
         // A phone without pidof, or one that did not answer, keeps the plain words.
-        assert_eq!(silent_words("\n__pb_end=127\n"), SILENT);
-        assert_eq!(silent_words(""), SILENT);
+        assert_eq!(silent_words("\n__pb_end=127\n", "p1"), SILENT);
+        assert_eq!(silent_words("", "p1"), SILENT);
+    }
+
+    #[test]
+    fn a_note_tagged_with_another_start_does_not_explain_this_one() {
+        assert!(silent_words("port_in_use p1\n__pb_end=0\n", "p1").starts_with("Another app"));
+        assert!(
+            silent_words("time_limit p2\n__pb_end=1\n", "p2").contains("Open Phone Backup Helper")
+        );
+        assert_eq!(silent_words("port_in_use p1\n__pb_end=0\n", "p2"), SILENT);
+        assert_eq!(silent_words("time_limit p1\n__pb_end=0\n", "p2"), SILENT);
+        assert_eq!(silent_words("port_in_use p1\n__pb_end=0\n", ""), SILENT);
     }
 
     #[test]

@@ -33,6 +33,19 @@ class StartsTest {
     }
 
     @Test
+    fun aStartKeepsItsNoteIdApartFromTheProof() {
+        val starts = Starts()
+        starts.start("t", "p", "n1")
+
+        assertEquals("t", starts.token)
+        assertEquals("p", starts.proof)
+        assertEquals("n1", starts.note)
+
+        starts.start(null, null)
+        assertEquals("n1", starts.note)
+    }
+
+    @Test
     fun aStartWithNoTokenLeavesTheTokenAndTheConnectionAlone() {
         val starts = Starts()
         starts.start("t", "p")

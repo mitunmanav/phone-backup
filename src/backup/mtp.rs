@@ -17,15 +17,15 @@ use crate::backup::names::{Names, natural, natural_on, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
-use crate::backup::{FolderList, Pick, Summary, is_junk};
+use crate::backup::{FolderList, FolderPhone, Pick, Summary, choose_folder, is_junk, lock_folder};
 use crate::disk::{
-    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
-    name_count, safe_name, stale_staging_note,
+    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, name_count,
+    safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
-use crate::job::{FolderQuestion, JobError, Msg, hold, stopped};
+use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
-use crate::password::{crypt, hex, locked};
+use crate::password::{crypt, hex};
 use crate::phone::{TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size, seal_staged_hashed};
 use crate::words::size;
@@ -266,54 +266,29 @@ async fn backup_mtp(
     let folder = safe_name(&format!("{}_{}", info.model, info.serial_number));
     let shared = shared_serial(&info.serial_number);
     let on_phone = read_tag(&device).await?;
-    let answers: Vec<(PathBuf, bool)> = answers
-        .iter()
-        .filter(|a| {
-            a.phone == phone_key
-                && a.model == info.model
-                && a.android_id.is_none()
-                && a.phone_id == on_phone
-        })
-        .map(|a| (a.folder.clone(), a.yes))
-        .collect();
-    let chosen = match tag::choose(
+    let (chosen, declined) = choose_folder(
         dest,
         &folder,
-        &info.model,
-        on_phone.as_deref(),
-        None,
+        &FolderPhone {
+            key: &phone_key,
+            model: &info.model,
+            mtp: true,
+            android_id: None,
+            on_phone: on_phone.as_deref(),
+        },
         shared,
-        &answers,
-    )? {
-        tag::Chosen::Folder(folder) => folder,
-        tag::Chosen::Ask(folder) => {
-            report(Msg::AskFolder(FolderQuestion {
-                phone: phone_key,
-                model: info.model.clone(),
-                mtp: true,
-                android_id: None,
-                phone_id: on_phone.clone(),
-                folder: folder.clone(),
-                last_backup: tag::last_backup(&folder),
-            }));
-            return Err(JobError::AskFolder.into());
-        }
-    };
+        answers,
+        report,
+    )?;
     let root = chosen.root;
     // Beside a folder the user said is another phone's, a new one must hold what tells the two
     // apart, or the next backup would have to ask about both.
-    let held_early = answers.iter().any(|(_, yes)| !yes) && chosen.to_phone && !root.exists();
+    let held_early = declined && chosen.to_phone && !root.exists();
     if held_early && !put_tag(&device, &chosen.tag).await {
         return Err(NEW_FOLDER_NEEDS_ID.into());
     }
     let mut notes = Vec::new();
-    if locked(&root) {
-        report(Msg::Locked(root.clone()));
-        return Err(JobError::Locked.into());
-    }
-    // Held to the end of the run, before anything here is cleaned up or written: another
-    // computer's unfinished copies are not this run's to remove.
-    let _only_run = lock_backup(&root)?;
+    let _only_run = lock_folder(&root, report)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",

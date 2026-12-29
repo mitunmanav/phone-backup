@@ -813,10 +813,7 @@ impl App {
         let start = self.dest.clone();
         self.choose_path(
             move || rfd::FileDialog::new().set_directory(start).pick_folder(),
-            |app, dir| {
-                app.choose(Some(dir.clone()));
-                app.scan(&dir);
-            },
+            |app, dir| app.scan_another(&dir),
         );
     }
 
@@ -856,12 +853,15 @@ impl App {
         ui.interact(shown, ui.scope_id().with("scanned"), egui::Sense::hover())
             .on_hover_text(&full);
         ui.add_space(4.0);
+        if let Some(e) = &self.scan_err {
+            ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
+        }
         if self.backups.is_empty() && self.scanning {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
                 ui.label(txt("Looking for backups…", 12.0, 400.0, t.muted));
             });
-        } else if self.backups.is_empty() {
+        } else if self.backups.is_empty() && self.scan_err.is_none() {
             ui.add(
                 egui::Label::new(txt(
                     "No backups in this folder yet. Back up a phone first, or find the folder that holds your backups.",
@@ -916,7 +916,7 @@ impl App {
                 if !password::has_password(&path) {
                     self.show_ask(Ask::Password(path, PwStep::new()));
                 } else if !self.ask_password(&path, false) {
-                    self.show_ask(Ask::Password(path.clone(), PwStep::menu(&path)));
+                    self.open_password_menu(&path);
                 }
             }
             Some((_, path)) => self.ask_delete(path),
@@ -1237,7 +1237,7 @@ impl App {
                         } else {
                             app.scanned.clone()
                         };
-                        app.scan(&dir);
+                        app.rescan(&dir);
                     }
                     Err(e) => app.show_ask(Ask::Rename(path, name, Some(e))),
                 }
@@ -1739,7 +1739,9 @@ impl App {
             }
             PwStep::Finish => {
                 let root = path.clone();
-                self.hold_password_dialog(&path);
+                if !self.hold_password_dialog(&path) {
+                    return;
+                }
                 self.later(
                     move || -> Result<Option<password::Pending>, String> {
                         password::lock_of(&root).map(|l| l.and_then(|l| l.pending))
@@ -1763,7 +1765,9 @@ impl App {
             }
             PwStep::Scope(scope) => {
                 let root = path.clone();
-                self.hold_password_dialog(&path);
+                if !self.hold_password_dialog(&path) {
+                    return;
+                }
                 self.later(
                     move || password::set_scope(&root, scope),
                     move |app, r| {
@@ -1785,7 +1789,9 @@ impl App {
                 // Until the key is made, the password dialog stays with its buttons waiting: a
                 // second click would make a second key and the first shown would stop working,
                 // and the window must not look free while the key is on its way.
-                self.hold_password_dialog(&path);
+                if !self.hold_password_dialog(&path) {
+                    return;
+                }
                 self.later(
                     move || password::make_recovery(&root),
                     |app, r| {
@@ -1803,11 +1809,33 @@ impl App {
         }
     }
 
+    /// Shows the password menu of `path`, or why its lock file could not be read.
+    fn open_password_menu(&mut self, path: &Path) {
+        match PwStep::menu(path) {
+            Ok(step) => self.show_ask(Ask::Password(path.to_path_buf(), step)),
+            Err(e) => self.show_ask(Ask::Note(
+                "The password settings could not be read".into(),
+                e,
+            )),
+        }
+    }
+
     /// Keeps the password menu of `path` on screen with its buttons waiting while a change to
-    /// its password file is made off the window's thread.
-    fn hold_password_dialog(&mut self, path: &Path) {
-        self.show_ask(Ask::Password(path.to_path_buf(), PwStep::menu(path)));
-        self.ask_busy = true;
+    /// its password file is made off the window's thread. False when the menu could not be read.
+    fn hold_password_dialog(&mut self, path: &Path) -> bool {
+        match PwStep::menu(path) {
+            Ok(step) => {
+                self.show_ask(Ask::Password(path.to_path_buf(), step));
+                self.ask_busy = true;
+                true
+            }
+            Err(e) => {
+                self.ask_busy = false;
+                self.job = Job::Protect;
+                self.tidy_msg = Some(Err(e));
+                false
+            }
+        }
     }
 
     /// Closes the password menu [`Self::hold_password_dialog`] held, once the change is made.
@@ -2479,11 +2507,22 @@ mod tests {
         let mut app = app();
 
         app.password_step(dir.path().to_path_buf(), PwStep::Finish);
-        next_result(&mut app);
 
         assert!(!app.ask_busy && app.ask.is_none());
         assert!(matches!(app.tidy_msg, Some(Err(_))));
         assert!(!app.running());
+    }
+
+    #[test]
+    fn a_password_menu_that_cannot_be_read_says_why_instead_of_a_default_menu() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join(password::LOCK), "{not json").unwrap();
+        let mut app = app();
+
+        app.open_password_menu(dir.path());
+
+        assert!(matches!(app.ask, Some(Ask::Note(..))));
+        assert!(!matches!(app.ask, Some(Ask::Password(..))));
     }
 
     #[test]

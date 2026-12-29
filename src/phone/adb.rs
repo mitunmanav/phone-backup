@@ -799,17 +799,13 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
     let (closed, mut ending) = closing();
     let read_all = |pipe: Option<Box<dyn Read + Send>>| {
         let (too_long, closed) = (too_long.clone(), closed.clone());
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
             let _closed = closed;
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
-                // One past the most marks the answer as too long.
-                let _ = pipe.take(most as u64 + 1).read_to_end(&mut out);
-                if out.len() > most {
-                    too_long.store(true, Ordering::Relaxed);
-                }
+                read_output(pipe, most, &too_long, &mut out)?;
             }
-            out
+            Ok(out)
         })
     };
     let stdout = read_all(
@@ -867,10 +863,7 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
         let left = limit.saturating_sub(started.elapsed());
         nap = wait(&mut ending, nap.min(left));
     }
-    let (stdout, stderr) = (
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    );
+    let (stdout, stderr) = (joined(stdout), joined(stderr));
     if started.elapsed() >= limit {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -885,9 +878,32 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
     }
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
     })
+}
+
+/// Reads one output up to one past `most` bytes, marking `too_long` when it passes.
+fn read_output(
+    pipe: impl Read,
+    most: usize,
+    too_long: &AtomicBool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    // One past the most marks the answer as too long.
+    pipe.take(most as u64 + 1).read_to_end(out)?;
+    if out.len() > most {
+        too_long.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The bytes a reader thread read, or the error it hit: a thread that panicked is an error too,
+/// never empty output.
+fn joined(handle: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
+    handle
+        .join()
+        .map_err(|_| std::io::Error::other("the output reader stopped unexpectedly"))?
 }
 
 /// With PB_LOG set, adds the command, its exit code, its time and the end of its error output
@@ -1158,6 +1174,28 @@ mod tests {
         let out = output_within(&mut endless(), Duration::from_secs(30), 64 << 10);
 
         assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    struct FailingRead;
+
+    impl Read for FailingRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read broke"))
+        }
+    }
+
+    #[test]
+    fn a_failed_or_lost_output_reader_is_an_error_not_empty_output() {
+        let too_long = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let err = read_output(FailingRead, 64, &too_long, &mut out).unwrap_err();
+        assert_eq!(err.to_string(), "read broke");
+        assert!(out.is_empty() && !too_long.load(Ordering::Relaxed));
+
+        let panicked =
+            std::thread::spawn(|| -> std::io::Result<Vec<u8>> { panic!("reader broke") });
+        let err = joined(panicked).unwrap_err();
+        assert!(err.to_string().contains("output reader"), "{err}");
     }
 
     use crate::phone::device::answered;

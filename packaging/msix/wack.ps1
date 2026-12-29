@@ -28,7 +28,13 @@ if (-not (Test-Path $appcert)) {
 }
 
 $report = Join-Path (Split-Path $Msix) 'wack-report.xml'
-Remove-Item $report -ErrorAction SilentlyContinue
+if (Test-Path $report) {
+    Remove-Item $report -ErrorAction Stop
+    if (Test-Path $report) {
+        Write-Host "::error::Could not remove the old WACK report at $report."
+        exit 1
+    }
+}
 & $appcert test -appxpackagepath $Msix -reportoutputpath $report | Out-Host
 $appcertExit = $LASTEXITCODE
 if (-not (Test-Path $report)) {

@@ -7,7 +7,7 @@ use crate::backup::{
 };
 use crate::disk::{BackupRel, BackupRoot, Found, fold_case, safe_name, walk};
 use crate::job::{JobError, Msg, stopped};
-use crate::library::history::{HISTORY, run_records, runs};
+use crate::library::history::{HISTORY, run_records, try_runs};
 use crate::library::{is_ours, saved};
 use crate::password::{LOCK, LOCK_COPY, SIGNED_LISTS, Scope, finished_lock_of, locked};
 use crate::store::{
@@ -450,7 +450,7 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     let (mut renamed_fold, mut cards_fold) = (by_fold(&map), by_fold(&card_map));
     // What older versions of the target hold at each path, read once, with their real spellings.
     let mut older: HashMap<String, Vec<String>> = HashMap::new();
-    for r in runs(into).iter().flat_map(|run| &run.replaced) {
+    for r in try_runs(into)?.iter().flat_map(|run| &run.replaced) {
         let plain = plain_path(Path::new(r.path.as_str()))
             .to_string_lossy()
             .replace('\\', "/");
@@ -844,6 +844,23 @@ mod tests {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
             fs::write(p, text).unwrap();
         }
+    }
+
+    #[test]
+    fn a_merge_stops_when_the_target_history_cannot_be_read() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Old_A"), root.path().join("New_B"));
+        put(&a, &[("files/a.jpg", "a")]);
+        put(&b, &[("files/b.jpg", "b")]);
+        fs::write(b.join(HISTORY), "not a folder").unwrap();
+
+        let err = merge_backups(&a, &b, &|_| {}).unwrap_err();
+
+        assert!(
+            err.starts_with("The older versions of this backup could not be read"),
+            "{err}"
+        );
+        assert!(!b.join("files/a.jpg").exists());
     }
 
     #[test]

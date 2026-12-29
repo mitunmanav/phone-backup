@@ -6,6 +6,7 @@ import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.provider.Telephony
+import android.util.Log
 
 // Android lets only the phone's messages app add messages, and only an app with these parts can
 // become it. The helper holds that role for a few minutes during a restore; see
@@ -25,7 +26,10 @@ class SmsReceiver : BroadcastReceiver() {
             put("read", 0)
             put("seen", 0)
         }
-        context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, sms)
+        val saved = context.contentResolver.insert(Telephony.Sms.Inbox.CONTENT_URI, sms)
+        if (!saved.added()) {
+            Log.w("PhoneBackup", "Could not save a received text message; the phone refused the insert.")
+        }
     }
 }
 

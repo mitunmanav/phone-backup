@@ -594,18 +594,13 @@ impl Link {
         let folders = stream_folders(files, to);
         if !folders.is_empty() && self.streams(serial) {
             let mut go_on = self.go_on(serial);
-            for (dir, all) in &folders {
-                for part in stream_parts(dir, all, files) {
-                    let streamed = self.stream(serial, dir, part, files, count, to, &mut go_on);
-                    for (i, copy) in streamed.copies {
-                        if let Some(slot) = landed.get_mut(i) {
-                            *slot = copy;
-                        }
-                    }
-                    if streamed.halted {
-                        return landed;
-                    }
-                }
+            let went_on = for_each_stream_part(&folders, files, |dir, part| {
+                let streamed = self.stream(serial, dir, part, files, to, &mut go_on);
+                place_copies(&mut landed, streamed.at, streamed.copies);
+                !streamed.halted
+            });
+            if !went_on {
+                return landed;
             }
         }
         let rest: Vec<(usize, &str)> = files
@@ -622,23 +617,21 @@ impl Link {
         landed
     }
 
-    /// One `tar` stream of the files `part` of `files` (one of `count`, in the phone folder
-    /// `dir`) into `to`, split as it arrives (see [`tar::split`]). Gives each copy that came as
-    /// listed, with its place; the others are for [`Link::pull_listed`] to copy alone. Never
-    /// handed to adb.exe: copying each file alone is how a stream that failed is made good.
-    #[allow(clippy::too_many_arguments)]
+    /// One `tar` stream of the files `part` of `files` (in the phone folder `dir`) into `to`, split
+    /// as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
+    /// the others are for [`Link::pull_listed`] to copy alone. Never handed to adb.exe: copying
+    /// each file alone is how a stream that failed is made good.
     fn stream(
         &self,
         serial: &str,
         dir: &str,
         part: &[usize],
         files: &[Listed<'_>],
-        count: usize,
         to: &Path,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Streamed {
         let started = Instant::now();
-        let (wants, at) = tar_wants(part, files, count, to);
+        let (wants, at) = tar_wants(part, files, to);
         let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
         let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
         copies.resize_with(wants.len(), || None);
@@ -673,7 +666,8 @@ impl Link {
         };
         log_direct(&Line::Exec(&line).args(serial), None, &note, started);
         Streamed {
-            copies: at.into_iter().zip(copies).collect(),
+            at,
+            copies,
             halted: halted || matches!(ended, Err(Miss::Halted)),
         }
     }
@@ -871,14 +865,41 @@ fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<
     folders
 }
 
-/// What a stream of the files `part` of `files` (one of `count`) asks for, each with where its
-/// copy goes in `to`, and each one's place in `files`.
-fn tar_wants(
-    part: &[usize],
-    files: &[Listed<'_>],
-    count: usize,
-    to: &Path,
-) -> (Vec<tar::Want>, Vec<usize>) {
+/// Visits each `tar` stream `files` into `to` needs, as its phone folder and the files (their
+/// places in `files`) its part carries, until `visit` returns false. True when every part was
+/// visited.
+fn for_each_stream_part<'a>(
+    folders: &BTreeMap<&'a str, Vec<usize>>,
+    files: &[Listed<'a>],
+    mut visit: impl FnMut(&'a str, &[usize]) -> bool,
+) -> bool {
+    for (&dir, all) in folders {
+        for part in stream_parts(dir, all, files) {
+            if !visit(dir, part) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Puts the copies a stream brought in `landed` at the places `at` gives, in the same order.
+fn place_copies(
+    landed: &mut [Option<Landed>],
+    at: impl IntoIterator<Item = usize>,
+    copies: impl IntoIterator<Item = Option<Landed>>,
+) {
+    for (i, copy) in at.into_iter().zip(copies) {
+        if let Some(slot) = landed.get_mut(i) {
+            *slot = copy;
+        }
+    }
+}
+
+/// What a stream of the files `part` of `files` asks for, each with where its copy goes in `to`,
+/// and each one's place in `files`.
+fn tar_wants(part: &[usize], files: &[Listed<'_>], to: &Path) -> (Vec<tar::Want>, Vec<usize>) {
+    let count = files.len();
     let mut wants = Vec::with_capacity(part.len());
     let mut at = Vec::with_capacity(part.len());
     for &i in part {
@@ -917,35 +938,32 @@ pub fn pull_listed_by_streams(
     let count = files.len();
     let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
     landed.resize_with(count, || None);
-    for (dir, all) in &stream_folders(files, to) {
-        for part in stream_parts(dir, all, files) {
-            let (wants, at) = tar_wants(part, files, count, to);
-            let names: Vec<String> = wants
-                .iter()
-                .map(|w| String::from_utf8_lossy(&w.name).into_owned())
-                .collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let Some(stream) = open(dir, &names) else {
-                continue;
-            };
-            let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
-            copies.resize_with(wants.len(), || None);
-            // A stream that breaks keeps what came whole before the break, as on a phone.
-            let _ = tar::split(stream, &wants, &mut copies);
-            for (i, copy) in at.into_iter().zip(copies) {
-                if let Some(slot) = landed.get_mut(i) {
-                    *slot = copy;
-                }
-            }
-        }
-    }
+    let folders = stream_folders(files, to);
+    let _ = for_each_stream_part(&folders, files, |dir, part| {
+        let (wants, at) = tar_wants(part, files, to);
+        let names: Vec<String> = wants
+            .iter()
+            .map(|w| String::from_utf8_lossy(&w.name).into_owned())
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(stream) = open(dir, &names) else {
+            return true;
+        };
+        let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
+        copies.resize_with(wants.len(), || None);
+        // A stream that breaks keeps what came whole before the break, as on a phone.
+        let _ = tar::split(stream, &wants, &mut copies);
+        place_copies(&mut landed, at, copies);
+        true
+    });
     landed
 }
 
-/// What one `tar` stream brought: each copy with its place in the pull, and whether Stop or an
+/// What one `tar` stream brought: the copies, where they go in the pull, and whether Stop or an
 /// unplug ended it.
 struct Streamed {
-    copies: Vec<(usize, Option<Landed>)>,
+    at: Vec<usize>,
+    copies: Vec<Option<Landed>>,
     halted: bool,
 }
 

@@ -1,5 +1,6 @@
 package org.phonebackup.companion
 
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -23,5 +24,16 @@ class ScreenKeyTest {
         assertFalse(keyMatches("", null))
         assertFalse(keyMatches("", ""))
         assertFalse(keyMatches("3f2a", null))
+    }
+
+    @Test
+    fun aFailedSaveIsTriedOnceMoreThenSaid() {
+        var tries = 0
+        assertTrue(commitOrRetry { ++tries == 2 })
+        assertEquals(2, tries)
+
+        tries = 0
+        assertFalse(commitOrRetry { tries++; false })
+        assertEquals(2, tries)
     }
 }

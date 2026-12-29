@@ -320,7 +320,7 @@ impl App {
                 }
                 self.tidy_msg = Some(r);
                 let dir = self.scanned.clone();
-                self.scan(&dir);
+                self.rescan(&dir);
             }
             Msg::Locked(root) => {
                 let by_itself = match &self.auto_running {
@@ -663,7 +663,7 @@ impl App {
                 self.tool_msg = Some((which, said));
                 if let Ok(o) = r {
                     let dir = self.scanned.clone();
-                    self.scan(&dir);
+                    self.rescan(&dir);
                     if let Some(key) = o.recovery {
                         self.offer_ask(Ask::Recovery(o.folder, key, false));
                     }

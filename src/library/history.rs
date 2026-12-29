@@ -542,9 +542,19 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
 /// True when the record of run `name` was changed since this app signed it (see
 /// `password::check_list`). A record that is unsigned, or cannot be checked, is taken as it is.
 pub(crate) fn record_changed(root: &Path, name: &str) -> bool {
-    run_dir(root, name)
-        .and_then(|dir| fs::read(dir.at(&BackupRel::fixed(RUN))).ok())
-        .is_some_and(|bytes| check_list(root, &record_name(name), &bytes) == ListCheck::Changed)
+    try_record_changed(root, name).unwrap_or(false)
+}
+
+/// [`record_changed`], but Err when the record is there and cannot be read.
+fn try_record_changed(root: &Path, name: &str) -> std::io::Result<bool> {
+    let Some(dir) = run_dir(root, name) else {
+        return Ok(false);
+    };
+    match fs::read(dir.at(&BackupRel::fixed(RUN))) {
+        Ok(bytes) => Ok(check_list(root, &record_name(name), &bytes) == ListCheck::Changed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Signs the record of every run kept, as it is now, when it has no signature yet: for a
@@ -568,12 +578,74 @@ pub(crate) fn sign_records(root: &Path, key: &crypt::Key) -> std::io::Result<()>
 /// The titles of the runs whose records the backup as it was right after run `name` is put
 /// together from ([`as_of`]), the later ones, that were changed since this app signed them.
 pub fn changed_records(root: &Path, name: &str) -> Vec<String> {
-    let runs = try_runs(root).unwrap_or_default();
-    let later = runs.iter().skip_while(|r| r.name != name).skip(1);
-    later
-        .filter(|r| record_changed(root, &r.name))
-        .map(Run::title)
-        .collect()
+    try_changed_records(root, name).unwrap_or_default()
+}
+
+/// [`changed_records`] that says why when the backup's history could not be read.
+pub(crate) fn try_changed_records(root: &Path, name: &str) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(root.at(&BackupRel::fixed(HISTORY))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        found => found?,
+    };
+    let mut runs = Vec::new();
+    let mut records: HashMap<String, Vec<u8>> = HashMap::new();
+    for e in entries {
+        let e = e?;
+        let run_name = e.file_name().to_string_lossy().into_owned();
+        if !e.file_type()?.is_dir() || BackupRel::new(&run_name).is_none() {
+            continue;
+        }
+        let dir = e.path();
+        let rebuilt = |damaged| Run {
+            when: fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64),
+            name: run_name.clone(),
+            damaged,
+            ..Run::default()
+        };
+        let mut run = match fs::read(dir.at(&BackupRel::fixed(RUN))) {
+            Ok(bytes) => {
+                let parsed = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| parse_record(text, Want::Seq))
+                    .map(|r| Run::from_record(&run_name, r))
+                    .unwrap_or_else(|| rebuilt(true));
+                records.insert(run_name.clone(), bytes);
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => rebuilt(false),
+            Err(e) => return Err(e),
+        };
+        if run.seq == 0 {
+            match fs::read_to_string(dir.at(&BackupRel::fixed(LOG))) {
+                Ok(text) => {
+                    for l in text.lines().filter_map(read_log_line) {
+                        if let Some(seq) = l.seq.u64() {
+                            run.seq = seq;
+                            run.when = l.when.i64().unwrap_or(run.when);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        runs.push(run);
+    }
+    in_order(&mut runs);
+    let mut changed = Vec::new();
+    for r in runs.iter().skip_while(|r| r.name != name).skip(1) {
+        if let Some(bytes) = records.get(&r.name)
+            && check_list(root, &record_name(&r.name), bytes) == ListCheck::Changed
+        {
+            changed.push(r.title());
+        }
+    }
+    Ok(changed)
 }
 
 /// What a restore or the Read page says when the version picked is not kept any more.
@@ -2624,6 +2696,56 @@ mod tests {
 
         assert_eq!(runs(root)[1].replaced[0].sum, None);
         assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), Ok(None));
+    }
+
+    #[test]
+    fn changed_records_reports_a_history_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        fs::remove_dir_all(root.join(HISTORY)).unwrap();
+        fs::write(root.join(HISTORY), "not a folder").unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
+        assert!(changed_records(root, "r1").is_empty());
+    }
+
+    #[test]
+    fn try_record_changed_says_when_a_record_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // No history folder: no record, so nothing changed.
+        assert!(!try_record_changed(root, "r1").unwrap());
+        // A record that is a folder cannot be read on Windows or Unix.
+        fs::create_dir_all(root.join("history/r1/run.json")).unwrap();
+        assert!(try_record_changed(root, "r1").is_err());
+        assert!(!record_changed(root, "r1"));
+    }
+
+    #[test]
+    fn try_changed_records_propagates_a_record_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        fs::remove_file(root.join("history/r2/run.json")).unwrap();
+        fs::create_dir(root.join("history/r2/run.json")).unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
+        assert!(changed_records(root, "r1").is_empty());
+    }
+
+    /// An unreadable record is placed by its folder's time when runs are sorted. If that is
+    /// after the picked run, skipping later runs must still report the unreadable record.
+    #[test]
+    fn try_changed_records_propagates_a_picked_runs_unreadable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::remove_file(root.join("history/r1/run.json")).unwrap();
+        fs::create_dir(root.join("history/r1/run.json")).unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
     }
 
     #[test]

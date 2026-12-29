@@ -43,7 +43,7 @@ private const val TIME_LIMIT = "time_limit"
 
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
-    /** The token, the proof and the connection each start from the PC changes. */
+    /** The token, the proof, the note and the connection each start from the PC changes. */
     private val starts = Starts()
     /** The listening socket, closed when Android says time is up. */
     @Volatile private var server: ServerSocket? = null
@@ -71,7 +71,7 @@ class BridgeService : Service() {
             server?.close()
         } catch (_: IOException) {
         }
-        note(TIME_LIMIT)
+        note(TIME_LIMIT, starts.note)
         stopSelf()
     }
 
@@ -83,16 +83,25 @@ class BridgeService : Service() {
         } catch (_: IllegalStateException) {
             // Android 12 and later refuse after the day's time is used up, until the helper is
             // opened on the phone. Said to the PC through the note, not by ending the helper.
-            note(TIME_LIMIT)
+            note(TIME_LIMIT, intent?.getStringExtra("note"))
             stopSelf()
             return START_NOT_STICKY
         }
         // Made by the app, so the PC's `adb push` of message attachments lands in a folder it can read.
         getExternalFilesDir("in")
-        when (starts.start(intent?.getStringExtra("token"), intent?.getStringExtra("proof"))) {
+        when (
+            starts.start(
+                intent?.getStringExtra("token"),
+                intent?.getStringExtra("proof"),
+                intent?.getStringExtra("note"),
+            )
+        ) {
             Starts.Then.SERVE -> thread { serve() }
             Starts.Then.SERVING -> {}
-            Starts.Then.STOP -> stopSelf()
+            Starts.Then.STOP -> {
+                if (starts.isTimedOut) note(TIME_LIMIT, intent?.getStringExtra("note"))
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
@@ -116,16 +125,16 @@ class BridgeService : Service() {
     /** Where the PC reads why the helper is not listening; it asks only when hello gets no answer. */
     private fun stateFile() = getExternalFilesDir(null)?.let { File(it, "state") }
 
-    private fun note(why: String) {
+    private fun note(why: String, noteId: String?) {
         try {
-            stateFile()?.writeText("$why\n")
+            stateFile()?.writeText(noteLine(why, noteId))
         } catch (_: IOException) {
         }
     }
 
     private fun serve() {
         // A note from an earlier start must not explain this one.
-        stateFile()?.delete()
+        stateFile()?.let(::clearState)
         try {
             ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { listening ->
                 server = listening
@@ -144,7 +153,7 @@ class BridgeService : Service() {
             }
         } catch (_: BindException) {
             // Another app holds the port. Without this note the PC could only say "unlock the phone".
-            note("port_in_use")
+            note("port_in_use", starts.note)
         } catch (_: IOException) {
             // Closed after the PC's bye, or by Android: the PC starts the service again if it still needs it.
         } finally {
@@ -530,9 +539,6 @@ class BridgeService : Service() {
         return true
     }
 
-    /** A row Android really added: a refused message write still answers, with row 0. */
-    private fun Uri?.added() = this != null && lastPathSegment.let { it != null && it != "0" }
-
     private fun label(pkg: String): String = try {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: PackageManager.NameNotFoundException) {
@@ -546,6 +552,26 @@ class BridgeService : Service() {
         write(message.toString())
         newLine()
         if (flush) flush()
+    }
+}
+
+/** A row Android really added: a refused message write still answers, with row 0. */
+internal fun Uri?.added(): Boolean = this != null && lastPathSegmentAdded(lastPathSegment)
+
+/** Whether an insert's last path segment names a row rather than a refusal. */
+internal fun lastPathSegmentAdded(segment: String?): Boolean = segment != null && segment != "0"
+
+/** The line the state file holds: why the helper stopped, tagged with this start's note ID when known. */
+internal fun noteLine(why: String, noteId: String?): String =
+    if (noteId.isNullOrEmpty()) "$why\n" else "$why $noteId\n"
+
+/** Removes an earlier note, or empties it when it cannot be removed, so it cannot explain this start. */
+internal fun clearState(state: File) {
+    if (state.exists() && !state.delete()) {
+        try {
+            state.writeText("")
+        } catch (_: IOException) {
+        }
     }
 }
 

@@ -3,7 +3,7 @@
 
 use crate::common::{
     Asked, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
-    wait_until_paused,
+    wait_until_paused, while_paused,
 };
 use phone_backup::backup::{FolderAnswer, ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
@@ -2550,27 +2550,20 @@ fn another_target_after_a_pause_in_the_source_backup_ends_the_transfer_check() {
     other.set_android_id("a1b2c3d4e5f60002");
     let cancel = Cancel::new();
     cancel.pause(true);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    let (made, checked) = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = transfer_check(
+    let (made, checked) = while_paused(
+        &cancel,
+        |_| new.swap_with(&other),
+        || {
+            transfer_check(
                 (&old, "Old"),
                 (&new, "New"),
                 dest.path(),
                 files_only(),
                 &quiet,
-            );
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        new.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the transfer check thread")
-    });
+            )
+        },
+    );
 
     let another = JobError::AnotherPhone.to_string();
     let said = checked.as_ref().err().cloned().unwrap_or_default();
@@ -4272,21 +4265,8 @@ fn restore_paused<T: Send>(
     other: &FakePhone,
     job: impl FnOnce() -> T + Send,
 ) -> T {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     cancel.pause(true);
-    std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = job();
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(cancel, &done_rx);
-        phone.swap_with(other);
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    })
+    while_paused(cancel, |_| phone.swap_with(other), job)
 }
 
 #[test]
@@ -4373,22 +4353,13 @@ fn a_phone_that_does_not_answer_at_resume_counts_as_disconnected() {
     let (_, root) = backed_up(dest.path());
     let phone = FakePhone::new();
     let cancel = Cancel::new();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     cancel.pause(true);
 
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = restore_files(&phone, &root, None, None, false, &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        phone.unplug();
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| phone.unplug(),
+        || restore_files(&phone, &root, None, None, false, &quiet),
+    );
 
     let err = ended.unwrap_err();
     let another = JobError::AnotherPhone.to_string();
@@ -4412,39 +4383,29 @@ fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
             let _ = paused_tx.send(());
         }
     };
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = restore_files(&phone, &root, None, None, false, &report);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        cancel.pause(false);
-        loop {
-            match paused_rx.try_recv() {
-                Ok(()) => break,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {}
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+    let ended = while_paused(
+        &cancel,
+        |done| {
+            cancel.pause(false);
+            loop {
+                match paused_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("the job ended before it paused again");
+                    }
+                }
+                if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
                     panic!("the job ended before it paused again");
                 }
+                std::thread::yield_now();
             }
-            if !matches!(
-                done_rx.try_recv(),
-                Err(std::sync::mpsc::TryRecvError::Empty)
-            ) {
-                panic!("the job ended before it paused again");
-            }
-            std::thread::yield_now();
-        }
-        wait_until_paused(&cancel, &done_rx);
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    });
+            wait_until_paused(&cancel, done);
+            phone.swap_with(&other);
+        },
+        || restore_files(&phone, &root, None, None, false, &report),
+    );
 
     assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
     assert!(!phone.paths().iter().any(|p| p.contains("Documents")));

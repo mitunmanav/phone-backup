@@ -10,7 +10,7 @@ use crate::disk::{
     stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold_phone, stopped};
-use crate::library::{AsOf, HISTORY, as_of, changed_records};
+use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
 use crate::password::{ListCheck, check_list};
 use crate::phone::{
     Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
@@ -2307,12 +2307,19 @@ pub(crate) fn restore_in(
     }
     // Fail closed: lists changed since they were signed stop the restore before anything is
     // copied, until the user, asked, chooses to go on (the same choice as for unknown space).
-    let mut changed: Vec<String> = version
-        .map(|n| changed_records(root, n))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|title| format!("{RECORD_CHANGED} {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."))
-        .collect();
+    let (mut changed, history_err): (Vec<String>, Option<String>) = match version {
+        Some(n) => match try_changed_records(root, n) {
+            Ok(titles) => (
+                titles
+                    .into_iter()
+                    .map(|title| format!("{RECORD_CHANGED} {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."))
+                    .collect(),
+                None,
+            ),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        },
+        None => (Vec::new(), None),
+    };
     if (pick.files || pick.apps) && sums_changed(root) {
         changed.insert(0, SUMS_CHANGED.to_string());
     }
@@ -2322,6 +2329,11 @@ pub(crate) fn restore_in(
     }
     let stop = (asks && !check).then(|| CHANGED_STOPS.to_string());
     said.extend(changed);
+    if let Some(e) = &history_err
+        && stop.is_some()
+    {
+        said.push(e.clone());
+    }
     let mut keep = |(m, n)| {
         said.push(m);
         failed += n;
@@ -2331,7 +2343,11 @@ pub(crate) fn restore_in(
     let found = version.map(|name| as_of(root, name)).transpose();
     let mut result = match stop {
         Some(e) => Err(e),
-        None => found.as_ref().map(|_| ()).map_err(String::clone),
+        None => match (&found, &history_err) {
+            (_, Some(e)) => Err(e.clone()),
+            (Err(e), _) => Err(e.clone()),
+            (Ok(_), _) => Ok(()),
+        },
     };
     let version = found.ok().flatten();
     let version = version.as_ref();

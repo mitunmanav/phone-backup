@@ -17,18 +17,19 @@ use crate::backup::names::{Names, file_name, natural_on, unclashed};
 use crate::backup::pull::{Arrived, Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
-use crate::backup::{FolderList, Kept, Pick, Summary, kind, tag};
+use crate::backup::{
+    FolderList, FolderPhone, Kept, Pick, Summary, choose_folder, kind, lock_folder, tag,
+};
 use crate::disk::{
-    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, fold_case, free_on, lock_backup, name_count,
-    safe_name, stale_staging_note, write_whole,
+    BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, fold_case, free_on, name_count, safe_name,
+    stale_staging_note, write_whole,
 };
 use crate::export::mms_tables;
 use crate::job::{
-    FolderQuestion, JobError, Msg, hold_phone, par_map, pause_mark, phone_tag_written, stopped,
-    watch_phone_known,
+    JobError, Msg, hold_phone, par_map, pause_mark, phone_tag_written, stopped, watch_phone_known,
 };
 use crate::library::{Recorder, gone_from};
-use crate::password::{crypt, locked};
+use crate::password::crypt;
 use crate::phone::{
     Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, sh_quote,
     storage_names,
@@ -706,46 +707,23 @@ pub fn prepare_backup(
         .map_err(|e| phone.interrupted().map_or(e, String::from))?;
     watch_phone_known(phone, id.clone(), android_id.clone(), on_phone.clone(), at);
     let shared = shared_serial(&id);
-    let phone_key = phone.serial().to_string();
-    let answers: Vec<(PathBuf, bool)> = answers
-        .iter()
-        .filter(|a| {
-            a.phone == phone_key
-                && a.model == model
-                && a.android_id == android_id
-                && a.phone_id == on_phone
-        })
-        .map(|a| (a.folder.clone(), a.yes))
-        .collect();
-    let chosen = match tag::choose(
+    let (chosen, declined) = choose_folder(
         dest,
         &name,
-        model,
-        on_phone.as_deref(),
-        android_id.as_deref(),
+        &FolderPhone {
+            key: phone.serial(),
+            model,
+            mtp: false,
+            android_id: android_id.as_deref(),
+            on_phone: on_phone.as_deref(),
+        },
         shared,
-        &answers,
-    )? {
-        tag::Chosen::Folder(folder) => folder,
-        tag::Chosen::Ask(folder) => {
-            report(Msg::AskFolder(FolderQuestion {
-                phone: phone_key,
-                model: model.to_string(),
-                mtp: false,
-                android_id: android_id.clone(),
-                phone_id: on_phone.clone(),
-                folder: folder.clone(),
-                last_backup: tag::last_backup(&folder),
-            }));
-            return Err(JobError::AskFolder.into());
-        }
-    };
+        answers,
+        report,
+    )?;
     // Beside a folder the user said is another phone's, a new one must hold what tells the two
     // apart, or the next backup would have to ask about both.
-    let held_early = answers.iter().any(|(_, yes)| !yes)
-        && chosen.to_phone
-        && android_id.is_none()
-        && !chosen.root.exists();
+    let held_early = declined && chosen.to_phone && android_id.is_none() && !chosen.root.exists();
     Ok(PreparedBackup {
         id,
         name,
@@ -786,13 +764,7 @@ pub fn adb_backup_prepared(
         }
         phone_tag_written(phone, &chosen.tag);
     }
-    if locked(&root) {
-        report(Msg::Locked(root.clone()));
-        return Err(JobError::Locked.into());
-    }
-    // Held to the end of the run, before anything here is cleaned up or written: another
-    // computer's unfinished copies are not this run's to remove.
-    let _only_run = lock_backup(&root)?;
+    let _only_run = lock_folder(&root, report)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",
@@ -879,6 +851,7 @@ pub fn adb_backup_prepared(
         Personal::default()
     };
     let _refresh = crate::job::RefreshPhone(phone);
+    let with_unread = |e: String| format!("{e}{}", unread_note(unread));
 
     let mut plan = Plan::default();
     if pick.files {
@@ -909,7 +882,8 @@ pub fn adb_backup_prepared(
                 &mut names,
                 &mut plan,
                 &on_lines,
-            )?;
+            )
+            .map_err(&with_unread)?;
             before.set(before.get().saturating_add(listed));
             found_so_far(before.get());
         }
@@ -922,7 +896,7 @@ pub fn adb_backup_prepared(
             Some(apks) => plan_apps(&root, apks, &mut plan),
             None => {
                 if let Some(why) = phone.interrupted() {
-                    return Err(why.into());
+                    return Err(with_unread(why.into()));
                 }
                 plan.problems.push(
                     "The phone did not list its apps, so apps were not backed up this time.".into(),
@@ -931,10 +905,10 @@ pub fn adb_backup_prepared(
         }
     }
     if stopped() {
-        return Err(JobError::Stopped.into());
+        return Err(with_unread(JobError::Stopped.into()));
     }
     if !phone.connected() {
-        return Err(JobError::Disconnected.into());
+        return Err(with_unread(JobError::Disconnected.into()));
     }
     // Another Android user, such as a work profile or a dual-app copy, is not read: say so.
     // A failed check is ignored, never an error.
@@ -942,7 +916,7 @@ pub fn adb_backup_prepared(
         notes.push(OTHER_USERS_NOTE.into());
     }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
-    save_renamed(&root, &names.renamed()).map_err(|e| cannot(RENAMED, e))?;
+    save_renamed(&root, &names.renamed()).map_err(|e| with_unread(cannot(RENAMED, e)))?;
 
     let Plan {
         mut jobs,
@@ -976,7 +950,7 @@ pub fn adb_backup_prepared(
     let listed: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let (changed, cannot_hash) = if pick.check_contents {
         status(format!("Checking file contents on {model}…"));
-        changed_inside(phone, &jobs, &disk, report)?
+        changed_inside(phone, &jobs, &disk, report).map_err(&with_unread)?
     } else {
         (HashSet::new(), false)
     };
@@ -990,16 +964,16 @@ pub fn adb_backup_prepared(
     if let Some(free) = free_on(&root)
         && !fits(needed, Some(free))
     {
-        return Err(format!(
+        return Err(with_unread(format!(
             "Not enough space on this computer: the backup needs {} more, but only {} is free. Free up space or choose another folder.",
             size(needed),
             size(free)
-        ));
+        )));
     }
     let existed = |p: &Path| disk.files.contains_key(p) || (!disk.complete && p.exists());
     let mut copy = copy_files(
         phone,
-        &root,
+        (&root, unread),
         jobs,
         (sums_before, sums_damaged),
         &existed,
@@ -1008,8 +982,8 @@ pub fn adb_backup_prepared(
         report,
     )?;
     if let Some(why) = phone.interrupted() {
-        copy.save_sums(&root, &[], report);
-        return Err(why.into());
+        let saved = copy.save_sums(&root, &[], unread, report);
+        return Err(format!("{why}{saved}"));
     }
     let arrived: HashSet<&PathBuf> = copy.arrived.iter().map(|j| &j.local).collect();
     let failed: HashSet<PathBuf> = copy
@@ -1033,7 +1007,7 @@ pub fn adb_backup_prepared(
     }
     let mut held = Held::default();
     copy.drop_sums(&root, &changing, &mut held)
-        .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+        .map_err(|e| with_unread(format!("Cannot write in {}: {e}", root.display())))?;
     problems.extend(move_stale(&rec, &stale));
     // An app whose new pieces did not all arrive keeps its older list too, sealed or not: still
     // there, not gone.
@@ -1067,22 +1041,15 @@ pub fn adb_backup_prepared(
     listed.extend(lists);
     let known = listed.clone();
     status("Saving checksums…".into());
-    let saved_sums = match copy.save_sums_after(&root, &written, &known, &disk, &rec, report) {
-        Ok((n, sums)) => {
-            let n = n.saturating_add(unread);
-            if n > 0 {
-                problems.push(unhashed(n));
-            }
-            Some(sums)
-        }
-        Err(e) => {
-            problems.push(sums_lost(&e));
-            None
-        }
-    };
-    if stopped() {
-        return Err(JobError::Stopped.into());
-    }
+    let saved_sums = save_end_sums(
+        &mut copy,
+        &root,
+        (&written, &known),
+        (&disk, &rec),
+        unread,
+        &mut problems,
+        report,
+    )?;
     // Only a run that looked at everything can tell what the phone no longer has.
     let tops: Vec<String> = whole
         .into_iter()
@@ -1417,6 +1384,23 @@ fn piece_lists(
         .collect()
 }
 
+/// A note for files left without checksums, empty when there are none.
+fn unread_note(unread: usize) -> String {
+    if unread > 0 {
+        format!(" {}", unhashed(unread))
+    } else {
+        String::new()
+    }
+}
+
+/// A note for what saving sums after a stop left out, empty when all were saved.
+fn sums_save_note(saved: std::io::Result<usize>) -> String {
+    match saved {
+        Ok(n) => unread_note(n),
+        Err(e) => format!(" {}", sums_lost(&e)),
+    }
+}
+
 /// What the copy step did, and the sums it knows without reading the files again.
 struct Copied {
     /// Files that arrived whole.
@@ -1463,9 +1447,20 @@ impl Copied {
         );
     }
 
-    /// Saves the sums after a stop: the arrived files and the untouched ones, plus `written`.
-    fn save_sums(&self, root: &Path, written: &[PathBuf], report: &dyn Fn(Msg)) {
-        let _ = self.save_sums_known(root, written, &self.tried, report);
+    /// Saves the sums after a stop: the arrived files and the untouched ones, plus `written`,
+    /// and adds `unread` files left without checksums before. Returns a note for any checksum
+    /// save failure or files left unread, else empty.
+    fn save_sums(
+        &self,
+        root: &Path,
+        written: &[PathBuf],
+        unread: usize,
+        report: &dyn Fn(Msg),
+    ) -> String {
+        match self.save_sums_known(root, written, &self.tried, report) {
+            Ok(n) => sums_save_note(Ok(n.saturating_add(unread))),
+            Err(e) => format!("{}{}", sums_save_note(Err(e)), unread_note(unread)),
+        }
     }
 
     /// Updates the sums for `known` files and those this step touched: new copies and `written`
@@ -1523,6 +1518,45 @@ impl Copied {
     }
 }
 
+/// Saves the checksums after the copies. `unread` is how many files the personal-data step could
+/// not read. Err when Stop was pressed, with a note when saving the checksums failed or left
+/// files unread; a problem note is added for either.
+fn save_end_sums(
+    copy: &mut Copied,
+    root: &Path,
+    (written, known): (&[PathBuf], &[PathBuf]),
+    (disk, rec): (&Disk, &Recorder),
+    unread: usize,
+    problems: &mut Vec<String>,
+    report: &dyn Fn(Msg),
+) -> Result<Option<BTreeMap<BackupRel, String>>, String> {
+    let mut note = String::new();
+    let saved = match copy.save_sums_after(root, written, known, disk, rec, report) {
+        Ok((n, sums)) => {
+            let n = n.saturating_add(unread);
+            if n > 0 {
+                let line = unhashed(n);
+                note = format!(" {line}");
+                problems.push(line);
+            }
+            Some(sums)
+        }
+        Err(e) => {
+            let line = sums_lost(&e);
+            note = format!(" {line}{}", unread_note(unread));
+            problems.push(line);
+            if unread > 0 {
+                problems.push(unhashed(unread));
+            }
+            None
+        }
+    };
+    if stopped() {
+        return Err(format!("{}{note}", JobError::Stopped));
+    }
+    Ok(saved)
+}
+
 /// Copies `jobs` from the phone, with the progress tiles. Before anything is replaced, the
 /// sums of the files to replace leave the checksum file, so a crash never leaves an old sum
 /// beside a new copy; after the copy, those not replaced get theirs back. `before` is the
@@ -1531,7 +1565,7 @@ impl Copied {
 #[allow(clippy::too_many_arguments)]
 fn copy_files(
     phone: &dyn Device,
-    root: &Path,
+    (root, unread): (&Path, usize),
     jobs: Vec<Job>,
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
     existed: &dyn Fn(&Path) -> bool,
@@ -1542,8 +1576,13 @@ fn copy_files(
     let tried: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let mut held = Held::default();
     let refs: Vec<&Path> = tried.iter().map(PathBuf::as_path).collect();
-    let written = drop_sums(root, &mut sums, &refs, &mut held)
-        .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?;
+    let written = drop_sums(root, &mut sums, &refs, &mut held).map_err(|e| {
+        format!(
+            "Cannot write in {}: {e}{}",
+            root.display(),
+            unread_note(unread)
+        )
+    })?;
     // Written again, the file has no damaged lines left.
     let damaged = damaged && !written;
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
@@ -1623,8 +1662,8 @@ fn copy_files(
         sums: (sums, damaged),
     };
     if let Some(why) = pulled.stop {
-        copied.save_sums(root, &[], report);
-        return Err(why.into());
+        let saved = copied.save_sums(root, &[], unread, report);
+        return Err(format!("{why}{saved}"));
     }
     Ok(copied)
 }
@@ -1866,8 +1905,8 @@ fn personal_first(
     };
     step.give_back_sums(held, &data.written);
     if let Some(why) = data.stop {
-        step.save_sums(root, &data.written, report);
-        return Err(why.into());
+        let saved = step.save_sums(root, &data.written, 0, report);
+        return Err(format!("{why}{saved}"));
     }
     let (unread, sums) = step
         .save_sums_after(root, &data.written, &data.held, disk, rec, report)
@@ -2561,7 +2600,7 @@ mod tests {
 
         let copied = copy_files(
             &phone,
-            root,
+            (root, 0),
             vec![sealed.clone(), plain.clone()],
             (BTreeMap::new(), false),
             &|_| false,
@@ -3310,6 +3349,178 @@ mod tests {
     }
 
     #[test]
+    fn a_stopped_save_says_when_its_checksums_could_not_be_saved_or_read() {
+        assert_eq!(sums_save_note(Ok(0)), "");
+        let unread = sums_save_note(Ok(2));
+        assert!(
+            unread.contains("2 files could not be read to save their checksum"),
+            "{unread}"
+        );
+        let lost = sums_save_note(Err(std::io::Error::other("disk full")));
+        assert!(
+            lost.contains("The checksum file could not be saved (disk full)"),
+            "{lost}"
+        );
+    }
+
+    #[test]
+    fn save_sums_reports_a_checksum_file_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join(CHECKSUMS)).unwrap();
+        let copy = Copied {
+            arrived: Vec::new(),
+            tried: Vec::new(),
+            given_back: Vec::new(),
+            errors: Vec::new(),
+            ready: HashMap::new(),
+            sums: (BTreeMap::new(), false),
+        };
+
+        let note = copy.save_sums(dir.path(), &[], 0, &|_| {});
+
+        assert!(note.contains("checksum file could not be saved"), "{note}");
+    }
+
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn save_sums_reports_unread_personal_files_with_the_other_unread_ones() {
+        assert_eq!(unread_note(0), "");
+        assert_eq!(unread_note(2), format!(" {}", unhashed(2)));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let clean = Copied {
+            arrived: Vec::new(),
+            tried: Vec::new(),
+            given_back: Vec::new(),
+            errors: Vec::new(),
+            ready: HashMap::new(),
+            sums: (BTreeMap::new(), false),
+        };
+        assert_eq!(
+            clean.save_sums(root, &[], 2, &|_| {}),
+            format!(" {}", unhashed(2))
+        );
+
+        let blocked = root.join("files/blocked.bin");
+        fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+        fs::write(&blocked, "x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o000)).unwrap();
+        }
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&blocked)
+                .unwrap()
+        };
+        let partly = Copied {
+            arrived: Vec::new(),
+            tried: vec![blocked.clone()],
+            given_back: Vec::new(),
+            errors: Vec::new(),
+            ready: HashMap::new(),
+            sums: (BTreeMap::new(), false),
+        };
+        let note = partly.save_sums(root, &[], 2, &|_| {});
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&blocked, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        assert_eq!(note, format!(" {}", unhashed(3)));
+    }
+
+    #[test]
+    fn a_stop_after_a_checksum_save_error_keeps_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rec = Recorder::start(root, "test").unwrap();
+        let disk = Disk::read(root);
+        fs::create_dir_all(root.join(CHECKSUMS)).unwrap();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let mut copy = Copied {
+            arrived: Vec::new(),
+            tried: Vec::new(),
+            given_back: Vec::new(),
+            errors: Vec::new(),
+            ready: HashMap::new(),
+            sums: (BTreeMap::new(), true),
+        };
+        let mut problems = Vec::new();
+        cancel.stop();
+
+        let err = save_end_sums(
+            &mut copy,
+            root,
+            (&[], &[]),
+            (&disk, &rec),
+            0,
+            &mut problems,
+            &|_| {},
+        )
+        .unwrap_err();
+
+        let prefix = format!("{} ", JobError::Stopped);
+        assert!(err.starts_with(&prefix), "{err}");
+        assert!(err.contains("checksum file could not be saved"), "{err}");
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("checksum file could not be saved")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
+    fn a_stop_after_saving_sums_with_unread_files_keeps_the_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let rec = Recorder::start(root, "test").unwrap();
+        let disk = Disk::read(root);
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        let mut copy = Copied {
+            arrived: Vec::new(),
+            tried: Vec::new(),
+            given_back: Vec::new(),
+            errors: Vec::new(),
+            ready: HashMap::new(),
+            sums: (BTreeMap::new(), false),
+        };
+        let mut problems = Vec::new();
+        cancel.stop();
+
+        let err = save_end_sums(
+            &mut copy,
+            root,
+            (&[], &[]),
+            (&disk, &rec),
+            2,
+            &mut problems,
+            &|_| {},
+        )
+        .unwrap_err();
+
+        assert_eq!(err, format!("{} {}", JobError::Stopped, unhashed(2)));
+        assert!(
+            problems
+                .iter()
+                .any(|p| p.contains("2 files could not be read")),
+            "{problems:?}"
+        );
+    }
+
+    #[test]
     fn stop_mid_copy_keeps_the_sums_of_files_not_replaced() {
         let dir = summed(&[
             ("files/A/a.txt", "a1"),
@@ -3337,7 +3548,7 @@ mod tests {
         let rec = Recorder::start(root, "test").unwrap();
         let got = copy_files(
             &phone,
-            root,
+            (root, 0),
             jobs,
             (before.clone(), false),
             &|_| true,
@@ -3352,6 +3563,50 @@ mod tests {
         assert_eq!(sums["files/A/a.txt"], sha256(&a).unwrap());
         assert_eq!(sums["files/B/b.txt"], before["files/B/b.txt"]);
         assert_eq!(sums["files/C/c.txt"], before["files/C/c.txt"]);
+    }
+
+    #[test]
+    fn a_stop_mid_copy_keeps_the_note_of_personal_files_left_unread() {
+        let dir = summed(&[
+            ("files/A/a.txt", "a1"),
+            ("files/B/b.txt", "b1"),
+            ("files/C/c.txt", "c1"),
+        ]);
+        let root = dir.path();
+        let before = read_sums(root);
+        let mut phone = FakePhone::new(&[
+            ("/sdcard/A/a.txt", "a2 new"),
+            ("/sdcard/B/b.txt", "b2 new"),
+            ("/sdcard/C/c.txt", "c2 new"),
+        ]);
+        phone.pulls_before_stop = 1;
+        let jobs = ["A/a", "B/b", "C/c"]
+            .map(|p| {
+                job(
+                    root,
+                    &format!("/sdcard/{p}.txt"),
+                    &format!("files/{p}.txt"),
+                    6,
+                )
+            })
+            .to_vec();
+        let rec = Recorder::start(root, "test").unwrap();
+
+        let got = copy_files(
+            &phone,
+            (root, 2),
+            jobs,
+            (before, false),
+            &|_| true,
+            &rec,
+            None,
+            &|_| {},
+        );
+
+        assert_eq!(
+            got.err(),
+            Some(format!("{}{}", JobError::Stopped, unread_note(2)))
+        );
     }
 
     /// An app update cut off at each step on this computer, once a piece of it cannot take its
@@ -3386,7 +3641,7 @@ mod tests {
             let (got, cut) = cut_off(n, After::Fails, || {
                 copy_files(
                     &phone,
-                    root,
+                    (root, 0),
                     jobs,
                     (before.clone(), false),
                     &|_| true,
@@ -3402,7 +3657,7 @@ mod tests {
                     .iter()
                     .filter(|e| e.contains("could not be put back"))
                     .count();
-                copy.save_sums(root, &[], &|_| {});
+                let _ = copy.save_sums(root, &[], 0, &|_| {});
                 for (key, sum) in read_sums(root) {
                     let now = sha256(&root.at(&key)).unwrap();
                     assert_eq!(sum, now, "step {n}: {key} has another file's sum");
@@ -3429,7 +3684,7 @@ mod tests {
         let existed = |p: &Path| p.ends_with("a.txt");
         let got = copy_files(
             &phone,
-            root,
+            (root, 0),
             jobs,
             (before.clone(), false),
             &existed,
@@ -3464,7 +3719,7 @@ mod tests {
         let rec = Recorder::start(root, "test").unwrap();
         let mut copy = copy_files(
             &phone,
-            root,
+            (root, 0),
             jobs,
             (before, false),
             &|p: &Path| p.ends_with("a.txt"),

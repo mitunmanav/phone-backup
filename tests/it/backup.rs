@@ -3,7 +3,7 @@
 
 use crate::common::{
     FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
-    put, wait_until_paused,
+    put, while_paused,
 };
 use phone_backup::backup::{
     CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
@@ -3190,24 +3190,17 @@ fn run_paused(
     phone: &FakePhone,
     job: impl FnOnce() -> Result<Summary, String> + Send,
 ) -> Result<Summary, String> {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     cancel.pause(true);
-    std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = job();
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(cancel, &done_rx);
-        let other = FakePhone::new();
-        other.set_android_id("a1b2c3d4e5f60002");
-        other.put("/sdcard/DCIM/new.jpg", "new photo");
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    })
+    while_paused(
+        cancel,
+        |_| {
+            let other = FakePhone::new();
+            other.set_android_id("a1b2c3d4e5f60002");
+            other.put("/sdcard/DCIM/new.jpg", "new photo");
+            phone.swap_with(&other);
+        },
+        job,
+    )
 }
 
 #[test]
@@ -3244,23 +3237,16 @@ fn a_backup_with_no_android_id_is_set_apart_by_the_phones_own_serial() {
     let cancel = Cancel::new();
     cancel.pause(true);
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        let other = FakePhone::new();
-        other.set_id("FAKE0002");
-        other.put("/sdcard/DCIM/new.jpg", "new photo");
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| {
+            let other = FakePhone::new();
+            other.set_id("FAKE0002");
+            other.put("/sdcard/DCIM/new.jpg", "new photo");
+            phone.swap_with(&other);
+        },
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet),
+    );
 
     assert_eq!(
         ended.map(|_| ()).unwrap_err(),
@@ -3284,23 +3270,16 @@ fn another_id_file_at_resume_ends_a_paused_backup() {
     let cancel = Cancel::new();
     cancel.pause(true);
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        let other = FakePhone::new();
-        other.set_id_file("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
-        other.put("/sdcard/DCIM/new.jpg", "new photo");
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| {
+            let other = FakePhone::new();
+            other.set_id_file("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb");
+            other.put("/sdcard/DCIM/new.jpg", "new photo");
+            phone.swap_with(&other);
+        },
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet),
+    );
 
     assert_eq!(
         ended.map(|_| ()).unwrap_err(),
@@ -3319,23 +3298,16 @@ fn a_phone_without_the_id_file_at_resume_counts_as_another_phone() {
     let cancel = Cancel::new();
     cancel.pause(true);
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        let other = FakePhone::named("adb-a", SHARED_SERIAL);
-        other.set_android_id("");
-        other.put("/sdcard/DCIM/new.jpg", "new photo");
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| {
+            let other = FakePhone::named("adb-a", SHARED_SERIAL);
+            other.set_android_id("");
+            other.put("/sdcard/DCIM/new.jpg", "new photo");
+            phone.swap_with(&other);
+        },
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet),
+    );
 
     assert_eq!(
         ended.map(|_| ()).unwrap_err(),
@@ -3352,21 +3324,14 @@ fn a_paused_backup_goes_on_when_the_same_phone_is_plugged_back_in() {
     let cancel = Cancel::new();
     cancel.pause(true);
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let done = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        phone.unplug();
-        phone.plug_in();
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    });
+    let done = while_paused(
+        &cancel,
+        |_| {
+            phone.unplug();
+            phone.plug_in();
+        },
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet),
+    );
 
     let s = done.unwrap();
     assert_eq!(s.copied, 1);
@@ -3385,25 +3350,18 @@ fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
             cancel.pause(true);
         }
     };
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &report);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        let other = FakePhone::new();
-        other.set_android_id("a1b2c3d4e5f60002");
-        other.put("/sdcard/DCIM/a.jpg", "new a");
-        other.put("/sdcard/Docs/b.txt", "new b");
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the backup thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| {
+            let other = FakePhone::new();
+            other.set_android_id("a1b2c3d4e5f60002");
+            other.put("/sdcard/DCIM/a.jpg", "new a");
+            other.put("/sdcard/Docs/b.txt", "new b");
+            phone.swap_with(&other);
+        },
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &report),
+    );
 
     assert_eq!(
         ended.map(|_| ()).unwrap_err(),
@@ -3422,19 +3380,11 @@ fn stop_during_a_pause_ends_a_backup_without_copying() {
     let cancel = Cancel::new();
     cancel.pause(true);
 
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let done_tx = done_tx;
-            let _job = cancel.enter();
-            let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        cancel.stop();
-        handle.join().expect("the backup thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| cancel.stop(),
+        || adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet),
+    );
 
     assert_eq!(
         ended.map(|_| ()).unwrap_err(),

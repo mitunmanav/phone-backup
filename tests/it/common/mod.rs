@@ -75,3 +75,27 @@ pub fn wait_until_paused(cancel: &phone_backup::job::Cancel, done: &std::sync::m
         std::thread::yield_now();
     }
 }
+
+/// Runs `job` on a thread under `cancel`, waits for it to pause, runs `intervene`, resumes it and
+/// returns its result. `cancel` must already be paused when the job should pause at once;
+/// `intervene` gets the completion signal to watch for a later pause or an early end.
+pub fn while_paused<T: Send>(
+    cancel: &phone_backup::job::Cancel,
+    intervene: impl FnOnce(&std::sync::mpsc::Receiver<()>),
+    job: impl FnOnce() -> T + Send,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let done_tx = done_tx;
+            let _job = cancel.enter();
+            let r = job();
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(cancel, &done_rx);
+        intervene(&done_rx);
+        cancel.pause(false);
+        handle.join().expect("the paused job thread")
+    })
+}
