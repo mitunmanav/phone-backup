@@ -445,13 +445,12 @@ class BridgeService : Service() {
     }
 
     private fun addEvent(item: JSONObject): Boolean {
-        val event = eventRow(item, TimeZone.getDefault().id) ?: return false
+        val reminders = eventReminders(item)
+        val event = eventRow(item, TimeZone.getDefault().id, reminders) ?: return false
         val values = event.toValues()
         values.put("calendar_id", restoredCalendar())
-        val added = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
-        if (!added.added()) return false
-        val id = added?.lastPathSegment ?: return true
-        for (reminder in eventReminders(item)) {
+        val id = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values).addedId() ?: return false
+        for (reminder in reminders) {
             // A reminder the phone refuses leaves the event without it, not off the calendar.
             try {
                 contentResolver.insert(
@@ -496,9 +495,8 @@ class BridgeService : Service() {
                 put("sub_cs", 106)
             }
         }
-        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message)
-        if (!uri.added()) return false
-        val mid = uri!!.lastPathSegment ?: return false
+        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message) ?: return false
+        val mid = uri.addedId() ?: return false
         try {
             for (person in people) {
                 contentResolver.insert(Uri.parse("content://mms/$mid/addr"), ContentValues().apply {
@@ -548,15 +546,18 @@ class BridgeService : Service() {
     private val BuildConfigVersion: String
         get() = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
 
-    private fun BufferedWriter.send(message: JSONObject, flush: Boolean = true) {
+    private fun BufferedWriter.send(message: JSONObject, flush: Boolean) {
         write(message.toString())
         newLine()
         if (flush) flush()
     }
 }
 
+/** The row ID Android gave a real insert, or null for a null URI or a refusal (row 0). */
+internal fun Uri?.addedId(): String? = this?.lastPathSegment?.takeIf { lastPathSegmentAdded(it) }
+
 /** A row Android really added: a refused message write still answers, with row 0. */
-internal fun Uri?.added(): Boolean = this != null && lastPathSegmentAdded(lastPathSegment)
+internal fun Uri?.added(): Boolean = addedId() != null
 
 /** Whether an insert's last path segment names a row rather than a refusal. */
 internal fun lastPathSegmentAdded(segment: String?): Boolean = segment != null && segment != "0"

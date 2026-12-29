@@ -18,7 +18,6 @@ internal class Starts {
         /** Already listening: nothing more to do. */
         SERVING,
 
-        /** Stop the service. */
         STOP,
     }
 

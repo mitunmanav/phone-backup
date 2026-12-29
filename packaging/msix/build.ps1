@@ -59,17 +59,9 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
 $packageVersion = "$Version.0"
 
 # MakeAppx.exe from the newest Windows SDK that has one.
-# The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
-$kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
-    ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
-if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+. (Join-Path $PSScriptRoot 'sdk.ps1')
 $kits = Join-Path $kitsRoot 'bin'
-$makeAppx = Get-ChildItem $kits -Directory -ErrorAction SilentlyContinue |
-    Where-Object { $_.Name -match '^\d+(\.\d+){3}$' } |
-    Sort-Object { [version]$_.Name } -Descending |
-    ForEach-Object { Join-Path $_.FullName 'x64\makeappx.exe' } |
-    Where-Object { Test-Path $_ } |
-    Select-Object -First 1
+$makeAppx = Find-SdkTool 'makeappx.exe'
 if (-not $makeAppx) {
     throw "MakeAppx.exe was not found in $kits. Install the Windows SDK."
 }

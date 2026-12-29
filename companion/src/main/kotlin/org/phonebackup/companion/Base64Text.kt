@@ -11,9 +11,6 @@ internal const val BASE64_SUFFIX = "_base64"
  */
 internal const val MAX_KEPT_BYTES = 32 * 1024
 
-/** `bytes` as Base64 text, the standard alphabet with padding. */
-internal fun toBase64(bytes: ByteArray): String = Base64.encode(bytes)
-
 /** The bytes of Base64 `text`, or null when it is not Base64 or holds none. */
 internal fun fromBase64(text: String): ByteArray? = try {
     Base64.decode(text).takeIf { it.isNotEmpty() }

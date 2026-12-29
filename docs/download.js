@@ -36,7 +36,7 @@
     const exe = file(name => name.endsWith(".exe"));
     const sums = file(name => name === "SHA256SUMS.txt");
     // A value GitHub left out keeps the page's own text, never "Invalid Date" or "NaN MB".
-    if (typeof rel.tag_name === "string") $("version").textContent = rel.tag_name.replace(/^v/, "");
+    $("version").textContent = rel.tag_name.replace(/^v/, "");
     if (typeof rel.published_at === "string" && rel.published_at.length > 0) {
       const date = new Date(rel.published_at);
       if (!isNaN(date)) $("date").textContent = date.toLocaleDateString(undefined, { day: "numeric", month: "long", year: "numeric" });

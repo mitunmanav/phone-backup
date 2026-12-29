@@ -11,11 +11,29 @@ use std::path::Path;
 
 /// What it does, in one sentence. The Err is the message the user reads, saying what to do next.
 pub fn do_it(root: &Path) -> Result<String, String> {
-    let found = fs::read_dir(root)
-        .map_err(|e| format!("Cannot open {}: {e}. Choose the backup folder.", root.display()))?
-        .flatten()
-        .filter(|e| e.path().is_file())
-        .count();
+    let mut found = 0;
+    for entry in fs::read_dir(root).map_err(|e| {
+        format!(
+            "Cannot open {}: {e}. Choose the backup folder.",
+            root.display()
+        )
+    })? {
+        let entry = entry.map_err(|e| {
+            format!(
+                "Cannot read {}: {e}. Choose the backup folder.",
+                root.display()
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|e| {
+            format!(
+                "Cannot read {}: {e}. Choose the backup folder.",
+                entry.path().display()
+            )
+        })?;
+        if file_type.is_file() {
+            found += 1;
+        }
+    }
     Ok(format!("Found {}.", files(found)))
 }
 

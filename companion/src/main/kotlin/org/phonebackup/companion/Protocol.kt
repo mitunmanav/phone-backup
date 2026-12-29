@@ -176,15 +176,12 @@ internal class Protocol(
             }
         } catch (_: SecurityException) {
             send(failure(id, "permission_denied"), true)
-        } catch (_: IllegalArgumentException) {
-            // A column this Android version lacks. Answering keeps the helper alive for the other
-            // lists; the PC reads this one the older way.
-            send(failure(id, "query_failed"), true)
         } catch (e: IOException) {
             // The connection itself failed: nothing can be answered.
             throw e
         } catch (_: Exception) {
-            // Any other provider failure ends only this request, not the helper.
+            // A column this Android version lacks, or any other provider failure, ends only this
+            // request, not the helper; the PC reads the list the older way.
             send(failure(id, "query_failed"), true)
         }
     }
@@ -272,9 +269,9 @@ internal fun smsRow(item: JSONObject): Map<String, Any> = fields(item, SMS_FIELD
  * repeating event gets a duration and no end; any other an end. `zone` is the phone's time zone,
  * for an event that names none.
  */
-internal fun eventRow(item: JSONObject, zone: String): Map<String, Any>? {
+internal fun eventRow(item: JSONObject, zone: String, reminders: List<Map<String, Int>> = eventReminders(item)): Map<String, Any>? {
     val event = fields(item, EVENT_FIELDS)
-    event["hasAlarm"] = if (eventReminders(item).isEmpty()) 0 else 1
+    event["hasAlarm"] = if (reminders.isEmpty()) 0 else 1
     val allDay = item.optString("allDay") == "1"
     // Android keeps all-day events in UTC.
     if (allDay) event["eventTimezone"] = "UTC"
@@ -363,13 +360,14 @@ internal data class EventSpan(val end: Long?, val duration: String?)
  * neither is.
  */
 internal fun eventSpan(start: Long, end: Long?, duration: String, allDay: Boolean, repeating: Boolean): EventSpan {
+    val given = durationMillis(duration)
     val length = end?.takeIf { it >= start }?.let {
         try {
             Math.subtractExact(it, start)
         } catch (_: ArithmeticException) {
             null
         }
-    } ?: durationMillis(duration)
+    } ?: given
         ?: if (allDay) 86_400_000L else 3_600_000L
     if (!repeating) {
         val end = try {
@@ -379,24 +377,31 @@ internal fun eventSpan(start: Long, end: Long?, duration: String, allDay: Boolea
         }
         return EventSpan(end, null)
     }
-    if (duration.isNotEmpty() && durationMillis(duration) != null) return EventSpan(null, duration)
+    if (duration.isNotEmpty() && given != null) return EventSpan(null, duration)
     val text = if (allDay) "P${maxOf(1, length / 86_400_000)}D" else "P${length / 1000}S"
     return EventSpan(null, text)
 }
 
-/** An RFC 2445 duration such as P1D, PT1H or P3600S in milliseconds; null if it is not one. */
+private val DURATION = Regex("""[+]?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
+
+/** An RFC 2445 duration such as P1D or PT1H, or Android's P3600S without the T, in milliseconds; null if it is not one. */
 internal fun durationMillis(text: String): Long? {
-    val parts = Regex("""[+]?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
-        .matchEntire(text.trim()) ?: return null
-    val values = parts.groupValues.drop(1)
-    if (values.all { it.isEmpty() }) return null
-    val (w, d, h, m, sec) = values.map { if (it.isEmpty()) 0L else it.toLongOrNull() ?: return null }
+    val groups = (DURATION.matchEntire(text.trim()) ?: return null).groupValues
+    val w = groups[1]
+    val d = groups[2]
+    val h = groups[3]
+    val m = groups[4]
+    val sec = groups[5]
+    if (w.isEmpty() && d.isEmpty() && h.isEmpty() && m.isEmpty() && sec.isEmpty()) return null
+    val (weeks, days, hours, minutes, seconds) = listOf(w, d, h, m, sec).map {
+        it.ifEmpty { "0" }.toLongOrNull() ?: return null
+    }
     return try {
-        val days = Math.addExact(Math.multiplyExact(w, 7), d)
-        val hours = Math.addExact(Math.multiplyExact(days, 24), h)
-        val minutes = Math.addExact(Math.multiplyExact(hours, 60), m)
-        val seconds = Math.addExact(Math.multiplyExact(minutes, 60), sec)
-        Math.multiplyExact(seconds, 1000)
+        val totalDays = Math.addExact(Math.multiplyExact(weeks, 7), days)
+        val totalHours = Math.addExact(Math.multiplyExact(totalDays, 24), hours)
+        val totalMinutes = Math.addExact(Math.multiplyExact(totalHours, 60), minutes)
+        val totalSeconds = Math.addExact(Math.multiplyExact(totalMinutes, 60), seconds)
+        Math.multiplyExact(totalSeconds, 1000)
     } catch (_: ArithmeticException) {
         null
     }

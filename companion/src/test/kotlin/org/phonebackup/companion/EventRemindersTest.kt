@@ -42,7 +42,9 @@ class EventRemindersTest {
 
     @Test
     fun anEventComesBackWithAtMostFiveRemindersEachOnce() {
-        val item = event(*Array(8) { (it * 5).toString() to "1" } + ("0" to "1"))
+        val item = event(
+            "0" to "1", "5" to "1", "10" to "1", "10" to "1", "15" to "1", "20" to "1", "25" to "1",
+        )
 
         assertEquals(listOf(0, 5, 10, 15, 20), eventReminders(item).map { it["minutes"] })
     }

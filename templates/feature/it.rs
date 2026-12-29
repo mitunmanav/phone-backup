@@ -12,5 +12,5 @@ fn works_on_a_backed_up_phone() {
 
     let said = do_it(&root).unwrap();
 
-    assert!(said.starts_with("Found"), "{said}");
+    assert_eq!(said, "Found 4 files.");
 }
