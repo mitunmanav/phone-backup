@@ -46,6 +46,7 @@ pub(super) fn recovery_dialog(
                         let file = match picked {
                             crate::jobs::Picked::Chosen(file) => file,
                             crate::jobs::Picked::Nothing => return,
+                            #[cfg(any(target_os = "linux", test))]
                             crate::jobs::Picked::NoDialog => {
                                 let why = crate::jobs::NO_FILE_DIALOG.to_string();
                                 ctx.data_mut(|d| d.insert_temp(failed, why));

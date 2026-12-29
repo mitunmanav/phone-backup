@@ -524,16 +524,8 @@ mod tests {
         app.job = Job::Verify;
         app.busy.store(true, Ordering::Relaxed);
         let ctx = app.ctx.clone();
-        ctx.enable_accesskit();
         let t = tokens(false);
-        let mut nodes = Vec::new();
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(Default::default(), |ui| app.settings_page(ui, &t));
-            out.textures_delta.clear();
-            if let Some(update) = out.platform_output.accesskit_update {
-                nodes = update.nodes;
-            }
-        }
+        let nodes = crate::ui::accesskit_nodes(&ctx, |ui| app.settings_page(ui, &t));
         let live = |name: &str| {
             nodes
                 .iter()

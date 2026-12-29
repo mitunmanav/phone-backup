@@ -31,11 +31,13 @@ pub(super) fn video_picture(path: &Path) -> Option<egui::ColorImage> {
         return None;
     }
     let img = windows_preview(path, 256)?.resize_to_fill(128, 128, FilterType::Triangle);
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
+    Some(color_image(img))
+}
+
+/// The RGBA pixels of `img`, as egui shows them: unmultiplied.
+fn color_image(img: image::DynamicImage) -> egui::ColorImage {
+    let rgba = img.into_rgba8();
+    egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], &rgba)
 }
 
 /// The preview picture Windows itself makes of `path`, at least `px` on its short side where it
@@ -205,35 +207,17 @@ fn picture(
     }
     let bytes = store::read_file(path).ok()?;
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
-    match preview_min_side {
-        Some(min_side) => small_pictured(reader, shape, MAX_PREVIEW_PIXELS, Some(min_side)),
-        None => small(reader, shape),
-    }
+    small_pictured(reader, shape, MAX_PREVIEW_PIXELS, preview_min_side)
 }
 
 /// Most pixels a preview decodes: a 100-megapixel photo is about 400 MB in memory, sealed or
 /// not, so a larger one is shown without a preview.
 const MAX_PREVIEW_PIXELS: u64 = 100_000_000;
 
-/// The picture `reader` holds, made smaller by `shape` and turned upright.
-fn small<R: std::io::BufRead + std::io::Seek>(
-    reader: image::ImageReader<R>,
-    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
-) -> Option<egui::ColorImage> {
-    small_within(reader, shape, MAX_PREVIEW_PIXELS)
-}
-
-/// `small`, for a picture of at most `most` pixels, which its header gives before any are made.
-fn small_within<R: std::io::BufRead + std::io::Seek>(
-    reader: image::ImageReader<R>,
-    shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
-    most: u64,
-) -> Option<egui::ColorImage> {
-    small_pictured(reader, shape, most, None)
-}
-
-/// `small_within`, using the photo's own small preview first when one is there for a thumbnail
-/// at least `preview_min_side` px on its short side and shaped like the photo.
+/// The picture `reader` holds, made smaller by `shape` and turned upright. `most` is the most
+/// pixels its header may give before any are made; the photo's own small preview is used first
+/// when one is there for a thumbnail at least `preview_min_side` px on its short side and shaped
+/// like the photo.
 fn small_pictured<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
     shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
@@ -268,11 +252,7 @@ fn small_pictured<R: std::io::BufRead + std::io::Seek>(
     };
     let mut img = shape(before);
     img.apply_orientation(turn);
-    let rgba = img.to_rgba8();
-    Some(egui::ColorImage::from_rgba_unmultiplied(
-        [rgba.width() as usize, rgba.height() as usize],
-        &rgba,
-    ))
+    Some(color_image(img))
 }
 
 /// Most pixels an embedded preview may have before it is left alone.
@@ -394,8 +374,8 @@ mod tests {
         image::RgbImage::new(120, 60).save(&pic).unwrap();
         let open = || image::ImageReader::open(&pic).unwrap();
 
-        assert!(small_within(open(), |i| i, 120 * 60).is_some());
-        assert!(small_within(open(), |i| i, 120 * 60 - 1).is_none());
+        assert!(small_pictured(open(), |i| i, 120 * 60, None).is_some());
+        assert!(small_pictured(open(), |i| i, 120 * 60 - 1, None).is_none());
     }
 
     #[test]

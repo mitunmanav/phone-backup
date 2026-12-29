@@ -746,6 +746,51 @@ mod tests {
         }
     }
 
+    /// A window with `job` begun and three moves of 10 files counted ten seconds apart, so the
+    /// time left is known.
+    fn three_moves(job: Job) -> (App, u64) {
+        let mut app = app();
+        assert!(app.begin(job));
+        let id = app.job_id;
+        app.on_event(Event::Msg(id, progress(0, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(1, 10)));
+        age_time(&mut app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(2, 10)));
+        (app, id)
+    }
+
+    /// After a reset, moves 3 to 5 of 10 ten seconds apart: the time left shows only after the
+    /// third, so the reset started its record anew.
+    fn time_left_after_reset(app: &mut App, id: u64) {
+        assert_eq!(app.time_left_now(), None);
+        app.on_event(Event::Msg(id, progress(3, 10)));
+        age_time(app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(4, 10)));
+
+        assert_eq!(app.time_left_now(), None);
+        age_time(app, Duration::from_secs(10));
+        app.on_event(Event::Msg(id, progress(5, 10)));
+        assert!(app.time_left_now().is_some());
+    }
+
+    /// A successful backup summary of a folder `root`.
+    fn summary(root: PathBuf) -> Summary {
+        Summary {
+            name: "One".into(),
+            root,
+            files: 3,
+            copied: 3,
+            errors: Vec::new(),
+            data: Vec::new(),
+            notes: Vec::new(),
+            problems: Vec::new(),
+            full: true,
+            pick: Pick::default(),
+            report_saved: true,
+        }
+    }
+
     #[test]
     fn a_test_restore_that_ran_is_remembered_and_a_stopped_one_is_not() {
         let mut app = app();
@@ -1871,14 +1916,7 @@ mod tests {
 
     #[test]
     fn a_stall_after_two_moves_lowers_the_time_left_then_hides_it() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
 
         assert_eq!(app.time_left_now().as_deref(), Some("about 2 min left"));
         age_time(&mut app, Duration::from_secs(25));
@@ -1960,14 +1998,7 @@ mod tests {
 
     #[test]
     fn a_second_phone_starts_the_time_left_record_anew() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
         assert!(app.time_left_now().is_some());
 
         app.on_event(Event::Msg(id, progress(0, 40)));
@@ -1983,14 +2014,7 @@ mod tests {
 
     #[test]
     fn checking_file_contents_starts_the_time_left_record_anew() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
         assert!(app.time_left_now().is_some());
 
         app.on_event(Event::Msg(
@@ -2001,28 +2025,13 @@ mod tests {
                 now: String::new(),
             },
         ));
-        assert_eq!(app.time_left_now(), None);
-        app.on_event(Event::Msg(id, progress(3, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(4, 10)));
-
-        assert_eq!(app.time_left_now(), None);
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(5, 10)));
-        assert!(app.time_left_now().is_some());
+        time_left_after_reset(&mut app, id);
         app.busy.store(false, Ordering::Relaxed);
     }
 
     #[test]
     fn a_step_starts_the_time_left_record_anew() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
         assert!(app.time_left_now().is_some());
 
         app.on_event(Event::Msg(
@@ -2033,16 +2042,8 @@ mod tests {
                 line: "Saving contacts (1 of 4)…".into(),
             },
         ));
-        assert_eq!(app.time_left_now(), None);
         // The count goes on, so only the step itself can have started the record anew.
-        app.on_event(Event::Msg(id, progress(3, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(4, 10)));
-
-        assert_eq!(app.time_left_now(), None);
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(5, 10)));
-        assert!(app.time_left_now().is_some());
+        time_left_after_reset(&mut app, id);
         app.busy.store(false, Ordering::Relaxed);
     }
 
@@ -2069,14 +2070,7 @@ mod tests {
 
     #[test]
     fn a_status_line_keeps_the_time_left_record() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
         age_time(&mut app, Duration::from_secs(10));
 
         app.on_event(Event::Msg(id, Msg::Status("Saving checksums…".into())));
@@ -2093,14 +2087,7 @@ mod tests {
 
     #[test]
     fn bytes_arriving_after_files_start_the_time_left_record_anew() {
-        let mut app = app();
-        assert!(app.begin(Job::Backup));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (mut app, id) = three_moves(Job::Backup);
         assert!(app.time_left_now().is_some());
 
         app.on_event(Event::Msg(
@@ -2126,14 +2113,7 @@ mod tests {
 
     #[test]
     fn restore_and_transfer_share_the_time_left() {
-        let mut app = app();
-        assert!(app.begin(Job::Restore));
-        let id = app.job_id;
-        app.on_event(Event::Msg(id, progress(0, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(1, 10)));
-        age_time(&mut app, Duration::from_secs(10));
-        app.on_event(Event::Msg(id, progress(2, 10)));
+        let (app, _) = three_moves(Job::Restore);
 
         assert_eq!(app.time_left_now().as_deref(), Some("about 2 min left"));
         app.busy.store(false, Ordering::Relaxed);
@@ -2163,19 +2143,7 @@ mod tests {
     fn a_backup_of_two_phones_keeps_the_one_that_worked() {
         let mut app = app();
         running(&mut app, Job::Backup, 1);
-        let one = Summary {
-            name: "One".into(),
-            root: "One_1".into(),
-            files: 3,
-            copied: 3,
-            errors: Vec::new(),
-            data: Vec::new(),
-            notes: Vec::new(),
-            problems: Vec::new(),
-            full: true,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let one = summary("One_1".into());
         let failed = vec!["Two: The phone was disconnected.".to_string()];
         app.on_event(Event::End(1, End::Backup(vec![one], failed.clone())));
         assert_eq!(
@@ -2269,19 +2237,7 @@ mod tests {
         let mut app = app();
         running(&mut app, Job::Backup, 1);
         app.version = Some((folder.clone(), "2026-01-01_000000".into()));
-        let done = Summary {
-            name: "One".into(),
-            root: folder.clone(),
-            files: 3,
-            copied: 3,
-            errors: Vec::new(),
-            data: Vec::new(),
-            notes: Vec::new(),
-            problems: Vec::new(),
-            full: true,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let done = summary(folder.clone());
 
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
 
@@ -2297,19 +2253,7 @@ mod tests {
         let mut app = app();
         running(&mut app, Job::Backup, 1);
         app.version = Some((folder.clone(), name.into()));
-        let done = Summary {
-            name: "One".into(),
-            root: folder.clone(),
-            files: 3,
-            copied: 3,
-            errors: Vec::new(),
-            data: Vec::new(),
-            notes: Vec::new(),
-            problems: Vec::new(),
-            full: true,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let done = summary(folder.clone());
 
         app.on_event(Event::End(1, End::Backup(vec![done], Vec::new())));
 

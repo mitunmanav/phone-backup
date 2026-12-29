@@ -300,7 +300,6 @@ impl PwStep {
     }
 }
 
-/// A dialog about the chosen backup.
 /// How many older versions a backup keeps: words, at most this many runs, runs newer than
 /// this many months. Pruning runs after a backup with no errors and never touches the latest.
 const KEEP: [(&str, Option<usize>, Option<u32>); 7] = [

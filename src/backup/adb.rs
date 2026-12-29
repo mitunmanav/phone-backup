@@ -2111,6 +2111,22 @@ mod tests {
     use crate::backup::checksums::{read_sums, sha256};
     use crate::backup::pull::tests::{FakePhone, job};
 
+    /// The four `Device` methods the test phones here stub the same way.
+    macro_rules! stub_device {
+        () => {
+            fn pull(&self, _: &[&str], _: &Path) {}
+            fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+                Err("not in this test".into())
+            }
+            fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+                Err("not in this test".into())
+            }
+            fn connected(&self) -> bool {
+                true
+            }
+        };
+    }
+
     /// A [`FakePhone`] that holds no ID file and keeps the one it is given.
     struct Tagged(FakePhone);
 
@@ -2190,16 +2206,7 @@ mod tests {
         fn shell_to_end(&self, _: &str) -> Result<String, String> {
             Ok(String::new())
         }
-        fn pull(&self, _: &[&str], _: &Path) {}
-        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
-            Err("not in this test".into())
-        }
-        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
-            Err("not in this test".into())
-        }
-        fn connected(&self) -> bool {
-            true
-        }
+        stub_device!();
     }
 
     #[test]
@@ -2300,16 +2307,7 @@ mod tests {
         fn shell_to_end(&self, line: &str) -> Result<String, String> {
             self.shell(line)
         }
-        fn pull(&self, _: &[&str], _: &Path) {}
-        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
-            Err("not in this test".into())
-        }
-        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
-            Err("not in this test".into())
-        }
-        fn connected(&self) -> bool {
-            true
-        }
+        stub_device!();
         fn helper_put(&self, _: bool) -> helper::Put {
             if let Some(cancel) = self.swap_on_helper_put.lock().unwrap().take() {
                 cancel.pause(true);

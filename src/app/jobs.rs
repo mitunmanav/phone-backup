@@ -345,12 +345,7 @@ impl App {
             .collect();
         if adb.len() > 1 {
             if let Some((_, model, _)) = adb.iter().find(|(serial, ..)| plugged.contains(serial)) {
-                let wait = if self.running() || self.renaming {
-                    auto::Wait::Busy
-                } else {
-                    auto::Wait::MorePhones
-                };
-                self.auto_said = Some(wait.words(model));
+                self.said_more_phones(model);
             }
             return;
         }
@@ -414,6 +409,17 @@ impl App {
                 app.looked(&serial, &model, battery, plugged_at, reading, r);
             },
         );
+    }
+
+    /// Says of `model` why a backup by itself did not start with more than one phone: busy while
+    /// another job or rename runs, else that only one phone backs up by itself.
+    fn said_more_phones(&mut self, model: &str) {
+        let wait = if self.running() || self.renaming {
+            auto::Wait::Busy
+        } else {
+            auto::Wait::MorePhones
+        };
+        self.auto_said = Some(wait.words(model));
     }
 
     /// Takes what the look at a plugged-in phone found: keeps the sizes it read, and starts the
@@ -482,12 +488,7 @@ impl App {
             return;
         };
         if self.connected().0.len() > 1 {
-            let wait = if self.running() || self.renaming {
-                auto::Wait::Busy
-            } else {
-                auto::Wait::MorePhones
-            };
-            self.auto_said = Some(wait.words(model));
+            self.said_more_phones(model);
             return;
         }
         // Unplugged or swapped for another phone while the folder was read.
@@ -664,7 +665,7 @@ impl App {
 
     /// What a file or folder dialog of [`App::choose_path`] gave: the path chosen goes to `then`;
     /// a dialog that could not open is said.
-    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    #[cfg(any(target_os = "linux", test))]
     fn picked(&mut self, picked: Picked, then: impl FnOnce(&mut App, PathBuf)) {
         match picked {
             Picked::Chosen(path) => then(self, path),
@@ -1294,18 +1295,20 @@ pub(crate) enum Picked {
     Nothing,
     /// Linux only: it gave nothing at once, so no dialog could open. Linux has none of its own:
     /// the desktop's portal shows one, or zenity, and a computer may have neither.
+    #[cfg(any(target_os = "linux", test))]
     NoDialog,
 }
 
 /// A dialog that gives nothing sooner than this never opened: nobody closes one that fast.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 const NO_DIALOG_WITHIN: Duration = Duration::from_millis(500);
 
 /// What the user is told when no file dialog could open (Linux).
+#[cfg(any(target_os = "linux", test))]
 pub(crate) const NO_FILE_DIALOG: &str = "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again.";
 
 /// What a dialog gave: `chosen` after it was open for `took`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn picked(chosen: Option<PathBuf>, took: Duration) -> Picked {
     match chosen {
         Some(path) => Picked::Chosen(path),
@@ -1688,7 +1691,7 @@ mod tests {
         assert!(app.auto_tries.is_empty(), "no try is used");
         assert!(app.auto_running.is_none());
         assert_eq!(library::runs(&root).len(), 6, "no older version is removed");
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(
             said.to_lowercase().contains("nothing") && said.contains("ticked"),
             "{said}"
@@ -1719,7 +1722,7 @@ mod tests {
             wait_for_end(&mut app, id);
         }
         assert!(!started, "the fourth plug-in starts nothing");
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(
             said.contains("tried 3 times today and none finished"),
             "{said}"
@@ -1741,7 +1744,7 @@ mod tests {
 
         app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
 
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(
             said.starts_with("Galaxy A14 was plugged in during another job"),
             "{said}"
@@ -1815,7 +1818,7 @@ mod tests {
             answer(Ok(Some(look(&root))), None),
         );
 
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(
             said.starts_with("Galaxy A14 was plugged in during another job"),
             "{said}"
@@ -1892,7 +1895,7 @@ mod tests {
         app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
 
         assert!(!app.running());
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(said.contains("already backed up by itself today"), "{said}");
     }
 
@@ -1915,22 +1918,28 @@ mod tests {
             "a backup by itself that failed is not counted as done"
         );
         app.back_up_by_itself("R58M", "Galaxy A14", Some(8), &look(&root));
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(
             !said.contains("already backed up by itself today"),
             "{said}"
         );
     }
 
+    /// A window with a backup by itself of `root` running since ten seconds ago, and a clean
+    /// summary to end it with.
+    fn running_by_itself(root: &Path) -> (App, u64, Summary) {
+        let mut app = plugged(None, root, 0);
+        let started = now() - 10;
+        assert!(app.begin(Job::Backup));
+        app.auto_running = Some((by_itself(root), started));
+        (app, started, summary("Galaxy A14"))
+    }
+
     #[test]
     fn a_backup_by_itself_that_saved_a_summary_is_counted() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("backups").join("Galaxy A14_R58M");
-        let mut app = plugged(None, &root, 0);
-        let started = now() - 10;
-        assert!(app.begin(Job::Backup));
-        app.auto_running = Some((by_itself(&root), started));
-        let mut done = summary("Galaxy A14");
+        let (mut app, started, mut done) = running_by_itself(&root);
         done.root = root.clone();
         done.errors
             .push("files/DCIM/a.jpg could not be read.".into());
@@ -1947,11 +1956,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("backups").join("Galaxy A14_R58M");
         let other = dir.path().join("backups").join("Pixel 8_X1");
-        let mut app = plugged(None, &root, 0);
-        let started = now() - 10;
-        assert!(app.begin(Job::Backup));
-        app.auto_running = Some((by_itself(&root), started));
-        let mut done = summary("Pixel 8");
+        let (mut app, _, mut done) = running_by_itself(&root);
         done.root = other;
 
         app.on_event(Event::End(app.job_id, End::Backup(vec![done], Vec::new())));
@@ -1964,11 +1969,7 @@ mod tests {
     fn a_backup_by_itself_with_an_unsaved_report_is_not_counted() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("backups").join("Galaxy A14_R58M");
-        let mut app = plugged(None, &root, 0);
-        let started = now() - 10;
-        assert!(app.begin(Job::Backup));
-        app.auto_running = Some((by_itself(&root), started));
-        let mut done = summary("Galaxy A14");
+        let (mut app, _, mut done) = running_by_itself(&root);
         done.root = root.clone();
         done.report_saved = false;
 
@@ -2021,7 +2022,7 @@ mod tests {
         app.back_up_by_itself("R58M", "Galaxy A14", Some(8), &look(&root));
 
         assert!(!app.running());
-        let said = app.auto_said.clone().unwrap_or_default();
+        let said = app.auto_said.as_deref().unwrap_or_default();
         assert!(said.contains("battery is at 8%"), "{said}");
     }
 
@@ -3785,11 +3786,54 @@ mod tests {
 
     #[test]
     fn old_versions_are_not_pruned_after_a_checksum_problem() {
-        let mut s = summary("One");
-        s.problems
-            .push(backup::sums_lost(&std::io::Error::other("disk full")));
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path();
+        let root = dest.join("Pixel_0123456789ABCDEF");
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(backup::CHECKSUMS), "not a checksum line\n").unwrap();
+        // The old checksum file cannot be kept aside, so saving the sums fails.
+        fs::create_dir(root.join(backup::DAMAGED_SUMS)).unwrap();
+        let marks = tempfile::tempdir().unwrap();
+        let phone = AwakePhone {
+            lines: Vec::new().into(),
+            value: Some(2).into(),
+        };
+        let answers = [backup::FolderAnswer {
+            phone: "adb-a".into(),
+            model: "Pixel".into(),
+            android_id: None,
+            phone_id: None,
+            folder: root.clone(),
+            yes: true,
+        }];
+        let pick = Pick {
+            files: false,
+            apps: false,
+            data: false,
+            kinds: [false; 5],
+            personal: [false; 4],
+            ..Pick::default()
+        };
+
+        let s = back_up_phone(
+            &phone,
+            ("adb-a", "Pixel", &["Pixel"]),
+            dest,
+            &pick,
+            &answers,
+            marks.path(),
+            &|_| {},
+        )
+        .unwrap();
 
         assert!(!may_prune(&s));
+        assert!(
+            s.problems
+                .iter()
+                .any(|p| p.contains("checksum file could not be saved")),
+            "{:?}",
+            s.problems
+        );
     }
 
     #[test]

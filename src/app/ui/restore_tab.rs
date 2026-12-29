@@ -354,7 +354,7 @@ impl App {
         if self.many_phones() {
             return None;
         }
-        let phone = self.adb_phone()?;
+        let serial = self.adb_phone()?.0.to_string();
         let chosen = self
             .backups
             .iter()
@@ -373,7 +373,7 @@ impl App {
             std::array::from_fn(|k| self.restore_personal[k] && chosen.personal[k]);
         (files || apps || personal.contains(&true)).then(|| {
             (
-                phone.0,
+                serial,
                 chosen.path.clone(),
                 files,
                 apps,
@@ -441,8 +441,7 @@ impl App {
             );
         }
         let ink = mix(mix(t.muted, t.ink, plug), t.accent, seal);
-        let shown = self.adb_phone().map(|p| p.0);
-        let (glyph, size) = self.device_icon(shown.as_deref(), 36.0);
+        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 36.0);
         icon(ui, phone, glyph, size, ink);
         badge(ui, t, phone + vec2(12.0, 17.0), seal);
         let tx = right.left() + 36.0;
@@ -516,8 +515,7 @@ impl App {
         );
         icon(ui, folder, ICON_FOLDER, 36.0, t.ink);
         let ink = mix(mix(t.muted, t.ink, plug), t.accent, seal);
-        let shown = self.adb_phone().map(|p| p.0);
-        let (glyph, size) = self.device_icon(shown.as_deref(), 36.0);
+        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 36.0);
         icon(ui, phone, glyph, size, ink);
         badge(ui, t, phone + vec2(8.0, 17.0), seal);
 
@@ -605,7 +603,7 @@ impl App {
     /// The phone's name and state, or what to do without one.
     fn restore_phone_words(&self) -> (String, String) {
         match self.adb_phone() {
-            Some((serial, model)) => (model, self.phone_note(&serial)),
+            Some((serial, model)) => (model.to_string(), self.phone_note(serial)),
             None => (
                 "No phone yet".to_string(),
                 "Plug it in with USB debugging on".to_string(),
@@ -2415,22 +2413,7 @@ mod tests {
         let ctx = egui::Context::default();
         let mut answer = None;
         for keys in [&[][..], &[], keys] {
-            let events = keys
-                .iter()
-                .flat_map(|&key| {
-                    [true, false].map(|pressed| egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                })
-                .collect();
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
+            let input = crate::ui::key_input(keys);
             let mut out = ctx.run_ui(input, |ui| answer = dialog(ui.ctx()));
             out.textures_delta.clear();
         }
@@ -2598,14 +2581,7 @@ mod tests {
 
     fn ask_drawn(app: &mut App) -> (String, Vec<String>) {
         let ctx = app.ctx.clone();
-        let mut fonts = egui::FontDefinitions::default();
-        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
-        for name in ["semibold", "icons"] {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name(name.into()), plain.clone());
-        }
-        ctx.set_fonts(fonts);
+        crate::ui::test_fonts(&ctx);
         ctx.enable_accesskit();
         let t = tokens(false);
         let input = egui::RawInput {
@@ -2617,22 +2593,12 @@ mod tests {
         };
         let mut text = String::new();
         let mut buttons: Vec<String> = Vec::new();
-        fn add_text(shape: &egui::Shape, text: &mut String) {
-            match shape {
-                egui::Shape::Text(t) => {
-                    text.push_str(t.galley.text());
-                    text.push('\n');
-                }
-                egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
-                _ => {}
-            }
-        }
         for _ in 0..3 {
             let mut out = ctx.run_ui(input.clone(), |ui| app.ask_dialog(ui.ctx(), &t));
             out.textures_delta.clear();
             text.clear();
             for clipped in &out.shapes {
-                add_text(&clipped.shape, &mut text);
+                crate::ui::add_text(&clipped.shape, &mut text);
             }
             if let Some(update) = out.platform_output.accesskit_update {
                 for (_, n) in update.nodes {
@@ -2681,22 +2647,7 @@ mod tests {
         let ctx = app.ctx.clone();
         let t = tokens(false);
         for keys in [&[][..], &[], &[egui::Key::Escape]] {
-            let events = keys
-                .iter()
-                .flat_map(|&key| {
-                    [true, false].map(|pressed| egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                })
-                .collect();
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
+            let input = crate::ui::key_input(keys);
             let mut out = ctx.run_ui(input, |ui| app.ask_dialog(ui.ctx(), &t));
             out.textures_delta.clear();
         }

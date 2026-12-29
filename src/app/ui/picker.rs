@@ -1058,20 +1058,19 @@ fn picker_worker(
     )) {
         return;
     }
-    let mut todo = Vec::new();
+    let mut todo = std::collections::VecDeque::new();
     loop {
         // Only the rows in view now: rows scrolled past are never decoded.
         while let Ok(rows) = asks.try_recv() {
-            todo = rows;
+            todo = rows.into();
         }
-        if todo.is_empty() {
+        let Some(path) = todo.pop_front() else {
             match asks.recv() {
-                Ok(rows) => todo = rows,
+                Ok(rows) => todo = rows.into(),
                 Err(_) => return,
             }
             continue;
-        }
-        let path = todo.remove(0);
+        };
         let img = crate::jobs::caught(|| picture(&path)).ok().flatten();
         if !send(Found::Thumb(path, img)) {
             return;
@@ -1935,22 +1934,7 @@ mod tests {
         let mut p = picker_of(vec![file.clone()]);
         p.chosen.insert(file.0.clone());
         let mut frame = |keys: &[egui::Key]| {
-            let events = keys
-                .iter()
-                .flat_map(|&key| {
-                    [true, false].map(|pressed| egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                })
-                .collect();
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
+            let input = crate::ui::key_input(keys);
             let mut out = ctx.run_ui(input, |ui| {
                 let _ = tile(ui, &t, &mut p, &file, 0, &mut Vec::new(), 0);
             });

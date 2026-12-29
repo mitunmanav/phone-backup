@@ -141,7 +141,7 @@ fn clear_if_still(_sequence: u32) -> bool {
 
 /// The sequence number to track for a key just copied, from what was read on reopening the
 /// clipboard: only when it still holds the key.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn copied_sequence(still: Option<(u32, bool)>) -> Option<u32> {
     match still {
         Some((sequence, true)) => Some(sequence),
@@ -151,7 +151,7 @@ fn copied_sequence(still: Option<(u32, bool)>) -> Option<u32> {
 
 /// True when `now`, the text on the clipboard, is the key whose SHA-256 is `kept`. Only the hash
 /// is kept, so the key itself is not held in memory for the minute it waits.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn still_the_key(kept: &[u8], now: Option<&str>) -> bool {
     use sha2::{Digest, Sha256};
     now.is_some_and(|text| Sha256::digest(text.as_bytes()).as_slice() == kept)
@@ -159,7 +159,7 @@ fn still_the_key(kept: &[u8], now: Option<&str>) -> bool {
 
 /// On the open clipboard: empties it with `empty` when `now`, its sequence number, is still
 /// `kept`. True when it was emptied, or already changed by something copied since.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn empty_if_still(kept: u32, now: u32, empty: impl FnOnce() -> bool) -> bool {
     now != kept || empty()
 }
@@ -229,7 +229,7 @@ mod linux {
 
 /// What `slot` holds, made with `make` when it holds nothing yet: a clipboard that could not be
 /// reached before is asked for again, not given up on until the app closes.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg(any(target_os = "linux", test))]
 fn held<T>(slot: &mut Option<T>, make: impl FnOnce() -> Option<T>) -> Option<&mut T> {
     if slot.is_none() {
         *slot = make();
@@ -238,7 +238,7 @@ fn held<T>(slot: &mut Option<T>, make: impl FnOnce() -> Option<T>) -> Option<&mu
 }
 
 /// The clipboard formats that ask Windows and clipboard tools not to keep a copy.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const UNKEPT: [(&str, u32); 3] = [
     ("ExcludeClipboardContentFromMonitorProcessing", 0),
     ("CanIncludeInClipboardHistory", 0),
@@ -248,14 +248,14 @@ const UNKEPT: [(&str, u32); 3] = [
 /// How many times the clipboard is asked for, and the wait between: another program holding it
 /// a moment, as clipboard tools do, is waited for, 20 ms in all: it is asked on the window's
 /// thread, which must not freeze.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const OPEN_TRIES: u32 = 3;
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 const OPEN_WAIT: Duration = Duration::from_millis(10);
 
 /// Opens the clipboard with `open`, trying up to `tries` times `wait` apart, then runs `put` on
 /// it and closes it with `close`. Returns what `put` gave, or None when it never opened.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(any(windows, test))]
 fn on_clipboard<T>(
     tries: u32,
     wait: Duration,

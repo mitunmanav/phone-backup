@@ -707,8 +707,7 @@ impl App {
                     coil: None,
                 },
             );
-            let shown = self.adb_phone().map(|p| p.0);
-            let (glyph, size) = self.device_icon(shown.as_deref(), 36.0);
+            let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 36.0);
             icon(ui, phone, glyph, size, mix(t.muted, t.ink, plug));
             icon(ui, folder, ICON_FOLDER, 36.0, mix(t.ink, t.accent, seal));
             badge(ui, t, folder + vec2(FOLDER - 3.0, 17.0), seal);
@@ -731,7 +730,7 @@ impl App {
             ([(model, _)], _) => (
                 model.clone(),
                 self.adb_phone()
-                    .map_or(String::new(), |p| self.phone_note(&p.0)),
+                    .map_or(String::new(), |p| self.phone_note(p.0)),
             ),
             ([_, ..], _) => (
                 format!("{} phones", adb.len()),
@@ -873,7 +872,7 @@ impl App {
         let page = ui.clip_rect();
         let width = (page.width() - 32.0).min(440.0);
         let card = Rect::from_center_size(page.center(), vec2(width, height));
-        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0).as_deref(), 44.0);
+        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 44.0);
         let mut ui = ui.new_child(egui::UiBuilder::new().max_rect(card));
         let drawn = egui::Frame::new()
             .fill(t.surface)
@@ -1393,7 +1392,9 @@ impl App {
             return None;
         }
         match &self.held {
-            Some((s, d, Some(Ok(Some((root, _, _)))))) if *s == serial && *d == self.dest => {
+            Some((s, d, Some(Ok(Some((root, _, _))))))
+                if s.as_str() == serial && *d == self.dest =>
+            {
                 Some(root.clone())
             }
             _ => None,
@@ -1401,9 +1402,9 @@ impl App {
     }
 
     /// The first USB-debugging phone's serial and model.
-    pub(crate) fn adb_phone(&self) -> Option<(String, String)> {
+    pub(crate) fn adb_phone(&self) -> Option<(&str, &str)> {
         self.phones.iter().flatten().find_map(|p| match p {
-            Phone::Adb { serial, model, .. } => Some((serial.clone(), model.clone())),
+            Phone::Adb { serial, model, .. } => Some((serial.as_str(), model.as_str())),
             _ => None,
         })
     }
@@ -1434,6 +1435,7 @@ impl App {
         let Some((serial, _)) = self.adb_phone() else {
             return;
         };
+        let serial = serial.to_string();
         if self.fixture != Fixture::Real || self.running() {
             return;
         }
@@ -1462,6 +1464,7 @@ impl App {
     /// is plugged in; None until it is known, and on test data unless the data says one.
     fn slow_cable(&mut self) -> Option<phone::SlowCable> {
         let (serial, _) = self.adb_phone()?;
+        let serial = serial.to_string();
         match &self.cable {
             Some((of, slow)) if *of == serial => return *slow,
             _ => self.cable = Some((serial.clone(), None)),
@@ -1770,6 +1773,7 @@ impl App {
         let Some((serial, model)) = self.adb_phone() else {
             return;
         };
+        let (serial, model) = (serial.to_string(), model.to_string());
         if self.fixture != Fixture::Real || self.running() {
             return;
         }
@@ -1963,7 +1967,7 @@ impl App {
             return None;
         }
         let (serial, why) = self.sizes_err.as_ref()?;
-        let current = self.adb_phone().is_some_and(|(s, _)| s == *serial);
+        let current = self.adb_phone().is_some_and(|(s, _)| s == serial.as_str());
         (adb_phones == 1 && current && !measured).then(|| why.clone())
     }
 
@@ -2020,7 +2024,7 @@ impl App {
         let Some((s, Some(measured))) = &self.sizes else {
             return None;
         };
-        if Some(s) != serial.as_ref() {
+        if serial != Some(s.as_str()) {
             return None;
         }
         let Some(files) = &measured.files else {
@@ -2091,7 +2095,6 @@ impl App {
                 }
                 Some(Some(Err(why))) => {
                     if tally.is_some() {
-                        sizes_only = true;
                         (FolderState::Partial, true)
                     } else if sizes_reading {
                         (FolderState::Reading, true)
@@ -2163,12 +2166,16 @@ impl App {
             return RetryPlan::Nothing;
         }
         if let Some((serial, _)) = self.adb_phone() {
-            let busy = matches!(&self.adb_folders, Some((s, None)) if s == &serial)
-                || matches!(&self.sizes, Some((s, None)) if s == &serial);
+            let busy = matches!(&self.adb_folders, Some((s, None)) if s.as_str() == serial)
+                || matches!(&self.sizes, Some((s, None)) if s.as_str() == serial);
             if busy {
                 return RetryPlan::Nothing;
             }
-            let sizes_failed = self.sizes_err.as_ref().is_some_and(|(s, _)| s == &serial);
+            let sizes_failed = self
+                .sizes_err
+                .as_ref()
+                .is_some_and(|(s, _)| s.as_str() == serial);
+            let serial = serial.to_string();
             return if sizes_failed {
                 RetryPlan::AdbFoldersAndSizes(serial)
             } else {
@@ -2211,7 +2218,7 @@ impl App {
 
     /// Folders, types and the size limit for photos, videos and files, with the size of each.
     pub(crate) fn choose_dialog(&mut self, ctx: &egui::Context, t: &Tokens) {
-        let serial = self.adb_phone().map(|p| p.0);
+        let serial = self.adb_phone().map(|p| p.0.to_string());
         let mtp = match self.connected() {
             (adb, Some(_)) if adb.is_empty() => self.mtp_phone(),
             _ => None,
@@ -2808,11 +2815,8 @@ mod tests {
     /// The files and apps bytes a backup folder holds in `estimating`.
     type EstimateHeld<'a> = Option<(&'a [(&'a str, u64)], Option<u64>)>;
 
-    /// The window with one phone plugged in by USB, its sizes (`on_phone` files and `apps`
-    /// bytes) read, and its backup folder read: `held` lists what that folder holds (its files
-    /// and apps bytes, None apps when the apps folder could not be read), None for a phone never
-    /// backed up there.
-    fn estimating(on_phone: &[(&str, u64)], apps: u64, held: EstimateHeld<'_>) -> App {
+    /// A fresh window with the one USB-debugging phone `R58M`, a Galaxy A14.
+    fn r58m_app() -> App {
         let mut app = App::with(
             egui::Context::default(),
             crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
@@ -2826,6 +2830,15 @@ mod tests {
             charging: None,
             form: phone::Form::Phone,
         }]);
+        app
+    }
+
+    /// The window with one phone plugged in by USB, its sizes (`on_phone` files and `apps`
+    /// bytes) read, and its backup folder read: `held` lists what that folder holds (its files
+    /// and apps bytes, None apps when the apps folder could not be read), None for a phone never
+    /// backed up there.
+    fn estimating(on_phone: &[(&str, u64)], apps: u64, held: EstimateHeld<'_>) -> App {
+        let mut app = r58m_app();
         let list = on_phone.iter().map(|(r, b)| (r.to_string(), *b)).collect();
         app.sizes = Some((
             "R58M".into(),
@@ -3323,7 +3336,7 @@ mod tests {
 
     #[test]
     fn a_long_backup_of_one_phone_teaches_its_speed() {
-        let mut app = estimating(&[], 0, None);
+        let mut app = r58m_app();
         let mut done = backed_up(true);
         done.name = "Galaxy A14".into();
         app.tiles = Some(([3 * GB, 0, 0, 0, 0, GB], [3 * GB, 0, 0, 0, 0, GB]));
@@ -3340,19 +3353,7 @@ mod tests {
     #[test]
     fn a_long_backup_through_events_teaches_the_same_speed() {
         use crate::jobs::{End, Event};
-        let mut app = App::with(
-            egui::Context::default(),
-            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
-        );
-        app.phones = Some(vec![Phone::Adb {
-            serial: "R58M".into(),
-            model: "Galaxy A14".into(),
-            wifi: false,
-            battery: None,
-            level: None,
-            charging: None,
-            form: phone::Form::Phone,
-        }]);
+        let mut app = r58m_app();
         assert!(app.begin(Job::Backup));
         let id = app.job_id;
         let all = [3 * GB, 0, 0, 0, 0, GB];
@@ -3794,16 +3795,8 @@ mod tests {
         app.adb_agreed = true;
         app.adb_checking = true;
         let ctx = app.ctx.clone();
-        ctx.enable_accesskit();
         let t = tokens(false);
-        let mut nodes = Vec::new();
-        for _ in 0..2 {
-            let mut out = ctx.run_ui(Default::default(), |ui| app.settings_page(ui, &t));
-            out.textures_delta.clear();
-            if let Some(update) = out.platform_output.accesskit_update {
-                nodes = update.nodes;
-            }
-        }
+        let nodes = crate::ui::accesskit_nodes(&ctx, |ui| app.settings_page(ui, &t));
         let get = nodes
             .iter()
             .find(|(_, n)| n.label().is_some_and(|l| l.starts_with("Get adb")))
@@ -3838,15 +3831,8 @@ mod tests {
 
     /// Every line of text `draw` puts on the screen.
     fn drawn_text(app: &mut App, mut draw: impl FnMut(&mut App, &mut egui::Ui, &Tokens)) -> String {
-        let mut fonts = egui::FontDefinitions::default();
-        let plain = fonts.families[&egui::FontFamily::Proportional].clone();
-        for name in ["semibold", "icons"] {
-            fonts
-                .families
-                .insert(egui::FontFamily::Name(name.into()), plain.clone());
-        }
         let ctx = app.ctx.clone();
-        ctx.set_fonts(fonts);
+        crate::ui::test_fonts(&ctx);
         let t = tokens(false);
         // A dialog is only measured in its first frame, and drawn from the second.
         let mut first = ctx.run_ui(egui::RawInput::default(), |ui| draw(app, ui, &t));
@@ -3855,20 +3841,9 @@ mod tests {
         drawn.textures_delta.clear();
         let mut text = String::new();
         for clipped in &drawn.shapes {
-            add_text(&clipped.shape, &mut text);
+            crate::ui::add_text(&clipped.shape, &mut text);
         }
         text
-    }
-
-    fn add_text(shape: &egui::Shape, text: &mut String) {
-        match shape {
-            egui::Shape::Text(t) => {
-                text.push_str(t.galley.text());
-                text.push('\n');
-            }
-            egui::Shape::Vec(shapes) => shapes.iter().for_each(|s| add_text(s, text)),
-            _ => {}
-        }
     }
 
     /// The bottom bar of the Backup page for the phone of the test data, with `set` changing
@@ -4123,7 +4098,11 @@ mod tests {
         app.result = None;
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel").is_empty());
-        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        let serial = app
+            .adb_phone()
+            .expect("the test data has a phone")
+            .0
+            .to_string();
         let mut page = |of: &str| {
             app.cable = Some((of.to_string(), Some(phone::SlowCable::Crawls)));
             drawn_text(&mut app, |app, ui, t| {
@@ -4320,7 +4299,11 @@ mod tests {
         let mut app = after(backed_up(true));
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
-        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        let serial = app
+            .adb_phone()
+            .expect("the test data has a phone")
+            .0
+            .to_string();
         app.sizes = Some((serial.clone(), None));
         app.adb_folders = Some((
             serial,
@@ -4437,24 +4420,12 @@ mod tests {
         assert!(pick.files && !pick.kinds.contains(&true));
     }
 
-    fn phone(charging: Option<bool>) -> Phone {
-        Phone::Adb {
-            serial: "S1".into(),
-            model: "Pixel".into(),
-            wifi: false,
-            battery: None,
-            level: Some(80),
-            charging,
-            form: Default::default(),
-        }
-    }
-
     #[test]
     fn a_phone_may_lock_without_a_charger_or_in_file_transfer_mode() {
-        assert!(may_lock(&[phone(Some(true))], false).is_none());
-        assert!(may_lock(&[phone(Some(false))], false).is_some());
+        assert!(may_lock(&[adb_phone("S1", "Pixel", Some(true))], false).is_none());
+        assert!(may_lock(&[adb_phone("S1", "Pixel", Some(false))], false).is_some());
         // A phone that does not say is not warned of: a wrong warning is worse than none.
-        assert!(may_lock(&[phone(None)], false).is_none());
+        assert!(may_lock(&[adb_phone("S1", "Pixel", None)], false).is_none());
         assert!(may_lock(&[], true).is_some());
     }
 
@@ -5002,42 +4973,38 @@ mod tests {
         assert!(!again.pick.saves_files());
     }
 
-    #[test]
-    fn the_usb_debugging_folder_list_has_five_states() {
-        let base = || {
-            let mut app = after(backed_up(true));
-            app.fixture = Fixture::Pixel;
-            app.phones = Some(vec![one_adb()]);
-            app
-        };
-
+    /// Draws the choose window in each of the five folder-list states, checking what it says.
+    fn five_folder_states(
+        mut base: impl FnMut() -> App,
+        mut set: impl FnMut(&mut App, Option<Result<FolderList, String>>),
+    ) {
         let mut app = base();
-        app.adb_folders = Some(("R58M".into(), None));
+        set(&mut app, None);
         let text = drawn_choose(&mut app);
         assert!(text.contains("Reading the phone…"), "{text}");
         assert!(!text.contains("Try again"), "{text}");
 
         let mut app = base();
-        app.adb_folders = Some((
-            "R58M".into(),
+        set(
+            &mut app,
             Some(Ok(FolderList {
                 names: vec!["DCIM".into()],
                 partial: false,
             })),
-        ));
+        );
         let text = drawn_choose(&mut app);
         assert!(text.contains("DCIM"), "{text}");
         assert!(text.contains("All folders"), "{text}");
         assert!(!text.contains("Try again"), "{text}");
 
         let mut app = base();
-        app.adb_folders = Some((
-            "R58M".into(),
+        set(
+            &mut app,
             Some(Ok(FolderList {
                 names: Vec::new(),
                 partial: false,
             })),
-        ));
+        );
         let text = drawn_choose(&mut app);
         assert!(
             text.contains("No folders were found on the phone."),
@@ -5047,20 +5014,20 @@ mod tests {
         assert!(!text.contains("Try again"), "{text}");
 
         let mut app = base();
-        app.adb_folders = Some(("R58M".into(), Some(Err("The phone is locked.".into()))));
+        set(&mut app, Some(Err("The phone is locked.".into())));
         let text = drawn_choose(&mut app);
         assert!(text.contains("The phone is locked."), "{text}");
         assert!(text.contains("Try again"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
 
         let mut app = base();
-        app.adb_folders = Some((
-            "R58M".into(),
+        set(
+            &mut app,
             Some(Ok(FolderList {
                 names: vec!["DCIM".into()],
                 partial: true,
             })),
-        ));
+        );
         let text = drawn_choose(&mut app);
         assert!(text.contains("DCIM"), "{text}");
         assert!(text.contains("Some folders could not be read."), "{text}");
@@ -5068,75 +5035,35 @@ mod tests {
     }
 
     #[test]
-    fn the_file_transfer_folder_list_has_five_states() {
-        let base = || {
-            let mut app = after(backed_up(true));
-            app.fixture = Fixture::Pixel;
-            app.phones = Some(vec![Phone::Mtp {
-                name: "Jo".into(),
-                serial: None,
-            }]);
-            app
-        };
-
-        let mut app = base();
-        app.mtp_folders = Some(("Jo".into(), None, None));
-        app.mtp_reading = true;
-        let text = drawn_choose(&mut app);
-        assert!(text.contains("Reading the phone…"), "{text}");
-        assert!(!text.contains("Try again"), "{text}");
-
-        let mut app = base();
-        app.mtp_folders = Some((
-            "Jo".into(),
-            None,
-            Some(Ok(FolderList {
-                names: vec!["DCIM".into()],
-                partial: false,
-            })),
-        ));
-        let text = drawn_choose(&mut app);
-        assert!(text.contains("DCIM"), "{text}");
-        assert!(text.contains("All folders"), "{text}");
-        assert!(!text.contains("Try again"), "{text}");
-
-        let mut app = base();
-        app.mtp_folders = Some((
-            "Jo".into(),
-            None,
-            Some(Ok(FolderList {
-                names: Vec::new(),
-                partial: false,
-            })),
-        ));
-        let text = drawn_choose(&mut app);
-        assert!(
-            text.contains("No folders were found on the phone."),
-            "{text}"
+    fn the_usb_debugging_folder_list_has_five_states() {
+        five_folder_states(
+            || {
+                let mut app = after(backed_up(true));
+                app.fixture = Fixture::Pixel;
+                app.phones = Some(vec![one_adb()]);
+                app
+            },
+            |app, slot| app.adb_folders = Some(("R58M".into(), slot)),
         );
-        assert!(text.contains("All folders"), "{text}");
-        assert!(!text.contains("Try again"), "{text}");
+    }
 
-        let mut app = base();
-        app.mtp_folders = Some(("Jo".into(), None, Some(Err("The phone is locked.".into()))));
-        let text = drawn_choose(&mut app);
-        assert!(text.contains("The phone is locked."), "{text}");
-        assert!(text.contains("Try again"), "{text}");
-        assert!(!text.contains("Turn on USB debugging"), "{text}");
-
-        let mut app = base();
-        app.mtp_folders = Some((
-            "Jo".into(),
-            None,
-            Some(Ok(FolderList {
-                names: vec!["DCIM".into()],
-                partial: true,
-            })),
-        ));
-        let text = drawn_choose(&mut app);
-        assert!(text.contains("DCIM"), "{text}");
-        assert!(text.contains("Some folders could not be read."), "{text}");
-        assert!(text.contains("Try again"), "{text}");
+    #[test]
+    fn the_file_transfer_folder_list_has_five_states() {
+        five_folder_states(
+            || {
+                let mut app = after(backed_up(true));
+                app.fixture = Fixture::Pixel;
+                app.phones = Some(vec![Phone::Mtp {
+                    name: "Jo".into(),
+                    serial: None,
+                }]);
+                app
+            },
+            |app, slot| {
+                app.mtp_reading = slot.is_none();
+                app.mtp_folders = Some(("Jo".into(), None, slot));
+            },
+        );
     }
 
     #[test]
@@ -5144,7 +5071,11 @@ mod tests {
         let mut app = after(backed_up(true));
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
-        let (serial, _) = app.adb_phone().expect("the test data has a phone");
+        let serial = app
+            .adb_phone()
+            .expect("the test data has a phone")
+            .0
+            .to_string();
         app.adb_folders = Some((
             serial,
             Some(Ok(FolderList {
@@ -5208,51 +5139,6 @@ mod tests {
         assert!(text.contains("Unlock the phone"), "{text}");
         assert!(text.contains("Try again"), "{text}");
         assert!(!text.contains("Turn on USB debugging"), "{text}");
-    }
-
-    #[test]
-    fn a_failed_file_transfer_read_says_why_and_offers_try_again() {
-        let mut app = after(backed_up(true));
-        app.fixture = Fixture::Pixel;
-        app.phones = Some(vec![Phone::Mtp {
-            name: "Jo".into(),
-            serial: None,
-        }]);
-        app.mtp_folders = Some((
-            "Jo".into(),
-            None,
-            Some(Err("The phone was unplugged.".into())),
-        ));
-
-        let text = drawn_choose(&mut app);
-
-        assert!(text.contains("The phone was unplugged."), "{text}");
-        assert!(text.contains("Try again"), "{text}");
-    }
-
-    #[test]
-    fn in_file_transfer_mode_an_empty_folder_list_is_said() {
-        let mut app = after(backed_up(true));
-        app.fixture = Fixture::Pixel;
-        app.phones = Some(vec![Phone::Mtp {
-            name: "Jo".into(),
-            serial: None,
-        }]);
-        app.mtp_folders = Some((
-            "Jo".into(),
-            None,
-            Some(Ok(FolderList {
-                names: Vec::new(),
-                partial: false,
-            })),
-        ));
-
-        let text = drawn_choose(&mut app);
-
-        assert!(
-            text.contains("No folders were found on the phone."),
-            "{text}"
-        );
     }
 
     #[test]
