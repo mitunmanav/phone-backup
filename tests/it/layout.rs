@@ -9,9 +9,6 @@ use std::path::{Path, PathBuf};
 /// Modules of the library that are one file each, shared by every feature.
 const SHARED: [&str; 3] = ["job", "words", "store"];
 
-/// Features with no scenario file of their own, and why.
-const NO_SCENARIO: [(&str, &str); 0] = [];
-
 /// Files in `tests/it/` that are not a feature's scenarios.
 const NOT_FEATURES: [&str; 4] = ["main", "common", "layout", "old_backups"];
 
@@ -55,7 +52,10 @@ fn rust_files(dir: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut todo = vec![repo().join(dir)];
     while let Some(dir) = todo.pop() {
-        for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let entries = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display())));
+        for entry in entries {
             let path = entry.path();
             if path.is_dir() {
                 todo.push(path);
@@ -112,9 +112,6 @@ fn only_the_shared_files_sit_directly_in_src() {
 fn every_feature_has_a_scenario_file_listed_in_main() {
     let listed = mod_lines(&read("tests/it/main.rs"));
     for f in features() {
-        if NO_SCENARIO.iter().any(|(n, _)| *n == f) {
-            continue;
-        }
         assert!(
             repo().join(format!("tests/it/{f}.rs")).is_file(),
             "src/{f}/ has no scenario file. Add tests/it/{f}.rs (start from templates/feature/it.rs) and `mod {f};` in tests/it/main.rs."
@@ -450,15 +447,63 @@ fn cheap_test_passwords_are_only_turned_on_by_tests() {
 /// remote test run still flushes files to the drive.
 #[test]
 fn ci_and_release_tests_always_flush_to_the_drive() {
+    let mut in_env = false;
+    let mut local_off = false;
+    for line in read(".cargo/config.toml").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_env = trimmed == "[env]";
+        } else if in_env && trimmed == "PB_TEST_FLUSH = \"no\"" {
+            local_off = true;
+        }
+    }
+    assert!(
+        local_off,
+        ".cargo/config.toml must keep local test runs in memory with `PB_TEST_FLUSH = \"no\"` under `[env]`."
+    );
     for workflow in [
         ".github/workflows/ci.yml",
         ".github/workflows/phone.yml",
         ".github/workflows/release.yml",
     ] {
         let text = read(workflow);
+        let mut top_env = false;
+        let mut set_at_top = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 0 {
+                top_env = trimmed == "env:";
+                if !trimmed.contains("PB_TEST_FLUSH:") {
+                    continue;
+                }
+            }
+            let Some((_, rest)) = trimmed.split_once("PB_TEST_FLUSH:") else {
+                continue;
+            };
+            let value = rest
+                .trim()
+                .split([',', '}', '#'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            assert_eq!(
+                value, "\"yes\"",
+                "{workflow}: every `PB_TEST_FLUSH` must be \"yes\", so no job or step turns flushing off."
+            );
+            if top_env || (indent == 0 && trimmed.starts_with("env:")) {
+                set_at_top = true;
+            }
+        }
         assert!(
-            text.contains("PB_TEST_FLUSH: \"yes\""),
-            "{workflow} must set `PB_TEST_FLUSH: \"yes\"` so remote test runs still flush every file."
+            set_at_top,
+            "{workflow} must set `PB_TEST_FLUSH: \"yes\"` at the top level so remote test runs still flush every file."
         );
     }
 }
@@ -474,8 +519,19 @@ fn a_release_publishes_the_version_its_source_says() {
             "release.yml writes {file}. Each release must use the version committed there."
         );
     }
-    assert!(release.contains("which is already released"));
-    assert!(release.contains("Run cargo build and commit Cargo.lock."));
+    for message in [
+        "which is already released",
+        "Run cargo build and commit Cargo.lock.",
+    ] {
+        let line = release
+            .lines()
+            .find(|l| l.contains(message))
+            .unwrap_or_else(|| panic!("release.yml never says `{message}`."));
+        assert!(
+            line.trim_start().starts_with("if (") && line.contains("throw"),
+            "release.yml mentions `{message}` outside a thrown check, so the release would go on."
+        );
+    }
     // cargo metadata lists every package of a workspace; the first need not be the app.
     assert!(
         !release.contains(".packages[0]")
@@ -2162,6 +2218,10 @@ fn the_plans_name_only_branches_the_branch_check_allows() {
 fn the_docs_tell_the_release_rule_and_how_to_build_with_the_helper() {
     // Release refuses a version that was not raised, so no change ships without it.
     let contributing = read("CONTRIBUTING.md");
+    assert!(
+        contributing.contains("every release raises `version` in `Cargo.toml`"),
+        "CONTRIBUTING.md must say that every release raises the version in Cargo.toml."
+    );
     assert!(
         !contributing.contains("a bug fix needs nothing"),
         "CONTRIBUTING.md says a bug fix needs no version change, but Release refuses a version that was not raised."

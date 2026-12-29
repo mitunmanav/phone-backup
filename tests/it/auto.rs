@@ -1,11 +1,10 @@
 //! Backup on plug-in: before it starts, it finds the phone's backup folder, the choices it backs
 //! up with and whether the backup drive has room for what is new, writing nothing.
 
-use crate::common::{FakePhone, back_up, folder};
+use crate::common::{FakePhone, ambiguous_backup_folder, back_up, folder, renamed_backup_folder};
 use phone_backup::auto::look;
-use phone_backup::backup::{PHONE_ID, Pick};
+use phone_backup::backup::Pick;
 use phone_backup::estimate::Room;
-use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Choices for every backup folder: each one counts as chosen to back itself up.
@@ -55,13 +54,8 @@ fn a_phone_backed_up_before_finds_its_folder() {
 
 #[test]
 fn a_backup_by_itself_finds_an_old_renamed_folder_by_its_android_id() {
-    let dest = folder();
+    let (dest, old) = renamed_backup_folder();
     let phone = FakePhone::new();
-    let old = dest.path().join("Holiday photos");
-    fs::create_dir_all(old.join("files")).unwrap();
-    fs::write(old.join("files/a.txt"), "a").unwrap();
-    fs::write(old.join("report.txt"), "report").unwrap();
-    fs::write(old.join(PHONE_ID), "a1b2c3d4e5f60001\n").unwrap();
 
     let found = look(
         &phone,
@@ -78,13 +72,9 @@ fn a_backup_by_itself_finds_an_old_renamed_folder_by_its_android_id() {
 
 #[test]
 fn a_backup_by_itself_waits_with_words_when_a_folder_has_no_settling_id() {
-    let dest = folder();
+    let (dest, old) = ambiguous_backup_folder();
     let phone = FakePhone::named("adb-a", "0123456789ABCDEF");
     phone.set_android_id("androidA");
-    let old = dest.path().join("Pixel_0123456789ABCDEF");
-    fs::create_dir_all(old.join("files")).unwrap();
-    fs::write(old.join("files/a.txt"), "a").unwrap();
-    fs::write(old.join("report.txt"), "report").unwrap();
 
     let err = look(
         &phone,

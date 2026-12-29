@@ -1218,9 +1218,7 @@ impl Device for FakePhone {
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        let out = self.run(line);
-        self.after_line(line);
-        out
+        self.shell(line)
     }
 
     /// Answers only `content read` of a picture message part, ended as the backup asks.
@@ -1776,7 +1774,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     }
 }
 
-/// `text` without its last line.
+/// `text` without its last line; a final newline ends that line rather than starting an empty one.
 fn without_last_line(text: &str) -> String {
     let body = text.strip_suffix('\n').unwrap_or(text);
     match body.rfind('\n') {

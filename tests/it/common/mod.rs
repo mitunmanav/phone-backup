@@ -10,7 +10,7 @@ pub use fake_helper::{Asked, Personal, serve};
 pub use fake_mtp::FakeMtp;
 pub use fake_phone::{FakePhone, ID_FILE, TIME};
 
-use phone_backup::backup::{Pick, adb_backup};
+use phone_backup::backup::{PHONE_ID, Pick, adb_backup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -60,6 +60,29 @@ pub fn back_up(phone: &FakePhone, dest: &Path) -> PathBuf {
     let s = adb_backup(phone, "Pixel", dest, files_only(), &|_| {}).expect("a backup");
     assert!(s.errors.is_empty(), "{:?}", s.errors);
     s.root
+}
+
+/// A destination holding a backup folder renamed by hand, with the phone's saved id inside.
+pub fn renamed_backup_folder() -> (TempDir, PathBuf) {
+    let dest = folder();
+    let old = dest.path().join("Holiday photos");
+    put(
+        &old,
+        &[
+            ("files/a.txt", "a"),
+            ("report.txt", "report"),
+            (PHONE_ID, "a1b2c3d4e5f60001\n"),
+        ],
+    );
+    (dest, old)
+}
+
+/// A destination holding a backup folder whose name matches a phone with another Android id.
+pub fn ambiguous_backup_folder() -> (TempDir, PathBuf) {
+    let dest = folder();
+    let old = dest.path().join("Pixel_0123456789ABCDEF");
+    put(&old, &[("files/a.txt", "a"), ("report.txt", "report")]);
+    (dest, old)
 }
 
 /// Waits without sleeping until the job on `done` really waits in a pause, or panics when it
