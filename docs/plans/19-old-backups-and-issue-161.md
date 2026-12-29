@@ -195,12 +195,15 @@ three minutes, then said the phone did not make the helper its messages app. The
 once a second, at each `sms_role` the app asked: `SmsApplication: org.phonebackup.companion lost
 android:receive_wap_push: (no permission to fix)`.
 
-Cause, from that log and the code: the helper's manifest has no
-`android.permission.RECEIVE_WAP_PUSH`. Android then does not count the helper as a valid messages
-app, so `Telephony.Sms.getDefaultSmsPackage` names none, `sms_role` answers `default: false`, and
+Cause, from that log and the code: the helper's manifest was missing
+`android.permission.RECEIVE_WAP_PUSH`, `android.permission.SEND_SMS` and
+`android.permission.READ_CELL_BROADCASTS`. Because `SmsApplication.tryFixExclusiveSmsAppops`
+returns on the first lost app-op, the phone's log could show only `android:receive_wap_push` and
+never reached the other two. Android then does not count the helper as a valid messages app, so
+`Telephony.Sms.getDefaultSmsPackage` names none, `sms_role` answers `default: false`, and
 `take_sms_role` (`src/restore/personal.rs`) waits its three minutes and gives up. Adding messages
-(`isMessagesApp`) would be refused too. The line is missing in every release from 2.0.0 to 2.1.2,
-in `dev/2.2.0` and in the version branches on GitHub up to 2.10.
+(`isMessagesApp`) would be refused too. All three lines are missing in every release from 2.0.0 to
+2.1.2, in `dev/2.2.0` before this fix, and in the version branches on GitHub up to 2.10.
 
 Why no test caught it: the phone tests on GitHub skip the step that makes the helper the messages
 app, as it needs a tap (`phone.yml`, checklist step 27), and the hand checklist was not run for
@@ -215,16 +218,18 @@ cause is then only on some phones, and the plan is looked at again before any ch
 **D2. The fix.** `RECEIVE_WAP_PUSH`, `SEND_SMS` and `READ_CELL_BROADCASTS` in the helper's
 manifest, and its `versionCode` from 10 to 12. Android's `SmsApplication.DEFAULT_APP_EXCLUSIVE_APPOPS`
 check requires those three alongside `READ_SMS`, `RECEIVE_SMS` and the role-granted `WRITE_SMS` op;
-with `RECEIVE_MMS` already declared, the helper has all six permissions of Android's SMS role
-(`roles.xml`). Nothing else in the helper changes; the extra permissions are never requested at
-runtime.
+with `RECEIVE_MMS` already declared, the helper has all six permissions in the `sms` permission set
+of Android's SMS role (`roles.xml`). Nothing else in the helper changes; the extra permissions are
+never requested by `MainActivity`.
 
 **D3. Helpers already on phones.** A helper of 11 or lower, kept between backups or left as the
 messages app by a restore that failed like this one, is installed over: `put_for` gives `Over` for an
-older version, also when its reading permissions are granted (a test says so). On the emulator: an
-install over keeps the helper as the messages app, and a restore then goes on. `reads_granted` stays
-as it is: it looks only at the four reading permissions. Android 6 to 9 choose the messages app the
-older way; the Android 6 phone test shows the extra permission does no harm there.
+older version, also when its reading permissions are granted (a unit test checks `put_for`). On the
+emulator, reinstalling the current APK over itself (`Put::Over`) keeps the helper as the messages
+app, and a restore then goes on (it does not install an older APK first). `reads_granted` stays as
+it is: it looks only at the four reading permissions. Android 6 to 9 choose the messages app the
+older way; the Android 6 phone test must show the three extra permissions do no harm there (v12 not
+run yet).
 
 **D4. Asking for the old messages app back.** `switch_back_to` trusts only the helper's answer. On a
 phone like this one it decides the helper is not the messages app, so the user is never asked to
@@ -239,8 +244,9 @@ emulator with the helper as the messages app, and found on the phone, as part of
 Must stay true: the helper asks the user before it becomes the messages app, and hands the role
 back at the end. When the version branches on GitHub join, each needs the three manifest lines
 (`RECEIVE_WAP_PUSH`, `SEND_SMS`, `READ_CELL_BROADCASTS`), and its own helper `versionCode` must
-stay above every older one. Done when the tester of #191 says the messages came back; until then
-the reply says "should be fixed".
+stay above every older one (note: the 2.10 branches already use `versionCode = 12` and must move
+to 13 or higher when they join, so `put_for` does not treat a kept 2.2 helper as current). Done
+when the tester of #191 says the messages came back; until then the reply says "should be fixed".
 
 ## Where it stands (29 December 2026)
 

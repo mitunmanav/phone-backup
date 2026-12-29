@@ -1802,9 +1802,16 @@ mod tests {
 
     #[test]
     fn the_helper_declares_every_sms_app_permission() {
-        let manifest = include_str!("../../companion/src/main/AndroidManifest.xml");
-        // The six permissions of Android's SMS role (roles.xml); SmsApplication's
-        // DEFAULT_APP_EXCLUSIVE_APPOPS checks all but RECEIVE_MMS (plus WRITE_SMS from the role).
+        let mut rest = include_str!("../../companion/src/main/AndroidManifest.xml");
+        let mut active = String::with_capacity(rest.len());
+        while let Some((before, after)) = rest.split_once("<!--") {
+            active.push_str(before);
+            rest = after.split_once("-->").map_or("", |(_, tail)| tail);
+        }
+        active.push_str(rest);
+        // The six permissions in the `sms` permission set of Android's SMS role (roles.xml);
+        // SmsApplication's DEFAULT_APP_EXCLUSIVE_APPOPS checks all but RECEIVE_MMS (plus
+        // WRITE_SMS granted by the role).
         for name in [
             "READ_SMS",
             "RECEIVE_SMS",
@@ -1815,7 +1822,7 @@ mod tests {
         ] {
             let wanted = format!("<uses-permission android:name=\"android.permission.{name}\" />");
             assert!(
-                manifest.lines().any(|line| line.trim() == wanted),
+                active.lines().any(|line| line.trim() == wanted),
                 "AndroidManifest.xml does not declare {wanted}"
             );
         }
