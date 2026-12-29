@@ -47,18 +47,18 @@ pub fn changed_since_backup(n: usize) -> String {
 
 /// ["a"] -> "a", ["a", "b"] -> "a or b", ["a", "b", "c"] -> "a, b or c"
 pub fn or_list(items: &[String]) -> String {
-    match items.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
-        None => String::new(),
-    }
+    join_list(items, "or")
 }
 
 /// ["a"] -> "a", ["a", "b"] -> "a and b", ["a", "b", "c"] -> "a, b and c"
 pub fn and_list(items: &[String]) -> String {
+    join_list(items, "and")
+}
+
+fn join_list(items: &[String], conj: &str) -> String {
     match items.split_last() {
         Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
+        Some((last, rest)) => format!("{} {conj} {last}", rest.join(", ")),
         None => String::new(),
     }
 }

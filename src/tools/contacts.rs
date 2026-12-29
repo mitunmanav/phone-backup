@@ -274,10 +274,11 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
             .next()
             .unwrap_or("")
             .to_ascii_uppercase();
+        let key = key(line);
         match prop.as_str() {
             "FN" if seen.contains("FN") => {
                 // Another name for the same contact, kept so no one is lost.
-                if let Some(k) = key(line)
+                if let Some(k) = key
                     && seen.insert(k)
                 {
                     nicknames.push(format!("NICKNAME{}", &line[2..]));
@@ -285,7 +286,7 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
             }
             "FN" => {
                 seen.insert("FN".to_string());
-                seen.extend(key(line));
+                seen.extend(key);
                 lines.push(line.clone());
             }
             "N" => match name_at {
@@ -296,8 +297,8 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
                 Some(at) if is_blank(&lines[at]) && !is_blank(line) => lines[at] = line.clone(),
                 Some(_) => {}
             },
-            "TEL" if key(line).is_some() => {
-                let k = key(line).unwrap_or_default();
+            "TEL" if key.is_some() => {
+                let k = key.unwrap_or_default();
                 let has_code = |l: &str| {
                     l.split_once(':')
                         .is_some_and(|(_, v)| v.trim().starts_with('+'))
@@ -325,7 +326,7 @@ fn card_lines<'a>(cards: impl Iterator<Item = &'a [String]>) -> Vec<String> {
                 }
             }
             _ => {
-                if seen.insert(key(line).unwrap_or_else(|| line.clone())) {
+                if seen.insert(key.unwrap_or_else(|| line.clone())) {
                     lines.push(line.clone());
                 }
             }

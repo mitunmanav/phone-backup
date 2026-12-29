@@ -3,14 +3,15 @@
 //! See docs/plans/01-personal-data-restore.md. What the backup holds and what the phone lacks
 //! is worked out in `items`; this is the talking to the phone.
 
+use super::stat_sizes;
 use crate::job::{JobError, Msg, Waited, hold_phone, hold_phone_while, poll_until, stopped};
 use crate::library::AsOf;
 use crate::phone::Device;
 use crate::phone::conn::Failure;
 use crate::phone::helper::{self, Helper, Put};
 use crate::restore::items::{
-    as_saved, attachments, data_file, data_path, has_rows, missing, more_details, saved_items,
-    saved_items_inside, unsendable,
+    as_saved, attachments, contacts_by_name, data_file, data_path, has_rows, missing,
+    missing_contacts, more_details_in, saved_items, saved_items_inside, unsendable,
 };
 use crate::restore::preview::{self, Part, Row};
 use crate::restore::scratch::Scratch;
@@ -287,10 +288,13 @@ pub(crate) fn restore_personal(
                 continue;
             }
         };
-        let (count, new) = missing(kind, saved, &on_phone);
-        if *kind == "contacts" {
-            fewer = more_details(saved, &on_phone);
-        }
+        let (count, new) = if *kind == "contacts" {
+            let by_name = contacts_by_name(&on_phone);
+            fewer = more_details_in(saved, &by_name);
+            missing_contacts(saved, &by_name)
+        } else {
+            missing(kind, saved, &on_phone)
+        };
         // Picture messages whose pictures were not saved cannot come back.
         let (lost, new): (Vec<&Value>, Vec<&Value>) =
             new.into_iter().partition(|i| i["lost"] == true);
@@ -650,26 +654,25 @@ impl Attachments {
                 Err(_) => self.unsent += 1,
             }
         }
-        let files: Vec<PathBuf> = sending.iter().map(|(_, f)| f.clone()).collect();
+        let (sent_names, files): (Vec<&str>, Vec<PathBuf>) = sending.into_iter().unzip();
         device.shell_each("mkdir -p", &[inbox]);
         for chunk in files.chunks(100) {
             let _ = device.push(chunk, &format!("{inbox}/"));
         }
         // adb says nothing when a push fails (a full phone): what is in the inbox whole counts.
-        let at: Vec<String> = sending
-            .iter()
-            .map(|(n, _)| format!("{inbox}/{n}"))
-            .collect();
+        let at: Vec<String> = sent_names.iter().map(|n| format!("{inbox}/{n}")).collect();
         let paths: Vec<&str> = at.iter().map(String::as_str).collect();
         let said = device.shell_each("stat -c '%s %n'", &paths).out;
-        let arrived = sizes(&said);
-        let short: Vec<(&str, &str)> = sending
+        let arrived = stat_sizes(&said);
+        let short: Vec<(&str, &str)> = sent_names
             .iter()
+            .copied()
+            .zip(&files)
             .zip(&paths)
             .filter(|((_, file), at)| {
                 arrived.get(**at).copied() != std::fs::metadata(file).ok().map(|m| m.len())
             })
-            .map(|((name, _), at)| (*name, *at))
+            .map(|((name, _), at)| (name, *at))
             .collect();
         self.unsent += short.len();
         // A part that arrived cut short goes before the helper reads it: the helper then counts
@@ -680,7 +683,7 @@ impl Attachments {
         }
         // Any still there, or not known to be gone, keep their message from the helper.
         let left = device.shell_each("stat -c '%s %n'", &short_at);
-        let still = sizes(&left.out);
+        let still = stat_sizes(&left.out);
         self.cut_short.extend(
             short
                 .iter()
@@ -693,16 +696,6 @@ impl Attachments {
         }
         names.iter().map(|n| format!("{inbox}/{n}")).collect()
     }
-}
-
-/// The sizes `stat -c '%s %n'` printed, by path.
-fn sizes(stat: &str) -> HashMap<&str, u64> {
-    stat.lines()
-        .filter_map(|l| {
-            let (size, path) = l.trim_end_matches('\r').split_once(' ')?;
-            Some((path, size.parse().ok()?))
-        })
-        .collect()
 }
 
 /// Waits while the job is paused, keeping the helper's connection alive: it closes one that is
@@ -918,17 +911,16 @@ fn switch_back_to<'a>(
 
 #[cfg(test)]
 mod tests {
+    use super::super::SwapIdentity;
     use super::*;
     use crate::phone::AdbDevice;
     use std::fs;
+    use std::io::{BufRead, BufReader, Write};
     use std::path::PathBuf;
 
     /// A phone whose identity a test can swap, and which records helper installs.
     struct SwapRestore {
-        serial: String,
-        id: std::sync::Mutex<String>,
-        android_id: std::sync::Mutex<Option<String>>,
-        tag: std::sync::Mutex<Option<String>>,
+        identity: SwapIdentity,
         tag_fails: std::sync::atomic::AtomicBool,
         helper_calls: std::sync::atomic::AtomicUsize,
     }
@@ -936,37 +928,28 @@ mod tests {
     impl SwapRestore {
         fn new() -> Self {
             Self {
-                serial: "adb-a".into(),
-                id: std::sync::Mutex::new("PHONEA".into()),
-                android_id: std::sync::Mutex::new(Some("aaa111".into())),
-                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                identity: SwapIdentity::new(),
                 tag_fails: std::sync::atomic::AtomicBool::new(false),
                 helper_calls: std::sync::atomic::AtomicUsize::new(0),
             }
-        }
-
-        fn swap(&self) {
-            *self.id.lock().unwrap() = "PHONEB".into();
-            *self.android_id.lock().unwrap() = Some("bbb222".into());
-            *self.tag.lock().unwrap() = Some("tag-b".into());
         }
     }
 
     impl Device for SwapRestore {
         fn serial(&self) -> &str {
-            &self.serial
+            &self.identity.serial
         }
         fn id(&self) -> String {
-            self.id.lock().unwrap().clone()
+            self.identity.id.lock().unwrap().clone()
         }
         fn android_id(&self) -> Option<String> {
-            self.android_id.lock().unwrap().clone()
+            self.identity.android_id.lock().unwrap().clone()
         }
         fn tag(&self) -> Result<Option<String>, String> {
             if self.tag_fails.load(std::sync::atomic::Ordering::Relaxed) {
                 return Err("no answer".into());
             }
-            Ok(self.tag.lock().unwrap().clone())
+            Ok(self.identity.tag.lock().unwrap().clone())
         }
         fn shell(&self, _: &str) -> Result<String, String> {
             Ok(String::new())
@@ -1006,7 +989,7 @@ mod tests {
         let _job = cancel.enter();
         crate::job::watch_phone(&phone);
         cancel.pause(true);
-        phone.swap();
+        phone.identity.swap();
         cancel.pause(false);
         let _ = restore_personal(
             (&phone, "Pixel"),
@@ -1024,9 +1007,12 @@ mod tests {
         );
     }
 
-    /// A helper on this computer that proves itself, then hears until the connection closes.
-    fn helper_until_closed() -> Helper {
-        use std::io::{BufRead, BufReader, Write};
+    /// A helper on this computer that proves itself, then hands the open connection to `after`.
+    fn helper_after_greeting(
+        after: impl FnOnce(&mut std::net::TcpStream, &mut BufReader<std::net::TcpStream>)
+        + Send
+        + 'static,
+    ) -> Helper {
         let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let port = server.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -1036,11 +1022,19 @@ mod tests {
             let mut line = String::new();
             lines.read_line(&mut line).unwrap();
             writeln!(phone, r#"{{"id":1,"ok":true,"proto":1,"proof":"p"}}"#).unwrap();
+            after(&mut phone, &mut lines);
+        });
+        Helper::connect(port, "t", "p").unwrap()
+    }
+
+    /// A helper on this computer that proves itself, then hears until the connection closes.
+    fn helper_until_closed() -> Helper {
+        helper_after_greeting(|_, lines| {
+            let mut line = String::new();
             while lines.read_line(&mut line).unwrap_or(0) > 0 {
                 line.clear();
             }
-        });
-        Helper::connect(port, "t", "p").unwrap()
+        })
     }
 
     #[test]
@@ -1100,22 +1094,12 @@ mod tests {
     /// A helper on this computer that proves itself, says it is still the messages app once,
     /// then closes, as a phone that stopped answering does.
     fn helper_that_stays_default() -> Helper {
-        use std::io::{BufRead, BufReader, Write};
-        let server = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let port = server.local_addr().unwrap().port();
-        std::thread::spawn(move || {
-            let (phone, _) = server.accept().unwrap();
-            let mut lines = BufReader::new(phone.try_clone().unwrap());
-            let mut phone = phone;
+        helper_after_greeting(|phone, lines| {
             let mut line = String::new();
-            lines.read_line(&mut line).unwrap();
-            writeln!(phone, r#"{{"id":1,"ok":true,"proto":1,"proof":"p"}}"#).unwrap();
-            line.clear();
             lines.read_line(&mut line).unwrap();
             let id = serde_json::from_str::<serde_json::Value>(&line).unwrap()["id"].clone();
             writeln!(phone, r#"{{"id":{id},"ok":true,"default":true,"name":""}}"#).unwrap();
-        });
-        Helper::connect(port, "t", "p").unwrap()
+        })
     }
 
     #[test]

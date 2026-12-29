@@ -67,11 +67,7 @@ fn same_size(wanted: &[OnPhone], stat: &str) -> Vec<OnPhone> {
 /// The wanted files whose SHA-256 on the phone, from `sha256sum` output, equals the backup's.
 /// A file with no sum in the backup never matches, nor does a name `sha256sum` escapes.
 fn same_sum(wanted: &[OnPhone], out: &str) -> Vec<OnPhone> {
-    let on_phone: HashMap<&str, &str> = out
-        .lines()
-        .filter_map(|l| l.split_once("  "))
-        .map(|(sum, p)| (p, sum))
-        .collect();
+    let on_phone = backup::phone_sums(out);
     wanted
         .iter()
         .filter(|(p, _, sum, _)| {
@@ -518,14 +514,10 @@ mod tests {
         (dir, root, one, sum)
     }
 
-    #[test]
-    fn a_damaged_copy_does_not_hide_a_good_copy_with_the_same_sum() {
-        let (_dir, root, good, sum) = two_copies_of_one_phone_file();
-        let damaged = root.join("files/a_b (2).jpg");
-        fs::write(&damaged, "broken").unwrap();
-        let wanted =
-            chosen_on_phone(&root, &HashSet::from([good.clone(), damaged.clone()])).unwrap();
-        let phone = ShellOnly {
+    /// A phone that answers the checksum probe, the file's size, and its digest `sum`.
+    fn phone_with_sum(sum: &str) -> impl Device {
+        let sum = sum.to_string();
+        ShellOnly {
             run: move |line: &str| {
                 Some(if line.contains("sha256sum /dev/null") {
                     format!(
@@ -541,7 +533,17 @@ mod tests {
                 })
             },
             there: || true,
-        };
+        }
+    }
+
+    #[test]
+    fn a_damaged_copy_does_not_hide_a_good_copy_with_the_same_sum() {
+        let (_dir, root, good, sum) = two_copies_of_one_phone_file();
+        let damaged = root.join("files/a_b (2).jpg");
+        fs::write(&damaged, "broken").unwrap();
+        let wanted =
+            chosen_on_phone(&root, &HashSet::from([good.clone(), damaged.clone()])).unwrap();
+        let phone = phone_with_sum(&sum);
 
         let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
 
@@ -557,23 +559,7 @@ mod tests {
         fs::write(&one, "broken").unwrap();
         fs::write(&two, "broken").unwrap();
         let wanted = chosen_on_phone(&root, &HashSet::from([one, two])).unwrap();
-        let phone = ShellOnly {
-            run: move |line: &str| {
-                Some(if line.contains("sha256sum /dev/null") {
-                    format!(
-                        "{}\n",
-                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                    )
-                } else if line.starts_with("stat -c") {
-                    "5 /sdcard/a:b.jpg\n".into()
-                } else if line.starts_with("sha256sum") {
-                    format!("{sum}  /sdcard/a:b.jpg\nphone-backup-done\n")
-                } else {
-                    String::new()
-                })
-            },
-            there: || true,
-        };
+        let phone = phone_with_sum(&sum);
         let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
 
         assert!(found.is_empty());
@@ -1426,6 +1412,32 @@ mod tests {
     mod on_phone {
         use super::*;
 
+        /// Pushes the backup folder `free` to /sdcard/E2E/, replacing any earlier copy.
+        fn push_to_phone(serial: &str, free: &Path) {
+            let name = free.file_name().unwrap().to_str().unwrap();
+            let on_phone = format!("/sdcard/E2E/{name}");
+            phone::shell_each(serial, "rm -rf", &[on_phone.as_str()]);
+            let pushed = phone::adb()
+                .args(["-s", serial, "push"])
+                .arg(free)
+                .arg("/sdcard/E2E/")
+                .output()
+                .unwrap();
+            assert!(pushed.status.success(), "{pushed:?}");
+        }
+
+        /// The backup in `dir` with its checksums saved, and the files to match on the phone.
+        fn wanted_of(dir: &Path) -> Vec<OnPhone> {
+            let chosen: HashSet<PathBuf> = restore::backup_files(dir, None)
+                .unwrap()
+                .into_iter()
+                .map(|(p, ..)| p)
+                .collect();
+            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
+            backup::update_sums(dir, &[], &all, &|_| {}).unwrap();
+            chosen_on_phone(dir, &chosen).unwrap()
+        }
+
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn free_up_space_keeps_a_file_replaced_just_before_its_delete() {
@@ -1481,24 +1493,10 @@ mod tests {
             for name in names {
                 fs::write(free.join(name), "same\n").unwrap();
             }
-            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
-            let pushed = phone::adb()
-                .args(["-s", &serial, "push"])
-                .arg(&free)
-                .arg("/sdcard/E2E/")
-                .output()
-                .unwrap();
-            assert!(pushed.status.success(), "{pushed:?}");
+            push_to_phone(&serial, &free);
             // A backup copy of the same size but other contents: that phone file must stay.
             fs::write(free.join("-dash.txt"), "SAME\n").unwrap();
-            let chosen: HashSet<PathBuf> = restore::backup_files(dir.path(), None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect();
-            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
-            backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
-            let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
+            let wanted = wanted_of(dir.path());
             let device = phone::AdbDevice::new(&serial);
             if !device.can_hash() {
                 let e = match_on_phone(&device, dir.path(), &wanted).unwrap_err();
@@ -1546,22 +1544,8 @@ mod tests {
                 .unwrap();
             }
             fs::write(free.join("edited.txt"), "same\n").unwrap();
-            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free-long"]);
-            let pushed = phone::adb()
-                .args(["-s", &serial, "push"])
-                .arg(&free)
-                .arg("/sdcard/E2E/")
-                .output()
-                .unwrap();
-            assert!(pushed.status.success(), "{pushed:?}");
-            let chosen: HashSet<PathBuf> = restore::backup_files(dir.path(), None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect();
-            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
-            backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
-            let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
+            push_to_phone(&serial, &free);
+            let wanted = wanted_of(dir.path());
             let device = phone::AdbDevice::new(&serial);
             let on_phone =
                 || phone::shell_each(&serial, "find", &["/sdcard/E2E/free-long", "-type", "f"]);

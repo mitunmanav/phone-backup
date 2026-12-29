@@ -33,3 +33,40 @@ pub use transfer::{
     transfer_check, transfer_check_answers, transfer_now, transfer_now_answers,
     transfer_now_taken_over,
 };
+
+/// The sizes `stat -c '%s %n'` printed for files, by path.
+fn stat_sizes(stat: &str) -> std::collections::HashMap<&str, u64> {
+    stat.lines()
+        .filter_map(|l| {
+            let (size, path) = l.trim_end_matches('\r').split_once(' ')?;
+            Some((path, size.parse().ok()?))
+        })
+        .collect()
+}
+
+/// The identity a restore's test phone reports, which a test can swap for another phone's.
+#[cfg(test)]
+pub(crate) struct SwapIdentity {
+    pub(crate) serial: String,
+    pub(crate) id: std::sync::Mutex<String>,
+    pub(crate) android_id: std::sync::Mutex<Option<String>>,
+    pub(crate) tag: std::sync::Mutex<Option<String>>,
+}
+
+#[cfg(test)]
+impl SwapIdentity {
+    pub(crate) fn new() -> Self {
+        Self {
+            serial: "adb-a".into(),
+            id: std::sync::Mutex::new("PHONEA".into()),
+            android_id: std::sync::Mutex::new(Some("aaa111".into())),
+            tag: std::sync::Mutex::new(Some("tag-a".into())),
+        }
+    }
+
+    pub(crate) fn swap(&self) {
+        *self.id.lock().unwrap() = "PHONEB".into();
+        *self.android_id.lock().unwrap() = Some("bbb222".into());
+        *self.tag.lock().unwrap() = Some("tag-b".into());
+    }
+}

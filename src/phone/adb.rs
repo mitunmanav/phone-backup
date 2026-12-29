@@ -426,7 +426,7 @@ pub(crate) fn printed_text(bytes: Vec<u8>) -> String {
 /// otherwise keep running after the window closes. It is also ended when the phone it names
 /// (`-s`) is gone.
 pub fn run(c: Command) -> Vec<u8> {
-    run_logged(c, COPY)
+    run_logged_counted(c, COPY, &|_| {})
 }
 
 /// Runs an adb command that may wait on the phone for as long as it takes, such as an install
@@ -447,12 +447,8 @@ pub(crate) fn said_success(said: &str) -> bool {
     said.lines().any(|l| l.trim() == "Success")
 }
 
-/// `run_with`, with the command in the debug log.
-pub(super) fn run_logged(c: Command, watch: Watch) -> Vec<u8> {
-    run_logged_counted(c, watch, &|_| {})
-}
-
-/// `run_logged`, telling `on_lines` how many lines the command has printed so far as they come.
+/// `run`, with the command in the debug log and `on_lines` told how many lines it has printed
+/// so far as they come.
 pub(super) fn run_logged_counted(
     mut c: Command,
     watch: Watch,
@@ -1131,10 +1127,10 @@ pub fn batches<'p, 'a>(cmd: &str, paths: &'p [&'a str], max: usize) -> Vec<&'p [
 
 /// `<cmd> 'path' 'path'...` lines, as few as fit in [`LINE`] bytes each.
 fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
-    let words: Vec<String> = paths.iter().map(|p| sh_quote(p)).collect();
     let mut lines = Vec::new();
     let mut line = String::new();
-    for word in words {
+    for path in paths {
+        let word = sh_quote(path);
         if !line.is_empty() && line.len() + word.len() + 1 > LINE {
             lines.push(std::mem::take(&mut line));
         }
@@ -2189,7 +2185,6 @@ mod tests {
     mod speed {
         use super::*;
 
-        /// `args` as a command.
         fn command(args: &[&str]) -> Command {
             let mut c = Command::new(args[0]);
             c.args(&args[1..]);

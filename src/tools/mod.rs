@@ -22,6 +22,15 @@ use crate::job::JobError;
 use crate::library;
 use std::path::PathBuf;
 
+/// Writes `bytes` to `root/rel`, making its parent folders, and returns its path: for tests.
+#[cfg(test)]
+pub(super) fn put(root: &std::path::Path, rel: &str, bytes: impl AsRef<[u8]>) -> PathBuf {
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
 /// What a held file was when it was held: drive, file number, size and time of the last change.
 /// Windows keeps a held file from changing; Linux cannot, so there it is looked at again.
 #[cfg(target_os = "linux")]

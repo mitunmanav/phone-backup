@@ -170,7 +170,9 @@ fn check_with(
     if let Some(level) = battery.filter(|&level| level < BATTERY_LEAST) {
         return Err(Wait::LowBattery(level));
     }
-    if let (Room::Short { .. }, Some(why)) = (room, room.warning()) {
+    if matches!(room, Room::Short { .. })
+        && let Some(why) = room.warning()
+    {
         return Err(Wait::NoRoom(why));
     }
     Ok(())

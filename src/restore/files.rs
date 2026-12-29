@@ -189,11 +189,13 @@ impl Taken {
     }
 }
 
-/// Why a copy stays when its phone name was taken, as `take` says (never `Take::New`).
+/// Why a missing older copy stays left out, as `look` says: `MissingOld` when the name is free,
+/// else why the name is taken.
 fn why_not(take: Take) -> Why {
     match take {
+        Take::New => Why::MissingOld,
         Take::Twin => Why::Twin,
-        Take::New | Take::Same => Why::Same,
+        Take::Same => Why::Same,
     }
 }
 
@@ -234,22 +236,18 @@ fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job
 /// one phone file goes back, equal times keep the copy already there, and a copy whose name
 /// differs only in capital letters is a twin.
 fn place_copy(jobs: &mut Vec<Job>, left: &mut Vec<Left>, taken: &mut Taken, job: Job) {
-    match taken.look(&job.remote) {
-        Take::New => {
-            let at = jobs.len();
-            let _ = taken.take(&job.remote, at);
-            jobs.push(job);
-        }
+    let at = jobs.len();
+    match taken.take(&job.remote, at) {
+        Take::New => jobs.push(job),
         Take::Same => {
             let at = taken.place(&job.remote);
-            let there = jobs[at].clone();
-            if job.mtime > there.mtime {
+            if job.mtime > jobs[at].mtime {
+                let there = std::mem::replace(&mut jobs[at], job);
                 left.push(Left {
                     local: there.local,
                     remote: there.remote,
                     why: Why::Same,
                 });
-                jobs[at] = job;
             } else {
                 left.push(Left {
                     local: job.local,
@@ -286,12 +284,17 @@ fn scan(
         fs::read_dir(folder).map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
     {
         // An entry that cannot be read may be a whole storage: it is counted, never dropped.
-        let Some(entry) = entry.ok().filter(|e| e.file_type().is_ok()) else {
+        let Ok(entry) = entry else {
             out.unreadable += 1;
             out.unlisted += 1;
             continue;
         };
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let Ok(file_type) = entry.file_type() else {
+            out.unreadable += 1;
+            out.unlisted += 1;
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -562,10 +565,7 @@ fn scan_as_of(
                     continue;
                 }
                 None => {
-                    l.why = match taken.look(&l.remote) {
-                        Take::New => Why::MissingOld,
-                        take => why_not(take),
-                    };
+                    l.why = why_not(taken.look(&l.remote));
                 }
             }
         }
@@ -670,10 +670,7 @@ fn scan_as_of(
         match old_copy(root, local.clone(), remote.clone()) {
             Some(job) => place_copy(&mut scan.jobs, &mut scan.left, &mut taken, job),
             None => {
-                let why = match taken.look(&remote) {
-                    Take::New => Why::MissingOld,
-                    take => why_not(take),
-                };
+                let why = why_not(taken.look(&remote));
                 scan.left.push(Left { local, remote, why });
             }
         }
@@ -892,8 +889,6 @@ pub fn no_files_saved(e: &str) -> bool {
     e.starts_with(NO_FILES)
 }
 
-/// Lines for the files and folders of a backup that could not be read and the links left
-/// alone; what they hold is `what` ("not put back", "left out").
 /// What is said of files `what` (left out, not put back) as their phone names are not safe to
 /// write to (`unsafe_names`), as the older copies of the version are missing (`missing_old`), or
 /// as another file's name differs only in capital letters (`case_twins`).
@@ -938,6 +933,8 @@ fn name_lines(
     said
 }
 
+/// Lines for the files and folders of a backup that could not be read and the links left
+/// alone; what they hold is `what` ("not put back", "left out").
 fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
     let mut said = Vec::new();
     if unreadable > 0 {
@@ -1972,13 +1969,7 @@ fn same_size<'a>(device: &dyn Device, skipped: &[&'a Job]) -> (usize, Vec<&'a Jo
 
 /// `same_size` from what `stat -c '%s %n'` printed for the skipped files.
 fn split_by_size<'a>(skipped: &[&'a Job], stat: &str) -> (usize, Vec<&'a Job>) {
-    let sizes: HashMap<&str, u64> = stat
-        .lines()
-        .filter_map(|l| {
-            let (n, path) = l.trim_end_matches('\r').split_once(' ')?;
-            Some((path, n.parse().ok()?))
-        })
-        .collect();
+    let sizes = super::stat_sizes(stat);
     let other: Vec<&Job> = skipped
         .iter()
         .filter(|j| sizes.get(j.remote.as_str()).is_some_and(|n| *n != j.size))
@@ -2394,6 +2385,7 @@ fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SwapIdentity;
     use super::*;
 
     fn listed(said: &str) -> Option<Vec<&str>> {
@@ -2402,43 +2394,31 @@ mod tests {
 
     /// A phone whose identity a test can swap, and which records `mkdir -p`.
     struct MkPhone {
-        serial: String,
-        id: std::sync::Mutex<String>,
-        android_id: std::sync::Mutex<Option<String>>,
-        tag: std::sync::Mutex<Option<String>>,
+        identity: SwapIdentity,
         made: std::sync::Mutex<Vec<String>>,
     }
 
     impl MkPhone {
         fn new() -> Self {
             Self {
-                serial: "adb-a".into(),
-                id: std::sync::Mutex::new("PHONEA".into()),
-                android_id: std::sync::Mutex::new(Some("aaa111".into())),
-                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                identity: SwapIdentity::new(),
                 made: std::sync::Mutex::new(Vec::new()),
             }
-        }
-
-        fn swap(&self) {
-            *self.id.lock().unwrap() = "PHONEB".into();
-            *self.android_id.lock().unwrap() = Some("bbb222".into());
-            *self.tag.lock().unwrap() = Some("tag-b".into());
         }
     }
 
     impl Device for MkPhone {
         fn serial(&self) -> &str {
-            &self.serial
+            &self.identity.serial
         }
         fn id(&self) -> String {
-            self.id.lock().unwrap().clone()
+            self.identity.id.lock().unwrap().clone()
         }
         fn android_id(&self) -> Option<String> {
-            self.android_id.lock().unwrap().clone()
+            self.identity.android_id.lock().unwrap().clone()
         }
         fn tag(&self) -> Result<Option<String>, String> {
-            Ok(self.tag.lock().unwrap().clone())
+            Ok(self.identity.tag.lock().unwrap().clone())
         }
         fn shell(&self, line: &str) -> Result<String, String> {
             if line == STORAGES {
@@ -2478,7 +2458,7 @@ mod tests {
         let _job = cancel.enter();
         crate::job::watch_phone(&phone);
         cancel.pause(true);
-        phone.swap();
+        phone.identity.swap();
         cancel.pause(false);
         let pick = Pick {
             check_before_restore: false,
@@ -2540,17 +2520,22 @@ mod tests {
         dir
     }
 
+    /// Gives the test file at `path` the time `secs` after 1_700_000_000 (after 1980, so FAT32
+    /// and exFAT drives keep the distinct times instead of clamping them).
+    fn set_test_time(path: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
+            .unwrap();
+    }
+
     fn put_at_time(dir: &tempfile::TempDir, rel: &str, bytes: &str, secs: u64) {
         let p = dir.path().join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
-        // After 1980, so FAT32 and exFAT drives keep the distinct times instead of clamping them.
-        fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
-            .unwrap();
+        set_test_time(&p, secs);
     }
 
     fn remotes(jobs: &[Job]) -> Vec<&str> {
@@ -3358,12 +3343,7 @@ mod tests {
         for (path, bytes, time) in [(&sdcard, "old card", 100u64), (&storage, "old other", 200)] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
-                .unwrap();
+            set_test_time(path, time);
         }
         let rec = crate::library::Recorder::named(root, "r1", 1);
         rec.added(&sdcard, 8);
@@ -3376,12 +3356,7 @@ mod tests {
         for (path, bytes, time) in [(&sdcard, "new card", 400u64), (&storage, "new other", 300)] {
             fs::remove_file(path).unwrap();
             fs::write(path, bytes).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
-                .unwrap();
+            set_test_time(path, time);
         }
         let first = as_of(root, "r1").unwrap();
 

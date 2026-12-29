@@ -1087,8 +1087,9 @@ pub fn batches<'a>(kind: &str, items: &[&'a Value]) -> (Vec<Vec<&'a Value>>, usi
         batch.push(*item);
         size = size.saturating_add(len);
     }
-    out.push(batch);
-    out.retain(|b| !b.is_empty());
+    if !batch.is_empty() {
+        out.push(batch);
+    }
     (out, too_big)
 }
 
@@ -1470,11 +1471,9 @@ mod tests {
         assert_eq!(sent, "");
     }
 
-    #[test]
-    fn the_messages_app_is_still_asked_after_stop() {
-        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":true,\"default\":true,\"name\":\"\"}\n"]);
-        conn.stopped = || true;
-        let helper = Helper {
+    /// A helper around `conn` with nothing installed and no made-up phone.
+    fn helper_on(conn: Conn) -> Helper {
+        Helper {
             conn: RefCell::new(conn),
             installed: None,
             clock: Clock::Real,
@@ -1482,7 +1481,14 @@ mod tests {
             key: token(),
             notice: false,
             stays: false,
-        };
+        }
+    }
+
+    #[test]
+    fn the_messages_app_is_still_asked_after_stop() {
+        let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":true,\"default\":true,\"name\":\"\"}\n"]);
+        conn.stopped = || true;
+        let helper = helper_on(conn);
 
         let role = helper.sms_role();
 
@@ -1563,15 +1569,7 @@ mod tests {
     #[test]
     fn a_helper_closed_by_this_app_hears_bye() {
         let (conn, server) = silent();
-        drop(Helper {
-            conn: RefCell::new(conn),
-            installed: None,
-            clock: Clock::Real,
-            shell: None,
-            key: token(),
-            notice: false,
-            stays: false,
-        });
+        drop(helper_on(conn));
 
         let (phone, _) = server.accept().unwrap();
         let mut said = String::new();

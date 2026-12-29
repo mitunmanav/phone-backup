@@ -392,8 +392,8 @@ fn transfer_now_run(
         .map(|(m, n)| (as_transfer(m), n))
         .map_err(as_transfer)
     {
-        Ok((m, n)) => Ok((said.clone() + &m, n + missed)),
-        Err(e) => Err(said.clone() + &e),
+        Ok((m, n)) => Ok((said + &m, n + missed)),
+        Err(e) => Err(said + &e),
     };
     match taken {
         Some((_, marks)) => crate::restore::take_over(to.0, marks, true, report, restore),

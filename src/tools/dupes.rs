@@ -152,10 +152,11 @@ fn with_twin_ends(same: Vec<(PathBuf, u64)>, ends: Vec<Option<[u8; 32]>>) -> Vec
     }
     same.into_iter()
         .zip(ends)
-        .filter(|((_, n), end)| match end {
-            _ if unknown.contains(n) => true,
-            Some(end) => count.get(&(*n, *end)).is_some_and(|&c| c > 1),
-            None => true,
+        .filter(|((_, n), end)| {
+            unknown.contains(n)
+                || end
+                    .as_ref()
+                    .is_some_and(|end| count.get(&(*n, *end)).is_some_and(|&c| c > 1))
         })
         .map(|(file, _)| file)
         .collect()
@@ -435,15 +436,9 @@ fn copies(n: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::put;
     use super::*;
     use crate::password;
-
-    fn put(root: &Path, rel: &str, body: &str) -> PathBuf {
-        let path = root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, body).unwrap();
-        path
-    }
 
     #[test]
     fn groups_only_files_with_the_same_bytes() {
@@ -795,11 +790,12 @@ mod tests {
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
     }
 
-    #[test]
-    fn a_changed_copy_whose_name_was_taken_is_kept_under_another_name() {
+    /// Deletes the changed copy `b` whose name was taken by a new file, returning the backup
+    /// folder, the copy's path and the message. `b_rel` is the copy's path inside the backup.
+    fn changed_copy_replaced(b_rel: &str) -> (tempfile::TempDir, PathBuf, String) {
         let dir = tempfile::tempdir().unwrap();
         let a = put(dir.path(), "files/a.jpg", "same");
-        let b = put(dir.path(), "files/b.jpg", "same");
+        let b = put(dir.path(), b_rel, "same");
         let changed = |copy: &Path, _: &Path| {
             let aside = fs::read_dir(copy.parent().unwrap())
                 .unwrap()
@@ -810,11 +806,17 @@ mod tests {
             fs::write(copy, "a new photo").unwrap();
         };
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
-            .unwrap();
+        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a)], &changed, &|_| {}).unwrap();
 
         assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         assert_eq!(fs::read_to_string(&b).unwrap(), "a new photo");
+        (dir, b, msg)
+    }
+
+    #[test]
+    fn a_changed_copy_whose_name_was_taken_is_kept_under_another_name() {
+        let (dir, _b, msg) = changed_copy_replaced("files/b.jpg");
+
         assert_eq!(fs::read_dir(dir.path().join("files")).unwrap().count(), 3);
         // Kept under a plain name beside it, never a staging name a later backup sweeps away.
         let kept = dir.path().join("files/b (kept by duplicate finder).jpg");
@@ -827,25 +829,10 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn a_changed_copy_with_a_long_name_is_kept_under_a_shorter_name_a_backup_leaves_alone() {
-        let dir = tempfile::tempdir().unwrap();
         // 238 bytes, as Linux counts them: the most a backup gives a name, near enough.
         let long = format!("files/{}.jpg", "名".repeat(78));
-        let a = put(dir.path(), "files/a.jpg", "same");
-        let b = put(dir.path(), &long, "same");
-        let changed = |copy: &Path, _: &Path| {
-            let aside = fs::read_dir(copy.parent().unwrap())
-                .unwrap()
-                .map(|e| e.unwrap().path())
-                .find(|p| disk::is_staging(&p.file_name().unwrap().to_string_lossy()))
-                .unwrap();
-            fs::write(aside, "edit").unwrap();
-            fs::write(copy, "a new photo").unwrap();
-        };
+        let (dir, b, _) = changed_copy_replaced(&long);
 
-        let msg = delete_copies_with(dir.path(), &[(b.clone(), 4, a.clone())], &changed, &|_| {})
-            .unwrap();
-
-        assert!(msg.contains("1 copy changed while being deleted"), "{msg}");
         let names: Vec<String> = fs::read_dir(dir.path().join("files"))
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())

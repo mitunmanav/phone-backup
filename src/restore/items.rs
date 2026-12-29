@@ -342,8 +342,11 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
 }
 
 /// A phone shows a contact with no name by its number or email; that is not a name to save.
-fn names_a_detail(name: &str, details: &[Map<String, Value>]) -> bool {
-    details.iter().any(|d| {
+fn names_a_detail<'a>(
+    name: &str,
+    details: impl IntoIterator<Item = &'a Map<String, Value>>,
+) -> bool {
+    details.into_iter().any(|d| {
         let value = d.get("data1").and_then(Value::as_str).unwrap_or("");
         match d.get("mimetype").and_then(Value::as_str) {
             Some(m) if m == format!("{MIME}phone_v2") => number_key(value) == number_key(name),
@@ -426,7 +429,7 @@ fn put(item: &mut Value, key: &str, value: Value) {
 /// What tells contacts apart: the name, and the numbers, emails and other details, each
 /// normalised and sorted.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
-struct Contact {
+pub(super) struct Contact {
     name: String,
     numbers: BTreeSet<String>,
     emails: BTreeSet<String>,
@@ -435,14 +438,14 @@ struct Contact {
 
 impl Contact {
     fn of(item: &Value) -> Self {
-        let details: Vec<Map<String, Value>> = item["rows"]
+        let details: Vec<&Map<String, Value>> = item["rows"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|d| d.as_object().cloned())
+            .filter_map(Value::as_object)
             .collect();
         let name = match str_of(item, "name") {
-            n if names_a_detail(n, &details) => String::new(),
+            n if names_a_detail(n, details.iter().copied()) => String::new(),
             n => n.to_lowercase(),
         };
         let mut c = Contact {
@@ -451,7 +454,7 @@ impl Contact {
             emails: BTreeSet::new(),
             others: BTreeSet::new(),
         };
-        for d in &details {
+        for d in details {
             let kind = d
                 .get("mimetype")
                 .and_then(Value::as_str)
@@ -504,7 +507,9 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     match kind {
         "contacts" => {
             let c = Contact::of(item);
-            let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(",");
+            let join = |set: &BTreeSet<String>| {
+                set.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+            };
             format!(
                 "{}|{}|{}|{}",
                 c.name,
@@ -543,29 +548,62 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     }
 }
 
-/// How many saved contacts the phone already has, but with fewer details: a phone contact
-/// covers each (see `missing`), yet none that does holds all its other details, such as an
-/// address, a company, a note or a birthday. Restore leaves those contacts as they are.
-pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
+/// The phone's contacts, normalized and grouped by name, for matching saved contacts against.
+pub(super) fn contacts_by_name(on_phone: &[Value]) -> HashMap<String, Vec<Contact>> {
     let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
     for c in on_phone.iter().map(Contact::of) {
         by_name.entry(c.name.clone()).or_default().push(c);
     }
+    by_name
+}
+
+/// How many saved contacts the phone already has, but with fewer details: a phone contact
+/// covers each (see `missing`), yet none that does holds all its other details, such as an
+/// address, a company, a note or a birthday. Restore leaves those contacts as they are.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
+    more_details_in(saved, &contacts_by_name(on_phone))
+}
+
+/// `more_details`, matching against the phone contacts already normalized in `by_name`.
+pub(super) fn more_details_in(saved: &[Value], by_name: &HashMap<String, Vec<Contact>>) -> usize {
     let mut seen = HashSet::new();
     saved
         .iter()
         .map(Contact::of)
         .filter(|c| seen.insert(c.clone()))
         .filter(|c| {
-            let covering: Vec<&Contact> = by_name
-                .get(&c.name)
-                .into_iter()
-                .flatten()
-                .filter(|p| p.covers(c))
-                .collect();
-            !covering.is_empty() && !covering.iter().any(|p| p.others.is_superset(&c.others))
+            let mut covered = false;
+            for p in by_name.get(&c.name).into_iter().flatten() {
+                if p.covers(c) {
+                    if p.others.is_superset(&c.others) {
+                        return false;
+                    }
+                    covered = true;
+                }
+            }
+            covered
         })
         .count()
+}
+
+/// `missing` for contacts, matching against the phone contacts already normalized in `by_name`.
+pub(super) fn missing_contacts<'a>(
+    saved: &'a [Value],
+    by_name: &HashMap<String, Vec<Contact>>,
+) -> (usize, Vec<&'a Value>) {
+    let mut seen = HashSet::new();
+    let mut new = Vec::new();
+    for item in saved {
+        let c = Contact::of(item);
+        let present = by_name
+            .get(&c.name)
+            .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
+        if seen.insert(record_key("contacts", item)) && !present {
+            new.push(item);
+        }
+    }
+    (seen.len(), new)
 }
 
 /// The keys a phone item can be matched by: its own, and for an event also the key without its
@@ -652,22 +690,7 @@ pub(super) fn missing<'a>(
     on_phone: &[Value],
 ) -> (usize, Vec<&'a Value>) {
     if kind == "contacts" {
-        let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
-        for c in on_phone.iter().map(Contact::of) {
-            by_name.entry(c.name.clone()).or_default().push(c);
-        }
-        let mut seen = HashSet::new();
-        let mut new = Vec::new();
-        for item in saved {
-            let c = Contact::of(item);
-            let present = by_name
-                .get(&c.name)
-                .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
-            if seen.insert(record_key(kind, item)) && !present {
-                new.push(item);
-            }
-        }
-        return (seen.len(), new);
+        return missing_contacts(saved, &contacts_by_name(on_phone));
     }
     let mut free: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, item) in on_phone.iter().enumerate().rev() {

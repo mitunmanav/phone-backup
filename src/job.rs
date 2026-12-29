@@ -69,7 +69,6 @@ impl Cancel {
         self.0.stop.load(Ordering::Relaxed)
     }
 
-    /// True while paused.
     pub fn paused(&self) -> bool {
         self.0.pause.load(Ordering::Relaxed)
     }
@@ -110,13 +109,13 @@ impl Cancel {
         on_wait: &mut dyn FnMut(),
         wait: bool,
     ) -> Option<JobError> {
-        let serial = device.serial().to_string();
+        let serial = device.serial();
         loop {
             if wait {
                 self.wait_while_paused(on_wait);
             }
             let mut phones = self.0.phones.lock().unwrap_or_else(|e| e.into_inner());
-            let phone = phones.get(&serial)?;
+            let phone = phones.get(serial)?;
             if phone.4 == Some(JobError::AnotherPhone) {
                 return Some(JobError::AnotherPhone);
             }
@@ -148,13 +147,13 @@ impl Cancel {
             let answer = check_phone(device, self, &mut start);
             let pause_started =
                 self.0.pauses.load(Ordering::SeqCst) != count || (!paused && self.paused());
-            if let Some(phone) = phones.get_mut(&serial)
+            if let Some(phone) = phones.get_mut(serial)
                 && phone.2.is_none()
             {
                 phone.2 = start.2.clone();
             }
             if answer == Some(JobError::AnotherPhone) {
-                if let Some(phone) = phones.get_mut(&serial) {
+                if let Some(phone) = phones.get_mut(serial) {
                     phone.3 = count;
                     phone.4 = Some(JobError::AnotherPhone);
                 }
@@ -163,7 +162,7 @@ impl Cancel {
             if !pause_started {
                 // A check that began while paused must not cache "same phone": Pause stays
                 // on after Stop, and a later swap would then skip the identity read.
-                if !paused && let Some(phone) = phones.get_mut(&serial) {
+                if !paused && let Some(phone) = phones.get_mut(serial) {
                     if phone.4 != Some(JobError::AnotherPhone) {
                         phone.3 = count;
                         phone.4 = answer.clone();
@@ -414,7 +413,6 @@ pub enum Waited<T> {
     Done(T),
     /// `cancel` said to stop.
     Cancelled,
-    /// The time ran out.
     TimedOut,
 }
 
@@ -763,16 +761,20 @@ mod awake {
         }
     }
 
+    /// The command that asks logind to hold off sleep until the pipe to `cat` closes.
+    pub(super) fn inhibit_command() -> Command {
+        let mut c = Command::new(SYSTEMD_INHIBIT);
+        c.args(INHIBIT)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        c
+    }
+
     /// Asks logind to hold off sleep until the pipe to `cat` closes. None when the system has
     /// no logind (a computer without systemd): it then sleeps as it would.
     pub(super) fn inhibit() -> Option<Child> {
-        Command::new(SYSTEMD_INHIBIT)
-            .args(INHIBIT)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()
+        inhibit_command().spawn().ok()
     }
 
     /// systemd-inhibit from the system's own folder: never searched for on PATH, which may hold
@@ -1571,8 +1573,10 @@ mod tests {
             assert_eq!(awake.jobs, 0);
         }
 
+        /// Ending before any job started must not underflow: the next job starts and ends
+        /// cleanly. Overlapping holds are covered above.
         #[test]
-        fn a_job_ending_twice_does_not_end_another_jobs_hold() {
+        fn an_end_at_zero_does_not_underflow_and_a_job_still_starts_and_ends() {
             let mut awake = Awake {
                 jobs: 0,
                 hold: None,
@@ -1580,11 +1584,15 @@ mod tests {
             };
 
             awake.set(false, held, || None);
+            assert_eq!(awake.jobs, 0);
+            assert!(awake.hold.is_none());
             awake.set(true, held, || None);
 
             assert_eq!(awake.jobs, 1);
             assert!(awake.hold.is_some());
             awake.set(false, held, || None);
+            assert_eq!(awake.jobs, 0);
+            assert!(awake.hold.is_none());
         }
 
         #[test]
@@ -1672,15 +1680,24 @@ mod tests {
 
         #[test]
         fn systemd_inhibit_is_run_from_the_systems_folder_not_found_on_path() {
-            assert!(std::path::Path::new(SYSTEMD_INHIBIT).is_absolute());
-            assert!(SYSTEMD_INHIBIT.starts_with("/usr/bin/"));
+            let command = inhibit_command();
+            let program = command.get_program();
+            assert!(std::path::Path::new(program).is_absolute(), "{program:?}");
+            assert!(std::path::Path::new(program).starts_with("/usr/bin/"));
+            assert_eq!(program.to_string_lossy(), SYSTEMD_INHIBIT);
         }
 
         #[test]
         fn logind_is_asked_to_refuse_sleep_and_to_wait_on_the_pipe() {
-            assert!(INHIBIT.contains(&"--what=sleep"));
-            assert!(INHIBIT.contains(&"--mode=block"));
-            assert_eq!(INHIBIT.last(), Some(&"cat"));
+            let command = inhibit_command();
+            let args: Vec<String> = command
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert_eq!(args, INHIBIT);
+            assert!(args.iter().any(|a| a == "--what=sleep"));
+            assert!(args.iter().any(|a| a == "--mode=block"));
+            assert_eq!(args.last().map(String::as_str), Some("cat"));
         }
     }
 }

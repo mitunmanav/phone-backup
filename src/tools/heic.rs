@@ -678,12 +678,7 @@ mod tests {
         image::RgbImage::from_pixel(4, 3, image::Rgb([200, 30, 30]))
     }
 
-    fn put(root: &Path, rel: &str, body: &[u8]) -> PathBuf {
-        let path = root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, body).unwrap();
-        path
-    }
+    use super::super::put;
 
     #[test]
     fn exif_orientation_becomes_upright() {
@@ -1056,7 +1051,7 @@ mod tests {
     #[test]
     fn a_photo_grown_past_the_limit_since_it_was_listed_is_not_read_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let photo = put(dir.path(), "files/DCIM/p.heic", &[7; 20]);
+        let photo = put(dir.path(), "files/DCIM/p.heic", [7; 20]);
 
         assert!(read_at_most(&photo, 19, 10).unwrap().is_none());
         assert_eq!(*read_at_most(&photo, 20, 10).unwrap().unwrap(), [7; 20]);
