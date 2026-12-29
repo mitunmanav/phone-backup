@@ -2475,7 +2475,9 @@ mod tests {
         put(&a, &[("files/x.jpg", "12345")]);
         fs::create_dir(root.path().join("pixel 8 (renaming)")).unwrap();
 
-        assert!(rename_in_two(&a, &root.path().join("Pixel 8")).is_err());
+        let mut only_run = crate::disk::lock_backup(&a).unwrap();
+        assert!(rename_in_two(&a, &root.path().join("Pixel 8"), &mut only_run).is_err());
+        drop(only_run);
 
         assert_eq!(folder_size(&a), 5);
         assert!(!root.path().join("Pixel 8").exists());
