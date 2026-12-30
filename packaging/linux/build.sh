@@ -176,7 +176,9 @@ fi
 %dir /usr/share/doc/phone-backup
 $files
 SPEC
+# xz like the .deb; gzip, the default on Ubuntu, made it about 3.5 MB larger.
 rpmbuild --quiet --define "_topdir $rpmtop" --define "_build_id_links none" \
+  --define "_binary_payload w6.xzdio" \
   --define "__strip /bin/true" -bb "$rpmtop/SPECS/phone-backup.spec"
 cp "$rpmtop/RPMS/x86_64/phone-backup-$package_version-1.x86_64.rpm" "$out/phone-backup-$version-1.x86_64.rpm"
 
