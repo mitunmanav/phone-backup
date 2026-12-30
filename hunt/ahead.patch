@@ -1,5 +1,5 @@
 diff --git a/src/phone/link.rs b/src/phone/link.rs
-index 919c42e2..634b1e09 100644
+index 919c42e2..6ae29683 100644
 --- a/src/phone/link.rs
 +++ b/src/phone/link.rs
 @@ -17,7 +17,7 @@ use crate::phone::adb::{
@@ -11,6 +11,15 @@ index 919c42e2..634b1e09 100644
  use crate::phone::{Landed, Listed, Outgoing, Sent};
  use crate::store::Tee;
  use std::collections::BTreeMap;
+@@ -565,7 +565,7 @@ impl Link {
+                             all.iter().skip(lane).step_by(lanes).cloned().collect();
+                         let cancel = cancel.clone();
+                         s.spawn(move || {
+-                            let _job = cancel.enter();
++                            let job = cancel.enter();
+                             self.pull_lane(serial, &mine, to)
+                         })
+                     })
 @@ -706,7 +706,8 @@ impl Link {
          }
      }
@@ -21,7 +30,7 @@ index 919c42e2..634b1e09 100644
      fn pull_lane(
          &self,
          serial: &str,
-@@ -716,7 +717,9 @@ impl Link {
+@@ -716,12 +717,39 @@ impl Link {
          let mut conn = self.take_kept(serial);
          let mut go_on = self.go_on(serial);
          let mut landed = Vec::with_capacity(all.len());
@@ -32,7 +41,38 @@ index 919c42e2..634b1e09 100644
              let started = Instant::now();
              let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
              let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
-@@ -792,20 +795,6 @@ impl Link {
+             let got = match dest {
+-                Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
++                Some(dest) => {
++                    let mut fetch = |ahead: usize| {
++                        // With the files after it, up to one this connection does not copy.
++                        let asked = all
++                            .iter()
++                            .skip(at)
++                            .take(ahead)
++                            .map_while(|(_, remote, dest)| dest.as_ref().map(|_| *remote));
++                        self.on_sync(&mut conn, serial, |sync| {
++                            sync.ask(asked.clone())?;
++                            fetch_on(sync, remote, dest, &mut go_on)
++                        })
++                    };
++                    match at >= one_by_one && at.saturating_add(1) < all.len() {
++                        true => match fetch(AHEAD) {
++                            // A later file the phone refuses ends the connection, and can take
++                            // this one's bytes with it.
++                            Err(Miss::Failed(_)) => {
++                                one_by_one = at.saturating_add(AHEAD);
++                                fetch(1)
++                            }
++                            got => got,
++                        },
++                        false => fetch(1),
++                    }
++                }
+                 None => Err(Miss::Failed(
+                     "its name is not one a file here can have".into(),
+                 )),
+@@ -792,20 +820,6 @@ impl Link {
          done
      }
  
@@ -53,7 +93,7 @@ index 919c42e2..634b1e09 100644
      /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
      /// folder `to` (one ending in `/`, or several files) under its own name, with its time
      /// here. Stop or an unplug ends it.
-@@ -1645,6 +1634,95 @@ pub(crate) mod tests {
+@@ -1645,6 +1659,95 @@ pub(crate) mod tests {
          assert_eq!(link.took_over(), 1);
      }
  
