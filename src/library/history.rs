@@ -790,27 +790,55 @@ pub struct Recorder {
     removed: RefCell<HashSet<BackupRel>>,
 }
 
+/// The folder name and start time of a new run: its local start time, with _2, _3… when that
+/// folder is already taken.
+fn new_run_name(root: &Path) -> (String, i64) {
+    let when = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let base = stamp_now();
+    let history = root.at(&BackupRel::fixed(HISTORY));
+    let mut name = base.clone();
+    let mut n = 1;
+    while BackupRel::new(&name).is_some_and(|n| history.at(&n).exists()) {
+        n += 1;
+        name = format!("{base}_{n}");
+    }
+    (name, when)
+}
+
 impl Recorder {
     /// Starts recording a run. Err when the backup's checksums cannot be read: the copies the
     /// run moves aside would be kept without their sums, and could never be checked. Err too
     /// when its older versions cannot be listed: the run would be numbered 1 again and sort
     /// before the runs it follows.
     pub(crate) fn start(root: &Path, how: &str) -> std::io::Result<Recorder> {
-        let when = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let base = stamp_now();
-        let history = root.at(&BackupRel::fixed(HISTORY));
-        let mut name = base.clone();
-        let mut n = 1;
-        while BackupRel::new(&name).is_some_and(|n| history.at(&n).exists()) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
+        let (name, when) = new_run_name(root);
         Recorder::with_name(root, how, name, when)
     }
 
+    /// [`Recorder::start`] with the backup's checksums already read, so they are not read and
+    /// parsed again.
+    pub(crate) fn start_with_sums(
+        root: &Path,
+        how: &str,
+        sums: BTreeMap<BackupRel, String>,
+    ) -> std::io::Result<Recorder> {
+        let (name, when) = new_run_name(root);
+        Recorder::with_name_sums(root, how, name, when, Some(sums))
+    }
+
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
+        Recorder::with_name_sums(root, how, name, when, None)
+    }
+
+    fn with_name_sums(
+        root: &Path,
+        how: &str,
+        name: String,
+        when: i64,
+        sums: Option<BTreeMap<BackupRel, String>>,
+    ) -> std::io::Result<Recorder> {
         // A damaged record can hold the largest number there is: one more would not fit.
         let seq = read_runs_by(root, read_seq)?
             .iter()
@@ -834,7 +862,10 @@ impl Recorder {
                     format!("{name} cannot be the name of a version's folder"),
                 )
             })?,
-            sums: load_sums(root)?,
+            sums: match sums {
+                Some(sums) => sums,
+                None => load_sums(root)?,
+            },
             seal: lock.and_then(|l| Some((key_of(&l)?, l.scope))),
             run: RefCell::new(Run {
                 name,
@@ -1646,6 +1677,25 @@ mod tests {
             runs[1].replaced[0].sum.as_deref(),
             Some(sha256_text("one").as_str())
         );
+    }
+
+    #[test]
+    fn a_recorder_started_with_sums_keeps_their_sums_for_replaced_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        let a = root.join("files/a.txt");
+        fs::write(&a, "one").unwrap();
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.txt"), "abc".to_string())]);
+
+        // No checksum file is there: the recorder uses the sums it was given.
+        let rec = Recorder::start_with_sums(root, "USB or Wi-Fi", sums).unwrap();
+        rec.keep_old(&a).unwrap();
+        rec.finish();
+
+        let run = runs(root);
+        assert_eq!(run.len(), 1);
+        assert_eq!(run[0].replaced[0].sum.as_deref(), Some("abc"));
     }
 
     #[test]
@@ -3431,6 +3481,38 @@ mod tests {
             println!(
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
                 peak_memory()
+            );
+        }
+
+        /// Starting a run in a backup of 200,000 checksums, with the sums the backup already
+        /// read, and with the recorder reading them again as before.
+        #[test]
+        #[ignore = "timing run"]
+        fn a_recorder_starts_from_the_sums_already_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| {
+                    (
+                        BackupRel::new(&format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000))
+                            .unwrap(),
+                        format!("{i:064x}"),
+                    )
+                })
+                .collect();
+            crate::backup::write_sums(root, &sums).unwrap();
+            put_run(root, "r01", 1, added(0, 100));
+
+            let started = Instant::now();
+            let known = Recorder::start_with_sums(root, "USB or Wi-Fi", sums.clone()).unwrap();
+            let given = started.elapsed();
+            let started = Instant::now();
+            let reread = Recorder::start(root, "USB or Wi-Fi").unwrap();
+            let reading = started.elapsed();
+            let _ = known.finish();
+            let _ = reread.finish();
+            println!(
+                "recstart: 200,000 sums: given {given:?} (clone included), read again {reading:?}"
             );
         }
 
