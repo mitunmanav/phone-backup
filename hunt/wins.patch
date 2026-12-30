@@ -1,0 +1,2657 @@
+diff --git a/companion/build.gradle.kts b/companion/build.gradle.kts
+index e2c5c42..2edbc01 100644
+--- a/companion/build.gradle.kts
++++ b/companion/build.gradle.kts
+@@ -17,7 +17,7 @@ android {
+         minSdk = 23
+         targetSdk = 36
+         // Raise with each change, so a newer helper always installs over an older one.
+-        versionCode = 13
++        versionCode = 14
+         versionName = "0.1"
+     }
+ 
+diff --git a/companion/src/main/kotlin/org/phonebackup/companion/BridgeService.kt b/companion/src/main/kotlin/org/phonebackup/companion/BridgeService.kt
+index e7d5839..6165158 100644
+--- a/companion/src/main/kotlin/org/phonebackup/companion/BridgeService.kt
++++ b/companion/src/main/kotlin/org/phonebackup/companion/BridgeService.kt
+@@ -247,6 +247,8 @@ class BridgeService : Service() {
+             return true
+         }
+ 
++        override fun openPart(part: Long) = contentResolver.openInputStream(Uri.parse("content://mms/part/$part"))
++
+         override fun isMessagesApp() = Telephony.Sms.getDefaultSmsPackage(this@BridgeService) == packageName
+ 
+         override fun dropHalfAddedMms() {
+@@ -294,9 +296,24 @@ class BridgeService : Service() {
+         emptyMap()
+     }
+ 
+-    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
++    /**
++     * Texts with the SIM each was on; a phone whose provider lacks that column is listed without
++     * it. Asked for a stretch of dates at a time (see [datePages]); a phone that will not give the
++     * dates alone is asked for all at once.
++     */
+     private fun listSms(each: (JSONObject) -> Unit) {
+-        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, each = row) }, each)
++        val pages = try {
++            rowsOf(Telephony.Sms.CONTENT_URI, arrayOf("date")).use { datePages(it) }
++        } catch (_: Exception) {
++            listOf(DatePage())
++        }
++        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row ->
++            for (page in pages) {
++                rowsOf(Telephony.Sms.CONTENT_URI, columns, page.where, page.args).use { rows ->
++                    eachRow(rows) { if (page.holds(it)) row(it) }
++                }
++            }
++        }, each)
+     }
+ 
+     /** Every event's reminders, by the event's id; none when the phone will not tell. */
+@@ -341,11 +358,12 @@ class BridgeService : Service() {
+     }
+ 
+     /**
+-     * The rows at `uri`. A provider that gives no rows at all (one that is missing or disabled)
+-     * throws, so the request fails with `query_failed` and is never read as "nothing there".
++     * The rows at `uri`, or those `where` fits. A provider that gives no rows at all (one that is
++     * missing or disabled) throws, so the request fails with `query_failed` and is never read as
++     * "nothing there".
+      */
+-    private fun rowsOf(uri: Uri, columns: Array<String>): Cursor =
+-        contentResolver.query(uri, columns, null, null, null)
++    private fun rowsOf(uri: Uri, columns: Array<String>, where: String? = null, args: Array<String>? = null): Cursor =
++        contentResolver.query(uri, columns, where, args, null)
+             ?: throw IllegalStateException("no answer from $uri")
+ 
+     /** The text `columns` of every row at `uri`, as a list of objects. */
+diff --git a/companion/src/main/kotlin/org/phonebackup/companion/Protocol.kt b/companion/src/main/kotlin/org/phonebackup/companion/Protocol.kt
+index 8508302..6c78ee6 100644
+--- a/companion/src/main/kotlin/org/phonebackup/companion/Protocol.kt
++++ b/companion/src/main/kotlin/org/phonebackup/companion/Protocol.kt
+@@ -1,8 +1,10 @@
+ package org.phonebackup.companion
+ 
+ import java.io.IOException
++import java.io.InputStream
+ import java.io.Reader
+ import java.security.MessageDigest
++import kotlin.io.encoding.Base64
+ import org.json.JSONArray
+ import org.json.JSONException
+ import org.json.JSONObject
+@@ -13,6 +15,8 @@ internal const val PROTO = 1
+ internal const val MAX_LINE_CHARS = 64 * 1024
+ /** How long a new connection has in all to say hello: the PC does at once. */
+ internal const val HELLO_MS = 10 * 1000
++/** The most bytes of an attachment one line carries: 64 KB of Base64, with no padding between. */
++internal const val PART_CHUNK = 48 * 1024
+ 
+ /** The fields of a text message the helper lists and adds. */
+ internal val SMS_FIELDS = arrayOf("address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
+@@ -86,6 +90,9 @@ internal interface Phone {
+     /** Gives each item of `kind` to `each`; false for a kind the helper does not list. */
+     fun list(kind: String, each: (JSONObject) -> Unit): Boolean
+ 
++    /** The bytes of the picture message part with the id `part`; null when the phone gives none. */
++    fun openPart(part: Long): InputStream?
++
+     /** Whether this app is the phone's messages app, the only one Android lets add messages. */
+     fun isMessagesApp(): Boolean
+ 
+@@ -165,6 +172,7 @@ internal class Protocol(
+         try {
+             when (request.optString("op")) {
+                 "list" -> list(id, request.optString("kind"))
++                "read_part" -> readPart(id, request.optLong("part", -1))
+                 "insert" -> insert(id, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
+                 "sms_role" -> {
+                     val answer = JSONObject().put("id", id).put("ok", true)
+@@ -196,6 +204,40 @@ internal class Protocol(
+         send(if (known) JSONObject().put("id", id).put("end", true).put("count", count) else failure(id, "unknown_kind"), true)
+     }
+ 
++    /**
++     * Sends the bytes of a picture message part as Base64 lines, then a line with their number and
++     * SHA-256, by which the PC knows it has them all and as the phone gave them. A part that cannot
++     * be read to its end is answered with an error, also after some of its lines.
++     */
++    private fun readPart(id: Any?, part: Long) {
++        val sum = MessageDigest.getInstance("SHA-256")
++        var size = 0L
++        // Told apart from a failure of the connection, which is an IOException too.
++        fun <T> reading(read: () -> T): T = try {
++            read()
++        } catch (e: IOException) {
++            throw IllegalStateException(e)
++        }
++        val from = reading { phone.openPart(part) } ?: return send(failure(id, "query_failed"), true)
++        try {
++            val chunk = ByteArray(PART_CHUNK)
++            while (true) {
++                val n = reading { from.fill(chunk) }
++                if (n == 0) break
++                sum.update(chunk, 0, n)
++                size += n
++                send(JSONObject().put("id", id).put("data", Base64.encode(chunk, 0, n)), false)
++            }
++        } finally {
++            try {
++                from.close()
++            } catch (_: IOException) {
++            }
++        }
++        val hex = sum.digest().joinToString("") { "%02x".format(it) }
++        send(JSONObject().put("id", id).put("end", true).put("size", size).put("sha256", hex), true)
++    }
++
+     /** Adds each item on its own, so one bad item fails alone. The PC sends only what the phone lacks. */
+     private fun insert(id: Any?, kind: String, items: JSONArray) {
+         // Android quietly drops messages from any other app while still answering as if added.
+@@ -237,6 +279,17 @@ internal fun Reader.readLimitedLine(late: () -> Boolean = { false }): String? {
+     return null
+ }
+ 
++/** Reads until `into` is full or the stream ends; how many bytes came. */
++private fun InputStream.fill(into: ByteArray): Int {
++    var at = 0
++    while (at < into.size) {
++        val n = read(into, at, into.size - at)
++        if (n < 0) break
++        at += n
++    }
++    return at
++}
++
+ private fun parse(line: String?): JSONObject? = try {
+     line?.let { JSONObject(it) }
+ } catch (_: JSONException) {
+diff --git a/companion/src/main/kotlin/org/phonebackup/companion/Rows.kt b/companion/src/main/kotlin/org/phonebackup/companion/Rows.kt
+index 1a0538f..e2f5d3e 100644
+--- a/companion/src/main/kotlin/org/phonebackup/companion/Rows.kt
++++ b/companion/src/main/kotlin/org/phonebackup/companion/Rows.kt
+@@ -81,3 +81,61 @@ internal fun withGroupTitle(row: JSONObject, groups: Map<String, String>): JSONO
+     if (row.optString("mimetype") == GROUP_MIMETYPE) groups[row.optString("data1")]?.let { row.put(GROUP_TITLE, it) }
+     return row
+ }
++
++/** About how many texts one query asks for. Few enough for one of Android's 2 MB cursor windows. */
++internal const val PAGE_ROWS = 4000
++
++/**
++ * A stretch of dates, asked for in one query: from `from` on (from the oldest, and those with no
++ * date, when null) and before `before` (up to the newest when null).
++ */
++internal class DatePage(private val from: Long? = null, private val before: Long? = null) {
++    val where: String? = when {
++        from != null && before != null -> "date>=? AND date<?"
++        from != null -> "date>=?"
++        before != null -> "(date<? OR date IS NULL)"
++        else -> null
++    }
++
++    val args: Array<String>? = listOfNotNull(from, before).map { it.toString() }.toTypedArray().ifEmpty { null }
++
++    /**
++     * True for a row of this stretch: a provider that does not heed [where] must not have its
++     * rows listed once for every stretch.
++     */
++    fun holds(row: JSONObject): Boolean {
++        val date = row.optString("date").toLongOrNull() ?: return from == null
++        return (from == null || date >= from) && (before == null || date < before)
++    }
++}
++
++/**
++ * The stretches of dates that together hold every row there can be, newest first, each once, with
++ * about `size` rows each: from the `date` of every row in `dates`, newest first as Android gives
++ * them. A long list read in one query is sorted from the start again each time Android's cursor
++ * window is full, so twice the texts take four times as long; each of these fits one window. One
++ * stretch with every date when there are few rows, when they do not come newest first, or when a
++ * date is not a whole number.
++ */
++internal fun datePages(dates: Cursor, size: Int = PAGE_ROWS): List<DatePage> {
++    val pages = ArrayList<DatePage>()
++    var before: Long? = null
++    var last = Long.MAX_VALUE
++    var rows = 0
++    // Those with no date come last, and are all in the last stretch.
++    while (dates.moveToNext() && !dates.isNull(0)) {
++        if (dates.getType(0) != Cursor.FIELD_TYPE_INTEGER) return listOf(DatePage())
++        val date = dates.getLong(0)
++        if (date > last) return listOf(DatePage())
++        // Rows of one moment stay together, so a stretch can end only where the date changes.
++        if (rows >= size && date != last) {
++            pages += DatePage(last, before)
++            before = last
++            rows = 0
++        }
++        rows++
++        last = date
++    }
++    pages += DatePage(null, before)
++    return pages
++}
+diff --git a/companion/src/test/kotlin/org/phonebackup/companion/RowsTest.kt b/companion/src/test/kotlin/org/phonebackup/companion/RowsTest.kt
+index 02f6a29..793fdd4 100644
+--- a/companion/src/test/kotlin/org/phonebackup/companion/RowsTest.kt
++++ b/companion/src/test/kotlin/org/phonebackup/companion/RowsTest.kt
+@@ -3,7 +3,9 @@ package org.phonebackup.companion
+ import android.database.Cursor
+ import java.lang.reflect.Proxy
+ import org.json.JSONObject
++import org.junit.Assert.assertArrayEquals
+ import org.junit.Assert.assertEquals
++import org.junit.Assert.assertNull
+ import org.junit.Test
+ 
+ class RowsTest {
+@@ -28,6 +30,8 @@ class RowsTest {
+                 "moveToNext" -> (++at < rows.size)
+                 "getType" -> rows[at][args[0] as Int].type
+                 "getString" -> rows[at][args[0] as Int].text
++                "getLong" -> rows[at][args[0] as Int].text?.toLong() ?: 0L
++                "isNull" -> rows[at][args[0] as Int].text == null
+                 "getBlob" -> rows[at][args[0] as Int].bytes
+                 "close" -> null
+                 else -> throw UnsupportedOperationException(method.name)
+@@ -135,4 +139,50 @@ class RowsTest {
+         assertEquals(false, withGroupTitle(unknown, groups).has(GROUP_TITLE))
+         assertEquals(false, withGroupTitle(phone, groups).has(GROUP_TITLE))
+     }
++
++    /** The stretches of dates for texts of these dates, null for one without a date. */
++    private fun pages(size: Int, vararg dates: Long?) =
++        datePages(Rows(listOf("date"), dates.map { listOf(it?.let(::number) ?: empty) }).cursor, size)
++
++    private fun textOf(date: Long?) = JSONObject().apply { if (date != null) put("date", date.toString()) }
++
++    @Test
++    fun everyTextIsInOneStretchOfDatesAndTextsOfOneMomentStayTogether() {
++        val dates = arrayOf<Long?>(90, 80, 80, 80, 70, 60, 60, 50, null, null)
++
++        val pages = pages(2, *dates)
++
++        assertEquals(listOf("date>=?", "date>=? AND date<?", "(date<? OR date IS NULL)"), pages.map { it.where })
++        assertArrayEquals(arrayOf("80"), pages[0].args)
++        assertArrayEquals(arrayOf("60", "80"), pages[1].args)
++        assertArrayEquals(arrayOf("60"), pages[2].args)
++        // Also texts that came, or were dated, after the dates were read.
++        for (date in dates.toList() + listOf(95L, 75L, 1L)) {
++            assertEquals("$date", 1, pages.count { it.holds(textOf(date)) })
++        }
++    }
++
++    @Test
++    fun aShortListIsAskedForAtOnce() {
++        for (few in listOf(pages(3), pages(3, 90, 80), pages(3, 90, 80, 70), pages(3, 90, 90, 90, 90, 90))) {
++            assertNull(few.single().where)
++            assertNull(few.single().args)
++            assertEquals(true, few.single().holds(textOf(5)))
++            assertEquals(true, few.single().holds(textOf(null)))
++        }
++    }
++
++    @Test
++    fun aPhoneThatDoesNotGiveTheNewestFirstIsAskedForEveryTextAtOnce() {
++        val pages = pages(2, 50, 60, 70, 80, 90)
++
++        assertNull(pages.single().where)
++    }
++
++    @Test
++    fun aPhoneWithADateThatIsNoWholeNumberIsAskedForEveryTextAtOnce() {
++        val dates = listOf(number(90), number(80), text("7.5e1"), number(70)).map { listOf(it) }
++
++        assertNull(datePages(Rows(listOf("date"), dates).cursor, 2).single().where)
++    }
+ }
+diff --git a/companion/src/test/kotlin/org/phonebackup/companion/TranscriptTest.kt b/companion/src/test/kotlin/org/phonebackup/companion/TranscriptTest.kt
+index 20b9bc3..517f0cf 100644
+--- a/companion/src/test/kotlin/org/phonebackup/companion/TranscriptTest.kt
++++ b/companion/src/test/kotlin/org/phonebackup/companion/TranscriptTest.kt
+@@ -1,9 +1,15 @@
+ package org.phonebackup.companion
+ 
+ import java.io.File
++import java.io.FileNotFoundException
++import java.io.FilterInputStream
++import java.io.IOException
++import java.io.InputStream
+ import java.io.Reader
++import kotlin.io.encoding.Base64
+ import org.json.JSONArray
+ import org.json.JSONObject
++import org.junit.Assert.assertArrayEquals
+ import org.junit.Assert.assertEquals
+ import org.junit.Assert.assertFalse
+ import org.junit.Assert.assertTrue
+@@ -90,6 +96,48 @@ class TranscriptTest {
+         assertEquals(1, said.size)
+     }
+ 
++    /** The answers to one `read_part` of a phone that opens `file` for it. */
++    private fun readPart(file: InputStream): List<JSONObject> {
++        val memory = MemoryPhone(JSONObject().put("app", "0.1").put("sdk", 34).put("perms", JSONObject()))
++        val phone = object : Phone by memory {
++            override fun openPart(part: Long) = file
++        }
++        val said = mutableListOf<JSONObject>()
++        val lines = "{\"id\": 1, \"op\": \"hello\", \"token\": \"t\"}\n{\"id\": 2, \"op\": \"read_part\", \"part\": 7}\n"
++        Protocol(phone, "t", "p") { message, _ -> said += message }.connection(lines.reader())
++        return said.drop(1)
++    }
++
++    @Test
++    fun anAttachmentLongerThanALineComesInOrderAndWhole() {
++        val bytes = ByteArray(2 * PART_CHUNK + 5) { (it * 31).toByte() }
++        // Given a few bytes at a time, as a pipe from another app can.
++        val slow = object : FilterInputStream(bytes.inputStream()) {
++            override fun read(into: ByteArray, offset: Int, length: Int) = super.read(into, offset, minOf(length, 1000))
++        }
++
++        val said = readPart(slow)
++
++        assertEquals(4, said.size)
++        assertTrue(said.dropLast(1).all { it.getString("data").length <= 64 * 1024 })
++        assertArrayEquals(bytes, said.dropLast(1).map { Base64.decode(it.getString("data")) }.reduce(ByteArray::plus))
++        assertEquals(bytes.size, said.last().getInt("size"))
++    }
++
++    @Test
++    fun anAttachmentThatFailsPartwayIsAnsweredWithAnErrorAndTheConnectionGoesOn() {
++        val failing = object : InputStream() {
++            private var left = PART_CHUNK + 1
++            override fun read(): Int = if (left-- > 0) 1 else throw IOException("the phone's storage failed")
++        }
++
++        val said = readPart(failing)
++
++        assertEquals(2, said.size)
++        assertFalse(said.last().has("end"))
++        assertEquals("query_failed", said.last().getString("error"))
++    }
++
+     /** Sends `text` one letter a read, calling `each` after every letter, then ends. */
+     private class Trickle(private val text: String, private val each: () -> Unit) : Reader() {
+         var sent = 0
+@@ -188,6 +236,12 @@ class TranscriptTest {
+             return true
+         }
+ 
++        /** The files of the transcript's `part_files`, by part id; Android throws for one it has not. */
++        override fun openPart(part: Long): InputStream {
++            val file = state.optJSONObject("part_files")?.optString("$part", null) ?: throw FileNotFoundException("part $part")
++            return Base64.decode(file).inputStream()
++        }
++
+         override fun isMessagesApp() = smsApp == "org.phonebackup.companion"
+ 
+         override fun dropHalfAddedMms() {}
+diff --git a/docs/android-design.md b/docs/android-design.md
+index a675244..f63dcf9 100644
+--- a/docs/android-design.md
++++ b/docs/android-design.md
+@@ -82,6 +82,10 @@ PH <- {"id":2,"end":true,"count":812}
+ PC -> {"id":3,"op":"insert","kind":"sms","items":[...]}   (up to 200, each line under 60,000 bytes)
+ PH <- {"id":3,"ok":true,"inserted":199,"failed":1}
+ 
++PC -> {"id":6,"op":"read_part","part":3}
++PH <- {"id":6,"data":"/9j/4AAQ..."}    (repeated)
++PH <- {"id":6,"end":true,"size":48213,"sha256":"..."}
++
+ PC -> {"id":4,"op":"sms_role"}
+ PH <- {"id":4,"ok":true,"default":false,"package":"com.google.android.apps.messaging","name":"Messages"}
+ 
+@@ -89,11 +93,12 @@ PH <- {"id":5,"ok":false,"error":"permission_denied","need":"sms"}
+ ```
+ 
+ - The examples above are a sketch. The exact lines are the transcripts in `tests/it/data/helper-protocol/`, which the helper's JVM tests and the PC's stand-in for the helper both replay (see TESTING.md).
+-- Operations: `hello`, `list`, `insert`, `sms_role`, `bye`.
++- Operations: `hello`, `list`, `read_part`, `insert`, `sms_role`, `bye`.
+ - Kinds: `contacts`, `sms`, `mms`, `calllog`, `calendar`. `list` of `mms` gives each picture message in the shape `insert` takes, with its `addresses` and its `parts` (`ct`, `cl`, `text`) but no attachment bytes, enough to tell what is already on the phone, and its `_id`, by which a backup files its senders without starting `content` on the phone once a message. `list` of `sms` also gives `sub_id`, the SIM a text was on, when the phone's provider has that column (Android 5.1 and later); a restore does not write it back, because a subscription id belongs to one phone and the helper cannot tell which SIMs this phone has. `list` of `calendar` also gives `deleted`, `eventStatus`, `original_id` and `original_sync_id`: the PC leaves out deleted and cancelled events, a cancelled single occurrence of a repeating one included. A moved or changed single occurrence comes back as an event of its own, since the backup does not say which time of the series it replaces; the series comes back whole, at its usual times.
+ - Restore never adds anything twice: the PC lists what the phone has, gives each item a key (contacts by name, numbers and emails; calls by number, date and duration; events by title, start, repeat rule, all-day, place, notes and length; SMS by number, date, type and text; MMS by date, box, people, text and the type and name of each attachment) and sends only the rest. Each phone item answers for one saved item, so items truly alike in the backup all come back. So a restore that broke off carries on where it stopped when run again. Keys live in `src/restore/items.rs`.
+ - `insert` items: contacts as `{"name","rows":[{"mimetype","data1"…}]}`, one raw contact each in the phone's local account; events into a local calendar "Restored by Phone Backup", each with its `reminders` (`[{"minutes","method"}]`, at most five); MMS as `{"date","msg_box","sub","addresses":[…],"parts":[{"ct","cl","text","file"}]}`. A contact's photo row carries its thumbnail as Base64 in `data15_base64` (at most 32 KB, so a contact still fits one request); a group row carries its group's `group_title`, since group ids differ from phone to phone, and the helper finds or makes that group in the local account. `list` gives the same: photo thumbnails as `data15_base64`, the title of each group the user made, and each event's reminders.
+-- Binary data (MMS attachments) does not travel in JSON; contact photo thumbnails, a few kilobytes each, are the one exception. The phone writes it under its app-specific folder (`Android/data/<package>/files/out/`) and returns a relative path; the PC fetches it with `adb pull`. Restore mirrors this with `adb push` into `files/in/`.
++- `read_part` gives the file of one picture message part, by its `_id` in `content://mms/part`: Base64 lines of at most 48 KB of the file each, then a line with its size and SHA-256. The PC keeps it only when both fit what came. A part the helper cannot read to its end is answered with an error, also after some lines; that one is then read as without the helper, with `content read`, which starts a program on the phone for each part.
++- A restore's attachments do not travel in JSON: the PC puts them in the helper's own folder (`Android/data/<package>/files/in/`) with `adb push`.
+ - File bytes never go through this channel. `adb pull` / `adb push` already stream large files well, so the companion needs no file server of its own.
+ 
+ ### 3.4 SMS and MMS restore
+diff --git a/src/backup/adb.rs b/src/backup/adb.rs
+index 159ec00..5da67f1 100644
+--- a/src/backup/adb.rs
++++ b/src/backup/adb.rs
+@@ -2025,7 +2025,7 @@ fn save_personal(
+                     })
+                 };
+                 let mms = dir.at(&BackupRel::fixed("mms"));
+-                let att = mms_attachments(phone, &mms, rec, &text, &saving);
++                let att = mms_attachments(phone, helper.as_ref(), &mms, rec, &text, &saving);
+                 if !att.all_saved {
+                     kept = Kept::Partly;
+                 }
+diff --git a/src/backup/data.rs b/src/backup/data.rs
+index 58055a3..90a63d1 100644
+--- a/src/backup/data.rs
++++ b/src/backup/data.rs
+@@ -7,7 +7,7 @@ use crate::export::mms_tables;
+ use crate::job::JobError;
+ use crate::library::{AsOf, Recorder, file_in};
+ use crate::password::crypt;
+-use crate::phone::Device;
++use crate::phone::{Device, Helper};
+ use crate::store::{self, plain_size, read_text_inside};
+ use crate::tools::folded;
+ use std::collections::{BTreeMap, HashMap, HashSet};
+@@ -68,9 +68,12 @@ pub(crate) struct Attachments {
+ 
+ /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
+ /// in `dir`, with [`PARTS`] saying which message each belongs to. `mms` is the mms.txt just
+-/// read, which gives each message's date.
++/// read, which gives each message's date. The helper reads them in its own process and sends them
++/// over the connection it has; what it does not give, all of them when it did not start, is read on
++/// the phone by [`read_part`], which starts a program there for each.
+ pub(crate) fn mms_attachments(
+     phone: &dyn Device,
++    helper: Option<&Helper>,
+     dir: &Path,
+     rec: &Recorder,
+     mms: &str,
+@@ -82,7 +85,8 @@ pub(crate) fn mms_attachments(
+         ))
+         .unwrap_or_default();
+     let read = |id: u64| {
+-        let bytes = phone.exec_out(&read_part(id));
++        let given = helper.and_then(|h| h.part(id).ok());
++        let bytes = given.or_else(|| whole_part(phone.exec_out(&read_part(id))));
+         // Stop or an unplug cuts the read short; a short file would be kept for good.
+         match phone.interrupted() {
+             Some(why) => Err(why),
+@@ -240,15 +244,25 @@ const READ_FAILED: [&[u8]; 3] = [
+     b"Exception in thread",
+ ];
+ 
++/// The attachment's own bytes from all that [`read_part`] printed; None unless they are whole.
++fn whole_part(mut said: Vec<u8>) -> Option<Vec<u8>> {
++    let whole = split_trailer(&said)
++        .filter(|b| !READ_FAILED.iter().any(|e| b.starts_with(e)))?
++        .len();
++    said.truncate(whole);
++    Some(said)
++}
++
+ /// [`mms_attachments`] for a `content query` listing of parts made by [`ended`], with `read`
+-/// getting a part's bytes from the phone, or why the job must end. A listing that did not end
+-/// well, or a row in it that does not read as a part, keeps `all_saved` false.
++/// getting a part's bytes from the phone (None unless it gave them whole), or why the job must
++/// end. A listing that did not end well, or a row in it that does not read as a part, keeps
++/// `all_saved` false.
+ fn save_attachments(
+     parts: &str,
+     mms: &str,
+     dir: &Path,
+     rec: &Recorder,
+-    read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
++    read: &dyn Fn(u64) -> Result<Option<Vec<u8>>, JobError>,
+     saving: &dyn Fn(usize, usize),
+ ) -> Attachments {
+     let mut out = Attachments {
+@@ -346,22 +360,20 @@ fn save_attachments(
+             }
+             continue;
+         }
+-        let said = match read(id) {
+-            Ok(said) => said,
++        let bytes = match read(id) {
++            Ok(Some(bytes)) => bytes,
++            Ok(None) => {
++                out.all_saved = false;
++                continue;
++            }
+             Err(why) => {
+                 out.stop = Some(why);
+                 break;
+             }
+         };
+-        let Some(bytes) =
+-            split_trailer(&said).filter(|b| !READ_FAILED.iter().any(|e| b.starts_with(e)))
+-        else {
+-            out.all_saved = false;
+-            continue;
+-        };
+         // An empty part is saved too: picture messages can hold an empty file. An older copy
+         // goes into the run's history first.
+-        let Ok((at, written)) = keep_bytes(rec, &plain, bytes) else {
++        let Ok((at, written)) = keep_bytes(rec, &plain, &bytes) else {
+             out.all_saved = false;
+             continue;
+         };
+@@ -799,6 +811,18 @@ mod tests {
+     /// Message 4's two attachments, as the phone lists them.
+     const LISTING: &str = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
+ 
++    /// [`super::save_attachments`] with `read` giving what the phone printed for a part.
++    fn save_attachments(
++        parts: &str,
++        mms: &str,
++        dir: &Path,
++        rec: &Recorder,
++        read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
++        saving: &dyn Fn(usize, usize),
++    ) -> Attachments {
++        super::save_attachments(parts, mms, dir, rec, &|id| read(id).map(whole_part), saving)
++    }
++
+     /// What the phone prints for an attachment `bytes` read to the end with no error.
+     fn whole(bytes: &[u8]) -> Vec<u8> {
+         [bytes, READ_END].concat()
+@@ -1410,7 +1434,8 @@ mod tests {
+             let rec = Recorder::start(root.path(), "test").unwrap();
+ 
+             let phone = AdbDevice::new(serial.as_str());
+-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
++            let mms = root.path().join("data/mms");
++            let got = mms_attachments(&phone, None, &mms, &rec, "", &|_, _| {});
+ 
+             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
+             // Android 6 does not let the shell add messages, so the seed may have none.
+diff --git a/src/backup/pull.rs b/src/backup/pull.rs
+index a87a2c4..f045f1b 100644
+--- a/src/backup/pull.rs
++++ b/src/backup/pull.rs
+@@ -36,6 +36,10 @@ pub(crate) type Arrived = (Job, Option<String>);
+ const BATCH: usize = 200;
+ /// Most characters of phone paths in one `adb pull`, well under Windows' 32,767 per command line.
+ const BATCH_CHARS: usize = 20_000;
++/// A folder with fewer files than this shares its pulls with other such folders. A pull costs the
++/// phone a program or two, however few files it brings, so a pull a folder is most of the time a
++/// phone with thousands of small folders takes; past this many files it is little.
++const FEW: usize = 50;
+ 
+ /// Why a file that arrived whole is still not kept.
+ pub(crate) const CHANGED: &str = "changed on the phone while copying; it will be copied next time";
+@@ -60,9 +64,8 @@ pub(crate) enum Keep {
+     PutBack,
+ }
+ 
+-/// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
+-/// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
+-/// of one app (a folder under `apps`) go together: they take their place only when every one
++/// Copies `jobs` with one pull per batch of files from one folder (one per file is far slower), or
++/// from many folders when each has only a few. The pieces of one app (a folder under `apps`) go together: they take their place only when every one
+ /// arrived, so an app is never left with old and new pieces mixed. After each pull the phone is
+ /// asked again for each file's size and time, and a file that changed while it was copied is
+ /// not kept.
+@@ -289,43 +292,48 @@ struct Unit {
+     now: String,
+ }
+ 
+-/// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
+-/// Windows alone, and the pieces of each app all in one step.
++/// `jobs` in the steps they are pulled in: the files of one folder in batches, those of folders
++/// with only a few and files renamed for Windows together in batches, and the pieces of each app
++/// all in one step.
+ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
+     let apps_dir = root.at(&BackupRel::fixed("apps"));
+     let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
+     let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
+     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
+-    let mut single = Vec::new();
++    let mut renamed = Vec::new();
+     for job in jobs {
+         match job.local.parent() {
+             Some(dir) if dir.parent() == Some(apps_dir.as_path()) => {
+                 apps.entry(dir.to_path_buf()).or_default().push(job)
+             }
+             Some(dir) if same_name(&job) => batches.entry(dir.to_path_buf()).or_default().push(job),
+-            _ => single.push(job),
++            _ => renamed.push(job),
+         }
+     }
+     let mut units = Vec::new();
+-    for (dir, jobs) in batches {
+-        // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
++    // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
++    let mut few = Vec::new();
++    let mut whole = Vec::new();
++    for jobs in batches.into_values() {
++        match jobs.len() < FEW {
++            true => few.extend(jobs),
++            false => whole.push(jobs),
++        }
++    }
++    few.extend(renamed);
++    whole.push(few);
++    for jobs in whole {
+         let sizes: Vec<usize> = split(&jobs).iter().map(|b| b.len()).collect();
+         let mut jobs = jobs.into_iter();
+         for size in sizes {
++            let jobs: Vec<Job> = jobs.by_ref().take(size).collect();
+             units.push(Unit {
+-                jobs: jobs.by_ref().take(size).collect(),
++                now: shown(&shared_folder(&jobs)),
++                jobs,
+                 together: false,
+-                now: shown(&dir),
+             });
+         }
+     }
+-    for job in single {
+-        units.push(Unit {
+-            now: job.remote.clone(),
+-            jobs: vec![job],
+-            together: false,
+-        });
+-    }
+     for (dir, jobs) in apps {
+         units.push(Unit {
+             jobs,
+@@ -336,6 +344,18 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
+     units
+ }
+ 
++/// The folder in the backup that all of `jobs` go to, or the one every folder of theirs is below.
++fn shared_folder(jobs: &[Job]) -> PathBuf {
++    let mut dirs = jobs.iter().filter_map(|j| j.local.parent());
++    let mut shared = dirs.next().unwrap_or(Path::new(""));
++    for dir in dirs {
++        while !dir.starts_with(shared) {
++            shared = shared.parent().unwrap_or(Path::new(""));
++        }
++    }
++    shared.to_path_buf()
++}
++
+ /// `jobs` cut into batches of at most `BATCH` files and `BATCH_CHARS` characters of paths. A
+ /// batch holds at least one file, however long its path.
+ fn split<J: std::borrow::Borrow<Job>>(jobs: &[J]) -> Vec<&[J]> {
+@@ -391,14 +411,33 @@ fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
+     Ok((pulled, second_look(phone, jobs)))
+ }
+ 
++/// What the phone is asked for `job`: its file, with the size and time the listing gave.
++fn listed(job: &Job) -> Listed<'_> {
++    Listed {
++        remote: &job.remote,
++        size: job.size,
++        mtime: job.mtime,
++    }
++}
++
+ /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
+-/// came), with its open copy and sum when this app wrote it itself: files adb names right in
+-/// one pull, each other file alone.
++/// came), with its open copy and sum when this app wrote it itself. Files of one folder: those adb
++/// names right in one pull, each other file alone. Files of many: all in one, each under its number
++/// in `jobs`, so two of the same name never meet.
+ fn fetch(
+     phone: &dyn Device,
+     jobs: &[Job],
+     tmp: &Path,
+ ) -> io::Result<Vec<(PathBuf, Option<Landed>)>> {
++    let one = |i: usize| tmp.at(&BackupRel::fixed("one").numbered('-', i));
++    let folder = |j: &Job| j.local.parent().map(Path::to_path_buf);
++    let first = jobs.first().and_then(folder);
++    if jobs.iter().any(|j| folder(j) != first) {
++        let listed: Vec<Listed> = jobs.iter().map(listed).collect();
++        let to: Vec<PathBuf> = (0..jobs.len()).map(one).collect();
++        let came = phone.pull_apart(&listed, &to);
++        return Ok(to.into_iter().zip(came).collect());
++    }
+     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
+     let batch = tmp.at(&BackupRel::fixed("batch"));
+     let in_batch = together.len() > 1;
+@@ -410,14 +449,7 @@ fn fetch(
+         for part in split(&together) {
+             // With the size and time the listing gave, so a phone that sends small files in
+             // one stream can check each against them.
+-            let listed: Vec<Listed> = part
+-                .iter()
+-                .map(|j| Listed {
+-                    remote: j.remote.as_str(),
+-                    size: j.size,
+-                    mtime: j.mtime,
+-                })
+-                .collect();
++            let listed: Vec<Listed> = part.iter().map(|j| listed(j)).collect();
+             let came = phone.pull_listed(&listed, &batch);
+             landed.extend(
+                 listed
+@@ -437,7 +469,7 @@ fn fetch(
+         if let Some(name) = in_this {
+             at.push((batch.at(&name), landed.remove(job.remote.as_str())));
+         } else {
+-            let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
++            let one = one(i);
+             let came = phone.pull_landed(&[job.remote.as_str()], &one);
+             at.push((one, came.into_iter().next().flatten()));
+         }
+@@ -777,9 +809,17 @@ pub(crate) mod tests {
+         assert!(!pulling(root).exists());
+     }
+ 
+-    /// Files of one folder, two with an older copy in the backup and two new, and the phone's
+-    /// newer copies of them: (phone path, path in the backup, older bytes, newer bytes).
+-    const FOUR: [(&str, &str, Option<&str>, &str); 4] = [
++    /// A file for a pull: (phone path, path in the backup, older bytes there if any, newer bytes on
++    /// the phone).
++    type Newer = (
++        &'static str,
++        &'static str,
++        Option<&'static str>,
++        &'static str,
++    );
++
++    /// Files of one folder, two with an older copy in the backup and two new.
++    const FOUR: [Newer; 4] = [
+         (
+             "/sdcard/D/a.jpg",
+             "files/D/a.jpg",
+@@ -796,56 +836,74 @@ pub(crate) mod tests {
+         ("/sdcard/D/d.jpg", "files/D/d.jpg", None, "new d"),
+     ];
+ 
+-    /// The backup `root` with the older copies of [`FOUR`].
+-    fn four_old(root: &Path) {
+-        fs::create_dir_all(root.join("files/D")).unwrap();
+-        for (_, local, old, _) in FOUR {
++    /// Files of folders with few of them, two of the same name, which come in one pull.
++    const SPREAD: [Newer; 4] = [
++        (
++            "/sdcard/M/One/cover.jpg",
++            "files/M/One/cover.jpg",
++            Some("old one"),
++            "new one, longer",
++        ),
++        (
++            "/sdcard/M/Two/cover.jpg",
++            "files/M/Two/cover.jpg",
++            None,
++            "new two",
++        ),
++        (
++            "/sdcard/M/Two/song.mp3",
++            "files/M/Two/song.mp3",
++            Some("old song"),
++            "new song, longer",
++        ),
++        ("/sdcard/N/n.txt", "files/N/n.txt", None, "new n"),
++    ];
++
++    /// The backup `root` with the older copies of `files`.
++    fn write_old(root: &Path, files: &[Newer]) {
++        for (_, local, old, _) in files {
+             if let Some(old) = old {
+-                fs::write(root.join(local), old).unwrap();
++                let at = root.join(local);
++                fs::create_dir_all(at.parent().unwrap()).unwrap();
++                fs::write(at, old).unwrap();
+             }
+         }
+     }
+ 
+-    /// Pulls [`FOUR`] into `root` with a history in `root/kept`, as the app keeps one.
+-    fn pull_four(root: &Path) -> Pulled {
+-        let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
+-        pull_four_from(&phone, root)
++    /// Pulls `files` into `root` with a history in `root/kept`, as the app keeps one.
++    fn pull_newer(root: &Path, files: &[Newer]) -> Pulled {
++        let on_phone: Vec<_> = files.iter().map(|f| (f.0, f.3)).collect();
++        pull_newer_from(&FakePhone::new(&on_phone), root, files)
+     }
+ 
+-    /// Pulls [`FOUR`] as [`pull_four`] does, from a phone that sends them in one `tar` stream
++    /// Pulls `files` as [`pull_newer`] does, from a phone that sends them in one `tar` stream
+     /// through the adb server.
+-    fn pull_four_streamed(root: &Path) -> Pulled {
++    fn pull_newer_streamed(root: &Path, files: &[Newer]) -> Pulled {
+         use crate::phone::AdbDevice;
+         use crate::phone::link::{Link, tests::exe_for};
+         use crate::phone::wire::fake::{FakeServer, SERIAL};
+-        let fake = FakeServer::start(
+-            &FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes())),
+-            true,
+-        );
++        let on_phone: Vec<_> = files.iter().map(|f| (f.0, f.3.as_bytes())).collect();
++        let fake = FakeServer::start(&on_phone, true);
+         let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+-        let got = pull_four_from(&phone, root);
+-        let streamed = fake
+-            .lines
+-            .lock()
+-            .unwrap()
+-            .iter()
+-            .any(|l| l.starts_with("tar -cf -"));
+-        assert!(streamed, "the four files were not sent in a stream");
++        let got = pull_newer_from(&phone, root, files);
++        let lines = fake.lines.lock().unwrap();
++        let streams = lines.iter().filter(|l| l.starts_with("tar -cf -")).count();
++        assert_eq!(streams, 1, "the files were not sent in one stream");
+         got
+     }
+ 
+-    /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
+-    fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
+-        let jobs = FOUR
++    /// Pulls `files` from `phone` into `root`, as [`pull_newer`] says.
++    fn pull_newer_from(phone: &dyn Device, root: &Path, files: &[Newer]) -> Pulled {
++        let jobs = files
+             .iter()
+             .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
+             .collect();
+         let kept = root.join("kept");
+         let keep = |p: &Path, how: Keep| {
+-            let at = kept.join(p.file_name().unwrap());
++            let at = kept.join(p.strip_prefix(root).unwrap());
+             match how {
+                 Keep::Replaced => {
+-                    fs::create_dir_all(&kept).unwrap();
++                    fs::create_dir_all(at.parent().unwrap()).unwrap();
+                     !p.exists() || fs::copy(p, &at).is_ok()
+                 }
+                 Keep::Removed => true,
+@@ -855,11 +913,11 @@ pub(crate) mod tests {
+         pull(phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
+     }
+ 
+-    /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
++    /// Each file of `files` in `root` is its older copy (or not there, when it had none), or
+     /// the whole new one. Returns how many are new.
+-    fn each_old_or_whole_and_new(root: &Path, at: &str) -> usize {
++    fn each_old_or_whole_and_new(root: &Path, files: &[Newer], at: &str) -> usize {
+         let mut new = 0;
+-        for (_, local, old, whole) in FOUR {
++        for &(_, local, old, whole) in files {
+             match (fs::read_to_string(root.join(local)).ok(), old) {
+                 (Some(now), _) if now == whole => new += 1,
+                 (Some(now), Some(old)) => assert_eq!(now, old, "{local}, {at}"),
+@@ -874,7 +932,8 @@ pub(crate) mod tests {
+     /// new one, only a file the operation says arrived is new, and a clean run stops after
+     /// `steps` steps with every file new. `check` sees each cut-off run.
+     fn cut_off_every_step(
+-        operation: impl Fn(&Path) -> Pulled,
++        files: &[Newer],
++        operation: impl Fn(&Path, &[Newer]) -> Pulled,
+         steps: usize,
+         mut check: impl FnMut(crate::disk::After, usize, &str),
+     ) {
+@@ -883,16 +942,16 @@ pub(crate) mod tests {
+             for n in 0.. {
+                 let dir = tempfile::tempdir().unwrap();
+                 let root = dir.path();
+-                four_old(root);
++                write_old(root, files);
+                 let at = format!("step {n}, {after:?}");
+ 
+-                let (got, cut) = cut_off(n, after, || operation(root));
++                let (got, cut) = cut_off(n, after, || operation(root, files));
+ 
+-                let new = each_old_or_whole_and_new(root, &at);
++                let new = each_old_or_whole_and_new(root, files, &at);
+                 assert_eq!(new, got.arrived.len(), "{at}");
+                 assert!(!pulling(root).exists(), "{at}");
+                 if !cut {
+-                    assert_eq!(new, FOUR.len());
++                    assert_eq!(new, files.len());
+                     assert_eq!(n, steps, "{at}");
+                     break;
+                 }
+@@ -904,18 +963,23 @@ pub(crate) mod tests {
+     /// Kills `operation` in a process of its own at every step, as a crash would end it: each
+     /// file is its older copy or the whole new one, and the next backup removes the staging
+     /// folder it left. A clean run stops after `steps` steps with every file new.
+-    fn killed_at_every_step(operation: impl Fn(&Path) -> Pulled, steps: usize, test: &'static str) {
++    fn killed_at_every_step(
++        files: &[Newer],
++        operation: impl Fn(&Path, &[Newer]) -> Pulled,
++        steps: usize,
++        test: &'static str,
++    ) {
+         let app = crate::disk::Killable::new(test, |root| {
+-            let _ = operation(root);
++            let _ = operation(root, files);
+         });
+         for n in 0.. {
+             let dir = tempfile::tempdir().unwrap();
+             let root = dir.path();
+-            four_old(root);
++            write_old(root, files);
+ 
+             let killed = app.run(n, root);
+ 
+-            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
++            let new = each_old_or_whole_and_new(root, files, &format!("step {n}"));
+             crate::backup::local::remove_stale_pulling(root);
+             let left: Vec<_> = fs::read_dir(root)
+                 .unwrap()
+@@ -924,7 +988,7 @@ pub(crate) mod tests {
+                 .collect();
+             assert!(left.is_empty(), "step {n}: {left:?}");
+             if !killed {
+-                assert_eq!(new, FOUR.len());
++                assert_eq!(new, files.len());
+                 assert_eq!(n, steps);
+                 break;
+             }
+@@ -936,7 +1000,7 @@ pub(crate) mod tests {
+     /// the whole new one, and only a file the pull says arrived is new.
+     #[test]
+     fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+-        cut_off_every_step(pull_four, 2 * FOUR.len(), |after, new, at| {
++        cut_off_every_step(&FOUR, pull_newer, 2 * FOUR.len(), |after, new, at| {
+             if after == crate::disk::After::Works {
+                 assert_eq!(new, FOUR.len() - 1, "{at}");
+             }
+@@ -948,7 +1012,8 @@ pub(crate) mod tests {
+     #[test]
+     fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+         killed_at_every_step(
+-            pull_four,
++            &FOUR,
++            pull_newer,
+             2 * FOUR.len(),
+             "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+         );
+@@ -960,19 +1025,38 @@ pub(crate) mod tests {
+     /// arrived is new. A copy that a failed step spoiled is made again alone.
+     #[test]
+     fn a_streamed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+-        cut_off_every_step(pull_four_streamed, 3 * FOUR.len(), |_, _, _| {});
++        cut_off_every_step(&FOUR, pull_newer_streamed, 3 * FOUR.len(), |_, _, _| {});
+     }
+ 
+     /// The same, killed at any step as a crash would end it.
+     #[test]
+     fn a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+         killed_at_every_step(
+-            pull_four_streamed,
++            &FOUR,
++            pull_newer_streamed,
+             3 * FOUR.len(),
+             "backup::pull::tests::a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+         );
+     }
+ 
++    /// The same for files of several folders that come in one stream, two of them with the same
++    /// name: each is its own older copy or its own whole new one, never another's.
++    #[test]
++    fn a_pull_of_small_folders_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
++        cut_off_every_step(&SPREAD, pull_newer_streamed, 3 * SPREAD.len(), |_, _, _| {});
++    }
++
++    /// The same, killed at any step as a crash would end it.
++    #[test]
++    fn a_pull_of_small_folders_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
++        killed_at_every_step(
++            &SPREAD,
++            pull_newer_streamed,
++            3 * SPREAD.len(),
++            "backup::pull::tests::a_pull_of_small_folders_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
++        );
++    }
++
+     /// A [`FakePhone`] that says on `pulled` each time a pull has ended.
+     struct Telling {
+         phone: FakePhone,
+@@ -1010,20 +1094,24 @@ pub(crate) mod tests {
+         }
+     }
+ 
+-    /// Files in three folders, so three pulls, and the jobs for them in `root`.
++    /// [`FEW`] files in each of three folders, so three pulls, and the jobs for them in `root`.
+     fn three_folders(root: &Path) -> (FakePhone, Vec<Job>) {
+-        let files = [
+-            ("/sdcard/A/a.jpg", "a"),
+-            ("/sdcard/B/b.jpg", "b"),
+-            ("/sdcard/C/c.jpg", "c"),
+-        ];
+-        let jobs = files
++        let paths: Vec<String> = ["A/a", "B/b", "C/c"]
+             .iter()
+-            .map(|(remote, bytes)| {
+-                let local = format!("files{}", remote.trim_start_matches("/sdcard"));
+-                job(root, remote, &local, bytes.len())
++            .flat_map(|first| {
++                (0..FEW).map(move |i| match i {
++                    0 => format!("{first}.jpg"),
++                    i => format!("{first}{i}.jpg"),
++                })
+             })
+             .collect();
++        let remotes: Vec<String> = paths.iter().map(|p| format!("/sdcard/{p}")).collect();
++        let files: Vec<(&str, &str)> = remotes.iter().map(|r| (r.as_str(), "x")).collect();
++        let jobs = paths
++            .iter()
++            .zip(&remotes)
++            .map(|(path, remote)| job(root, remote, &format!("files/{path}"), 1))
++            .collect();
+         (FakePhone::new(&files), jobs)
+     }
+ 
+@@ -1049,7 +1137,7 @@ pub(crate) mod tests {
+         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+ 
+         assert!(waited.get());
+-        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
++        assert_eq!(got.arrived.len(), 3 * FEW, "{:?}", got.errors);
+         assert!(!pulling(root).exists() && !pulling_next(root).exists());
+     }
+ 
+@@ -1085,7 +1173,7 @@ pub(crate) mod tests {
+             &|_| {},
+         );
+ 
+-        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
++        assert_eq!(got.arrived.len(), 3 * FEW, "{:?}", got.errors);
+         let named = named.into_inner();
+         let folders: Vec<&str> = named.iter().map(|(now, _)| now.as_str()).collect();
+         assert_eq!(folders, ["files/A", "files/B", "files/C"]);
+@@ -1113,7 +1201,7 @@ pub(crate) mod tests {
+         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
+ 
+         assert_eq!(got.stop, Some(JobError::Stopped));
+-        assert_eq!(got.arrived.len(), 1);
++        assert_eq!(got.arrived.len(), FEW);
+         assert!(root.join("files/A/a.jpg").exists());
+         assert!(!root.join("files/B/b.jpg").exists());
+         assert!(phone.pulls.load(Ordering::Relaxed) <= 2);
+@@ -1857,6 +1945,95 @@ pub(crate) mod tests {
+         assert_eq!(lines.len(), 1 + streams + asked_again);
+     }
+ 
++    /// Counting test: five hundred folders of two small files, a name the same in each, share their
++    /// pulls, where each folder cost the phone a program of its own. Each file arrives whole in its
++    /// own folder, on a phone with a `tar` to trust and on an older one, which copies them one by
++    /// one on one connection.
++    #[test]
++    fn many_small_folders_share_their_pulls() {
++        use crate::phone::AdbDevice;
++        use crate::phone::link::{Link, tests::exe_for};
++        use crate::phone::wire::fake::{FakeServer, SERIAL, Tar};
++        const FOLDERS: usize = 500;
++        for (tar, copied_alone) in [(Tar::Good, 0), (Tar::Old, 2 * FOLDERS)] {
++            let dir = tempfile::tempdir().unwrap();
++            let root = dir.path();
++            let files: Vec<(String, Vec<u8>)> = (0..FOLDERS)
++                .flat_map(|i| {
++                    ["cover.jpg", "song.mp3"].map(|name| {
++                        let bytes = format!("{name} of {i}").into_bytes();
++                        (format!("/sdcard/Music/{i}/{name}"), bytes)
++                    })
++                })
++                .collect();
++            let on_phone: Vec<(&str, &[u8])> = files
++                .iter()
++                .map(|(p, b)| (p.as_str(), b.as_slice()))
++                .collect();
++            let fake = FakeServer::start(&on_phone, true);
++            fake.tar_is(tar);
++            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
++            let local = |remote: &str| remote.replacen("/sdcard", "files", 1);
++            let jobs = files
++                .iter()
++                .map(|(p, b)| job(root, p, &local(p), b.len()))
++                .collect();
++
++            let got = pull(
++                &phone,
++                jobs,
++                root,
++                None,
++                &|_| {},
++                &|_, _| true,
++                &quiet,
++                &|_| {},
++            );
++
++            assert!(got.errors.is_empty(), "{tar:?}: {:?}", &got.errors[..3]);
++            for (remote, bytes) in &files {
++                assert_eq!(&fs::read(root.join(local(remote))).unwrap(), bytes);
++            }
++            assert_eq!(phone.link().took_over(), 0);
++            assert_eq!(fake.recvs.load(Ordering::Relaxed), copied_alone, "{tar:?}");
++            assert!(fake.syncs.load(Ordering::Relaxed) <= 1, "{tar:?}");
++            let lines = fake.lines.lock().unwrap().len();
++            assert!(lines <= FOLDERS / 10, "{tar:?}: {lines} programs");
++        }
++    }
++
++    #[test]
++    fn small_folders_and_renamed_files_go_together_under_the_folder_they_share() {
++        let root = Path::new("backup");
++        let mut jobs: Vec<Job> = (0..FEW)
++            .map(|i| {
++                job(
++                    root,
++                    &format!("/sdcard/DCIM/{i:02}"),
++                    &format!("files/DCIM/{i:02}"),
++                    1,
++                )
++            })
++            .collect();
++        jobs.insert(0, job(root, "/sdcard/P/A/a", "files/P/A/a", 1));
++        jobs.insert(9, job(root, "/sdcard/P/B/b", "files/P/B/b", 1));
++        jobs.push(job(root, "/sdcard/P/c:c", "files/P/c_c", 1));
++
++        let units = group(jobs, root);
++
++        let got: Vec<(usize, PathBuf)> = units
++            .iter()
++            .map(|u| (u.jobs.len(), PathBuf::from(&u.now)))
++            .collect();
++        assert_eq!(
++            got,
++            [
++                (FEW, Path::new("files").join("DCIM")),
++                (3, Path::new("files").join("P"))
++            ]
++        );
++    }
++
+     /// However the adb server fails mid-copy, with no adb.exe to take over, no file takes its
+     /// place with wrong or missing bytes: each is a clear error of its own and the older copy
+     /// stays.
+diff --git a/src/phone/device.rs b/src/phone/device.rs
+index c7bc167..fd04b2d 100644
+--- a/src/phone/device.rs
++++ b/src/phone/device.rs
+@@ -160,6 +160,19 @@ pub trait Device: Send + Sync {
+         self.pull_landed(&remotes, to)
+     }
+ 
++    /// [`Device::pull_listed`] for files of any folders, few of each: each to the path of its own
++    /// that `to` gives in the same order, in a folder that is there.
++    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
++        let mut landed = Vec::with_capacity(files.len());
++        for (file, to) in files.iter().zip(to) {
++            landed.push(match self.interrupted() {
++                Some(_) => None,
++                None => self.pull_landed(&[file.remote], to).pop().flatten(),
++            });
++        }
++        landed
++    }
++
+     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
+     /// into the phone folder `to` (ending in `/`) under their own names. Ok says only that the
+     /// copy ran; what arrived is checked on the phone afterwards.
+@@ -368,6 +381,10 @@ impl Device for AdbDevice {
+         self.link.pull_listed(&self.serial, files, to)
+     }
+ 
++    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
++        self.link.pull_apart(&self.serial, files, to)
++    }
++
+     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+         self.link.push(&self.serial, locals, to);
+         Ok(())
+diff --git a/src/phone/helper.rs b/src/phone/helper.rs
+index 487dff5..40c489d 100644
+--- a/src/phone/helper.rs
++++ b/src/phone/helper.rs
+@@ -24,6 +24,7 @@ use crate::phone::adb::{
+ };
+ use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO, Wire};
+ use serde_json::Value;
++use sha2::Digest;
+ use std::cell::RefCell;
+ use std::collections::HashMap;
+ use std::fs;
+@@ -937,6 +938,19 @@ impl Helper {
+         list_all(&mut conn, kind)
+     }
+ 
++    /// The bytes of picture message part `part`: all of them and as the helper read them, by their
++    /// number and SHA-256, or why they are not. A helper that did not answer is not asked for anything
++    /// again, so a backup does not wait for it at every part.
++    pub(crate) fn part(&self, part: u64) -> Result<Vec<u8>, Failure> {
++        let mut conn = self.conn.borrow_mut();
++        conn.timeout(60);
++        let got = read_part(&mut conn, part);
++        if got == Err(Failure::Lost) {
++            conn.broken = true;
++        }
++        got
++    }
++
+     /// Adds one batch of items of `kind` (see `batches`) to the phone. Returns how many were
+     /// added and how many failed, as the helper counts them.
+     pub fn insert(&self, kind: &str, items: &[&Value]) -> Result<(usize, usize), Failure> {
+@@ -1248,6 +1262,86 @@ fn list_all<W: Write, R: Wire>(conn: &mut Conn<W, R>, kind: &str) -> Result<Vec<
+     }
+ }
+ 
++/// The most bytes taken of one picture message part: many times what a phone company lets
++/// through, and still a bound on memory if the helper never sends the end line.
++const MAX_PART: usize = 256 << 20;
++/// Why a part that came to its end is not kept: it is not what the helper read.
++const DAMAGED: &str = "damaged";
++
++fn read_part<W: Write, R: Wire>(conn: &mut Conn<W, R>, part: u64) -> Result<Vec<u8>, Failure> {
++    let id = next_id("part");
++    if (conn.stopped)() {
++        return Err(Failure::Stopped);
++    }
++    conn.send(&format!(
++        r#"{{"id":"{id}","op":"read_part","part":{part}}}"#
++    ))?;
++    let mut bytes = Vec::new();
++    let mut until = deadline(conn.wait);
++    loop {
++        let answer = conn.next(until, true)?;
++        if field(&answer, "id") != id.as_str() {
++            continue;
++        }
++        until = deadline(conn.wait);
++        if field(&answer, "ok") == false {
++            return Err(Failure::from_code(
++                field(&answer, "error").as_str().unwrap_or(""),
++            ));
++        }
++        if field(&answer, "end") == true {
++            let whole = field(&answer, "size") == bytes.len()
++                && field(&answer, "sha256") == hex(&sha2::Sha256::digest(&bytes)).as_str();
++            return match whole {
++                true => Ok(bytes),
++                false => Err(Failure::Failed(DAMAGED.into())),
++            };
++        }
++        let data = field(&answer, "data").as_str().ok_or(Failure::Lost)?;
++        add_base64(data, &mut bytes).ok_or(Failure::Lost)?;
++        if bytes.len() > MAX_PART {
++            return Err(Failure::Lost);
++        }
++    }
++}
++
++/// Adds the bytes of Base64 `text`, padded as the helper writes it, to `out`; None when it is not
++/// such text.
++fn add_base64(text: &str, out: &mut Vec<u8>) -> Option<()> {
++    let text = text.as_bytes();
++    if !text.len().is_multiple_of(4) {
++        return None;
++    }
++    let full = text.strip_suffix(b"=").unwrap_or(text);
++    let full = full.strip_suffix(b"=").unwrap_or(full);
++    out.reserve(full.len());
++    for four in full.chunks(4) {
++        let mut bits = 0u32;
++        for &letter in four {
++            bits = bits << 6 | u32::from(base64_value(letter)?);
++        }
++        // Four letters are three bytes, three are two and two are one.
++        let given = u32::try_from(four.len()).ok()?;
++        let [_, bytes @ ..] = bits
++            .checked_shl(6u32.checked_mul(4u32.checked_sub(given)?)?)?
++            .to_be_bytes();
++        out.extend(bytes.get(..four.len().checked_sub(1).filter(|n| *n > 0)?)?);
++    }
++    Some(())
++}
++
++/// The six bits a Base64 letter stands for.
++fn base64_value(letter: u8) -> Option<u8> {
++    match letter {
++        b'A'..=b'Z' => letter.checked_sub(b'A'),
++        b'a'..=b'z' => letter.checked_sub(b'a')?.checked_add(26),
++        b'0'..=b'9' => letter.checked_sub(b'0')?.checked_add(52),
++        b'+' => Some(62),
++        b'/' => Some(63),
++        _ => None,
++    }
++}
++
+ /// The helper's rows in the text form `content query` prints.
+ pub(crate) fn text_rows(items: &[Value], keys: &[&str]) -> String {
+     use std::fmt::Write as _;
+@@ -1577,6 +1671,91 @@ mod tests {
+         assert!(said.contains(r#""op":"bye""#), "{said}");
+     }
+ 
++    fn part_from(sent: &str) -> Result<Vec<u8>, Failure> {
++        read_part(&mut fake(&[sent]), 7)
++    }
++
++    /// The first bytes of a picture, as the helper sends them: in two lines, with no end line.
++    const PICTURE: [u8; 5] = [0xff, 0xd8, 0xff, 0xe0, 0];
++    const PICTURE_LINES: &str =
++        "{\"id\":\"@ID\",\"data\":\"/9j/\"}\n{\"id\":\"@ID\",\"data\":\"4AA=\"}\n";
++
++    fn picture_end(size: usize, of: &[u8]) -> String {
++        let sum = hex(&sha2::Sha256::digest(of));
++        format!("{{\"id\":\"@ID\",\"end\":true,\"size\":{size},\"sha256\":\"{sum}\"}}\n")
++    }
++
++    #[test]
++    fn a_picture_arrives_byte_for_byte() {
++        let whole = format!("{PICTURE_LINES}{}", picture_end(5, &PICTURE));
++        assert_eq!(part_from(&whole), Ok(PICTURE.to_vec()));
++        assert_eq!(part_from(&picture_end(0, &[])), Ok(Vec::new()));
++    }
++
++    #[test]
++    fn a_picture_that_is_not_what_the_helper_read_is_refused() {
++        for end in [picture_end(6, &PICTURE), picture_end(5, b"other")] {
++            assert_eq!(
++                part_from(&format!("{PICTURE_LINES}{end}")),
++                Err(Failure::Failed(DAMAGED.into())),
++                "{end}"
++            );
++        }
++    }
++
++    #[test]
++    fn a_picture_with_no_end_or_other_than_base64_is_lost() {
++        for sent in [
++            PICTURE_LINES.to_string(),
++            "{\"id\":\"@ID\",\"data\":\"/9j\"}\n".to_string(),
++            "{\"id\":\"@ID\",\"data\":\"/9j=4AA=\"}\n".to_string(),
++            "{\"id\":\"@ID\",\"ok\":true}\n".to_string(),
++        ] {
++            assert_eq!(part_from(&sent), Err(Failure::Lost), "{sent}");
++        }
++    }
++
++    #[test]
++    fn a_helper_that_does_not_answer_for_a_picture_is_not_asked_again() {
++        // An answer that is none stands in for a silent helper, which the test would wait for.
++        let wrong = "{\"id\":\"@ID\",\"ok\":true}\n".to_string();
++        let whole = format!("{PICTURE_LINES}{}", picture_end(5, &PICTURE));
++        let port = fake_port(vec![wrong, whole]);
++        let conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
++        let helper = helper_on(conn);
++
++        assert_eq!(helper.part(7), Err(Failure::Lost));
++        assert_eq!(helper.part(8), Err(Failure::Lost));
++    }
++
++    #[test]
++    fn a_picture_that_fails_part_way_says_why() {
++        let failed =
++            format!("{PICTURE_LINES}{{\"id\":\"@ID\",\"ok\":false,\"error\":\"query_failed\"}}\n");
++        assert_eq!(
++            part_from(&failed),
++            Err(Failure::Failed("query_failed".into()))
++        );
++    }
++
++    #[test]
++    fn base64_of_every_length_is_read() {
++        for (text, bytes) in [
++            ("", &b""[..]),
++            ("/w==", b"\xff"),
++            ("+/8=", b"\xfb\xff"),
++            ("cGhv", b"pho"),
++            ("cGhvbmU=", b"phone"),
++        ] {
++            let mut out = Vec::new();
++            assert_eq!(add_base64(text, &mut out), Some(()), "{text}");
++            assert_eq!(out, bytes);
++        }
++        for bad in ["c", "cG", "cGh", "c===", "====", "cG hv", "cG-v"] {
++            assert_eq!(add_base64(bad, &mut Vec::new()), None, "{bad}");
++        }
++    }
++
+     #[test]
+     fn an_error_answer_to_an_insert_is_its_failure() {
+         let mut conn = fake(&["{\"id\":\"@ID\",\"ok\":false,\"error\":\"unknown_kind\"}\n"]);
+diff --git a/src/phone/link.rs b/src/phone/link.rs
+index d772a4b..919c42e 100644
+--- a/src/phone/link.rs
++++ b/src/phone/link.rs
+@@ -521,42 +521,52 @@ impl Link {
+     /// Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`), the files are
+     /// shared out over that many sync connections, each on a thread of its own.
+     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+-        let all: Vec<(usize, &str)> = remotes.iter().copied().enumerate().collect();
+-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
+-        landed.resize_with(remotes.len(), || None);
+-        for (i, copy) in self.pull_some(serial, &all, remotes.len(), to) {
++        let count = remotes.len();
++        let all: Vec<Alone<'_>> = remotes
++            .iter()
++            .enumerate()
++            .map(|(i, remote)| (i, *remote, destination(count, remote, to)))
++            .collect();
++        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
++        landed.resize_with(count, || None);
++        self.pull_some(serial, &all, to, &mut landed);
++        landed
++    }
++
++    /// Pulls each file of `all` as [`Link::pull`] says, and puts its copy at its place in
++    /// `landed`. adb.exe is given the folder `to` for a file whose name is none a file here can
++    /// have.
++    fn pull_some(&self, serial: &str, all: &[Alone<'_>], to: &Path, landed: &mut [Option<Landed>]) {
++        for (i, copy) in self.pull_in_lanes(serial, all, to) {
+             if let Some(slot) = landed.get_mut(i) {
+                 *slot = copy;
+             }
+         }
+-        landed
+     }
+ 
+-    /// Pulls `all` (each with its place in a pull of `count` files) as [`Link::pull`] says, and
+-    /// gives each one's copy with its place, in any order. One Stop or an unplug ended leaves
+-    /// out.
+-    fn pull_some(
++    /// Pulls `all` as [`Link::pull_some`] says, and gives each one's copy with its place, in any
++    /// order. One Stop or an unplug ended leaves out.
++    fn pull_in_lanes(
+         &self,
+         serial: &str,
+-        all: &[(usize, &str)],
+-        count: usize,
++        all: &[Alone<'_>],
+         to: &Path,
+     ) -> Vec<(usize, Option<Landed>)> {
+         let lanes = self.lanes.min(all.len()).max(1);
+         if lanes == 1 {
+-            self.pull_lane(serial, all, count, to)
++            self.pull_lane(serial, all, to)
+         } else {
+             // Each thread works for the same job, so it sees its Stop.
+             let cancel = crate::job::Cancel::current();
+             std::thread::scope(|s| {
+                 let lanes: Vec<_> = (0..lanes)
+                     .map(|lane| {
+-                        let mine: Vec<(usize, &str)> =
+-                            all.iter().skip(lane).step_by(lanes).copied().collect();
++                        let mine: Vec<Alone<'_>> =
++                            all.iter().skip(lane).step_by(lanes).cloned().collect();
+                         let cancel = cancel.clone();
+                         s.spawn(move || {
+                             let _job = cancel.enter();
+-                            self.pull_lane(serial, &mine, count, to)
++                            self.pull_lane(serial, &mine, to)
+                         })
+                     })
+                     .collect();
+@@ -581,14 +591,48 @@ impl Link {
+         files: &[Listed<'_>],
+         to: &Path,
+     ) -> Vec<Option<Landed>> {
+-        let count = files.len();
+-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
+-        landed.resize_with(count, || None);
+-        let folders = stream_folders(files, to);
++        let places = destinations(files, to);
++        let folders = stream_folders(files, &places);
++        self.pull_streamed(serial, files, &places, &folders, to)
++    }
++
++    /// [`Link::pull_listed`] for files of any folders, few of each: each to its own path of
++    /// `places`. The small ones come in one `tar` stream (or a few) of the folder all of them are
++    /// below, so a folder of one or two files costs the phone no program of its own.
++    pub(crate) fn pull_apart(
++        &self,
++        serial: &str,
++        files: &[Listed<'_>],
++        places: &[PathBuf],
++    ) -> Vec<Option<Landed>> {
++        let to = places.first().and_then(|p| p.parent());
++        let places: Vec<Option<PathBuf>> = places.iter().cloned().map(Some).collect();
++        let folders = stream_shared_folder(files, &places);
++        self.pull_streamed(
++            serial,
++            files,
++            &places,
++            &folders,
++            to.unwrap_or(Path::new("")),
++        )
++    }
++
++    /// Pulls each of `files` to its path of `places`: those of `folders` in `tar` streams on a phone
++    /// whose `tar` is to be trusted, and what a stream did not bring, with all the others, alone.
++    fn pull_streamed(
++        &self,
++        serial: &str,
++        files: &[Listed<'_>],
++        places: &[Option<PathBuf>],
++        folders: &BTreeMap<&str, Vec<usize>>,
++        to: &Path,
++    ) -> Vec<Option<Landed>> {
++        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(files.len());
++        landed.resize_with(files.len(), || None);
+         if !folders.is_empty() && self.streams(serial) {
+             let mut go_on = self.go_on(serial);
+-            let went_on = for_each_stream_part(&folders, files, |dir, part| {
+-                let streamed = self.stream(serial, dir, part, files, to, &mut go_on);
++            let went_on = for_each_stream_part(folders, files, |dir, part| {
++                let streamed = self.stream(serial, dir, part, files, places, &mut go_on);
+                 place_copies(&mut landed, streamed.at, streamed.copies);
+                 !streamed.halted
+             });
+@@ -596,22 +640,19 @@ impl Link {
+                 return landed;
+             }
+         }
+-        let rest: Vec<(usize, &str)> = files
++        let rest: Vec<Alone<'_>> = files
+             .iter()
++            .zip(places)
+             .enumerate()
+             .filter(|(i, _)| landed.get(*i).is_some_and(Option::is_none))
+-            .map(|(i, f)| (i, f.remote))
++            .map(|(i, (file, place))| (i, file.remote, place.clone()))
+             .collect();
+-        for (i, copy) in self.pull_some(serial, &rest, count, to) {
+-            if let Some(slot) = landed.get_mut(i) {
+-                *slot = copy;
+-            }
+-        }
++        self.pull_some(serial, &rest, to, &mut landed);
+         landed
+     }
+ 
+-    /// One `tar` stream of the files `part` of `files` (in the phone folder `dir`) into `to`, split
+-    /// as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
++    /// One `tar` stream of the files `part` of `files` (below the phone folder `dir`), each to its
++    /// path of `places`, split as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
+     /// the others are for [`Link::pull_listed`] to copy alone. Never handed to adb.exe: copying
+     /// each file alone is how a stream that failed is made good.
+     fn stream(
+@@ -620,11 +661,11 @@ impl Link {
+         dir: &str,
+         part: &[usize],
+         files: &[Listed<'_>],
+-        to: &Path,
++        places: &[Option<PathBuf>],
+         go_on: &mut dyn FnMut() -> bool,
+     ) -> Streamed {
+         let started = Instant::now();
+-        let (wants, at) = tar_wants(part, files, to);
++        let (wants, at) = tar_wants(dir, part, files, places);
+         let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
+         let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
+         copies.resize_with(wants.len(), || None);
+@@ -665,24 +706,21 @@ impl Link {
+         }
+     }
+ 
+-    /// Pulls `remotes` (each with its place in the whole pull of `count` files) one after
+-    /// another on one sync connection, as [`Link::pull`] says.
++    /// Pulls `all` one after another on one sync connection, as [`Link::pull_some`] says.
+     fn pull_lane(
+         &self,
+         serial: &str,
+-        remotes: &[(usize, &str)],
+-        count: usize,
++        all: &[Alone<'_>],
+         to: &Path,
+     ) -> Vec<(usize, Option<Landed>)> {
+         let mut conn = self.take_kept(serial);
+         let mut go_on = self.go_on(serial);
+-        let mut landed = Vec::with_capacity(remotes.len());
+-        for &(i, remote) in remotes {
++        let mut landed = Vec::with_capacity(all.len());
++        for &(i, remote, ref dest) in all {
+             let started = Instant::now();
+-            let dest = destination(count, remote, to);
+             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
+             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
+-            let got = match &dest {
++            let got = match dest {
+                 Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
+                 None => Err(Miss::Failed(
+                     "its name is not one a file here can have".into(),
+@@ -836,18 +874,39 @@ impl Link {
+     }
+ }
+ 
+-/// The files of `files` (all bound for the folder `to`) a stream may carry, by their phone
+-/// folder: small, with a name that is a file name here and that `tar` cannot take for one of
+-/// its options, in a folder with enough of them to be worth a stream of its own.
+-fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<usize>> {
+-    let count = files.len();
++/// A file to pull alone: its place in the whole pull, its phone path and where it goes, None when
++/// its name cannot be a file name here.
++type Alone<'a> = (usize, &'a str, Option<PathBuf>);
++
++/// Where each of `files` goes in the folder `to`, as [`destination`] says.
++fn destinations(files: &[Listed<'_>], to: &Path) -> Vec<Option<PathBuf>> {
++    files
++        .iter()
++        .map(|f| destination(files.len(), f.remote, to))
++        .collect()
++}
++
++/// The name `tar` gets for the phone file `remote` when it runs in the phone folder `dir`: None
++/// when the file is not below it, or `tar` could take the name for one of its options.
++fn name_below<'a>(dir: &str, remote: &'a str) -> Option<&'a str> {
++    let name = remote.strip_prefix(dir)?.strip_prefix('/')?;
++    (!name.starts_with('-') && tar::safe_name(name.as_bytes())).then_some(name)
++}
++
++/// The files of `files` a stream may carry, by their phone folder: small, with a path of `places`
++/// to go to and a name `tar` can be given, in a folder with enough of them to be worth a stream of
++/// its own.
++fn stream_folders<'a>(
++    files: &[Listed<'a>],
++    places: &[Option<PathBuf>],
++) -> BTreeMap<&'a str, Vec<usize>> {
+     let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
+-    for (i, file) in files.iter().enumerate() {
+-        if let Some((dir, name)) = file.remote.rsplit_once('/')
++    for (i, (file, place)) in files.iter().zip(places).enumerate() {
++        if let Some((dir, _)) = file.remote.rsplit_once('/')
+             && file.size <= STREAM_MOST
+             && !dir.is_empty()
+-            && !name.starts_with('-')
+-            && destination(count, file.remote, to).is_some()
++            && name_below(dir, file.remote).is_some()
++            && place.is_some()
+         {
+             folders.entry(dir).or_default().push(i);
+         }
+@@ -858,6 +917,42 @@ fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<
+     folders
+ }
+ 
++/// The files of `files` one stream may carry together, as [`stream_folders`] says, under the phone
++/// folder all of them are below. None when they are too few, or in no one folder.
++fn stream_shared_folder<'a>(
++    files: &[Listed<'a>],
++    places: &[Option<PathBuf>],
++) -> BTreeMap<&'a str, Vec<usize>> {
++    let small: Vec<(usize, &str)> = files
++        .iter()
++        .zip(places)
++        .enumerate()
++        .filter(|(_, (file, place))| file.size <= STREAM_MOST && place.is_some())
++        .map(|(i, (file, _))| (i, file.remote))
++        .collect();
++    let folder = |remote: &'a str| remote.rsplit_once('/').map_or("", |(dir, _)| dir);
++    let mut dirs = small.iter().map(|&(_, remote)| folder(remote));
++    let Some(first) = dirs.next() else {
++        return BTreeMap::new();
++    };
++    let shared = dirs.fold(first, |shared, dir| {
++        let mut shared = shared;
++        while !(dir == shared || dir.strip_prefix(shared).is_some_and(|r| r.starts_with('/'))) {
++            shared = folder(shared);
++        }
++        shared
++    });
++    let all: Vec<usize> = small
++        .into_iter()
++        .filter(|(_, remote)| name_below(shared, remote).is_some())
++        .map(|(i, _)| i)
++        .collect();
++    if shared.is_empty() || all.len() < STREAM_LEAST {
++        return BTreeMap::new();
++    }
++    BTreeMap::from([(shared, all)])
++}
++
+ /// Visits each `tar` stream `files` into `to` needs, as its phone folder and the files (their
+ /// places in `files`) its part carries, until `visit` returns false. True when every part was
+ /// visited.
+@@ -889,32 +984,33 @@ fn place_copies(
+     }
+ }
+ 
+-/// What a stream of the files `part` of `files` asks for, each with where its copy goes in `to`,
+-/// and each one's place in `files`.
+-fn tar_wants(part: &[usize], files: &[Listed<'_>], to: &Path) -> (Vec<tar::Want>, Vec<usize>) {
+-    let count = files.len();
++/// What a stream of the files `part` of `files`, below the phone folder `dir`, asks for, each with
++/// its path of `places`, and each one's place in `files`.
++fn tar_wants(
++    dir: &str,
++    part: &[usize],
++    files: &[Listed<'_>],
++    places: &[Option<PathBuf>],
++) -> (Vec<tar::Want>, Vec<usize>) {
+     let mut wants = Vec::with_capacity(part.len());
+     let mut at = Vec::with_capacity(part.len());
+     for &i in part {
+         let Some(file) = files.get(i) else { continue };
+-        let (Some(dest), Some((_, name))) = (
+-            destination(count, file.remote, to),
+-            file.remote.rsplit_once('/'),
+-        ) else {
++        let (Some(Some(dest)), Some(name)) = (places.get(i), name_below(dir, file.remote)) else {
+             continue;
+         };
+         wants.push(tar::Want {
+             name: name.as_bytes().to_vec(),
+             size: file.size,
+             mtime: file.mtime,
+-            dest,
++            dest: dest.clone(),
+         });
+         at.push(i);
+     }
+     (wants, at)
+ }
+ 
+-/// Gives what a phone's `tar` sends for some names of a phone folder, or None.
++/// Gives what a phone's `tar` sends for some names below a phone folder, or None.
+ type OpenTar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn Read>> + 'a;
+ 
+ /// For made-up phones in tests: the streams of [`Link::pull_listed`], with `open` standing in
+@@ -928,12 +1024,31 @@ pub fn pull_listed_by_streams(
+     to: &Path,
+     open: &mut OpenTar<'_>,
+ ) -> Vec<Option<Landed>> {
+-    let count = files.len();
+-    let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
+-    landed.resize_with(count, || None);
+-    let folders = stream_folders(files, to);
+-    let _ = for_each_stream_part(&folders, files, |dir, part| {
+-        let (wants, at) = tar_wants(part, files, to);
++    let places = destinations(files, to);
++    split_streams(files, &places, &stream_folders(files, &places), open)
++}
++
++/// The same for the streams of [`Link::pull_apart`], each file to its own path of `to`.
++#[doc(hidden)]
++pub fn pull_apart_by_streams(
++    files: &[Listed<'_>],
++    to: &[PathBuf],
++    open: &mut OpenTar<'_>,
++) -> Vec<Option<Landed>> {
++    let places: Vec<Option<PathBuf>> = to.iter().cloned().map(Some).collect();
++    split_streams(files, &places, &stream_shared_folder(files, &places), open)
++}
++
++fn split_streams(
++    files: &[Listed<'_>],
++    places: &[Option<PathBuf>],
++    folders: &BTreeMap<&str, Vec<usize>>,
++    open: &mut OpenTar<'_>,
++) -> Vec<Option<Landed>> {
++    let mut landed: Vec<Option<Landed>> = Vec::with_capacity(files.len());
++    landed.resize_with(files.len(), || None);
++    let _ = for_each_stream_part(folders, files, |dir, part| {
++        let (wants, at) = tar_wants(dir, part, files, places);
+         let names: Vec<String> = wants
+             .iter()
+             .map(|w| String::from_utf8_lossy(&w.name).into_owned())
+@@ -971,7 +1086,7 @@ pub(crate) const STREAM_MOST: u64 = 256 * 1024;
+ /// about as much as a few requests, and each folder starts its own.
+ pub(crate) const STREAM_LEAST: usize = 4;
+ 
+-/// The `tar` line that sends the files `names` of the phone folder `dir`, its error output
++/// The `tar` line that sends the files `names` below the phone folder `dir`, its error output
+ /// thrown away as it would come in the stream.
+ fn tar_line<S: AsRef<str>>(dir: &str, names: impl Iterator<Item = S>) -> String {
+     let mut line = format!("tar -cf - -C {}", sh_quote(dir));
+@@ -982,7 +1097,7 @@ fn tar_line<S: AsRef<str>>(dir: &str, names: impl Iterator<Item = S>) -> String
+     line + " 2>/dev/null"
+ }
+ 
+-/// The files `all` of `files`, all in the phone folder `dir`, cut into parts whose `tar` line
++/// The files `all` of `files`, all below the phone folder `dir`, cut into parts whose `tar` line
+ /// fits in [`LINE`] bytes (Android 6 refuses longer ones). A part holds at least one file.
+ fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'a [usize]> {
+     let head = tar_line::<&str>(dir, std::iter::empty()).len();
+@@ -991,8 +1106,8 @@ fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'
+     for (at, &i) in all.iter().enumerate() {
+         let name = files
+             .get(i)
+-            .and_then(|f| f.remote.rsplit_once('/'))
+-            .map_or("", |(_, n)| n);
++            .and_then(|f| name_below(dir, f.remote))
++            .unwrap_or_default();
+         let add = sh_quote(name).len().saturating_add(1);
+         if at > first && len.saturating_add(add) > LINE {
+             parts.extend(all.get(first..at));
+@@ -1820,6 +1935,122 @@ pub(crate) mod tests {
+         assert_eq!(fake.recvs.load(Ordering::Relaxed), 5);
+     }
+ 
++    /// Files of three folders, a name the same in each, one too big for a stream and one `tar` would
++    /// take for an option, and a place for each in `dir`.
++    fn apart(dir: &Path) -> (Vec<(String, Vec<u8>)>, Vec<PathBuf>) {
++        let files: Vec<(String, Vec<u8>)> = [
++            "Music/A/cover.jpg",
++            "Music/B/cover.jpg",
++            "Music/B/it's é.txt",
++            "Music/-C/cover.jpg",
++            "Notes/n.txt",
++        ]
++        .iter()
++        .enumerate()
++        .map(|(i, name)| (format!("/sdcard/{name}"), vec![i as u8 + 1; 10 + i]))
++        .chain([(
++            "/sdcard/Music/A/big.bin".into(),
++            vec![9; STREAM_MOST as usize + 1],
++        )])
++        .collect();
++        let to = (0..files.len())
++            .map(|i| dir.join(format!("one-{i}")))
++            .collect();
++        (files, to)
++    }
++
++    #[test]
++    fn small_files_of_many_folders_come_in_one_stream_each_to_its_own_place() {
++        use crate::phone::wire::fake::Tar;
++        let dir = tempfile::tempdir().unwrap();
++        let (files, to) = apart(dir.path());
++        let fake = fake_with(&files, Tar::Good);
++        let link = link(&fake);
++
++        let landed = link.pull_apart(SERIAL, &listed(&files), &to);
++
++        for (((remote, bytes), at), copy) in files.iter().zip(&to).zip(&landed) {
++            assert_eq!(&fs::read(at).unwrap(), bytes, "{remote}");
++            let sum = crate::backup::sha256(at).unwrap();
++            assert_eq!(copy.as_ref().unwrap().sum, sum, "{remote}");
++        }
++        assert_eq!(names_in(dir.path()).len(), files.len());
++        let lines = fake.lines.lock().unwrap();
++        let streams: Vec<&String> = lines.iter().filter(|l| l.starts_with("tar")).collect();
++        assert_eq!(
++            streams,
++            [
++                "tar -cf - -C '/sdcard' 'Music/A/cover.jpg' 'Music/B/cover.jpg' \
++                 'Music/B/it'\\''s é.txt' 'Music/-C/cover.jpg' 'Notes/n.txt' 2>/dev/null"
++            ]
++        );
++        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1);
++    }
++
++    #[test]
++    fn a_stream_of_many_folders_that_is_wrong_in_any_way_still_brings_each_file_whole() {
++        use crate::phone::wire::fake::Tar;
++        for tar in [
++            Tar::Missing,
++            Tar::Old,
++            Tar::Vanished,
++            Tar::CutMidFile,
++            Tar::NoEnd,
++            Tar::Extra,
++            Tar::Drop,
++            Tar::Renamed,
++            Tar::WrongSize,
++            Tar::WrongTime,
++            Tar::Escape,
++            Tar::Garbage,
++            Tar::Twice,
++            Tar::Link,
++        ] {
++            let top = tempfile::tempdir().unwrap();
++            let dir = top.path().join("in");
++            fs::create_dir(&dir).unwrap();
++            let (files, to) = apart(&dir);
++            let fake = fake_with(&files, tar);
++            let link = link(&fake);
++
++            link.pull_apart(SERIAL, &listed(&files), &to);
++
++            for ((remote, bytes), at) in files.iter().zip(&to) {
++                assert_eq!(&fs::read(at).unwrap(), bytes, "{tar:?}: {remote}");
++            }
++            assert_eq!(names_in(top.path()), ["in"], "{tar:?}");
++            assert_eq!(names_in(&dir).len(), files.len(), "{tar:?}");
++        }
++    }
++
++    #[test]
++    fn files_that_share_no_folder_or_are_few_are_not_streamed() {
++        let shared = |remotes: &[&str]| {
++            let files: Vec<Listed> = remotes
++                .iter()
++                .map(|remote| Listed {
++                    remote,
++                    size: 1,
++                    mtime: 0,
++                })
++                .collect();
++            let places = vec![Some(PathBuf::new()); files.len()];
++            stream_shared_folder(&files, &places)
++                .into_iter()
++                .map(|(dir, all)| (dir.to_string(), all))
++                .collect::<Vec<_>>()
++        };
++        assert!(shared(&[]).is_empty());
++        assert!(shared(&["/s/a/1", "/s/a/2", "/s/a/3"]).is_empty());
++        assert!(shared(&["/s/a/1", "/s/a/2", "/s/a/3", "/t/a/4"]).is_empty());
++        assert_eq!(
++            shared(&["/s/a/1", "/s/a/2", "/s/ab/3", "/s/a/c/4"]),
++            [("/s".to_string(), vec![0, 1, 2, 3])]
++        );
++        // The third would be an option to tar.
++        assert!(shared(&["/s/1", "/s/2", "/s/-x/3", "/s/4"]).is_empty());
++    }
++
+     #[test]
+     fn a_long_folder_of_small_files_is_streamed_in_lines_that_fit() {
+         let names: Vec<String> = (0..300)
+diff --git a/src/phone/mod.rs b/src/phone/mod.rs
+index a7ad96d..2cacfa3 100644
+--- a/src/phone/mod.rs
++++ b/src/phone/mod.rs
+@@ -44,7 +44,7 @@ pub use helper::{
+     Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
+ };
+ #[doc(hidden)]
+-pub use link::pull_listed_by_streams;
++pub use link::{pull_apart_by_streams, pull_listed_by_streams};
+ pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
+ #[cfg(feature = "fuzzing")]
+ #[doc(hidden)]
+diff --git a/src/phone/tar.rs b/src/phone/tar.rs
+index 28ffada..b520c3b 100644
+--- a/src/phone/tar.rs
++++ b/src/phone/tar.rs
+@@ -50,7 +50,7 @@
+ //!
+ //! So the app never goes by the Android version. Once per job it asks the phone's own `tar` for a
+ //! small test archive ([`probe_line`]): a file it can read, one it may not read, a name that is
+-//! not ASCII and one longer than 100 bytes, in the form a backup asks for them. Only a `tar`
++//! not ASCII, one longer than 100 bytes and one in a folder, in the form a backup asks for them. Only a `tar`
+ //! whose archive is right, and that leaves out the file it cannot read (or reads it, on a phone
+ //! where adb runs as root), is used. Even then each file whose data begins with a header or a
+ //! block of zeros is copied again alone ([`Reader::read_data`]), and every file is checked
+@@ -371,7 +371,7 @@ fn probe_dir() -> String {
+ 
+ /// The test archive's files, as (name, the word it holds on a line), and the one the shell
+ /// may not read.
+-const PROBE_FILES: [(&str, &str); 4] = [
++const PROBE_FILES: [(&str, &str); 5] = [
+     ("a", "ok"),
+     ("b", "no"),
+     ("é", "é"),
+@@ -379,11 +379,14 @@ const PROBE_FILES: [(&str, &str); 4] = [
+         "pb-long-name-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
+         "long",
+     ),
++    ("folder/f", "deep"),
+ ];
++/// The folder one of them is in.
++const PROBE_FOLDER: &str = "folder";
+ const PROBE_UNREADABLE: &str = "b";
+ 
+ /// The shell line that makes the test archive and sends it, as a backup's `tar` line does: with
+-/// `-C` and plain names. Its folder is made new and removed again only when it was made, even
++/// `-C` and names below that folder. Its folder is made new and removed again only when it was made, even
+ /// when the shell is cut off. The line's own error output goes to `/dev/null`, as the archive
+ /// comes on the same stream.
+ pub(crate) fn probe_line() -> String {
+@@ -395,7 +398,7 @@ pub(crate) fn probe_line() -> String {
+     let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
+     let dir = probe_dir();
+     format!(
+-        "exec 2>/dev/null; d={dir}; if mkdir $d; then trap 'rm -rf $d' EXIT; trap 'exit 1' HUP INT TERM PIPE; ( cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {} ); fi",
++        "exec 2>/dev/null; d={dir}; if mkdir $d; then trap 'rm -rf $d' EXIT; trap 'exit 1' HUP INT TERM PIPE; ( cd $d && mkdir {PROBE_FOLDER} && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {} ); fi",
+         made.join(" && "),
+         names.join(" "),
+     )
+diff --git a/tests/it/backup.rs b/tests/it/backup.rs
+index 22efe3d..62667d2 100644
+--- a/tests/it/backup.rs
++++ b/tests/it/backup.rs
+@@ -2,8 +2,8 @@
+ //! Verify, a password that seals the files, and the lists restore and the tools take from it.
+ 
+ use crate::common::{
+-    FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
+-    put, while_paused,
++    FOLDER, FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder,
++    personal_only, put, while_paused,
+ };
+ use phone_backup::backup::{
+     CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
+@@ -19,6 +19,7 @@ use phone_backup::phone::helper_version;
+ use phone_backup::restore::saved_apps;
+ use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
+ use serde_json::json;
++use std::collections::BTreeMap;
+ use std::fs;
+ use std::path::{Path, PathBuf};
+ 
+@@ -337,15 +338,15 @@ fn a_backup_never_writes_through_a_linked_folder() {
+ #[test]
+ fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
+     let phone = FakePhone::new();
+-    for dir in ["A", "B", "C"] {
+-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
++    for dir in ["/sdcard/A", "/sdcard/B", "/sdcard/C"] {
++        phone.put_folder(dir, "f.txt", "first", TIME);
+     }
+     let dest = folder();
+     let root = back_up(&phone, dest.path());
+-    for dir in ["A", "B", "C"] {
+-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second, longer", TIME + 60);
++    for dir in ["/sdcard/A", "/sdcard/B", "/sdcard/C"] {
++        phone.put_folder(dir, "f.txt", "second, longer", TIME + 60);
+     }
+-    // One pull per folder: A arrives whole, B is cut off by the unplug.
++    // One pull for each of these folders: A arrives whole, B is cut off by the unplug.
+     phone.unplug_after_pulls(1);
+ 
+     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
+@@ -464,8 +465,8 @@ fn cut_at_every_pull(cut: fn(&FakePhone, usize), why: JobError) {
+         was_cut
+     };
+ 
+-    // A pull for each of the four folders and one for the app.
+-    assert_eq!((0..).find(|&n| !cut_run(n)), Some(5));
++    // The five files, which come in one pull as their folders are small, then the app.
++    assert_eq!((0..).find(|&n| !cut_run(n)), Some(6));
+ }
+ 
+ /// The unfinished copies anywhere under `dir`, which walks pass over.
+@@ -520,8 +521,8 @@ fn a_protected_backup_seals_every_file() {
+ #[test]
+ fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
+     let phone = FakePhone::new();
+-    phone.put("/sdcard/A/a.txt", "first folder");
+-    phone.put("/sdcard/B/b.txt", "second folder");
++    phone.put_folder("/sdcard/A", "a.txt", "first folder", TIME);
++    phone.put_folder("/sdcard/B", "b.txt", "second folder", TIME);
+     phone.stop_after_pulls(1);
+     let dest = folder();
+ 
+@@ -534,7 +535,9 @@ fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
+         .map(|f| f.rel)
+         .filter(|r| r.contains("/files/"))
+         .collect();
+-    assert_eq!(saved, ["Pixel_FAKE0001/files/A/a.txt"]);
++    assert!(saved.contains(&"Pixel_FAKE0001/files/A/a.txt".to_string()));
++    assert!(saved.iter().all(|r| r.contains("/files/A/")), "{saved:?}");
++    assert_eq!(saved.len(), FOLDER);
+ }
+ 
+ #[test]
+@@ -2464,6 +2467,57 @@ fn picture_message_senders_are_saved_byte_for_byte_alike_with_or_without_the_hel
+     assert_eq!((helped.mms_programs(), alone.mms_programs()), (2, 2 + 4));
+ }
+ 
++/// The pictures a personal data backup of `phone` with three of them saves, by name.
++fn pictures_saved(phone: &FakePhone) -> BTreeMap<String, Vec<u8>> {
++    let long: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
++    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
++    phone.add_picture_message("+919900054321", TIME + 1, "Again", "IMG_0002.jpg", &long);
++    phone.add_picture_message("+919900054321", TIME + 2, "Nothing", "IMG_0003.jpg", b"");
++    let dest = folder();
++    let s = adb_backup(phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
++    assert!(
++        s.data.contains(&("Picture messages", Kept::Saved)),
++        "{:?}",
++        s.data
++    );
++    let entries = fs::read_dir(s.root.join("data/mms")).unwrap();
++    entries
++        .map(|e| e.unwrap())
++        .map(|e| {
++            let name = e.file_name().to_string_lossy().into_owned();
++            (name, fs::read(e.path()).unwrap())
++        })
++        .collect()
++}
++
++#[test]
++fn the_helper_sends_the_pictures_of_picture_messages_with_no_phone_program() {
++    let helped = FakePhone::with_helper();
++    let alone = FakePhone::new();
++
++    let (with, without) = (pictures_saved(&helped), pictures_saved(&alone));
++
++    assert_eq!(with, without);
++    assert!(with.len() >= 3, "{:?}", with.keys());
++    assert_eq!((helped.part_programs(), alone.part_programs()), (0, 3));
++}
++
++#[test]
++fn a_picture_the_helper_does_not_give_whole_is_read_on_the_phone() {
++    let older = FakePhone::with_helper();
++    older.helper_knows_no_parts();
++    let damaging = FakePhone::with_helper();
++    damaging.helper_damages_part(1);
++    let alone = FakePhone::new();
++
++    let want = pictures_saved(&alone);
++
++    assert_eq!(pictures_saved(&older), want);
++    assert_eq!(older.part_programs(), 3);
++    assert_eq!(pictures_saved(&damaging), want);
++    assert_eq!(damaging.part_programs(), 1);
++}
++
+ #[test]
+ fn without_the_helper_picture_message_senders_are_read_by_the_ids_listed() {
+     // No second listing of the ids: one that failed without a word gave no senders at all.
+@@ -2743,13 +2797,14 @@ fn a_file_transfer_backup_cut_short_keeps_checksums_sha256sum_passes_and_its_nam
+ #[test]
+ fn a_backup_cut_short_after_some_replaced_files_leaves_checksums_sha256sum_passes() {
+     let phone = FakePhone::new();
+-    for dir in ["A", "B", "C", "D"] {
+-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
++    let dirs = ["/sdcard/A", "/sdcard/B", "/sdcard/C", "/sdcard/D"];
++    for dir in dirs {
++        phone.put_folder(dir, "f.txt", "first", TIME);
+     }
+     let dest = folder();
+     let root = back_up(&phone, dest.path());
+-    for dir in ["A", "B", "C", "D"] {
+-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
++    for dir in dirs {
++        phone.put_folder(dir, "f.txt", "second", TIME + 60);
+     }
+     // Two folders' files arrive, then the cable is pulled.
+     phone.unplug_after_pulls(2);
+@@ -3263,8 +3318,8 @@ fn a_paused_backup_goes_on_when_the_same_phone_is_plugged_back_in() {
+ #[test]
+ fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
+     let phone = FakePhone::new();
+-    phone.put("/sdcard/DCIM/a.jpg", "old a");
+-    phone.put("/sdcard/Docs/b.txt", "old b");
++    phone.put_folder("/sdcard/DCIM", "a.jpg", "old a", TIME);
++    phone.put_folder("/sdcard/Docs", "b.txt", "old b", TIME);
+     let dest = folder();
+     let cancel = Cancel::new();
+     let report = |m: Msg| {
+@@ -3278,8 +3333,8 @@ fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
+         |_| {
+             let other = FakePhone::new();
+             other.set_android_id("a1b2c3d4e5f60002");
+-            other.put("/sdcard/DCIM/a.jpg", "new a");
+-            other.put("/sdcard/Docs/b.txt", "new b");
++            other.put_folder("/sdcard/DCIM", "a.jpg", "new a", TIME);
++            other.put_folder("/sdcard/Docs", "b.txt", "new b", TIME);
+             phone.swap_with(&other);
+         },
+         || adb_backup(&phone, "Pixel", dest.path(), files_only(), &report),
+diff --git a/tests/it/common/fake_helper.rs b/tests/it/common/fake_helper.rs
+index ba32539..34de9c3 100644
+--- a/tests/it/common/fake_helper.rs
++++ b/tests/it/common/fake_helper.rs
+@@ -10,6 +10,8 @@
+ 
+ use phone_backup::phone::SMS_APP;
+ use serde_json::{Map, Value, json};
++use sha2::{Digest, Sha256};
++use std::collections::BTreeMap;
+ use std::io::{BufRead, BufReader, Write};
+ use std::net::TcpListener;
+ use std::sync::{Arc, Mutex, MutexGuard};
+@@ -99,6 +101,12 @@ pub struct Personal {
+     /// Picture messages (numbered from 1) the phone hides from the helper, as Android can hide
+     /// rows from an app; `content query` still lists them.
+     pub hidden_mms: Vec<usize>,
++    /// The files of picture message parts, by part id, where a transcript gives them.
++    part_files: BTreeMap<usize, Vec<u8>>,
++    /// The helper is an older one, from before it could read picture message parts.
++    pub knows_no_parts: bool,
++    /// The helper sends this picture message part with a byte changed on the way.
++    pub damages_part: Option<usize>,
+     pub role: Role,
+ }
+ 
+@@ -256,6 +264,12 @@ impl Personal {
+             mms,
+             about: Some(json!({"app": phone["app"], "sdk": phone["sdk"], "perms": phone["perms"]})),
+             zone: phone["zone"].as_str().map(str::to_string),
++            part_files: phone["part_files"]
++                .as_object()
++                .into_iter()
++                .flatten()
++                .map(|(id, file)| (id.parse().unwrap(), from_base64(file.as_str().unwrap())))
++                .collect(),
+             role: Role {
+                 holder,
+                 answer: s(phone, "sms_role_request"),
+@@ -408,9 +422,11 @@ impl Personal {
+ 
+     /// The bytes of picture message part `id`, as `content read` prints them.
+     pub fn part_bytes(&self, id: usize) -> Option<Vec<u8>> {
+-        self.parts()
+-            .find(|(n, ..)| *n == id)
+-            .map(|(.., p)| p.bytes.clone())
++        let there = self.parts().find(|(n, ..)| *n == id);
++        there
++            .map(|(.., p)| &p.bytes)
++            .or_else(|| self.part_files.get(&id))
++            .cloned()
+     }
+ 
+     /// Every part as (part id, message id, part), numbered from 1 in order.
+@@ -532,6 +548,46 @@ fn field(item: &Value, key: &str) -> String {
+         .unwrap_or_default()
+ }
+ 
++const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
++
++/// `bytes` as Base64 text, as the helper writes them.
++fn to_base64(bytes: &[u8]) -> String {
++    let mut out = String::new();
++    for three in bytes.chunks(3) {
++        let bits = (0..3).fold(0u32, |all, i| {
++            all << 8 | u32::from(three.get(i).copied().unwrap_or(0))
++        });
++        for i in 0..4 {
++            out.push(match i <= three.len() {
++                true => BASE64[(bits >> (18 - 6 * i) & 63) as usize] as char,
++                false => '=',
++            });
++        }
++    }
++    out
++}
++
++/// The bytes of the Base64 `text` of a transcript.
++fn from_base64(text: &str) -> Vec<u8> {
++    let mut out = Vec::new();
++    let (mut bits, mut held) = (0u32, 0);
++    for letter in text.bytes().filter(|b| *b != b'=') {
++        let value = BASE64.iter().position(|b| *b == letter).expect("Base64");
++        bits = bits << 6 | value as u32;
++        held += 6;
++        if held >= 8 {
++            held -= 8;
++            out.push((bits >> held) as u8);
++        }
++    }
++    out
++}
++
++fn sha256_hex(bytes: &[u8]) -> String {
++    let sum = Sha256::digest(bytes);
++    sum.iter().map(|b| format!("{b:02x}")).collect()
++}
++
+ /// The `keys` of `item` that it has, as text.
+ fn fields(item: &Value, keys: &[&str]) -> Map<String, Value> {
+     keys.iter()
+@@ -854,6 +910,27 @@ fn answers(
+             }
+             None => error("unknown_kind"),
+         },
++        "read_part" if !personal.knows_no_parts => {
++            let part = request["part"].as_u64().map(|n| n as usize);
++            let Some(mut bytes) = part.and_then(|part| personal.part_bytes(part)) else {
++                return error("query_failed");
++            };
++            let (size, sum) = (bytes.len(), sha256_hex(&bytes));
++            if personal.damages_part == part
++                && let Some(byte) = bytes.first_mut()
++            {
++                *byte ^= 1;
++            }
++            let mut lines: Vec<Value> = bytes
++                .chunks(48 * 1024)
++                .map(|chunk| with_id(id, json!({"data": to_base64(chunk)})))
++                .collect();
++            lines.push(with_id(
++                id,
++                json!({"end": true, "size": size, "sha256": sum}),
++            ));
++            lines
++        }
+         "insert" => {
+             let kind = request["kind"].as_str().unwrap_or("");
+             // Android drops messages from any app but the messages app while saying they were added.
+diff --git a/tests/it/common/fake_phone.rs b/tests/it/common/fake_phone.rs
+index 7a406b8..410f3d8 100644
+--- a/tests/it/common/fake_phone.rs
++++ b/tests/it/common/fake_phone.rs
+@@ -9,7 +9,7 @@ use phone_backup::backup::sha256;
+ use phone_backup::job::{Cancel, JobError};
+ use phone_backup::phone::{
+     Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
+-    helper_version, pull_listed_by_streams,
++    helper_version, pull_apart_by_streams, pull_listed_by_streams,
+ };
+ use serde_json::{Value, json};
+ use sha2::{Digest, Sha256};
+@@ -27,6 +27,10 @@ pub const ID_FILE: &str = "/sdcard/.phone-backup-id";
+ /// The time `put` gives a file, in Unix seconds.
+ pub const TIME: i64 = 1_700_000_000;
+ 
++/// Files enough in one folder that a backup copies them in a pull of their own, and not with those
++/// of other folders.
++pub const FOLDER: usize = 50;
++
+ /// Free space the phone reports, in bytes.
+ const FREE: u64 = 64 << 30;
+ 
+@@ -83,6 +87,8 @@ struct State {
+     claimed: BTreeMap<String, u64>,
+     /// `content` programs started on the phone to read picture messages.
+     mms_programs: usize,
++    /// Picture message parts read by a program on the phone (`content read`).
++    part_programs: usize,
+     /// Times the helper app was started.
+     helpers: usize,
+     /// The helper app left on the phone: its versionCode, and whether it still has its
+@@ -659,6 +665,15 @@ impl FakePhone {
+             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+     }
+ 
++    /// Fills the phone folder `dir` with [`FOLDER`] files that hold `bytes`, last changed at
++    /// `mtime`: the file `name` and others beside it.
++    pub fn put_folder(&self, dir: &str, name: &str, bytes: &str, mtime: i64) {
++        self.put_at(&format!("{dir}/{name}"), bytes, mtime);
++        for i in 1..FOLDER {
++            self.put_at(&format!("{dir}/more {i}.txt"), bytes, mtime);
++        }
++    }
++
+     /// Installs an app with its installer files `(name, contents)`.
+     pub fn add_app(&self, package: &str, apks: &[(&str, &str)]) {
+         let mut s = self.state();
+@@ -890,6 +905,21 @@ impl FakePhone {
+         self.state().mms_programs
+     }
+ 
++    /// The helper is an older one, which cannot read picture message parts.
++    pub fn helper_knows_no_parts(&self) {
++        self.personal().knows_no_parts = true;
++    }
++
++    /// The helper sends picture message part `id` with a byte changed on the way.
++    pub fn helper_damages_part(&self, id: usize) {
++        self.personal().damages_part = Some(id);
++    }
++
++    /// Picture message parts read by a program on the phone (`content read`), not the helper.
++    pub fn part_programs(&self) -> usize {
++        self.state().part_programs
++    }
++
+     /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
+     pub fn push_only(&self) {
+         self.state().push_only = true;
+@@ -1226,6 +1256,7 @@ impl Device for FakePhone {
+         if self.state().gone {
+             return Vec::new();
+         }
++        self.state().part_programs += 1;
+         let id = line
+             .split("content://mms/part/")
+             .nth(1)
+@@ -1283,24 +1314,13 @@ impl Device for FakePhone {
+     }
+ 
+     fn pull(&self, remotes: &[&str], to: &Path) {
+-        self.copy_out(remotes, to);
++        self.copy_out(remotes, &places(remotes, to));
+     }
+ 
+     /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
+     /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
+     fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
+-        self.copy_out(remotes, to)
+-            .into_iter()
+-            .map(|whole| {
+-                let at = whole?;
+-                let sum = sha256(&at).expect("hash a pulled file");
+-                let file = fs::File::options()
+-                    .write(true)
+-                    .open(&at)
+-                    .expect("open a pulled file");
+-                Some(Landed { file, sum })
+-            })
+-            .collect()
++        self.landed(remotes, &places(remotes, to))
+     }
+ 
+     /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
+@@ -1308,33 +1328,23 @@ impl Device for FakePhone {
+     /// alone. A phone set up to cut, stop or change a pull copies every file alone, as before.
+     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
+         let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+-        let streams = {
+-            let s = self.state();
+-            !s.gone
+-                && !s.stopped
+-                && s.cut.is_none()
+-                && remotes
+-                    .iter()
+-                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
+-        };
+-        if !streams {
+-            return self.pull_landed(&remotes, to);
+-        }
+-        let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
+-            let mut s = self.state();
+-            s.streams += 1;
+-            let changed = std::mem::take(&mut s.before_stream);
+-            s.files.extend(changed);
+-            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
+-        });
+-        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
+-        if !rest.is_empty() {
+-            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+-            for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
+-                landed[i] = copy;
+-            }
++        let to_each = places(&remotes, to);
++        self.streamed(files, &to_each, |open| {
++            pull_listed_by_streams(files, to, open)
++        })
++    }
++
++    /// The same for files of any folders, each to its own path. A pull to be cut is cut between two
++    /// files: each counts as a pull.
++    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
++        if self.state().cut.is_some() {
++            return files
++                .iter()
++                .zip(to)
++                .flat_map(|(file, at)| self.landed(&[file.remote], std::slice::from_ref(at)))
++                .collect();
+         }
+-        landed
++        self.streamed(files, to, |open| pull_apart_by_streams(files, to, open))
+     }
+ 
+     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
+@@ -1446,7 +1456,7 @@ impl FakePhone {
+     /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
+     /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
+     /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
+-    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
++    fn copy_out(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<PathBuf>> {
+         let mut s = self.state();
+         if s.gone || s.stopped {
+             return remotes.iter().map(|_| None).collect();
+@@ -1454,7 +1464,7 @@ impl FakePhone {
+         s.pulls += 1;
+         let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
+         let mut whole = Vec::with_capacity(remotes.len());
+-        for remote in remotes {
++        for (remote, at) in remotes.iter().zip(to) {
+             let Some((bytes, mtime)) = s.files.get(*remote) else {
+                 whole.push(None);
+                 continue;
+@@ -1464,13 +1474,9 @@ impl FakePhone {
+                 true => &bytes[..bytes.len() / 2],
+                 false => &bytes[..],
+             };
+-            let at = match remotes {
+-                [_] if !to.is_dir() => to.to_path_buf(),
+-                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
+-            };
+-            fs::write(&at, bytes).expect("write a pulled file");
+-            set_time(&at, *mtime);
+-            whole.push((!half).then_some(at));
++            fs::write(at, bytes).expect("write a pulled file");
++            set_time(at, *mtime);
++            whole.push((!half).then(|| at.clone()));
+         }
+         for remote in remotes {
+             if let Some(file) = s.during_pull.remove(*remote) {
+@@ -1484,6 +1490,76 @@ impl FakePhone {
+         }
+         whole
+     }
++
++    /// Copies `remotes` to the paths `to`: each whole copy with the SHA-256 of its bytes.
++    fn landed(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<Landed>> {
++        self.copy_out(remotes, to)
++            .into_iter()
++            .map(|whole| {
++                let at = whole?;
++                let sum = sha256(&at).expect("hash a pulled file");
++                let file = fs::File::options()
++                    .write(true)
++                    .open(&at)
++                    .expect("open a pulled file");
++                Some(Landed { file, sum })
++            })
++            .collect()
++    }
++
++    /// Copies `files` to the paths `to` by the `streams` made for them, given the phone's `tar`,
++    /// and the rest alone. A phone set up to cut, stop or change a pull has no streams.
++    fn streamed(
++        &self,
++        files: &[Listed<'_>],
++        to: &[PathBuf],
++        streams: impl FnOnce(&mut Tar<'_>) -> Vec<Option<Landed>>,
++    ) -> Vec<Option<Landed>> {
++        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
++        let as_usual = {
++            let s = self.state();
++            !s.gone
++                && !s.stopped
++                && s.cut.is_none()
++                && remotes
++                    .iter()
++                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
++        };
++        if !as_usual {
++            return self.landed(&remotes, to);
++        }
++        let mut landed = streams(&mut |dir, names| {
++            let mut s = self.state();
++            s.streams += 1;
++            let changed = std::mem::take(&mut s.before_stream);
++            s.files.extend(changed);
++            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
++        });
++        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
++        if !rest.is_empty() {
++            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
++            let places: Vec<PathBuf> = rest.iter().map(|&i| to[i].clone()).collect();
++            for (i, copy) in rest.into_iter().zip(self.landed(&alone, &places)) {
++                landed[i] = copy;
++            }
++        }
++        landed
++    }
++}
++
++/// What the phone's `tar` sends for some names below a folder.
++type Tar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn std::io::Read>> + 'a;
++
++/// Where adb puts each of `remotes`: one file at `to` when that is no folder, else each in the
++/// folder `to` under its own name.
++fn places(remotes: &[&str], to: &Path) -> Vec<PathBuf> {
++    match remotes {
++        [_] if !to.is_dir() => vec![to.to_path_buf()],
++        _ => remotes
++            .iter()
++            .map(|r| to.join(r.rsplit('/').next().unwrap_or(r)))
++            .collect(),
++    }
+ }
+ 
+ /// What `tar -cf - -C dir names...` sends from the phone's `files`: a ustar entry for each name
+diff --git a/tests/it/common/mod.rs b/tests/it/common/mod.rs
+index b0ab6b3..3f6fb9f 100644
+--- a/tests/it/common/mod.rs
++++ b/tests/it/common/mod.rs
+@@ -8,7 +8,7 @@ mod fake_phone;
+ 
+ pub use fake_helper::{Asked, Personal, serve};
+ pub use fake_mtp::FakeMtp;
+-pub use fake_phone::{FakePhone, ID_FILE, TIME};
++pub use fake_phone::{FOLDER, FakePhone, ID_FILE, TIME};
+ 
+ use phone_backup::backup::{PHONE_ID, Pick, adb_backup};
+ use std::fs;
+diff --git a/tests/it/data/helper-protocol/README.md b/tests/it/data/helper-protocol/README.md
+index ba7bcfb..6a744fb 100644
+--- a/tests/it/data/helper-protocol/README.md
++++ b/tests/it/data/helper-protocol/README.md
+@@ -19,7 +19,8 @@ One object a line, each with one key:
+   `sms_role_request` the answer to the PC's last request to become it (`""` when
+   left out). `zone` is the phone's time zone (`UTC` when left out). `contacts`,
+   `calllog`, `calendar`, `sms` and `mms` are the items the phone lists, as the
+-  helper sends them.
++  helper sends them. `part_files` holds the files of picture messages as Base64
++  text, by part id.
+ - `{"send": ...}` is a line the PC sends: an object, or text sent as it is.
+ - `{"get": {...}}` is the next line the helper must answer, compared as JSON.
+ - `{"closed": true}` says the helper closes the connection here; it ends the file.
+diff --git a/tests/it/data/helper-protocol/read-part.jsonl b/tests/it/data/helper-protocol/read-part.jsonl
+new file mode 100644
+index 0000000..537ba2c
+--- /dev/null
++++ b/tests/it/data/helper-protocol/read-part.jsonl
+@@ -0,0 +1,14 @@
++{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "part_files": {"2": "/9j/4CBhIHNtYWxsIHBpY3R1cmUK", "3": ""}}}
++{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
++{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
++{"send": {"id": "part-0", "op": "read_part", "part": 2}}
++{"get": {"id": "part-0", "data": "/9j/4CBhIHNtYWxsIHBpY3R1cmUK"}}
++{"get": {"id": "part-0", "end": true, "size": 21, "sha256": "d7e588515d3c97b47ee22733d62f9afd40309873d463232414575cc7e67a3162"}}
++{"send": {"id": "part-1", "op": "read_part", "part": 3}}
++{"get": {"id": "part-1", "end": true, "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
++{"send": {"id": "part-2", "op": "read_part", "part": 9}}
++{"get": {"id": "part-2", "ok": false, "error": "query_failed"}}
++{"send": {"id": "part-3", "op": "read_part"}}
++{"get": {"id": "part-3", "ok": false, "error": "query_failed"}}
++{"send": {"id": 2, "op": "bye"}}
++{"get": {"id": 2, "ok": true}}
+diff --git a/tests/it/library.rs b/tests/it/library.rs
+index be6ecd6..ae12294 100644
+--- a/tests/it/library.rs
++++ b/tests/it/library.rs
+@@ -1,6 +1,6 @@
+ //! Saved backups as a whole: passwords, archives and merging working together on real folders.
+ 
+-use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
++use crate::common::{FOLDER, FakePhone, TIME, back_up, files_only, folder, put};
+ use phone_backup::backup::adb_backup;
+ use phone_backup::backup::{update_sums, verify};
+ use phone_backup::job::JobError;
+@@ -455,12 +455,13 @@ fn named_files(dir: &Path, name: &str) -> Vec<PathBuf> {
+ fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
+     let dest = folder();
+     let phone = FakePhone::new();
+-    for dir in ["A", "B", "C"] {
+-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
++    let dirs = ["/sdcard/A", "/sdcard/B", "/sdcard/C"];
++    for dir in dirs {
++        phone.put_folder(dir, "f.txt", "first", TIME);
+     }
+     let root = back_up(&phone, dest.path());
+-    for dir in ["A", "B", "C"] {
+-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
++    for dir in dirs {
++        phone.put_folder(dir, "f.txt", "second", TIME + 60);
+     }
+     phone.unplug_after_pulls(1);
+ 
+@@ -470,7 +471,7 @@ fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
+     let after_cut = runs(&root);
+     assert_eq!(after_cut.len(), 2);
+     assert!(!after_cut[1].finished);
+-    assert_eq!(after_cut[1].replaced.len(), 1, "{:?}", after_cut[1]);
++    assert_eq!(after_cut[1].replaced.len(), FOLDER, "{:?}", after_cut[1]);
+     // Its record is whole on the drive, and its log is gone.
+     assert_eq!(named_files(&root.join(HISTORY), "run.json").len(), 2);
+     assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
+@@ -483,7 +484,7 @@ fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
+     assert_eq!(all.len(), 3);
+     assert_eq!(all[..2], after_cut[..]);
+     assert!(all[2].finished && all[2].seq > all[1].seq, "{all:?}");
+-    assert_eq!(all[2].replaced.len(), 2, "{:?}", all[2]);
++    assert_eq!(all[2].replaced.len(), 2 * FOLDER, "{:?}", all[2]);
+     assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
+     assert!(verify(&root, &|_| {}).unwrap().starts_with("All "));
+     let first = file_as_of(&root, Some(&all[0].name), "files/B/f.txt")
