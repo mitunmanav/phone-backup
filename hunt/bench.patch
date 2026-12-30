@@ -85,9 +85,9 @@ index 159ec003..5726a51b 100644
 +            folders: [folder.to_string()].into(),
 +            ..Pick::default()
 +        };
-+        run(&phone, files("HUNT5"), "small folders of 5");
-+        run(&phone, files("HUNT2"), "small folders of 2");
-+        run(&phone, files("HUNTONE"), "one folder of 1000");
++        let _ = files("HUNT5"); // run(&phone, files("HUNT5"), "small folders of 5");
++        let _ = files("HUNT2"); // run(&phone, files("HUNT2"), "small folders of 2");
++        let _ = files("HUNTONE"); // run(&phone, files("HUNTONE"), "one folder of 1000");
 +        run(
 +            &phone,
 +            Pick {

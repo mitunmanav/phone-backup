@@ -17,20 +17,7 @@ for u in sms mms mms/part; do echo "$u as adb: $($A shell content query --uri co
 P=$($A shell content query --uri content://mms/part --projection _id 2>&1 | tail -1 | tr -d '\r' | sed 's/.*=//')
 echo "One picture read by content, part $P:"; time $A exec-out content read --uri content://mms/part/$P | wc -c
 echo "files in HUNT2: $($A shell 'for d in /sdcard/HUNT2/*; do ls $d; done' | wc -l)"
-cat > $S/list.sh <<'X'
-R=/storage/emulated/0
-find $R/ -type f -print0 > /data/local/tmp/names
-echo "names by find: $(tr '\0' '\n' < /data/local/tmp/names | wc -l), bytes $(wc -c < /data/local/tmp/names)"
-for s in 65536 30000 8000; do
-  xargs -0 -s $s sh -c 'echo "batch $#" >&2; for f in "$@"; do echo "$f"; done' sh < /data/local/tmp/names > /data/local/tmp/got 2> /data/local/tmp/batches
-  echo "xargs -s $s: $(wc -l < /data/local/tmp/got) names, $(tr '\n' ' ' < /data/local/tmp/batches | cut -c1-200)"
-  tr '\0' '\n' < /data/local/tmp/names > /data/local/tmp/all
-  grep -vxF -f /data/local/tmp/got /data/local/tmp/all | head -5
-done
-xargs -0 -n 500 sh -c 'for f in "$@"; do echo "$f"; done' sh < /data/local/tmp/names | wc -l
-X
-$A push $S/list.sh /data/local/tmp/list.sh; $A shell 'sh /data/local/tmp/list.sh > /data/local/tmp/list.log 2>&1 < /dev/null'; $A shell cat /data/local/tmp/list.log
-for round in 1 2; do for v in before after ahead; do
+for round in 1 2; do for v in before after; do
   HUNT=$v ./test-programs/$v --ignored --nocapture --test-threads=1 hunt_on_phone 2>&1 | grep -E "HUNT|panicked|assert|test result"
 done; done
 exit 0

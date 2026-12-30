@@ -53,8 +53,6 @@ jobs:
           one before
           git apply hunt/wins.patch
           one after
-          git apply hunt/ahead.patch
-          one ahead
           ls -l test-programs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -72,13 +70,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        api-level: [34, 23]
+        api-level: [34]
         include:
           - api-level: 34
             arch: x86_64
-          # The 64-bit Android 6 image crashes apps on these runners ("Unexpected CPU variant").
-          - api-level: 23
-            arch: x86
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
