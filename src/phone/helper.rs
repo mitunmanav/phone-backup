@@ -1121,8 +1121,15 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             plain: 0,
         };
     };
-    let old_rows = crate::export::records(&old, keys);
     let helper_text = text_rows(&items, keys);
+    if old == helper_text {
+        return Fuller {
+            text: helper_text,
+            json: Some(json_list(&items)),
+            plain: 0,
+        };
+    }
+    let old_rows = crate::export::records(&old, keys);
     let helper_rows = crate::export::records(&helper_text, keys);
     // A message or call that came in while the backup ran is newer than all `old` gave.
     let date_at = keys.iter().position(|k| *k == "date");
@@ -1246,6 +1253,54 @@ fn list_all<W: Write, R: Wire>(conn: &mut Conn<W, R>, kind: &str) -> Result<Vec<
             None => return Err(Failure::Lost),
         }
     }
+}
+
+/// True when `text` is exactly what [`text_rows`] writes for `items`, compared as it goes
+/// so no second copy of a huge data file is made.
+pub(crate) fn text_rows_equal(items: &[Value], keys: &[&str], text: &str) -> bool {
+    let mut rest = text;
+    for (n, item) in items.iter().enumerate() {
+        let Some(after) = rest.strip_prefix("Row: ") else {
+            return false;
+        };
+        let digits = after
+            .len()
+            .saturating_sub(after.trim_start_matches(|c: char| c.is_ascii_digit()).len());
+        let Some((number, after)) = after.split_at_checked(digits) else {
+            return false;
+        };
+        if number.parse::<usize>() != Ok(n) {
+            return false;
+        }
+        let Some(after) = after.strip_prefix(' ') else {
+            return false;
+        };
+        rest = after;
+        for (i, key) in keys.iter().enumerate() {
+            if i > 0 {
+                let Some(after) = rest.strip_prefix(", ") else {
+                    return false;
+                };
+                rest = after;
+            }
+            let Some(after) = rest.strip_prefix(key) else {
+                return false;
+            };
+            let Some(after) = after.strip_prefix('=') else {
+                return false;
+            };
+            let value = item[*key].as_str().unwrap_or("NULL");
+            let Some(after) = after.strip_prefix(value) else {
+                return false;
+            };
+            rest = after;
+        }
+        let Some(after) = rest.strip_prefix('\n') else {
+            return false;
+        };
+        rest = after;
+    }
+    rest.is_empty()
 }
 
 /// The helper's rows in the text form `content query` prints.
@@ -1977,6 +2032,28 @@ mod tests {
             (json, saved.plain),
             (json!([{"a":"1","c":"","b":"x"},{"a":"1"},{"a":"2"}]), 2)
         );
+    }
+
+    #[test]
+    fn text_rows_equal_agrees_with_text_rows() {
+        let values = items(json!([
+            {"a":"1","b":"hi"},
+            {"a":"two","b":"line\nnext"},
+            {"a":"NULL","b":"x, b=y"},
+            {"a":null}
+        ]))
+        .unwrap();
+        let keys = ["a", "b"];
+        let text = text_rows(&values, &keys);
+
+        assert!(text_rows_equal(&values, &keys, &text));
+        assert!(!text_rows_equal(&values, &keys, &format!("{text}x")));
+        assert!(!text_rows_equal(&values[..3], &keys, &text));
+        assert!(!text_rows_equal(
+            &values,
+            &keys,
+            &text.replace('\n', "\r\n")
+        ));
     }
 
     #[test]
