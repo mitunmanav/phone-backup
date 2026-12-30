@@ -17,19 +17,61 @@ use std::path::{Path, PathBuf};
 /// The start of `saved_apps`' error for a folder with no saved apps.
 pub(super) const NO_APPS: &str = "This folder has no saved apps.";
 
-/// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
-/// Links and junctions are left alone: an installer is only ever taken from the backup itself.
-pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
+/// What scanning a folder found: saved apps as (package, its APK files), app folders that
+/// could not be read, as (package, folder, error), why the apps folder itself could not be
+/// read, and the folder it read.
+struct ScannedApps {
+    packages: Vec<(String, Vec<PathBuf>)>,
+    unreadable: Vec<(String, PathBuf, std::io::Error)>,
+    root_error: Option<String>,
+    apps_dir: PathBuf,
+}
+
+/// Lists the saved apps under the backup folder or its `apps` folder, and the app folders that
+/// could not be read.
+fn scan_apps(folder: &Path) -> Result<ScannedApps, String> {
     let inner = folder.at(&BackupRel::fixed("apps"));
-    let apps = match fs::symlink_metadata(&inner) {
-        Ok(m) if m.is_dir() => inner,
-        _ => folder.to_path_buf(),
+    let has_apps_dir = fs::symlink_metadata(&inner).is_ok_and(|m| m.is_dir());
+    let apps = if has_apps_dir {
+        inner
+    } else {
+        folder.to_path_buf()
     };
     if let Err(e) = fs::read_dir(&apps) {
-        return Err(format!("Cannot open {}: {e}", apps.display()));
+        let err = format!("Cannot open {}: {e}", apps.display());
+        return if has_apps_dir {
+            Ok(ScannedApps {
+                packages: Vec::new(),
+                unreadable: Vec::new(),
+                root_error: Some(err),
+                apps_dir: apps,
+            })
+        } else {
+            Err(err)
+        };
     }
-    // Only `<package>/<file>`: deeper folders are not part of a saved app.
-    let found = walk(&apps, |rel| rel.contains('/'));
+    // Only `<package>/<file>`: deeper folders are not part of a saved app. When given a backup
+    // root without an `apps` folder, skip its other backup folders (but not when `apps` itself
+    // was picked, where a package name may start with `storage_`).
+    let skip_backup_dirs = !has_apps_dir
+        && folder
+            .file_name()
+            .is_none_or(|n| !n.eq_ignore_ascii_case("apps"))
+        && (crate::library::is_ours(folder)
+            || [
+                BackupRel::fixed("files"),
+                BackupRel::fixed("data"),
+                BackupRel::fixed("history"),
+            ]
+            .iter()
+            .any(|d| fs::symlink_metadata(folder.at(d)).is_ok_and(|m| m.is_dir())));
+    let found = walk(&apps, |rel| {
+        rel.contains('/')
+            || (skip_backup_dirs
+                && (matches!(rel, "files" | "data" | "history")
+                    || rel.starts_with("sdcard_")
+                    || rel.starts_with("storage_")))
+    });
     let mut by_package: BTreeMap<String, Vec<PathBuf>> = BTreeMap::new();
     for f in found.files {
         let Some((pkg, _)) = f.rel.split_once('/') else {
@@ -43,11 +85,71 @@ pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> 
             by_package.entry(pkg.to_string()).or_default().push(f.path);
         }
     }
+    let mut root_error = None;
+    let mut unreadable: BTreeMap<String, (PathBuf, std::io::Error)> = BTreeMap::new();
+    for (path, e) in found.errors {
+        let rel = match path.strip_prefix(&apps) {
+            Ok(rel) => rel,
+            Err(_) => {
+                root_error.get_or_insert_with(|| format!("Cannot read {}: {e}", path.display()));
+                continue;
+            }
+        };
+        let Some(pkg) = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        else {
+            root_error.get_or_insert_with(|| format!("Cannot read {}: {e}", path.display()));
+            continue;
+        };
+        if is_helper(&pkg) {
+            continue;
+        }
+        let dir = BackupRel::new(&pkg)
+            .map(|r| apps.at(&r))
+            .unwrap_or_else(|| {
+                path.parent()
+                    .map_or_else(|| path.clone(), Path::to_path_buf)
+            });
+        unreadable.entry(pkg).or_insert((dir, e));
+    }
+    // A package folder that could not be read whole may be missing pieces: leave it out.
+    for pkg in unreadable.keys() {
+        by_package.remove(pkg);
+    }
     let packages: Vec<(String, Vec<PathBuf>)> = by_package.into_iter().collect();
-    if packages.is_empty() {
+    let unreadable: Vec<(String, PathBuf, std::io::Error)> = unreadable
+        .into_iter()
+        .map(|(pkg, (dir, e))| (pkg, dir, e))
+        .collect();
+    if packages.is_empty() && unreadable.is_empty() && root_error.is_none() {
         return Err(format!(
             "{NO_APPS} Choose the phone's backup folder, the one that holds the apps folder."
         ));
+    }
+    Ok(ScannedApps {
+        packages,
+        unreadable,
+        root_error,
+        apps_dir: apps,
+    })
+}
+
+/// (package, its APK files) for each app saved under the backup folder or its `apps` folder.
+/// Links and junctions are left alone: an installer is only ever taken from the backup itself.
+pub fn saved_apps(folder: &Path) -> Result<Vec<(String, Vec<PathBuf>)>, String> {
+    let ScannedApps {
+        packages,
+        unreadable,
+        root_error,
+        ..
+    } = scan_apps(folder)?;
+    if let Some(e) = root_error {
+        return Err(e);
+    }
+    if let Some((_, path, e)) = unreadable.first() {
+        return Err(format!("Cannot read {}: {e}", path.display()));
     }
     Ok(packages)
 }
@@ -158,6 +260,23 @@ fn missing_piece_line(names: &[String]) -> Option<String> {
     ))
 }
 
+/// The line for apps left out because their folder in the backup could not be read, or None.
+fn unreadable_line(apps: &[(String, PathBuf, std::io::Error)]) -> Option<String> {
+    let (n, their) = match apps.len() {
+        0 => return None,
+        1 => ("1 app".to_string(), "its folder"),
+        n => (format!("{} apps", count(n)), "their folders"),
+    };
+    let names: Vec<String> = apps
+        .iter()
+        .map(|(pkg, _, e)| format!("{pkg} ({e})"))
+        .collect();
+    Some(format!(
+        "Left out {n} because {their} in the backup could not be read: {}. Check the drive, then restore again.",
+        names.join(", ")
+    ))
+}
+
 /// Lists every app of the phone's main user, then an end line, so a list cut short shows; a
 /// list that failed says so. An app only in a work profile is not there for the user. A phone
 /// whose `pm` does not take `--user` lists every app.
@@ -191,14 +310,31 @@ pub fn restore_apps(
     check: bool,
     report: &dyn Fn(Msg),
 ) -> Result<(String, usize), String> {
-    let mut packages = saved_apps(folder)?;
+    let ScannedApps {
+        mut packages,
+        mut unreadable,
+        mut root_error,
+        apps_dir,
+    } = scan_apps(folder)?;
     let mut unfit = Vec::new();
     if let Some(o) = only {
         (packages, unfit) = only_in(packages, o);
+        unreadable.retain(|(_, dir, _)| o.iter().any(|p| p.starts_with(dir)));
+        if !o.iter().any(|p| p.starts_with(&apps_dir)) {
+            root_error = None;
+        }
         // None of the picked files is an app: there is nothing to say about apps.
-        if packages.is_empty() && unfit.is_empty() {
+        if packages.is_empty() && unfit.is_empty() && unreadable.is_empty() && root_error.is_none()
+        {
             return Ok((String::new(), 0));
         }
+    }
+    if packages.is_empty()
+        && unfit.is_empty()
+        && unreadable.is_empty()
+        && let Some(err) = &root_error
+    {
+        return Ok((format!("Apps: {err}"), 1));
     }
     if let Some(root) = first_locked(packages.iter().flat_map(|p| &p.1).map(PathBuf::as_path)) {
         report(Msg::Locked(root));
@@ -214,9 +350,10 @@ pub fn restore_apps(
         }
         return Err("The phone did not say which apps it has, so no app was installed. Unlock the phone, then restore again.".into());
     };
-    let total = packages.len() + unfit.len();
+    let total = packages.len() + unfit.len() + unreadable.len();
     packages.retain(|(pkg, _)| !installed.contains(pkg));
     unfit.retain(|pkg| !installed.contains(pkg));
+    unreadable.retain(|(pkg, _, _)| !installed.contains(pkg));
     // Only apps still to install are looked at: one already on the phone needs nothing. An
     // installer is sent only when it matches its checksum; a backup without a checksum list
     // installs no app, since nothing shows its installers are whole.
@@ -282,7 +419,7 @@ pub fn restore_apps(
         .flatten()
         .collect()
     };
-    let left_out = unfit.len() + damaged.len() + unchecked.len();
+    let left_out = unfit.len() + damaged.len() + unchecked.len() + unreadable.len();
     if check {
         let names: Vec<&str> = packages.iter().take(3).map(|(p, _)| p.as_str()).collect();
         report(Msg::Preview(Row {
@@ -312,13 +449,23 @@ pub fn restore_apps(
                 names.join(", ")
             ),
         };
-        for line in left_out_said(&damaged) {
+        for line in left_out_said(&damaged)
+            .into_iter()
+            .chain(unreadable_line(&unreadable))
+        {
             said += " ";
             said += &line;
         }
-        return Ok((said, 0));
+        if let Some(err) = &root_error {
+            said += " ";
+            said += err;
+        }
+        return Ok((said, unreadable.len() + usize::from(root_error.is_some())));
     }
     let (mut done, mut failed) = (0, Vec::new());
+    for (pkg, _, e) in &unreadable {
+        failed.push(format!("{pkg} (folder could not be read: {e})"));
+    }
     // Plain copies of sealed installers and of those whose path is too long for adb.exe.
     let mut scratch = Scratch::new().ok();
     for (n, (pkg, apks)) in packages.iter().enumerate() {
@@ -400,9 +547,17 @@ pub fn restore_apps(
         msg += " ";
         msg += &line;
     }
+    if let Some(err) = &root_error {
+        msg += " ";
+        msg += err;
+    }
     Ok((
         msg,
-        failed.len() + unfit.len() + damaged.len() + unchecked.len(),
+        failed.len()
+            + unfit.len()
+            + damaged.len()
+            + unchecked.len()
+            + usize::from(root_error.is_some()),
     ))
 }
 
@@ -473,6 +628,309 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         fs::write(deep.join("base.apk"), "").unwrap();
         assert!(saved_apps(dir.path()).is_err());
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_unreadable_app_folder_is_an_error_not_a_missing_app() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        let app = apps.join("com.locked");
+        let other = apps.join("com.example");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("base.apk"), "").unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(other.join("base.apk"), "").unwrap();
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read_dir(&app).is_err());
+        let found = saved_apps(dir.path());
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let e = found.unwrap_err();
+        assert!(
+            e.starts_with("Cannot read") && e.contains("com.locked"),
+            "{e}"
+        );
+    }
+
+    /// A phone that lists `android` and `installed`, and records what was installed.
+    #[cfg(unix)]
+    struct AppPhone {
+        installs: std::sync::Mutex<Vec<Vec<PathBuf>>>,
+        installed: Vec<String>,
+    }
+
+    #[cfg(unix)]
+    impl AppPhone {
+        fn new() -> Self {
+            Self::with(&[])
+        }
+
+        fn with(installed: &[&str]) -> Self {
+            Self {
+                installs: std::sync::Mutex::new(Vec::new()),
+                installed: installed.iter().map(|p| p.to_string()).collect(),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Device for AppPhone {
+        fn serial(&self) -> &str {
+            "test-phone"
+        }
+        fn id(&self) -> String {
+            "TESTPHONE".into()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            match line == PACKAGES {
+                true => {
+                    let mut out = "package:android\n".to_string();
+                    for pkg in &self.installed {
+                        out.push_str(&format!("package:{pkg}\n"));
+                    }
+                    out.push_str("__pb_end=0\n");
+                    Ok(out)
+                }
+                false => Ok(String::new()),
+            }
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            self.shell(line)
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn install(&self, apks: &[PathBuf]) -> Result<(), String> {
+            self.installs.lock().unwrap().push(apks.to_vec());
+            Ok(())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn a_backup_without_apps_and_an_unreadable_history_says_no_apps_and_restores_the_rest() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let history = dir.path().join("history");
+        fs::create_dir_all(&history).unwrap();
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read_dir(&history).is_err());
+
+        let apps = saved_apps(dir.path());
+        let phone = AppPhone::new();
+        let pick = crate::backup::Pick {
+            files: false,
+            apps: true,
+            data: true,
+            personal: [true; 4],
+            ..Default::default()
+        };
+        let restored = crate::restore::files::restore_in(
+            (&phone, "Test Phone"),
+            dir.path(),
+            pick,
+            None,
+            None,
+            false,
+            true,
+            &|_| {},
+        );
+        fs::set_permissions(&history, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let e = apps.unwrap_err();
+        assert!(e.starts_with(NO_APPS), "{e}");
+        let (said, failed) = restored.unwrap();
+        assert!(said.contains("Apps: none saved in this backup."), "{said}");
+        assert!(
+            said.contains("Contacts: none saved in this backup."),
+            "{said}"
+        );
+        assert_eq!(failed, 0);
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_unreadable_app_folder_is_reported_while_the_readable_app_still_installs() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        let locked = apps.join("com.locked");
+        let readable = apps.join("com.example");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("base.apk"), "").unwrap();
+        fs::create_dir_all(&readable).unwrap();
+        fs::write(readable.join("base.apk"), "base").unwrap();
+        let sum = sha256(&readable.join("base.apk")).unwrap();
+        fs::write(
+            dir.path().join(CHECKSUMS),
+            format!("{sum}  apps/com.example/base.apk\n"),
+        )
+        .unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read_dir(&locked).is_err());
+        let phone = AppPhone::new();
+        let got = restore_apps(&phone, dir.path(), None, false, &|_| {});
+        let only = HashSet::from([readable.join("base.apk")]);
+        let picked = restore_apps(&AppPhone::new(), dir.path(), Some(&only), false, &|_| {});
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (msg, failed) = got.unwrap();
+        assert!(
+            phone
+                .installs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|set| set.contains(&readable.join("base.apk"))),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("com.locked") && msg.contains("folder could not be read"),
+            "{msg}"
+        );
+        assert!(failed >= 1, "{failed}: {msg}");
+        let (msg, failed) = picked.unwrap();
+        assert_eq!(failed, 0, "{msg}");
+        assert!(msg.starts_with("Installed 1 of 1 app"), "{msg}");
+        assert!(!msg.contains("com.locked"), "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn a_partly_readable_app_folder_is_left_out_whole_and_counted_once() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("apps").join("com.partly");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("base.apk"), "").unwrap();
+        fs::write(app.join("split.apk"), "").unwrap();
+        // Listable, but its files cannot be read: each file errors, yet the folder counts once.
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o444)).unwrap();
+        assert!(fs::read_dir(&app).is_ok());
+
+        let scanned = scan_apps(dir.path()).unwrap();
+        let restored = restore_apps(&AppPhone::new(), dir.path(), None, false, &|_| {});
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(scanned.packages.is_empty(), "{:?}", scanned.packages);
+        assert_eq!(scanned.unreadable.len(), 1);
+        assert_eq!(scanned.unreadable[0].0, "com.partly");
+        let (msg, failed) = restored.unwrap();
+        assert_eq!(failed, 1, "{msg}");
+        assert_eq!(msg.matches("com.partly").count(), 1, "{msg}");
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_already_installed_app_with_an_unreadable_folder_is_not_a_failure() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let locked = dir.path().join("apps").join("com.locked");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("base.apk"), "").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read_dir(&locked).is_err());
+        let got = restore_apps(
+            &AppPhone::with(&["com.locked"]),
+            dir.path(),
+            None,
+            false,
+            &|_| {},
+        );
+        let checked = restore_apps(
+            &AppPhone::with(&["com.locked"]),
+            dir.path(),
+            None,
+            true,
+            &|_| {},
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (msg, failed) = got.unwrap();
+        assert_eq!(failed, 0, "{msg}");
+        assert!(!msg.contains("Could not install"), "{msg}");
+        assert!(!msg.contains("com.locked"), "{msg}");
+        let (msg, failed) = checked.unwrap();
+        assert_eq!(failed, 0, "{msg}");
+        assert!(
+            msg.contains("every saved app is already on the phone"),
+            "{msg}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_unreadable_apps_folder_is_reported_and_personal_data_is_still_restored() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let apps = dir.path().join("apps");
+        fs::create_dir_all(&apps).unwrap();
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read_dir(&apps).is_err());
+
+        let saved = saved_apps(dir.path());
+        let phone = AppPhone::new();
+        let pick = crate::backup::Pick {
+            files: false,
+            apps: true,
+            data: true,
+            personal: [true; 4],
+            ..Default::default()
+        };
+        let restored = crate::restore::files::restore_in(
+            (&phone, "Test Phone"),
+            dir.path(),
+            pick,
+            None,
+            None,
+            false,
+            true,
+            &|_| {},
+        );
+        fs::set_permissions(&apps, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let e = saved.unwrap_err();
+        assert!(
+            e.starts_with(&format!("Cannot open {}: ", apps.display())),
+            "{e}"
+        );
+        let (said, failed) = restored.unwrap();
+        assert!(said.contains("Apps: Cannot open"), "{said}");
+        assert!(
+            said.contains("Contacts: none saved in this backup."),
+            "{said}"
+        );
+        assert_eq!(failed, 1);
     }
 
     #[cfg(unix)]

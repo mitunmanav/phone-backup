@@ -5,7 +5,7 @@ use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
     Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Held, Journal, RENAMED, RENAMED_JOURNAL,
     card_names_damage_note, drop_sums, give_back_sums, load_names_counted, load_renamed_counted,
-    load_sum_file, name_change_line, read_sums, renamed_damage_note, save_names, save_renamed,
+    load_sum_file, name_change_line, renamed_damage_note, save_names, save_renamed, saved_or_read,
     unhashed, update_sums_before,
 };
 use crate::backup::data::sums_lost;
@@ -17,15 +17,15 @@ use crate::backup::names::{Names, natural, natural_on, unclashed};
 use crate::backup::pull::{CHANGED, UNCHECKED};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::{self, PHONE_TAG};
-use crate::backup::{FolderList, Pick, Summary, is_junk};
+use crate::backup::{FolderList, FolderPhone, Pick, Summary, choose_folder, is_junk, lock_folder};
 use crate::disk::{
-    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, lock_backup,
-    name_count, safe_name, stale_staging_note,
+    BackupRel, BackupRoot, FAT32_MOST, NameCount, Staged, fits, fold_case, free_on, name_count,
+    safe_name, stale_staging_note,
 };
 use crate::export::time::{pc_utc_offset_minutes_at, utc_of_local};
-use crate::job::{FolderQuestion, JobError, Msg, hold, stopped};
+use crate::job::{JobError, Msg, hold, stopped};
 use crate::library::{Recorder, gone_from, runs};
-use crate::password::{crypt, hex, locked};
+use crate::password::{crypt, hex};
 use crate::phone::{TWO_MTP, is_phone};
 use crate::store::{plain_path, plain_size, seal_staged_hashed};
 use crate::words::size;
@@ -266,54 +266,29 @@ async fn backup_mtp(
     let folder = safe_name(&format!("{}_{}", info.model, info.serial_number));
     let shared = shared_serial(&info.serial_number);
     let on_phone = read_tag(&device).await?;
-    let answers: Vec<(PathBuf, bool)> = answers
-        .iter()
-        .filter(|a| {
-            a.phone == phone_key
-                && a.model == info.model
-                && a.android_id.is_none()
-                && a.phone_id == on_phone
-        })
-        .map(|a| (a.folder.clone(), a.yes))
-        .collect();
-    let chosen = match tag::choose(
+    let (chosen, declined) = choose_folder(
         dest,
         &folder,
-        &info.model,
-        on_phone.as_deref(),
-        None,
+        &FolderPhone {
+            key: &phone_key,
+            model: &info.model,
+            mtp: true,
+            android_id: None,
+            on_phone: on_phone.as_deref(),
+        },
         shared,
-        &answers,
-    )? {
-        tag::Chosen::Folder(folder) => folder,
-        tag::Chosen::Ask(folder) => {
-            report(Msg::AskFolder(FolderQuestion {
-                phone: phone_key,
-                model: info.model.clone(),
-                mtp: true,
-                android_id: None,
-                phone_id: on_phone.clone(),
-                folder: folder.clone(),
-                last_backup: tag::last_backup(&folder),
-            }));
-            return Err(JobError::AskFolder.into());
-        }
-    };
+        answers,
+        report,
+    )?;
     let root = chosen.root;
     // Beside a folder the user said is another phone's, a new one must hold what tells the two
     // apart, or the next backup would have to ask about both.
-    let held_early = answers.iter().any(|(_, yes)| !yes) && chosen.to_phone && !root.exists();
+    let held_early = declined && chosen.to_phone && !root.exists();
     if held_early && !put_tag(&device, &chosen.tag).await {
         return Err(NEW_FOLDER_NEEDS_ID.into());
     }
     let mut notes = Vec::new();
-    if locked(&root) {
-        report(Msg::Locked(root.clone()));
-        return Err(JobError::Locked.into());
-    }
-    // Held to the end of the run, before anything here is cleaned up or written: another
-    // computer's unfinished copies are not this run's to remove.
-    let _only_run = lock_backup(&root)?;
+    let _only_run = lock_folder(&root, report)?;
     let cannot = |what: &str, e: std::io::Error| {
         format!(
             "Cannot use {what} in {}: {e}. Close any program using it, then press Try again.",
@@ -427,21 +402,14 @@ async fn backup_mtp(
     }
     // Only for the run's record: sums that cannot be read note nothing as gone. The saved sums
     // are borrowed, not copied: a big backup's are tens of MB.
-    let read;
-    let sums = match &saved_sums {
-        Some(sums) => sums,
-        None => {
-            read = read_sums(&root);
-            &read
-        }
-    };
+    let sums = saved_or_read(&saved_sums, &root);
     // Only a run that looked at everything can tell what the phone no longer has, or that every
     // copy now carries the phone's time.
     let everything =
         pick.files && pick.limits().is_empty() && w.errors.is_empty() && w.left_out.is_empty();
     if everything {
         let listed: HashSet<PathBuf> = w.listed.iter().cloned().collect();
-        rec.gone(gone_from(&root, sums, &w.tops, &listed));
+        rec.gone(gone_from(&root, &sums, &w.tops, &listed));
     }
     if exact || (everything && w.undated == 0) {
         rec.phone_times();
@@ -726,11 +694,9 @@ async fn walk(
             dir.to_string_lossy().into_owned()
         };
         w.tops.push(top.clone());
-        // A faulty phone can list a folder inside itself; each folder is walked once.
-        let mut queued = HashSet::new();
         // The folder's path inside the storage goes along, for the folder and type choices.
-        let mut stack: Vec<(Option<ObjectHandle>, String)> = vec![(None, String::new())];
-        while let Some((parent, rel)) = stack.pop() {
+        let mut folders = Folders::new();
+        while let Some((parent, rel)) = folders.next() {
             if hold() {
                 return Err(JobError::Stopped.into());
             }
@@ -795,12 +761,7 @@ async fn walk(
                     {
                         continue;
                     }
-                    if first_visit(&mut queued, obj.handle) {
-                        stack.push((Some(obj.handle), path));
-                    } else {
-                        w.errors
-                            .push(format!("{top}/{path}: folder listed twice, skipped"));
-                    }
+                    folders.push(&top, path, obj.handle, &mut w.errors);
                     continue;
                 }
                 if is_junk(&format!("/sdcard/{path}")) {
@@ -1034,10 +995,36 @@ fn card_names_lost(e: &io::Error) -> String {
     )
 }
 
-/// True the first time the folder `handle` is met, so it is walked once even when a faulty phone
-/// lists it again, inside itself or elsewhere.
-fn first_visit(queued: &mut HashSet<ObjectHandle>, handle: ObjectHandle) -> bool {
-    queued.insert(handle)
+/// The folders of one storage still to walk, each walked once: a faulty phone can list a folder
+/// inside itself or twice, so a handle already queued is skipped and named in `errors`.
+struct Folders {
+    queued: HashSet<ObjectHandle>,
+    stack: Vec<(Option<ObjectHandle>, String)>,
+}
+
+impl Folders {
+    /// The storage root, before any folder is walked.
+    fn new() -> Self {
+        Folders {
+            queued: HashSet::new(),
+            stack: vec![(None, String::new())],
+        }
+    }
+
+    /// The next folder to walk, with its path inside the storage; None once all are walked.
+    fn next(&mut self) -> Option<(Option<ObjectHandle>, String)> {
+        self.stack.pop()
+    }
+
+    /// Queues the folder `handle` at `path` inside the storage, once: a repeat is named in
+    /// `errors` and skipped.
+    fn push(&mut self, top: &str, path: String, handle: ObjectHandle, errors: &mut Vec<String>) {
+        if self.queued.insert(handle) {
+            self.stack.push((Some(handle), path));
+        } else {
+            errors.push(format!("{top}/{path}: folder listed twice, skipped"));
+        }
+    }
 }
 
 /// Which of the phone's storages, by their `types`, is its own (the one an ADB backup reads as
@@ -1323,42 +1310,59 @@ mod tests {
         })
     }
 
-    #[test]
-    fn a_folder_list_says_when_an_entry_could_not_be_read() {
-        use mtp_rs::virtual_device::{
-            VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
-            unregister_virtual_device,
-        };
-        struct Cleanup(u64);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                mtp_lists_only(None);
-                unregister_virtual_device(self.0);
+    /// A pretend MTP phone with one storage, shown alone on this thread; its overrides are reset
+    /// before it is unregistered when dropped.
+    struct VirtualPhone {
+        location: u64,
+        _dir: tempfile::TempDir,
+    }
+
+    impl VirtualPhone {
+        fn new(serial: &str, undescribable: &[&str]) -> Self {
+            use mtp_rs::virtual_device::{
+                VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let storage = dir.path().join("storage");
+            fs::create_dir_all(storage.join("DCIM")).unwrap();
+            fs::write(storage.join("hidden.txt"), "x").unwrap();
+            let config = VirtualDeviceConfig {
+                manufacturer: "Google".into(),
+                model: "Pixel MTP".into(),
+                serial: serial.into(),
+                storages: vec![VirtualStorageConfig {
+                    description: "Internal shared storage".into(),
+                    capacity: 1 << 30,
+                    backing_dir: storage,
+                    read_only: false,
+                }],
+                dates_include_offset: true,
+                watch_backing_dirs: false,
+                event_poll_interval: std::time::Duration::ZERO,
+                undescribable_objects: undescribable.iter().map(|s| s.to_string()).collect(),
+                ..Default::default()
+            };
+            let listed = register_virtual_device(&config);
+            let location = listed.location_id;
+            mtp_lists_only(Some(vec![listed]));
+            Self {
+                location,
+                _dir: dir,
             }
         }
-        let dir = tempfile::tempdir().unwrap();
-        let storage = dir.path().join("storage");
-        fs::create_dir_all(storage.join("DCIM")).unwrap();
-        fs::write(storage.join("hidden.txt"), "x").unwrap();
-        let config = VirtualDeviceConfig {
-            manufacturer: "Google".into(),
-            model: "Pixel MTP".into(),
-            serial: "MTPTEST0002".into(),
-            storages: vec![VirtualStorageConfig {
-                description: "Internal shared storage".into(),
-                capacity: 1 << 30,
-                backing_dir: storage,
-                read_only: false,
-            }],
-            dates_include_offset: true,
-            watch_backing_dirs: false,
-            event_poll_interval: std::time::Duration::ZERO,
-            undescribable_objects: vec!["hidden.txt".into()],
-            ..Default::default()
-        };
-        let listed = register_virtual_device(&config);
-        let _cleanup = Cleanup(listed.location_id);
-        mtp_lists_only(Some(vec![listed]));
+    }
+
+    impl Drop for VirtualPhone {
+        fn drop(&mut self) {
+            mtp_shows_no_storage(false);
+            mtp_lists_only(None);
+            mtp_rs::virtual_device::unregister_virtual_device(self.location);
+        }
+    }
+
+    #[test]
+    fn a_folder_list_says_when_an_entry_could_not_be_read() {
+        let _phone = VirtualPhone::new("MTPTEST0002", &["hidden.txt"]);
 
         let list = mtp_folders().unwrap();
 
@@ -1368,39 +1372,7 @@ mod tests {
 
     #[test]
     fn a_locked_phone_shows_no_storage_rather_than_no_folders() {
-        use mtp_rs::virtual_device::{
-            VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
-            unregister_virtual_device,
-        };
-        struct Cleanup(u64);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                mtp_shows_no_storage(false);
-                mtp_lists_only(None);
-                unregister_virtual_device(self.0);
-            }
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let storage = dir.path().join("storage");
-        fs::create_dir_all(storage.join("DCIM")).unwrap();
-        let config = VirtualDeviceConfig {
-            manufacturer: "Google".into(),
-            model: "Pixel MTP".into(),
-            serial: "MTPTEST0003".into(),
-            storages: vec![VirtualStorageConfig {
-                description: "Internal shared storage".into(),
-                capacity: 1 << 30,
-                backing_dir: storage,
-                read_only: false,
-            }],
-            dates_include_offset: true,
-            watch_backing_dirs: false,
-            event_poll_interval: std::time::Duration::ZERO,
-            ..Default::default()
-        };
-        let listed = register_virtual_device(&config);
-        let _cleanup = Cleanup(listed.location_id);
-        mtp_lists_only(Some(vec![listed]));
+        let _phone = VirtualPhone::new("MTPTEST0003", &[]);
         mtp_shows_no_storage(true);
 
         let list = mtp_folders();
@@ -2326,13 +2298,28 @@ mod tests {
 
     #[test]
     fn a_folder_listed_twice_is_walked_once() {
-        let mut queued = HashSet::new();
+        let folder = ObjectHandle(7);
+        let mut folders = Folders::new();
+        let mut errors = Vec::new();
+        let mut visited = Vec::new();
+        while let Some((handle, path)) = folders.next() {
+            visited.push((handle, path));
+            if handle.is_none() {
+                folders.push("files", "A".into(), folder, &mut errors);
+                folders.push("files", "A".into(), folder, &mut errors);
+                folders.push("files", "B".into(), ObjectHandle(8), &mut errors);
+            }
+        }
 
-        let first = first_visit(&mut queued, ObjectHandle(7));
-        let again = first_visit(&mut queued, ObjectHandle(7));
-
-        assert!(first && !again);
-        assert!(first_visit(&mut queued, ObjectHandle(8)));
+        assert_eq!(
+            visited,
+            [
+                (None, String::new()),
+                (Some(ObjectHandle(8)), "B".into()),
+                (Some(folder), "A".into())
+            ]
+        );
+        assert_eq!(errors, ["files/A: folder listed twice, skipped"]);
     }
 
     #[test]

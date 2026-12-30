@@ -21,7 +21,7 @@ pub(crate) const MEDIA: [&str; 14] = [
 
 /// Photos whose own date (Exif) is read: it stays right when the file's time was reset by a
 /// copy or a move to a new phone.
-const EXIF: [&str; 6] = ["jpg", "jpeg", "heic", "heif", "dng", "tif"];
+const EXIF: [&str; 5] = ["jpg", "jpeg", "heic", "heif", "dng"];
 
 /// How much of a photo is read for its date; a JPG keeps its Exif within its first 64 KB.
 const HEAD: u64 = 65_536;
@@ -69,11 +69,13 @@ pub(crate) fn sort_photos(
     let media: Vec<_> = listing
         .files
         .iter()
-        .filter(|(p, ..)| {
-            let ext = extension(p);
-            MEDIA.contains(&ext.as_str())
+        .filter_map(|f| {
+            let ext = extension(&f.0);
+            let exif = EXIF.contains(&ext.as_str());
+            (MEDIA.contains(&ext.as_str())
                 // Hidden folders hold thumbnails and app caches.
-                && !p.strip_prefix(root).unwrap_or(p).iter().any(|c| c.to_string_lossy().starts_with('.'))
+                && !f.0.strip_prefix(root).unwrap_or(&f.0).iter().any(|c| c.to_string_lossy().starts_with('.')))
+            .then_some((f, exif))
         })
         .collect();
     let mut done = Sorted {
@@ -87,7 +89,7 @@ pub(crate) fn sort_photos(
     // Every photo is read never through a link or junction, even one swapped in after the
     // listing.
     let inside = Inside::new(root);
-    for (i, (path, size, mtime)) in media.iter().enumerate() {
+    for (i, ((path, size, mtime), exif)) in media.iter().enumerate() {
         if stop() {
             break;
         }
@@ -98,8 +100,7 @@ pub(crate) fn sort_photos(
                 count(media.len())
             )));
         }
-        let month = EXIF
-            .contains(&extension(path).as_str())
+        let month = exif
             .then(|| photo_month(&inside, path))
             .flatten()
             .or_else(|| file_month(*mtime));
@@ -118,13 +119,14 @@ pub(crate) fn sort_photos(
         let copied = loop {
             tries = tries.saturating_add(1);
             let one = match crate::disk::no_link_below(root, &dir) {
-                true => target(&dir, path, *size, time, &mut taken, &|p| fs::metadata(p)).and_then(
-                    |(target, there)| match there {
-                        true => Ok(()),
-                        false => fs::create_dir_all(&dir)
-                            .and_then(|()| copy_out(&inside, path, &target, time, want)),
-                    },
-                ),
+                true => target(&dir, path, *size, time, &mut taken, &|p| {
+                    fs::symlink_metadata(p)
+                })
+                .and_then(|(target, there)| match there {
+                    true => Ok(()),
+                    false => fs::create_dir_all(&dir)
+                        .and_then(|()| copy_out(&inside, path, &target, time, want)),
+                }),
                 false => Err(io::Error::other(crate::disk::LINK_IN_THE_WAY)),
             };
             match one {
@@ -202,6 +204,7 @@ fn target(
                 if m.is_file()
                     && m.len() == size
                     && same_time(m.modified().ok(), time)
+                    && !same_file_id(path, &target)
                     && same_photo(path, &target) =>
             {
                 return Ok((target, true));
@@ -224,6 +227,14 @@ fn same_time(a: Option<SystemTime>, b: Option<SystemTime>) -> bool {
             gap.is_ok_and(|d| d <= Duration::from_secs(2))
         }
         (None, Some(_)) => false,
+    }
+}
+
+/// True when `a` and `b` are the same file, as two hard links to one file.
+fn same_file_id(a: &Path, b: &Path) -> bool {
+    match (crate::disk::file_id(a), crate::disk::file_id(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
     }
 }
 
@@ -304,11 +315,14 @@ fn boxes(b: &[u8]) -> Vec<([u8; 4], &[u8])> {
             },
             n => (fits(u64::from(n)), 8),
         };
-        let Some(body) = (size >= start).then(|| rest.get(start..size)).flatten() else {
+        let Some((whole, after)) = rest.split_at_checked(size) else {
+            break;
+        };
+        let Some(body) = whole.get(start..) else {
             break;
         };
         out.push(([k0, k1, k2, k3], body));
-        rest = rest.get(size..).unwrap_or_default();
+        rest = after;
     }
     out
 }
@@ -650,6 +664,17 @@ mod tests {
             .unwrap();
     }
 
+    /// A backup with one January 2026 photo in `files/DCIM`, and its photos export folder.
+    fn one_photo() -> (tempfile::TempDir, PathBuf) {
+        let root = tempfile::tempdir().unwrap();
+        let camera = root.path().join("files/DCIM");
+        fs::create_dir_all(&camera).unwrap();
+        fs::write(camera.join("a.jpg"), "one").unwrap();
+        set_time(&camera.join("a.jpg"), 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        (root, to)
+    }
+
     fn names_in(dir: &Path) -> Vec<String> {
         let mut names: Vec<String> = fs::read_dir(dir)
             .unwrap()
@@ -794,12 +819,7 @@ mod tests {
 
     #[test]
     fn a_second_export_adds_nothing() {
-        let root = tempfile::tempdir().unwrap();
-        let camera = root.path().join("files/DCIM");
-        fs::create_dir_all(&camera).unwrap();
-        fs::write(camera.join("a.jpg"), "one").unwrap();
-        set_time(&camera.join("a.jpg"), 1_768_478_400);
-        let to = root.path().join("exports/photos");
+        let (root, to) = one_photo();
         sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
@@ -810,14 +830,10 @@ mod tests {
 
     #[test]
     fn a_different_photo_with_the_same_name_size_and_time_is_still_exported() {
-        let root = tempfile::tempdir().unwrap();
-        let camera = root.path().join("files/DCIM");
-        fs::create_dir_all(&camera).unwrap();
-        fs::write(camera.join("a.jpg"), "one").unwrap();
-        set_time(&camera.join("a.jpg"), 1_768_478_400);
-        let to = root.path().join("exports/photos");
+        let (root, to) = one_photo();
         sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
         // Another photo, same size and time: only its bytes tell it apart.
+        let camera = root.path().join("files/DCIM");
         fs::write(camera.join("a.jpg"), "two").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_400);
 
@@ -850,12 +866,7 @@ mod tests {
 
     #[test]
     fn editing_an_export_leaves_the_backup_as_it_was() {
-        let root = tempfile::tempdir().unwrap();
-        let camera = root.path().join("files/DCIM");
-        fs::create_dir_all(&camera).unwrap();
-        fs::write(camera.join("a.jpg"), "one").unwrap();
-        set_time(&camera.join("a.jpg"), 1_768_478_400);
-        let to = root.path().join("exports/photos");
+        let (root, to) = one_photo();
         sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
 
         let mut exported = fs::File::options()
@@ -864,18 +875,71 @@ mod tests {
             .unwrap();
         exported.write_all(b" edited").unwrap();
 
-        assert_eq!(fs::read_to_string(camera.join("a.jpg")).unwrap(), "one");
+        assert_eq!(
+            fs::read_to_string(root.path().join("files/DCIM/a.jpg")).unwrap(),
+            "one"
+        );
+    }
+
+    #[test]
+    fn an_export_that_is_a_hard_link_to_the_backup_is_not_taken_as_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let back = root.path().join("files/DCIM/a.jpg");
+        fs::create_dir_all(back.parent().unwrap()).unwrap();
+        fs::write(&back, "one").unwrap();
+        set_time(&back, 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        let month = to.join("2026/01");
+        fs::remove_file(month.join("a.jpg")).unwrap();
+        fs::hard_link(&back, month.join("a.jpg")).unwrap();
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
+        let copy = month.join("a (2).jpg");
+        assert_ne!(
+            crate::disk::file_id(&copy).ok(),
+            crate::disk::file_id(&back).ok()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_export_that_is_a_link_to_the_backup_is_not_taken_as_exported() {
+        let root = tempfile::tempdir().unwrap();
+        let back = root.path().join("files/DCIM/a.jpg");
+        fs::create_dir_all(back.parent().unwrap()).unwrap();
+        fs::write(&back, "one").unwrap();
+        set_time(&back, 1_768_478_400);
+        let to = root.path().join("exports/photos");
+        sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        let month = to.join("2026/01");
+        fs::remove_file(month.join("a.jpg")).unwrap();
+        std::os::unix::fs::symlink(&back, month.join("a.jpg")).unwrap();
+
+        let again = sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+
+        assert!(again.failed.is_empty(), "{:?}", again.failed);
+        assert_eq!(names_in(&month), ["a (2).jpg", "a.jpg"]);
+        assert!(
+            fs::symlink_metadata(month.join("a.jpg"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert!(
+            !fs::symlink_metadata(month.join("a (2).jpg"))
+                .unwrap()
+                .is_symlink()
+        );
     }
 
     #[test]
     fn a_photo_changed_in_the_backup_is_exported_again() {
-        let root = tempfile::tempdir().unwrap();
-        let camera = root.path().join("files/DCIM");
-        fs::create_dir_all(&camera).unwrap();
-        fs::write(camera.join("a.jpg"), "one").unwrap();
-        set_time(&camera.join("a.jpg"), 1_768_478_400);
-        let to = root.path().join("exports/photos");
+        let (root, to) = one_photo();
         sort_photos(root.path(), &to, &|_| {}, &never).unwrap();
+        let camera = root.path().join("files/DCIM");
         fs::write(camera.join("a.jpg"), "newer").unwrap();
         set_time(&camera.join("a.jpg"), 1_768_478_500);
 

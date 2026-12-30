@@ -552,6 +552,31 @@ pub(crate) fn ring(ui: &egui::Ui, r: &egui::Response, rect: Rect, radius: u8, t:
     }
 }
 
+/// Allocates a button for `g`, says it is a button, and gives its response, its face (smaller
+/// while pressed) and press amount.
+fn button_geometry(
+    ui: &mut egui::Ui,
+    g: &egui::Galley,
+    label: &str,
+    enabled: bool,
+) -> (egui::Response, Rect, f32) {
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 32.0, HIT), sense);
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let press =
+        ui.ctx()
+            .animate_bool_with_time(r.id, r.is_pointer_button_down_on(), quick(ui, 0.1));
+    let face = Rect::from_center_size(
+        rect.center(),
+        vec2(rect.width(), BUTTON) * (1.0 - 0.03 * press),
+    );
+    (r, face, press)
+}
+
 /// The main action of a page: accent when it can run, a quiet fill otherwise.
 pub(crate) fn primary(ui: &mut egui::Ui, t: &Tokens, label: &str, enabled: bool) -> bool {
     let g = galley(
@@ -560,20 +585,9 @@ pub(crate) fn primary(ui: &mut egui::Ui, t: &Tokens, label: &str, enabled: bool)
         egui::TextWrapMode::Extend,
         f32::INFINITY,
     );
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 32.0, HIT), sense);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let (r, face, press) = button_geometry(ui, &g, label, enabled);
     let ctx = ui.ctx();
-    let press = ctx.animate_bool_with_time(r.id, r.is_pointer_button_down_on(), quick(ui, 0.1));
     let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered(), quick(ui, 0.12));
-    let face = Rect::from_center_size(
-        rect.center(),
-        vec2(rect.width(), BUTTON) * (1.0 - 0.03 * press),
-    );
     let (fill, ink) = if enabled {
         (
             mix(t.accent, t.ink, 0.12 * hover + 0.16 * press),
@@ -598,20 +612,9 @@ pub(crate) fn quiet(ui: &mut egui::Ui, t: &Tokens, label: &str, enabled: bool) -
         egui::TextWrapMode::Truncate,
         ui.max_rect().width() - 32.0,
     );
-    let sense = if enabled {
-        egui::Sense::click()
-    } else {
-        egui::Sense::hover()
-    };
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 32.0, HIT), sense);
-    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let (r, face, _) = button_geometry(ui, &g, label, enabled);
     let ctx = ui.ctx();
-    let press = ctx.animate_bool_with_time(r.id, r.is_pointer_button_down_on(), quick(ui, 0.1));
     let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered() && enabled, quick(ui, 0.12));
-    let face = Rect::from_center_size(
-        rect.center(),
-        vec2(rect.width(), BUTTON) * (1.0 - 0.03 * press),
-    );
     let edge = if enabled {
         mix(t.line, t.border, 0.35)
     } else {
@@ -854,22 +857,40 @@ pub(crate) fn dialog(
     let modal = egui::Modal::new(egui::Id::unique(id))
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
-            let room = ctx.content_rect();
-            // 16 px of window shows on each side of the narrowest window.
-            ui.set_width(width.min(room.width() - 72.0).max(0.0));
-            ui.label(RichText::new(title).font(semibold(20.0)));
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .max_height((room.height() - 160.0).max(0.0))
-                .auto_shrink([false, true])
-                .show(ui, body);
-            ui.add_space(12.0);
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            dialog_layout(ui, ctx.content_rect(), width, title, false, body, |ui| {
                 ui.button(button).clicked()
             })
-            .inner
         });
     modal.inner || modal.should_close()
+}
+
+/// A dialog's inner layout: its width, title, capped scrolling body and action row. Returns what
+/// `actions` gave.
+fn dialog_layout<T>(
+    ui: &mut egui::Ui,
+    room: Rect,
+    width: f32,
+    title: &str,
+    wrap_title: bool,
+    body: impl FnOnce(&mut egui::Ui),
+    actions: impl FnOnce(&mut egui::Ui) -> T,
+) -> T {
+    // 16 px of window shows on each side of the narrowest window.
+    ui.set_width(width.min(room.width() - 72.0).max(0.0));
+    let heading = RichText::new(title).font(semibold(20.0));
+    if wrap_title {
+        ui.add(egui::Label::new(heading).wrap());
+    } else {
+        ui.label(heading);
+    }
+    ui.add_space(8.0);
+    egui::ScrollArea::vertical()
+        .max_height((room.height() - 160.0).max(0.0))
+        .auto_shrink([false, true])
+        .show(ui, body);
+    ui.add_space(12.0);
+    ui.with_layout(Layout::right_to_left(Align::Min), actions)
+        .inner
 }
 
 /// Like `confirm`, with a third button `cancel` that is neither yes nor no, and Esc or a click
@@ -886,17 +907,8 @@ pub(crate) fn confirm_three(
     let modal = egui::Modal::new(egui::Id::unique("confirm").with(title))
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
-            let room = ctx.content_rect();
-            ui.set_width(440f32.min(room.width() - 72.0).max(0.0));
-            ui.add(egui::Label::new(RichText::new(title).font(semibold(20.0))).wrap());
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .max_height((room.height() - 160.0).max(0.0))
-                .auto_shrink([false, true])
-                .show(ui, body);
-            ui.add_space(12.0);
-            let t = tokens(ui.visuals().dark_mode);
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            dialog_layout(ui, ctx.content_rect(), 440.0, title, true, body, |ui| {
+                let t = tokens(ui.visuals().dark_mode);
                 if primary(ui, &t, yes, true) {
                     return Some(Some(true));
                 }
@@ -908,7 +920,6 @@ pub(crate) fn confirm_three(
                 }
                 None
             })
-            .inner
         });
     let closed = modal.should_close();
     modal.inner.or(closed.then_some(None))
@@ -962,17 +973,8 @@ fn modal(
     let modal = egui::Modal::new(egui::Id::unique("confirm").with(title))
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
-            let room = ctx.content_rect();
-            ui.set_width(440f32.min(room.width() - 72.0).max(0.0));
-            ui.add(egui::Label::new(RichText::new(title).font(semibold(20.0))).wrap());
-            ui.add_space(8.0);
-            egui::ScrollArea::vertical()
-                .max_height((room.height() - 160.0).max(0.0))
-                .auto_shrink([false, true])
-                .show(ui, body);
-            ui.add_space(12.0);
-            let t = tokens(ui.visuals().dark_mode);
-            ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
+            dialog_layout(ui, ctx.content_rect(), 440.0, title, true, body, |ui| {
+                let t = tokens(ui.visuals().dark_mode);
                 if let Some(no) = no
                     && quiet(ui, &t, no, true).clicked()
                 {
@@ -980,7 +982,6 @@ fn modal(
                 }
                 primary(ui, &t, yes, can).then_some(true)
             })
-            .inner
         });
     let closed = no.is_some() && modal.should_close();
     modal.inner.or(closed.then_some(false))
@@ -1032,16 +1033,7 @@ fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
     } else {
         1
     };
-    if fits(path) || parts.len() < root + 2 {
-        return path.into();
-    }
-    let head = parts[..root].join("\\");
-    let cut = |keep: usize| format!("{head}\\…\\{}", parts[keep..].join("\\"));
-    // Drop folders after the root one at a time; if even the last folder alone is too wide, the label truncates it.
-    (root + 1..parts.len())
-        .map(cut)
-        .find(|s| fits(s))
-        .unwrap_or_else(|| cut(parts.len() - 1))
+    short_suffix(path, &parts, '\\', root, fits)
 }
 
 /// `short_path_fitting` for a Linux path: "/media/jo/My Passport/Phone backups/Pixel 8" becomes
@@ -1049,11 +1041,25 @@ fn short_path_fitting(path: &str, fits: impl Fn(&str) -> bool) -> String {
 fn short_unix_path(path: &str, fits: impl Fn(&str) -> bool) -> String {
     let parts: Vec<&str> = path.split('/').collect();
     // The first part is the empty one before the leading slash.
-    if fits(path) || parts.len() < 3 {
+    short_suffix(path, &parts, '/', 1, fits)
+}
+
+/// The longest cut of `parts` after `root` parts, joined with `sep`, that `fits`. Drop folders
+/// after the root one at a time; if even the last folder alone is too wide, the label truncates it.
+fn short_suffix(
+    path: &str,
+    parts: &[&str],
+    sep: char,
+    root: usize,
+    fits: impl Fn(&str) -> bool,
+) -> String {
+    if fits(path) || parts.len() < root + 2 {
         return path.into();
     }
-    let cut = |keep: usize| format!("/…/{}", parts[keep..].join("/"));
-    (2..parts.len())
+    let sep = sep.to_string();
+    let head = parts[..root].join(&sep);
+    let cut = |keep: usize| format!("{head}{sep}…{sep}{}", parts[keep..].join(&sep));
+    (root + 1..parts.len())
         .map(cut)
         .find(|s| fits(s))
         .unwrap_or_else(|| cut(parts.len() - 1))
@@ -1123,22 +1129,7 @@ mod tests {
     /// One frame of a dialog with a text box and a button, given `keys`: whether Enter was
     /// pressed in the box, and whether the box then has the cursor.
     fn dialog_frame(ctx: &egui::Context, keys: &[egui::Key]) -> (bool, bool) {
-        let events = keys
-            .iter()
-            .flat_map(|&key| {
-                [true, false].map(|pressed| egui::Event::Key {
-                    key,
-                    physical_key: None,
-                    pressed,
-                    repeat: false,
-                    modifiers: egui::Modifiers::NONE,
-                })
-            })
-            .collect();
-        let input = egui::RawInput {
-            events,
-            ..Default::default()
-        };
+        let input = crate::ui::key_input(keys);
         let mut text = String::from("Pixel");
         let mut out = (false, false);
         let mut drawn = ctx.run_ui(input, |ui| {

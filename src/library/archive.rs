@@ -953,13 +953,8 @@ fn keep_names(folder: &Path, moved: &[(&BackupRel, &BackupRel)]) -> Result<(), S
         let (Some(old_key), Some(new_key)) = (BackupRel::new(&old), BackupRel::new(&new)) else {
             continue;
         };
-        let (top, inner) = old.split_once('/').unwrap_or_default();
-        let phone = match top {
-            "files" => Some(format!("/sdcard/{inner}")),
-            _ => top
-                .strip_prefix("sdcard_")
-                .map(|card| format!("/storage/{card}/{inner}")),
-        };
+        let (top, _) = old.split_once('/').unwrap_or_default();
+        let phone = super::default_phone_path(&old);
         if let Some(phone) = renamed.remove(&old_key).or(phone) {
             renamed.insert(new_key, phone);
         } else if top.starts_with("storage_") {
@@ -1309,9 +1304,35 @@ mod tests {
             }
         }
     }
-    use crate::backup::{REPORT, update_sums, verify};
+    use crate::backup::{REPORT, sha256, update_sums, verify};
+    use crate::library::{Recorder, file_as_of, runs};
     use crate::password::{forget, lock_of, protect, unlock};
     use crate::store::read_text;
+
+    /// A backup with `path` (under `key`) added by run 1, kept in history by run 2, and
+    /// replaced by "new" in the latest folder, with the checksum list naming the latest copy.
+    fn long_file_history(root: &Path, path: &Path, key: &str) {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, "old").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([(BackupRel::new(key).unwrap(), sha256(path).unwrap())]),
+        )
+        .unwrap();
+        let rec = Recorder::named(root, "2026-01-01_000000", 1);
+        rec.added(path, 3);
+        rec.finish();
+        let rec = Recorder::named(root, "2026-01-02_000000", 2);
+        rec.keep_old(path).unwrap();
+        rec.finish();
+        fs::remove_file(path).unwrap();
+        fs::write(path, "new").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([(BackupRel::new(key).unwrap(), sha256(path).unwrap())]),
+        )
+        .unwrap();
+    }
 
     fn backup(root: &Path) {
         fs::create_dir_all(root.join("files/DCIM")).unwrap();
@@ -1820,31 +1841,12 @@ mod tests {
 
     #[test]
     fn unpacking_a_long_name_shortens_it_in_every_run_and_keeps_the_real_name() {
-        use crate::backup::sha256;
-        use crate::library::{Recorder, file_as_of, runs};
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         let long_name = format!("{}.jpg", "a".repeat(246));
         let long_key = format!("files/DCIM/{long_name}");
         let long_path = root.join(&long_key);
-        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
-        fs::write(&long_path, "old").unwrap();
-        let rec = Recorder::named(root, "2026-01-01_000000", 1);
-        rec.added(&long_path, 3);
-        rec.finish();
-        let rec = Recorder::named(root, "2026-01-02_000000", 2);
-        rec.keep_old(&long_path).unwrap();
-        rec.finish();
-        fs::remove_file(&long_path).unwrap();
-        fs::write(&long_path, "new").unwrap();
-        write_sums(
-            root,
-            &BTreeMap::from([(
-                BackupRel::new(&long_key).unwrap(),
-                sha256(&long_path).unwrap(),
-            )]),
-        )
-        .unwrap();
+        long_file_history(root, &long_path, &long_key);
         let names = vec![
             BackupRel::new(&long_key).unwrap(),
             BackupRel::new(&format!("history/2026-01-02_000000/{long_key}")).unwrap(),
@@ -1886,39 +1888,12 @@ mod tests {
 
     #[test]
     fn an_archive_with_a_long_history_copy_opens_with_its_run_record_shortened() {
-        use crate::backup::sha256;
-        use crate::library::{Recorder, file_as_of, runs};
         let (dir, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
         let root = dir.path();
         let long_name = format!("{}.jpg", "a".repeat(246));
         let long_key = format!("files/DCIM/{long_name}");
         let long_path = root.join(&long_key);
-        fs::create_dir_all(long_path.parent().unwrap()).unwrap();
-        fs::write(&long_path, "old").unwrap();
-        write_sums(
-            root,
-            &BTreeMap::from([(
-                BackupRel::new(&long_key).unwrap(),
-                sha256(&long_path).unwrap(),
-            )]),
-        )
-        .unwrap();
-        let rec = Recorder::named(root, "2026-01-01_000000", 1);
-        rec.added(&long_path, 3);
-        rec.finish();
-        let rec = Recorder::named(root, "2026-01-02_000000", 2);
-        rec.keep_old(&long_path).unwrap();
-        rec.finish();
-        fs::remove_file(&long_path).unwrap();
-        fs::write(&long_path, "new").unwrap();
-        write_sums(
-            root,
-            &BTreeMap::from([(
-                BackupRel::new(&long_key).unwrap(),
-                sha256(&long_path).unwrap(),
-            )]),
-        )
-        .unwrap();
+        long_file_history(root, &long_path, &long_key);
         let zip = out.path().join("Pixel.zip");
         save_archive(root, &zip, None, &|_| {}, &|| false).unwrap();
         let names = vec![

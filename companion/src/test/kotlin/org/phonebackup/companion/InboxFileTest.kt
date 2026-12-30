@@ -32,6 +32,16 @@ class InboxFileTest {
         home.deleteRecursively()
     }
 
+    /** Makes `name` in the inbox point at `target`; skips the test where Windows refuses links. */
+    private fun makeLink(name: String, target: File) = File(inbox, name).toPath().also { link ->
+        try {
+            Files.createSymbolicLink(link, target.toPath())
+        } catch (e: Exception) {
+            // Windows lets only some accounts make links.
+            assumeNoException(e)
+        }
+    }
+
     @Test
     fun anAttachmentInTheInboxIsFound() {
         assertEquals(File(inbox, "12_a.jpg"), inboxFile(inbox, "12_a.jpg", jvmLink))
@@ -50,13 +60,7 @@ class InboxFileTest {
 
     @Test
     fun aLinkInTheInboxThatPointsOutIsRefused() {
-        val link = File(inbox, "link.jpg").toPath()
-        try {
-            Files.createSymbolicLink(link, File(home, "state").toPath())
-        } catch (e: Exception) {
-            // Windows lets only some accounts make links.
-            assumeNoException(e)
-        }
+        makeLink("link.jpg", File(home, "state"))
 
         assertNull(inboxFile(inbox, "link.jpg", jvmLink))
     }
@@ -85,13 +89,7 @@ class InboxFileTest {
 
     @Test
     fun emptyingTheInboxRemovesALinkButNotWhatItPointsTo() {
-        val link = File(inbox, "link.jpg").toPath()
-        try {
-            Files.createSymbolicLink(link, File(home, "state").toPath())
-        } catch (e: Exception) {
-            // Windows lets only some accounts make links.
-            assumeNoException(e)
-        }
+        val link = makeLink("link.jpg", File(home, "state"))
 
         emptyInbox(inbox, jvmLink)
 

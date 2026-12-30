@@ -9,9 +9,6 @@ use std::path::{Path, PathBuf};
 /// Modules of the library that are one file each, shared by every feature.
 const SHARED: [&str; 3] = ["job", "words", "store"];
 
-/// Features with no scenario file of their own, and why.
-const NO_SCENARIO: [(&str, &str); 0] = [];
-
 /// Files in `tests/it/` that are not a feature's scenarios.
 const NOT_FEATURES: [&str; 4] = ["main", "common", "layout", "old_backups"];
 
@@ -55,7 +52,10 @@ fn rust_files(dir: &str) -> Vec<(String, PathBuf)> {
     let mut out = Vec::new();
     let mut todo = vec![repo().join(dir)];
     while let Some(dir) = todo.pop() {
-        for entry in fs::read_dir(&dir).unwrap().flatten() {
+        let entries = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display())));
+        for entry in entries {
             let path = entry.path();
             if path.is_dir() {
                 todo.push(path);
@@ -112,9 +112,6 @@ fn only_the_shared_files_sit_directly_in_src() {
 fn every_feature_has_a_scenario_file_listed_in_main() {
     let listed = mod_lines(&read("tests/it/main.rs"));
     for f in features() {
-        if NO_SCENARIO.iter().any(|(n, _)| *n == f) {
-            continue;
-        }
         assert!(
             repo().join(format!("tests/it/{f}.rs")).is_file(),
             "src/{f}/ has no scenario file. Add tests/it/{f}.rs (start from templates/feature/it.rs) and `mod {f};` in tests/it/main.rs."
@@ -155,6 +152,20 @@ fn every_scenario_file_belongs_to_a_feature() {
     }
 }
 
+/// True when a `;`-delimited chunk of a feature `mod.rs` is a wildcard re-export, looking past
+/// leading doc comment lines and attributes.
+fn reexports_wildcard(chunk: &str) -> bool {
+    let mut statement = chunk.trim();
+    while statement.starts_with("//") || statement.starts_with("#[") {
+        statement = statement
+            .split_once('\n')
+            .map_or("", |(_, rest)| rest)
+            .trim();
+    }
+    (statement.starts_with("pub use") || statement.starts_with("pub(crate) use"))
+        && statement.contains('*')
+}
+
 #[test]
 fn every_feature_mod_starts_with_a_doc_line_and_names_its_api() {
     for f in features() {
@@ -165,14 +176,26 @@ fn every_feature_mod_starts_with_a_doc_line_and_names_its_api() {
             "{rel} must start with a `//!` line saying what the feature does."
         );
         for statement in text.split(';') {
-            let statement = statement.trim();
-            if statement.starts_with("pub use") || statement.starts_with("pub(crate) use") {
-                assert!(
-                    !statement.contains('*'),
-                    "{rel} re-exports with `*`: `{statement};`. Name each item instead, so the file shows what the feature offers."
-                );
-            }
+            assert!(
+                !reexports_wildcard(statement),
+                "{rel} re-exports with `*`: `{};`. Name each item instead, so the file shows what the feature offers.",
+                statement.trim()
+            );
         }
+    }
+}
+
+#[test]
+fn a_wildcard_reexport_is_found_after_a_doc_comment_or_an_attribute() {
+    for statement in [
+        "/// doc\npub use foo::*",
+        "#[cfg(test)]\npub use foo::*",
+        "//! docs\n#[cfg(test)]\npub(crate) use foo::*",
+    ] {
+        assert!(reexports_wildcard(statement), "{statement}");
+    }
+    for statement in ["pub use foo::Bar", "/// doc\npub use foo::Bar"] {
+        assert!(!reexports_wildcard(statement), "{statement}");
     }
 }
 
@@ -326,17 +349,25 @@ fn every_workflow_names_its_rust_version() {
 
 /// Whether a toolchain is a fixed version (`1.100.0`) or a dated nightly (`nightly-2026-12-01`).
 fn names_a_rust_version(toolchain: &str) -> bool {
-    let numbers = |s: &str, parts: usize| {
-        let split: Vec<&str> = s.split(['.', '-']).collect();
-        split.len() == parts
+    let numbers = |s: &str, separator: char| {
+        let split: Vec<&str> = s.split(separator).collect();
+        split.len() == 3
             && split
                 .iter()
                 .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
     };
-    numbers(toolchain, 3)
+    numbers(toolchain, '.')
         || toolchain
             .strip_prefix("nightly-")
-            .is_some_and(|date| numbers(date, 3))
+            .is_some_and(|date| numbers(date, '-'))
+}
+
+#[test]
+fn a_rust_version_is_three_dot_numbers_or_a_dated_nightly() {
+    assert!(names_a_rust_version("1.95.0"));
+    assert!(names_a_rust_version("nightly-2026-12-01"));
+    assert!(!names_a_rust_version("1-2.3"));
+    assert!(!names_a_rust_version("nightly-2026.12.01"));
 }
 
 /// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
@@ -350,6 +381,7 @@ fn scripts_find_the_windows_sdk_where_it_was_installed() {
     // The SDK can sit on another drive; its installer records where. A fixed C:\ path fails there.
     for rel in [
         "packaging/msix/build.ps1",
+        "packaging/msix/sdk.ps1",
         "packaging/msix/test-install.ps1",
         "packaging/msix/wack.ps1",
         ".github/workflows/ci.yml",
@@ -415,15 +447,63 @@ fn cheap_test_passwords_are_only_turned_on_by_tests() {
 /// remote test run still flushes files to the drive.
 #[test]
 fn ci_and_release_tests_always_flush_to_the_drive() {
+    let mut in_env = false;
+    let mut local_off = false;
+    for line in read(".cargo/config.toml").lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with('[') {
+            in_env = trimmed == "[env]";
+        } else if in_env && trimmed == "PB_TEST_FLUSH = \"no\"" {
+            local_off = true;
+        }
+    }
+    assert!(
+        local_off,
+        ".cargo/config.toml must keep local test runs in memory with `PB_TEST_FLUSH = \"no\"` under `[env]`."
+    );
     for workflow in [
         ".github/workflows/ci.yml",
         ".github/workflows/phone.yml",
         ".github/workflows/release.yml",
     ] {
         let text = read(workflow);
+        let mut top_env = false;
+        let mut set_at_top = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let indent = line.len() - line.trim_start().len();
+            if indent == 0 {
+                top_env = trimmed == "env:";
+                if !trimmed.contains("PB_TEST_FLUSH:") {
+                    continue;
+                }
+            }
+            let Some((_, rest)) = trimmed.split_once("PB_TEST_FLUSH:") else {
+                continue;
+            };
+            let value = rest
+                .trim()
+                .split([',', '}', '#'])
+                .next()
+                .unwrap_or("")
+                .trim();
+            assert_eq!(
+                value, "\"yes\"",
+                "{workflow}: every `PB_TEST_FLUSH` must be \"yes\", so no job or step turns flushing off."
+            );
+            if top_env || (indent == 0 && trimmed.starts_with("env:")) {
+                set_at_top = true;
+            }
+        }
         assert!(
-            text.contains("PB_TEST_FLUSH: \"yes\""),
-            "{workflow} must set `PB_TEST_FLUSH: \"yes\"` so remote test runs still flush every file."
+            set_at_top,
+            "{workflow} must set `PB_TEST_FLUSH: \"yes\"` at the top level so remote test runs still flush every file."
         );
     }
 }
@@ -439,8 +519,19 @@ fn a_release_publishes_the_version_its_source_says() {
             "release.yml writes {file}. Each release must use the version committed there."
         );
     }
-    assert!(release.contains("which is already released"));
-    assert!(release.contains("Run cargo build and commit Cargo.lock."));
+    for message in [
+        "which is already released",
+        "Run cargo build and commit Cargo.lock.",
+    ] {
+        let line = release
+            .lines()
+            .find(|l| l.contains(message))
+            .unwrap_or_else(|| panic!("release.yml never says `{message}`."));
+        assert!(
+            line.trim_start().starts_with("if (") && line.contains("throw"),
+            "release.yml mentions `{message}` outside a thrown check, so the release would go on."
+        );
+    }
     // cargo metadata lists every package of a workspace; the first need not be the app.
     assert!(
         !release.contains(".packages[0]")
@@ -1657,19 +1748,115 @@ const CHECKED: [&str; 3] = [
     "clippy::cast_possible_truncation",
 ];
 
+/// The lints named inside a `warn(...)`, `deny(...)` or `forbid(...)` group of an inner
+/// attribute, leaving out `allow(...)` and lint names in comments.
+fn add_checked_lints(attr: &str, out: &mut String) {
+    for level in ["warn", "deny", "forbid"] {
+        let mut at = 0;
+        while let Some(found) = attr[at..].find(level) {
+            let i = at + found;
+            at = i + level.len();
+            let boundary = i == 0
+                || !(attr.as_bytes()[i - 1].is_ascii_alphanumeric()
+                    || attr.as_bytes()[i - 1] == b'_');
+            let Some(rest) = attr[at..].strip_prefix('(') else {
+                continue;
+            };
+            let mut depth = 1usize;
+            let mut end = None;
+            for (j, b) in rest.bytes().enumerate() {
+                match b {
+                    b'(' => depth += 1,
+                    b')' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end = Some(j);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(j) = end {
+                if boundary {
+                    out.push_str(&rest[..j]);
+                    out.push('\n');
+                }
+                at = at + 1 + j;
+            }
+        }
+    }
+}
+
+/// `text` without its `/* ... */` block comments.
+fn without_block_comments(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once("/*") {
+        out.push_str(before);
+        match after.split_once("*/") {
+            Some((_, after)) => rest = after,
+            None => return out,
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// The checks in `CHECKED` that a module's own lint attribute, the `#![...]` before its first
 /// item, leaves out.
 fn unchecked(text: &str) -> Vec<&'static str> {
     let head: String = text
         .lines()
         .take_while(|l| !l.starts_with("use ") && !l.starts_with("pub ") && !l.starts_with("mod "))
+        .map(|l| l.split("//").next().unwrap_or(""))
         .collect::<Vec<_>>()
         .join("\n");
-    let attr = head.split_once("#![").map_or("", |(_, a)| a);
+    let head = without_block_comments(&head);
+    let mut checked = String::new();
+    let mut rest = head.as_str();
+    while let Some((_, after)) = rest.split_once("#![") {
+        let Some(end) = after.find(']') else {
+            break;
+        };
+        add_checked_lints(&after[..end], &mut checked);
+        rest = &after[end + 1..];
+    }
+    let checked: Vec<&str> = checked
+        .split(|c: char| c == ',' || c.is_whitespace() || c == '(' || c == ')')
+        .filter(|token| !token.is_empty())
+        .collect();
     CHECKED
         .into_iter()
-        .filter(|lint| !attr.contains(lint))
+        .filter(|lint| !checked.iter().any(|token| token == lint))
         .collect()
+}
+
+#[test]
+fn a_checked_lint_counts_only_in_a_deny_warn_or_forbid_header_attribute() {
+    assert_eq!(
+        unchecked("// clippy::arithmetic_side_effects\npub fn x() {}\n"),
+        CHECKED.to_vec()
+    );
+    assert_eq!(
+        unchecked(
+            "#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\npub fn x() {}\n"
+        ),
+        CHECKED.to_vec()
+    );
+    assert!(unchecked("#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
+    assert!(unchecked("#![warn(clippy::arithmetic_side_effects)]\n#![forbid(clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
+    assert!(unchecked("#![cfg_attr(not(test), warn(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation))]\n").is_empty());
+    assert_eq!(
+        unchecked(
+            "#![deny(/* clippy::indexing_slicing */ clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]\n"
+        ),
+        vec!["clippy::indexing_slicing"]
+    );
+    assert_eq!(
+        unchecked("#![deny(clippy::indexing_slicing_extra)]\n"),
+        CHECKED.to_vec()
+    );
 }
 
 #[test]
@@ -2031,6 +2218,10 @@ fn the_plans_name_only_branches_the_branch_check_allows() {
 fn the_docs_tell_the_release_rule_and_how_to_build_with_the_helper() {
     // Release refuses a version that was not raised, so no change ships without it.
     let contributing = read("CONTRIBUTING.md");
+    assert!(
+        contributing.contains("every release raises `version` in `Cargo.toml`"),
+        "CONTRIBUTING.md must say that every release raises the version in Cargo.toml."
+    );
     assert!(
         !contributing.contains("a bug fix needs nothing"),
         "CONTRIBUTING.md says a bug fix needs no version change, but Release refuses a version that was not raised."

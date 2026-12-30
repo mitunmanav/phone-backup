@@ -62,16 +62,9 @@ fn predicts_failure(device: &std::fs::File) -> bool {
 /// computer without that service, and a drive it says nothing of, are not called failing.
 #[cfg(target_os = "linux")]
 pub fn drive_failing(path: &Path) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let Some(dev) = path
-        .ancestors()
-        .find_map(|p| std::fs::metadata(p).ok())
-        .map(|m| m.dev())
-    else {
+    let Some(block) = super::block_path(path) else {
         return false;
     };
-    let (major, minor) = (rustix::fs::major(dev), rustix::fs::minor(dev));
-    let block = Path::new("/sys/dev/block").join(format!("{major}:{minor}"));
     let disks = disks_under(&block, 0);
     !disks.is_empty() && any_failing(&disks)
 }
@@ -82,16 +75,9 @@ pub fn drive_failing(path: &Path) -> bool {
 #[cfg(target_os = "linux")]
 fn disks_under(block: &Path, depth: usize) -> Vec<String> {
     const UNDER_MOST: usize = 4;
-    let Ok(real) = block.canonicalize() else {
+    let Some((disk, under)) = super::block_and_slaves(block) else {
         return Vec::new();
     };
-    let disk = match real.join("partition").exists() {
-        true => real.parent().unwrap_or(&real),
-        false => &real,
-    };
-    let under: Vec<_> = std::fs::read_dir(disk.join("slaves"))
-        .map(|d| d.flatten().map(|e| e.path()).collect())
-        .unwrap_or_default();
     if under.is_empty() {
         return disk
             .file_name()

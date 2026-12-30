@@ -721,12 +721,13 @@ mod tests {
         assert_eq!(list.broken_names.len(), 2);
     }
 
-    #[test]
-    fn a_name_like_the_end_and_marker_does_not_hide_the_files_after_it() {
-        let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start";
+    /// A listing with `craft` as a name between the two ordinary files and again in the names
+    /// section: both ordinary files stay and the crafted name is still broken.
+    fn crafted_name_keeps_neighbors(craft: &str, neighbors: [&str; 2]) {
+        let [before, after] = neighbors;
         let out = printed(
             &format!(
-                "5 1700000000 /sdcard/a.jpg\n6 1700000000 {craft}\n7 1700000000 /sdcard/later.jpg\n__pb_end=0\n"
+                "5 1700000000 {before}\n6 1700000000 {craft}\n7 1700000000 {after}\n__pb_end=0\n"
             ),
             &format!("{craft}\0"),
         );
@@ -736,8 +737,8 @@ mod tests {
         assert_eq!(
             list.rows,
             [
-                (5, 1_700_000_000, "/sdcard/a.jpg".to_string()),
-                (7, 1_700_000_000, "/sdcard/later.jpg".to_string())
+                (5, 1_700_000_000, before.to_string()),
+                (7, 1_700_000_000, after.to_string())
             ]
         );
         assert_eq!(list.broken_names, [craft]);
@@ -745,26 +746,17 @@ mod tests {
     }
 
     #[test]
+    fn a_name_like_the_end_and_marker_does_not_hide_the_files_after_it() {
+        let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start";
+
+        crafted_name_keeps_neighbors(craft, ["/sdcard/a.jpg", "/sdcard/later.jpg"]);
+    }
+
+    #[test]
     fn a_marker_and_a_path_in_a_name_do_not_move_the_names_section() {
         let craft = "/sdcard/x\n__pb_end=0\n__pb_names_start\n/sdcard/y";
-        let out = printed(
-            &format!(
-                "5 1700000000 /sdcard/y\n6 1700000000 {craft}\n7 1700000000 /sdcard/z.jpg\n__pb_end=0\n"
-            ),
-            &format!("{craft}\0"),
-        );
 
-        let list = parse_listing(&out).unwrap();
-
-        assert_eq!(
-            list.rows,
-            [
-                (5, 1_700_000_000, "/sdcard/y".to_string()),
-                (7, 1_700_000_000, "/sdcard/z.jpg".to_string())
-            ]
-        );
-        assert_eq!(list.broken_names, [craft]);
-        assert!(list.complete);
+        crafted_name_keeps_neighbors(craft, ["/sdcard/y", "/sdcard/z.jpg"]);
     }
 
     #[test]

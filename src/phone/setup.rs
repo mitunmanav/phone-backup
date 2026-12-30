@@ -71,6 +71,22 @@ fn run_tool(c: &mut Command) -> Result<(), String> {
     Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
 }
 
+/// The download options every fetch uses: HTTPS only with its redirects, an error on failure,
+/// and giving up on a dead connection, not a slow one.
+#[cfg(any(windows, target_os = "linux"))]
+fn curl_policy(c: &mut Command) -> &mut Command {
+    c.args(["--fail", "--location", "--silent", "--show-error"])
+        .args(["--proto", "=https", "--proto-redir", "=https"])
+        .args([
+            "--connect-timeout",
+            "30",
+            "--speed-limit",
+            "1",
+            "--speed-time",
+            "60",
+        ])
+}
+
 /// Downloads Google's Platform Tools into this app's tools folder, where `adb_path` looks. The
 /// caller has the user's agreement to Google's terms.
 pub fn get_adb() -> Result<(), String> {
@@ -137,18 +153,7 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
     fs::create_dir_all(&part).map_err(|e| cannot_save(dir, &e))?;
     let zip = part.join("platform-tools.zip");
     let result = run_tool(
-        windows_tool("curl.exe")
-            .args(["--fail", "--location", "--silent", "--show-error"])
-            .args(["--proto", "=https", "--proto-redir", "=https"])
-            // Give up on a dead connection, not on a slow one.
-            .args([
-                "--connect-timeout",
-                "30",
-                "--speed-limit",
-                "1",
-                "--speed-time",
-                "60",
-            ])
+        curl_policy(&mut windows_tool("curl.exe"))
             // Platform Tools is about 8 MB; far more is not that download.
             .args(["--max-filesize", "200000000"])
             .arg("--output")
@@ -170,7 +175,7 @@ fn get_adb_into(dir: &Path) -> Result<(), String> {
 }
 
 /// The organization on Google's code signature, matched exactly.
-#[cfg_attr(not(windows), allow(dead_code))]
+#[cfg(windows)]
 const GOOGLE: &str = "Google LLC";
 
 /// True when the program at `path` carries a valid code signature, from a certificate Windows
@@ -309,16 +314,7 @@ fn download_linux_adb(dir: &Path, part: &Path) -> Result<(), String> {
 #[cfg(target_os = "linux")]
 fn fetch(address: &str, to: &Path, most: u64) -> Command {
     let mut c = Command::new(linux::CURL);
-    c.args(["--fail", "--location", "--silent", "--show-error"])
-        .args(["--proto", "=https", "--proto-redir", "=https"])
-        .args([
-            "--connect-timeout",
-            "30",
-            "--speed-limit",
-            "1",
-            "--speed-time",
-            "60",
-        ])
+    curl_policy(&mut c)
         .arg("--max-filesize")
         .arg(most.to_string())
         .arg("--output")
@@ -1426,7 +1422,7 @@ mod tests {
         assert_eq!(new(&at("0.8.0"), "0.9.0"), Ok(None));
         assert!(new("", "0.9.0").is_err());
         assert!(new("https://github.com/a/b/releases", "0.9.0").is_err());
-        assert!(new(&at("1.0"), "0.9.0").is_ok());
+        assert_eq!(new(&at("1.0"), "0.9.0"), Ok(Some("1.0".into())));
         assert!(new(&at("one"), "0.9.0").is_err());
     }
 

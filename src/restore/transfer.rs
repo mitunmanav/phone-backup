@@ -151,12 +151,13 @@ fn recall_unread(root: &Path) -> [bool; 4] {
 /// as checked: what moves must be what the check showed.
 fn as_checked(root: &Path, ran: &HashSet<PathBuf>) -> bool {
     let map = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    let stamps = map.as_ref().and_then(|m| m.get(root)).map(|c| &c.stamps);
-    ran.iter()
-        .all(|f| match (stamp(f), stamps.and_then(|s| s.get(f))) {
-            (Some(now), Some(then)) => now == *then,
-            _ => false,
-        })
+    let Some(stamps) = map.as_ref().and_then(|m| m.get(root)).map(|c| &c.stamps) else {
+        return false;
+    };
+    ran.iter().all(|f| match (stamp(f), stamps.get(f)) {
+        (Some(now), Some(then)) => now == *then,
+        _ => false,
+    })
 }
 
 /// `pick` without the personal data the source run `s` did not save from `from` (the old
@@ -391,8 +392,8 @@ fn transfer_now_run(
         .map(|(m, n)| (as_transfer(m), n))
         .map_err(as_transfer)
     {
-        Ok((m, n)) => Ok((said.clone() + &m, n + missed)),
-        Err(e) => Err(said.clone() + &e),
+        Ok((m, n)) => Ok((said + &m, n + missed)),
+        Err(e) => Err(said + &e),
     };
     match taken {
         Some((_, marks)) => crate::restore::take_over(to.0, marks, true, report, restore),
@@ -452,6 +453,26 @@ mod tests {
 
         assert!(!as_checked(dir.path(), &ran));
         assert!(!as_checked(other.path(), &HashSet::from([unchecked])));
+    }
+
+    #[test]
+    fn a_folder_no_check_saw_is_not_as_checked_even_with_nothing_ran() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Old_1");
+        std::fs::create_dir_all(&folder).unwrap();
+        let ran = HashSet::new();
+
+        assert!(!as_checked(&folder, &ran));
+        let r = transfer_now(
+            (&AdbDevice::new("no-phone"), "New"),
+            dir.path(),
+            &folder,
+            &ran,
+            Pick::default(),
+            true,
+            &|_| {},
+        );
+        assert_eq!(r, Err(CHANGED.into()));
     }
 
     #[test]

@@ -310,20 +310,24 @@ fn desktop_setting(namespace: &str, key: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// The token after `marker` in a printed settings reply.
+#[cfg(any(target_os = "linux", test))]
+fn portal_value<'a>(reply: &'a str, marker: &str) -> Option<&'a str> {
+    let mut words = reply.split_whitespace().skip_while(|w| *w != marker);
+    words.next()?;
+    words.next()
+}
+
 /// The number in a printed settings reply: `variant variant uint32 1`.
 #[cfg(any(target_os = "linux", test))]
 fn portal_number(reply: &str) -> Option<u32> {
-    let mut words = reply.split_whitespace().skip_while(|w| *w != "uint32");
-    words.next()?;
-    words.next()?.parse().ok()
+    portal_value(reply, "uint32")?.parse().ok()
 }
 
 /// The yes or no in a printed settings reply: `variant variant boolean false`.
 #[cfg(any(target_os = "linux", test))]
 fn portal_bool(reply: &str) -> Option<bool> {
-    let mut words = reply.split_whitespace().skip_while(|w| *w != "boolean");
-    words.next()?;
-    words.next()?.parse().ok()
+    portal_value(reply, "boolean")?.parse().ok()
 }
 
 pub(crate) fn semibold(size: f32) -> FontId {

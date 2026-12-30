@@ -416,6 +416,19 @@ mod tests {
         app.on_event(ev);
     }
 
+    /// Starts a download that blocks until the returned sender sends, and waits until it began.
+    fn downloading(app: &mut App) -> mpsc::Sender<()> {
+        let (started_tx, started_rx) = mpsc::channel();
+        let (go_tx, go_rx) = mpsc::channel::<()>();
+        app.get_adb_with(move || {
+            started_tx.send(()).unwrap();
+            go_rx.recv().unwrap();
+            Ok(())
+        });
+        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        go_tx
+    }
+
     #[test]
     fn two_phones_in_file_transfer_mode_are_seen_as_two() {
         let mtp = |name: &str| Phone::Mtp {
@@ -639,14 +652,7 @@ mod tests {
         let mut app = app_with(vec![]);
         assert!(app.begin(Job::Backup));
         let id = app.job_id;
-        let (started_tx, started_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.get_adb_with(move || {
-            started_tx.send(()).unwrap();
-            go_rx.recv().unwrap();
-            Ok(())
-        });
-        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let go_tx = downloading(&mut app);
 
         app.on_event(Event::End(id, End::Backup(Vec::new(), Vec::new())));
         assert!(!app.running());
@@ -661,14 +667,7 @@ mod tests {
     #[test]
     fn a_backup_can_start_while_adb_downloads_and_keeps_the_lookout_busy() {
         let mut app = app_with(vec![]);
-        let (started_tx, started_rx) = mpsc::channel();
-        let (go_tx, go_rx) = mpsc::channel::<()>();
-        app.get_adb_with(move || {
-            started_tx.send(()).unwrap();
-            go_rx.recv().unwrap();
-            Ok(())
-        });
-        started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        let go_tx = downloading(&mut app);
         assert!(app.lookout.is_busy());
 
         assert!(app.begin(Job::Backup), "Get adb does not block a backup");
@@ -689,14 +688,7 @@ mod tests {
     fn a_tool_and_a_download_that_overlap_keep_the_lookout_busy_until_both_end() {
         for download_first in [true, false] {
             let mut app = app_with(vec![]);
-            let (started_tx, started_rx) = mpsc::channel();
-            let (go_tx, go_rx) = mpsc::channel::<()>();
-            app.get_adb_with(move || {
-                started_tx.send(()).unwrap();
-                go_rx.recv().unwrap();
-                Ok(())
-            });
-            started_rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            let go_tx = downloading(&mut app);
             let (tool_started_tx, tool_started_rx) = mpsc::channel();
             let (tool_go_tx, tool_go_rx) = mpsc::channel::<()>();
             app.run_tool("phone", move |_| {

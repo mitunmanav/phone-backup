@@ -105,13 +105,6 @@ const TOOLS: [Tool; 7] = [
 /// Tools are separate small jobs, not a copy, so no cable: picture buttons across the top, then
 /// what goes in and what comes out.
 impl App {
-    pub(crate) fn adb_serial(&self) -> Option<String> {
-        self.phones.iter().flatten().find_map(|p| match p {
-            Phone::Adb { serial, .. } => Some(serial.clone()),
-            _ => None,
-        })
-    }
-
     /// Deleting or restoring must never pick one of several phones by guesswork.
     pub(crate) fn many_phones(&self) -> bool {
         self.phones
@@ -325,7 +318,7 @@ impl App {
         }
         ui.add_space(14.0);
 
-        let serial = self.adb_serial();
+        let serial = self.adb_phone().map(|p| p.0.to_string());
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
         let word = if k.id == "scrcpy" { "Phone" } else { "Backup" };
@@ -338,12 +331,12 @@ impl App {
         );
         let at = pos2(row.left() + 64.0, y - 10.0);
         if k.id == "scrcpy" {
-            let name = self.adb_phone().map_or("No phone yet".into(), |p| p.1);
+            let name = self.adb_phone().map_or("No phone yet", |p| p.1);
             put(
                 ui,
                 at,
                 Align2::LEFT_TOP,
-                txt(&name, 13.0, 600.0, t.ink),
+                txt(name, 13.0, 600.0, t.ink),
                 full - 64.0,
             );
         } else {
@@ -398,7 +391,7 @@ impl App {
             if find.clicked() {
                 self.find_another();
             }
-            if self.backups.is_empty() {
+            if self.backups.is_empty() && !self.scanning && self.scan_err.is_none() {
                 wrapped(
                     ui,
                     txt(
@@ -409,10 +402,16 @@ impl App {
                     ),
                 );
             }
+            if let Some(e) = &self.scan_err {
+                wrapped(ui, txt(e, 12.0, 400.0, t.error));
+            }
         }
         ui.add_space(10.0);
 
-        let folder = self.chosen.clone().filter(|_| !self.backups.is_empty());
+        let folder = self
+            .chosen
+            .clone()
+            .filter(|c| self.backups.iter().any(|b| &b.path == c));
         let can = folder.is_some() && !running;
         let many = self.many_phones();
         let hint = |ui: &mut egui::Ui, title: &str, note: &str| {
@@ -848,7 +847,6 @@ impl App {
         });
     }
 
-    /// Unpacks a zip into the backup folder as a new backup.
     /// Opens the zip file chosen: first looks, off the window's thread, whether it needs a
     /// password, which reads the file.
     fn open_zip_picked(&mut self, zip: PathBuf) {
@@ -912,11 +910,17 @@ impl App {
         None
     }
 
+    /// Unpacks a zip into the backup folder as a new backup.
     pub(crate) fn open_zip(&mut self, zip: PathBuf, password: Option<zeroize::Zeroizing<String>>) {
         let dest = self.dest.clone();
         self.run_tool("zip", move |say| {
             let stop = job::stopped;
-            let _ = fs::create_dir_all(&dest);
+            if let Err(e) = fs::create_dir_all(&dest) {
+                return tools::Done::Opened(Err(format!(
+                    "Cannot use the folder {}: {e}. Choose another folder.",
+                    dest.display()
+                )));
+            }
             tools::Done::Opened(library::open_archive(
                 &zip,
                 &dest,
@@ -927,7 +931,6 @@ impl App {
         });
     }
 
-    /// Asks before a tool deletes anything; Esc or a click outside keeps the files.
     /// Asks before a stray click on Stop ends a running tool.
     pub(crate) fn stop_tool_dialog(&mut self, ctx: &egui::Context) {
         let (title, body) = match self.tool_busy {
@@ -1378,6 +1381,46 @@ mod tests {
     fn contact_buttons(app: &mut crate::App) -> Vec<String> {
         let nodes = contact_nodes(app).into_iter();
         nodes.map(|(label, _)| label).collect()
+    }
+
+    /// All text the Tools page draws.
+    fn page_text(app: &mut crate::App) -> String {
+        let ctx = app.ctx.clone();
+        crate::ui::test_fonts(&ctx);
+        let t = tokens(false);
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 700.0))),
+            ..Default::default()
+        };
+        let mut text = String::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(input.clone(), |ui| app.tools_page(ui, &t));
+            out.textures_delta.clear();
+            text.clear();
+            for clipped in &out.shapes {
+                crate::ui::add_text(&clipped.shape, &mut text);
+            }
+        }
+        text
+    }
+
+    #[test]
+    fn a_stale_choice_is_not_used_and_a_listing_error_is_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let listed = dir.path().join("listed");
+        let stale = dir.path().join("stale");
+        contacts_backup(&listed);
+        let mut app = contacts_app(&stale, &[&listed]);
+        app.scan_err = Some("Cannot open the folder: the drive went away".into());
+
+        let text = page_text(&mut app);
+
+        assert!(text.contains("Choose a backup first"), "{text}");
+        assert!(
+            text.contains("Cannot open the folder: the drive went away"),
+            "{text}"
+        );
+        assert_eq!(contact_merge_is_off(&mut app), Some(true));
     }
 
     /// Whether "Merge duplicates" is off, or None when it is not drawn.

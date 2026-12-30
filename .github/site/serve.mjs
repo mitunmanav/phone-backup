@@ -29,25 +29,53 @@ function find(path) {
 }
 
 createServer((req, res) => {
-  const path = new URL(req.url, "http://x").pathname;
-  // cleanUrls: "/guide.html" moves to "/guide", and "/index" to "/".
-  if (path.endsWith(".html")) {
-    res.writeHead(308, { Location: path.replace(/(index)?\.html$/, "") || "/" });
-    return res.end();
-  }
+  const url = new URL(req.url, "http://x");
+  const path = url.pathname;
   for (const h of config.headers ?? []) {
     if (pattern(h.source).test(path)) for (const { key, value } of h.headers) res.setHeader(key, value);
+  }
+  // cleanUrls: "/guide.html" moves to "/guide", and "/index.html" or "/index" to "/" or its folder.
+  // "/myindex.html" keeps its name.
+  const clean = path.replace(/(^|\/)index(?:\.html)?$/, "$1");
+  if (clean !== path) {
+    res.writeHead(308, { Location: clean + url.search });
+    return res.end();
+  }
+  if (path.endsWith(".html")) {
+    res.writeHead(308, { Location: path.slice(0, -5) + url.search });
+    return res.end();
   }
   const file = find(path);
   const status = file ? 200 : 404;
   const body = readFileSync(file ?? join(root, "404.html"));
   const type = types[file ? extname(file) : ".html"] ?? "application/octet-stream";
   // A browser asks for part of a film when you jump in it; without an answer it cannot jump.
-  const part = file && /^bytes=(\d+)-(\d*)$/.exec(req.headers.range ?? "");
-  if (part && Number(part[1]) < body.length) {
-    const from = Number(part[1]), to = Math.min(Number(part[2] || Infinity), body.length - 1);
-    res.writeHead(206, { "Content-Type": type, "Accept-Ranges": "bytes", "Content-Range": `bytes ${from}-${to}/${body.length}` });
-    return res.end(body.subarray(from, to + 1));
+  const range = req.headers.range;
+  const single = /^bytes=(\d+)-(\d*)$/.exec(range ?? "");
+  const suffix = /^bytes=-(\d+)$/.exec(range ?? "");
+  if (file && single) {
+    const from = Number(single[1]);
+    const bounded = single[2] !== "";
+    const to = bounded ? Number(single[2]) : Infinity;
+    if (bounded && from > to) {
+      // Inverted range: ignored, so the whole file is served below.
+    } else if (from >= body.length) {
+      res.writeHead(416, { "Content-Type": type, "Content-Range": `bytes */${body.length}` });
+      return res.end();
+    } else {
+      const end = Math.min(to, body.length - 1);
+      res.writeHead(206, { "Content-Type": type, "Accept-Ranges": "bytes", "Content-Range": `bytes ${from}-${end}/${body.length}` });
+      return res.end(body.subarray(from, end + 1));
+    }
+  } else if (file && suffix) {
+    const n = Number(suffix[1]);
+    if (n > 0 && body.length > 0) {
+      const from = Math.max(0, body.length - n);
+      res.writeHead(206, { "Content-Type": type, "Accept-Ranges": "bytes", "Content-Range": `bytes ${from}-${body.length - 1}/${body.length}` });
+      return res.end(body.subarray(from));
+    }
+    res.writeHead(416, { "Content-Type": type, "Content-Range": `bytes */${body.length}` });
+    return res.end();
   }
   res.writeHead(status, { "Content-Type": type });
   res.end(body);

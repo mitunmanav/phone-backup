@@ -1058,20 +1058,19 @@ fn picker_worker(
     )) {
         return;
     }
-    let mut todo = Vec::new();
+    let mut todo = std::collections::VecDeque::new();
     loop {
         // Only the rows in view now: rows scrolled past are never decoded.
         while let Ok(rows) = asks.try_recv() {
-            todo = rows;
+            todo = rows.into();
         }
-        if todo.is_empty() {
+        let Some(path) = todo.pop_front() else {
             match asks.recv() {
-                Ok(rows) => todo = rows,
+                Ok(rows) => todo = rows.into(),
                 Err(_) => return,
             }
             continue;
-        }
-        let path = todo.remove(0);
+        };
         let img = crate::jobs::caught(|| picture(&path)).ok().flatten();
         if !send(Found::Thumb(path, img)) {
             return;
@@ -1654,34 +1653,139 @@ impl App {
     /// gone) and keeps the choice when it is still there. A listing that arrives after a newer
     /// one was asked for is dropped.
     pub(crate) fn scan(&mut self, folder: &std::path::Path) {
+        self.scan_for(folder, false, None, None);
+    }
+
+    /// Lists the folder picked with "Find another…": it becomes the folder shown only when it
+    /// can be read, and is chosen when it is one of its backups.
+    pub(crate) fn scan_another(&mut self, folder: &std::path::Path) {
+        self.scan_for(folder, true, Some(folder.to_path_buf()), None);
+    }
+
+    /// Refreshes `dir`, or keeps an in-flight "Find another…" listing ahead of it.
+    pub(crate) fn rescan(&mut self, dir: &std::path::Path) {
+        if let Some(pending) = self.pending_scan.clone() {
+            self.scanned = dir.to_path_buf();
+            self.backups_dir = None;
+            self.scan_another(&pending);
+        } else {
+            self.scan(dir);
+        }
+    }
+
+    /// Lists `folder` off the window's thread. With `commit_on_ok`, the folder shown and its
+    /// backups stay as they are until the listing works. `prefer` is chosen when it is listed.
+    /// `keep_err` stays on screen through a rescan of the folder shown.
+    fn scan_for(
+        &mut self,
+        folder: &std::path::Path,
+        commit_on_ok: bool,
+        prefer: Option<PathBuf>,
+        keep_err: Option<String>,
+    ) {
         if self.fixture != Fixture::Real {
             return;
         }
-        self.scanned = folder.to_path_buf();
+        if commit_on_ok {
+            self.pending_scan = Some(folder.to_path_buf());
+        } else {
+            self.pending_scan = None;
+            self.scanned = folder.to_path_buf();
+            if self.backups_dir.as_deref() != Some(folder) {
+                self.backups.clear();
+                self.backups_dir = None;
+                self.choose(None);
+            }
+        }
         self.scan_id += 1;
         self.scanning = true;
+        self.scan_err = keep_err.clone();
         let (asked, dir) = (self.scan_id, folder.to_path_buf());
+        let work = dir.clone();
         self.later(
-            move || library::saved_backups(&dir),
-            move |app, r| {
-                if asked != app.scan_id {
-                    return;
-                }
-                app.scanning = false;
-                app.backups = r.unwrap_or_default();
-                // The drive may have been pulled out and be back.
-                app.merged_seen = None;
-                app.show_sizes();
-                if !app
-                    .backups
-                    .iter()
-                    .any(|b| Some(&b.path) == app.chosen.as_ref())
-                {
-                    app.choose(app.backups.first().map(|b| b.path.clone()));
-                }
-                app.add_up_sizes();
-            },
+            move || library::try_saved_backups(&work),
+            move |app, r| app.scan_done(asked, &dir, commit_on_ok, prefer, keep_err, r),
         );
+    }
+
+    /// Takes the backups a listing found, or says why it failed and keeps the ones shown only
+    /// when they came from the folder still shown.
+    fn scan_done(
+        &mut self,
+        asked: u64,
+        dir: &std::path::Path,
+        commit_on_ok: bool,
+        prefer: Option<PathBuf>,
+        keep_err: Option<String>,
+        r: Result<std::io::Result<Vec<library::Saved>>, String>,
+    ) {
+        if asked != self.scan_id {
+            return;
+        }
+        self.scanning = false;
+        self.pending_scan = None;
+        let fresh_default = matches!(&r, Ok(Err(e))
+            if e.kind() == std::io::ErrorKind::NotFound
+                && !commit_on_ok
+                && dir == self.default_dest
+                && dir == self.dest
+                && self.backups_dir.as_deref() != Some(dir)
+                && dir.parent().is_some_and(|p| p.is_dir()));
+        if fresh_default {
+            // A brand-new user has no backup folder yet: nothing there is not an error, and it
+            // stays quiet on later visits while the folder is still missing.
+            self.scan_err = keep_err;
+            self.backups_dir = None;
+            self.backups.clear();
+            self.choose(None);
+            return;
+        }
+        let found = match r {
+            Ok(Ok(backups)) => Ok(backups),
+            Ok(Err(e)) => Err(format!("Cannot open {}: {e}", dir.display())),
+            Err(e) => Err(e),
+        };
+        let backups = match found {
+            Ok(backups) => backups,
+            Err(err) => {
+                let shown = match keep_err {
+                    Some(k) if k != err => format!("{k}\n{err}"),
+                    _ => err.clone(),
+                };
+                self.scan_err = Some(shown);
+                if self.backups_dir.as_deref() != Some(self.scanned.as_path()) {
+                    self.backups.clear();
+                    self.choose(None);
+                    if commit_on_ok && !self.scanned.as_os_str().is_empty() {
+                        let prev = self.scanned.clone();
+                        self.scan_for(&prev, false, None, Some(err));
+                    }
+                }
+                return;
+            }
+        };
+        if commit_on_ok {
+            self.scanned = dir.to_path_buf();
+        }
+        self.backups_dir = Some(dir.to_path_buf());
+        self.backups = backups;
+        self.scan_err = keep_err;
+        // The drive may have been pulled out and be back.
+        self.merged_seen = None;
+        self.show_sizes();
+        let listed = |p: &PathBuf| self.backups.iter().any(|b| &b.path == p);
+        let prefer = prefer.filter(|p| listed(p));
+        let keep = if prefer.is_some() {
+            prefer
+        } else if let Some(chosen) = self.chosen.as_ref().filter(|p| listed(p)) {
+            Some(chosen.clone())
+        } else {
+            self.backups.first().map(|b| b.path.clone())
+        };
+        if self.chosen != keep {
+            self.choose(keep);
+        }
+        self.add_up_sizes();
     }
 
     /// Adds up the size of each listed backup not already known. Adding up 100,000 files takes
@@ -1830,22 +1934,7 @@ mod tests {
         let mut p = picker_of(vec![file.clone()]);
         p.chosen.insert(file.0.clone());
         let mut frame = |keys: &[egui::Key]| {
-            let events = keys
-                .iter()
-                .flat_map(|&key| {
-                    [true, false].map(|pressed| egui::Event::Key {
-                        key,
-                        physical_key: None,
-                        pressed,
-                        repeat: false,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                })
-                .collect();
-            let input = egui::RawInput {
-                events,
-                ..Default::default()
-            };
+            let input = crate::ui::key_input(keys);
             let mut out = ctx.run_ui(input, |ui| {
                 let _ = tile(ui, &t, &mut p, &file, 0, &mut Vec::new(), 0);
             });
@@ -1922,6 +2011,249 @@ mod tests {
         assert!(p.fetch.as_ref().is_some_and(|f| f.to == third));
         // Its folder was left alone while it ran, and goes when the picker closes.
         assert_eq!(p.copies, [PathBuf::from("slot1")]);
+    }
+
+    fn new_app() -> App {
+        App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        )
+    }
+
+    /// One saved backup named `name`, at a path of the same name, for scan tests.
+    fn listed_backup(name: &str) -> library::Saved {
+        library::Saved {
+            path: PathBuf::from(name),
+            name: name.into(),
+            files: false,
+            older_files: false,
+            apps: false,
+            personal: [false; 4],
+            age_days: None,
+            bytes: None,
+            password: false,
+        }
+    }
+
+    #[test]
+    fn a_same_folder_scan_error_keeps_the_shown_backups_and_says_why() {
+        let mut app = new_app();
+        let folder = PathBuf::from("backups");
+        app.scanned = folder.clone();
+        app.backups_dir = Some(folder.clone());
+        let (first, second) = (listed_backup("phone-a"), listed_backup("phone-b"));
+        app.backups = vec![first, second];
+        app.chosen = Some(PathBuf::from("phone-b"));
+        app.scan_id = 7;
+        app.scanning = true;
+
+        app.scan_done(
+            7,
+            &folder,
+            false,
+            None,
+            None,
+            Ok(Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "denied",
+            ))),
+        );
+
+        assert!(!app.scanning);
+        assert_eq!(
+            app.backups
+                .iter()
+                .map(|b| b.path.clone())
+                .collect::<Vec<_>>(),
+            [PathBuf::from("phone-a"), PathBuf::from("phone-b")]
+        );
+        assert_eq!(app.chosen, Some(PathBuf::from("phone-b")));
+        assert_eq!(
+            app.scan_err,
+            Some(format!("Cannot open {}: denied", folder.display()))
+        );
+    }
+
+    #[test]
+    fn a_different_folder_scan_error_clears_the_stale_backups() {
+        let mut app = new_app();
+        let old = PathBuf::from("old");
+        let new = PathBuf::from("new");
+        app.scanned = new.clone();
+        app.backups_dir = Some(old);
+        app.backups = vec![listed_backup("phone-a")];
+        app.chosen = Some(PathBuf::from("phone-a"));
+        app.scan_id = 8;
+        app.scanning = true;
+
+        app.scan_done(
+            8,
+            &new,
+            false,
+            None,
+            None,
+            Ok(Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "gone",
+            ))),
+        );
+
+        assert!(app.backups.is_empty());
+        assert!(app.chosen.is_none());
+        assert_eq!(
+            app.scan_err,
+            Some(format!("Cannot open {}: gone", new.display()))
+        );
+    }
+
+    #[test]
+    fn find_another_that_fails_leaves_the_previous_folder_and_its_backups_shown() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let missing = dir.path().join("missing");
+        let mut app = new_app();
+        app.scanned = old.clone();
+        app.backups_dir = Some(old.clone());
+        app.backups = vec![listed_backup("phone-a")];
+        app.chosen = Some(PathBuf::from("phone-a"));
+
+        app.scan_another(&missing);
+        assert!(app.scanning);
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+
+        assert!(!app.scanning);
+        assert_eq!(app.scanned, old);
+        assert_eq!(app.backups_dir.as_deref(), Some(old.as_path()));
+        assert_eq!(app.backups.len(), 1);
+        assert_eq!(app.chosen, Some(PathBuf::from("phone-a")));
+        let e = app.scan_err.unwrap_or_default();
+        assert!(
+            e.starts_with(&format!("Cannot open {}: ", missing.display())),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn a_missing_default_folder_for_a_new_user_is_empty_not_an_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("Phone Backups");
+        let mut app = new_app();
+        app.dest = dest.clone();
+        app.default_dest = dest.clone();
+
+        for _ in 0..2 {
+            app.scan(&dest);
+            let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.on_event(ev);
+            assert!(!app.scanning);
+            assert_eq!(app.scan_err, None);
+            assert!(app.backups.is_empty());
+            assert_eq!(app.scanned, dest);
+            assert_eq!(app.backups_dir, None);
+        }
+    }
+
+    #[test]
+    fn a_missing_custom_folder_is_an_error_not_a_new_user_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let custom = dir.path().join("My backups");
+        let mut app = new_app();
+        app.default_dest = dir.path().join("Phone Backups");
+        app.dest = custom.clone();
+
+        app.scan(&custom);
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+
+        assert!(!app.scanning);
+        let e = app.scan_err.unwrap_or_default();
+        assert!(
+            e.starts_with(&format!("Cannot open {}: ", custom.display())),
+            "{e}"
+        );
+        assert!(app.backups.is_empty());
+        assert_eq!(app.scanned, custom);
+    }
+
+    #[test]
+    fn switching_tabs_while_another_folder_is_pending_keeps_listing_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        fs::create_dir_all(&old).unwrap();
+        fs::create_dir_all(&new).unwrap();
+        let mut app = new_app();
+        app.tab = Tab::Restore;
+        app.scanned = old.clone();
+        app.backups_dir = Some(old);
+        app.backups = vec![listed_backup("phone-a")];
+        app.chosen = Some(PathBuf::from("phone-a"));
+
+        app.scan_another(&new);
+        assert_eq!(app.pending_scan.as_deref(), Some(new.as_path()));
+        app.go(Tab::Tools);
+        assert_eq!(app.pending_scan.as_deref(), Some(new.as_path()));
+
+        while app.scanning {
+            let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.on_event(ev);
+        }
+        assert_eq!(app.scanned, new);
+        assert_eq!(app.backups_dir.as_deref(), Some(new.as_path()));
+        assert!(app.backups.is_empty());
+        assert_eq!(app.scan_err, None);
+    }
+
+    #[test]
+    fn a_failed_find_another_after_a_cancelled_initial_scan_restores_the_shown_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let missing = dir.path().join("missing");
+        fs::create_dir_all(&old).unwrap();
+        let mut app = new_app();
+        app.scanned = old.clone();
+        app.backups_dir = None;
+
+        app.scan_another(&missing);
+        while app.scanning {
+            let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+            app.on_event(ev);
+        }
+
+        assert_eq!(app.scanned, old);
+        assert_eq!(app.backups_dir.as_deref(), Some(old.as_path()));
+        let e = app.scan_err.unwrap_or_default();
+        assert!(
+            e.starts_with(&format!("Cannot open {}: ", missing.display())),
+            "{e}"
+        );
+    }
+
+    #[test]
+    fn scanning_another_folder_clears_the_old_backups_before_the_listing_arrives() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = dir.path().join("old");
+        let new = dir.path().join("new");
+        fs::create_dir_all(&new).unwrap();
+        let mut app = new_app();
+        app.scanned = old.clone();
+        app.backups_dir = Some(old);
+        app.backups = vec![listed_backup("phone-a")];
+        app.chosen = Some(PathBuf::from("phone-a"));
+
+        app.scan(&new);
+
+        assert!(app.scanning);
+        assert_eq!(app.scanned, new);
+        assert_eq!(app.backups_dir, None);
+        assert!(app.backups.is_empty());
+        assert!(app.chosen.is_none());
+        let ev = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(ev);
+        assert!(!app.scanning);
+        assert_eq!(app.backups_dir.as_deref(), Some(new.as_path()));
+        assert_eq!(app.scan_err, None);
     }
 
     #[test]

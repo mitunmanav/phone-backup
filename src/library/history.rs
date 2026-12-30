@@ -12,7 +12,7 @@ use crate::disk::{
 use crate::password::{
     ListCheck, Scope, check_list, crypt, key_of, lock_of, save_signed, sign_missing,
 };
-use crate::store::{plain_path, protects, stored};
+use crate::store::{plain_path, plain_rel, protects, stored};
 use crate::words::count;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -456,13 +456,6 @@ fn kept_in(dir: &Path) -> Vec<(BackupRel, u64)> {
         .collect()
 }
 
-/// A path inside the backup without `.pbenc`: versions are matched by the file's own name, so
-/// a copy sealed or opened since still counts as the same file.
-fn plain_rel(path: &str) -> &str {
-    path.strip_suffix(&format!(".{}", crypt::EXT)[..])
-        .unwrap_or(path)
-}
-
 /// The backup as it was right after one run: the latest folder, with `swap` files taken from
 /// a later run's history instead, and `skip` files left out because they came later. Both
 /// are keyed by the file's own name, without `.pbenc`.
@@ -514,14 +507,14 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     let at = runs.iter().position(|r| r.name == name)?;
     // The first later run to touch a file decides: it replaced the copy this version had, or
     // added a file this version did not have.
-    let mut decided = HashSet::new();
+    let mut decided: HashSet<&str> = HashSet::new();
     for later in &runs[at + 1..] {
         let Some(dir) = run_dir(root, &later.name) else {
             continue;
         };
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
-            if decided.insert(plain.to_string()) {
+            if decided.insert(plain) {
                 let copy = plain_path(&dir.at(&r.path));
                 if let Some(sum) = &r.sum {
                     v.sums.insert(copy.clone(), sum.clone());
@@ -531,7 +524,7 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
         }
         for (path, _) in &later.added {
             let plain = plain_rel(path);
-            if decided.insert(plain.to_string()) {
+            if decided.insert(plain) {
                 v.skip.insert(plain.to_string());
             }
         }
@@ -542,9 +535,19 @@ fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
 /// True when the record of run `name` was changed since this app signed it (see
 /// `password::check_list`). A record that is unsigned, or cannot be checked, is taken as it is.
 pub(crate) fn record_changed(root: &Path, name: &str) -> bool {
-    run_dir(root, name)
-        .and_then(|dir| fs::read(dir.at(&BackupRel::fixed(RUN))).ok())
-        .is_some_and(|bytes| check_list(root, &record_name(name), &bytes) == ListCheck::Changed)
+    try_record_changed(root, name).unwrap_or(false)
+}
+
+/// [`record_changed`], but Err when the record is there and cannot be read.
+fn try_record_changed(root: &Path, name: &str) -> std::io::Result<bool> {
+    let Some(dir) = run_dir(root, name) else {
+        return Ok(false);
+    };
+    match fs::read(dir.at(&BackupRel::fixed(RUN))) {
+        Ok(bytes) => Ok(check_list(root, &record_name(name), &bytes) == ListCheck::Changed),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
 }
 
 /// Signs the record of every run kept, as it is now, when it has no signature yet: for a
@@ -568,12 +571,74 @@ pub(crate) fn sign_records(root: &Path, key: &crypt::Key) -> std::io::Result<()>
 /// The titles of the runs whose records the backup as it was right after run `name` is put
 /// together from ([`as_of`]), the later ones, that were changed since this app signed them.
 pub fn changed_records(root: &Path, name: &str) -> Vec<String> {
-    let runs = try_runs(root).unwrap_or_default();
-    let later = runs.iter().skip_while(|r| r.name != name).skip(1);
-    later
-        .filter(|r| record_changed(root, &r.name))
-        .map(Run::title)
-        .collect()
+    try_changed_records(root, name).unwrap_or_default()
+}
+
+/// [`changed_records`] that says why when the backup's history could not be read.
+pub(crate) fn try_changed_records(root: &Path, name: &str) -> std::io::Result<Vec<String>> {
+    let entries = match fs::read_dir(root.at(&BackupRel::fixed(HISTORY))) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        found => found?,
+    };
+    let mut runs = Vec::new();
+    let mut records: HashMap<String, Vec<u8>> = HashMap::new();
+    for e in entries {
+        let e = e?;
+        let run_name = e.file_name().to_string_lossy().into_owned();
+        if !e.file_type()?.is_dir() || BackupRel::new(&run_name).is_none() {
+            continue;
+        }
+        let dir = e.path();
+        let rebuilt = |damaged| Run {
+            when: fs::metadata(&dir)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map_or(0, |d| d.as_secs() as i64),
+            name: run_name.clone(),
+            damaged,
+            ..Run::default()
+        };
+        let mut run = match fs::read(dir.at(&BackupRel::fixed(RUN))) {
+            Ok(bytes) => {
+                let parsed = std::str::from_utf8(&bytes)
+                    .ok()
+                    .and_then(|text| parse_record(text, Want::Seq))
+                    .map(|r| Run::from_record(&run_name, r))
+                    .unwrap_or_else(|| rebuilt(true));
+                records.insert(run_name.clone(), bytes);
+                parsed
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => rebuilt(false),
+            Err(e) => return Err(e),
+        };
+        if run.seq == 0 {
+            match fs::read_to_string(dir.at(&BackupRel::fixed(LOG))) {
+                Ok(text) => {
+                    for l in text.lines().filter_map(read_log_line) {
+                        if let Some(seq) = l.seq.u64() {
+                            run.seq = seq;
+                            run.when = l.when.i64().unwrap_or(run.when);
+                            break;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        runs.push(run);
+    }
+    in_order(&mut runs);
+    let mut changed = Vec::new();
+    for r in runs.iter().skip_while(|r| r.name != name).skip(1) {
+        if let Some(bytes) = records.get(&r.name)
+            && check_list(root, &record_name(&r.name), bytes) == ListCheck::Changed
+        {
+            changed.push(r.title());
+        }
+    }
+    Ok(changed)
 }
 
 /// What a restore or the Read page says when the version picked is not kept any more.
@@ -631,7 +696,8 @@ pub fn rename_in_runs(
         };
         let before = run.clone();
         // A name that is not one a backup can hold stays as it was: the app never makes one.
-        let renamed = |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or(p.clone());
+        let renamed =
+            |at: &Path, p: &BackupRel| BackupRel::new(&name(at, p)).unwrap_or_else(|| p.clone());
         for (p, _) in &mut run.added {
             *p = renamed(root, p);
         }
@@ -998,11 +1064,7 @@ impl Recorder {
                 keys.push((false, key));
             }
             let plain = plain_path(path);
-            let olds = if plain == *path {
-                vec![*path]
-            } else {
-                vec![*path, plain.as_path()]
-            };
+            let olds = std::iter::once(*path).chain((plain != *path).then_some(plain.as_path()));
             for old in olds {
                 let Ok(meta) = fs::metadata(old) else {
                     continue;
@@ -1284,7 +1346,6 @@ fn stamp_now() -> String {
 }
 
 /// Unix seconds as "2026-11-10_143205" (UTC).
-#[cfg_attr(windows, allow(dead_code))]
 pub(crate) fn stamp(secs: i64) -> String {
     let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     // Howard Hinnant's days-to-civil.
@@ -1305,10 +1366,39 @@ pub(crate) fn stamp(secs: i64) -> String {
     )
 }
 
+/// Puts a new file with `text` at `path` the way a backup does: renamed over the old one.
+#[cfg(test)]
+fn replace(path: &Path, text: &str) {
+    let mut staged = Staged::new(path).unwrap();
+    std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
+    staged.commit().unwrap();
+}
+
+/// One backup run for tests: writes `files` (path, text) into the latest folder, keeping
+/// replaced copies in history, and lists their checksums.
+#[cfg(test)]
+pub(crate) fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {
+    let rec = Recorder::named(root, name, when);
+    let mut written = Vec::new();
+    for (path, text) in files {
+        let p = root.join(path);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        if p.exists() {
+            rec.keep_old(&p).unwrap();
+        } else {
+            rec.added(&p, text.len() as u64);
+        }
+        replace(&p, text);
+        written.push(p);
+    }
+    crate::backup::update_sums(root, &written, &written, &|_| {}).unwrap();
+    rec.finish();
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::{keep_data, update_sums};
+    use crate::backup::keep_data;
     use crate::disk::{After, cut_off};
     use crate::library::prune::{prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
@@ -1434,32 +1524,6 @@ mod tests {
                 pruning_changes_no_kept_version(runs, keep, months, now)?;
             }
         }
-    }
-
-    /// One run: writes `files` (path, text) into the latest folder, keeping replaced copies.
-    fn backup(root: &Path, name: &str, when: i64, files: &[(&str, &str)]) {
-        let rec = Recorder::named(root, name, when);
-        let mut written = Vec::new();
-        for (path, text) in files {
-            let p = root.join(path);
-            fs::create_dir_all(p.parent().unwrap()).unwrap();
-            if p.exists() {
-                rec.keep_old(&p).unwrap();
-            } else {
-                rec.added(&p, text.len() as u64);
-            }
-            replace(&p, text);
-            written.push(p.clone());
-        }
-        update_sums(root, &written, &written, &|_| {}).unwrap();
-        rec.finish();
-    }
-
-    /// Puts a new file with `text` at `path` the way a backup does: renamed over the old one.
-    fn replace(path: &Path, text: &str) {
-        let mut staged = Staged::new(path).unwrap();
-        std::io::Write::write_all(staged.file().unwrap(), text.as_bytes()).unwrap();
-        staged.commit().unwrap();
     }
 
     /// Three runs: a.txt "one" then "two" then "three"; b.txt in run 1, c.txt in run 3.
@@ -2624,6 +2688,56 @@ mod tests {
 
         assert_eq!(runs(root)[1].replaced[0].sum, None);
         assert_eq!(file_as_of(root, Some("r1"), "files/a.txt"), Ok(None));
+    }
+
+    #[test]
+    fn changed_records_reports_a_history_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        fs::remove_dir_all(root.join(HISTORY)).unwrap();
+        fs::write(root.join(HISTORY), "not a folder").unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
+        assert!(changed_records(root, "r1").is_empty());
+    }
+
+    #[test]
+    fn try_record_changed_says_when_a_record_cannot_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        // No history folder: no record, so nothing changed.
+        assert!(!try_record_changed(root, "r1").unwrap());
+        // A record that is a folder cannot be read on Windows or Unix.
+        fs::create_dir_all(root.join("history/r1/run.json")).unwrap();
+        assert!(try_record_changed(root, "r1").is_err());
+        assert!(!record_changed(root, "r1"));
+    }
+
+    #[test]
+    fn try_changed_records_propagates_a_record_it_cannot_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        three_runs(root);
+        fs::remove_file(root.join("history/r2/run.json")).unwrap();
+        fs::create_dir(root.join("history/r2/run.json")).unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
+        assert!(changed_records(root, "r1").is_empty());
+    }
+
+    /// An unreadable record is placed by its folder's time when runs are sorted. If that is
+    /// after the picked run, skipping later runs must still report the unreadable record.
+    #[test]
+    fn try_changed_records_propagates_a_picked_runs_unreadable_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        fs::remove_file(root.join("history/r1/run.json")).unwrap();
+        fs::create_dir(root.join("history/r1/run.json")).unwrap();
+
+        assert!(try_changed_records(root, "r1").is_err());
     }
 
     #[test]

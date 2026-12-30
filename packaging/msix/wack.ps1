@@ -17,10 +17,7 @@ if (-not $me.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     exit 1
 }
 
-# The Windows SDK's folder, as its installer recorded it; the usual place when it recorded none.
-$kitsRoot = Get-ItemProperty 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows Kits\Installed Roots', 'HKLM:\SOFTWARE\Microsoft\Windows Kits\Installed Roots' -ErrorAction SilentlyContinue |
-    ForEach-Object { $_.KitsRoot10 } | Where-Object { $_ } | Select-Object -First 1
-if (-not $kitsRoot) { $kitsRoot = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10' }
+. (Join-Path $PSScriptRoot 'sdk.ps1')
 $appcert = Join-Path $kitsRoot 'App Certification Kit\appcert.exe'
 if (-not (Test-Path $appcert)) {
     Write-Host "::error::appcert.exe is not at $appcert. Install the Windows App Certification Kit (part of the Windows SDK)."
@@ -28,7 +25,13 @@ if (-not (Test-Path $appcert)) {
 }
 
 $report = Join-Path (Split-Path $Msix) 'wack-report.xml'
-Remove-Item $report -ErrorAction SilentlyContinue
+if (Test-Path $report) {
+    Remove-Item $report -ErrorAction Stop
+    if (Test-Path $report) {
+        Write-Host "::error::Could not remove the old WACK report at $report."
+        exit 1
+    }
+}
 & $appcert test -appxpackagepath $Msix -reportoutputpath $report | Out-Host
 $appcertExit = $LASTEXITCODE
 if (-not (Test-Path $report)) {

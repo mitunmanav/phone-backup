@@ -224,9 +224,7 @@ fn drive_trashes(top: &Path, uid: u32) -> Vec<PathBuf> {
 
 /// The home Trash: `$XDG_DATA_HOME/Trash`, or `~/.local/share/Trash` when that is not set.
 pub(super) fn home_trash(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
-    let set = |key| env(key).map(PathBuf::from).filter(|p| p.is_absolute());
-    let data = set("XDG_DATA_HOME").or_else(|| set("HOME").map(|h| h.join(".local").join("share")));
-    data.map(|d| d.join("Trash"))
+    super::package::data_home(env).map(|d| d.join("Trash"))
 }
 
 /// The note the specification keeps beside each item in the Trash, so the file manager can

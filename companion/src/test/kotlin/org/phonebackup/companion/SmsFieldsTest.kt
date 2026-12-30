@@ -12,7 +12,6 @@ class SmsFieldsTest {
     @Test
     fun aListedTextSaysWhichSimItWasOn() {
         assertEquals(SMS_FIELDS.toList() + "sub_id", SMS_LIST_FIELDS.toList())
-        assertEquals("sub_id", SUBSCRIPTION_ID)
     }
 
     @Test

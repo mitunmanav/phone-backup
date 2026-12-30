@@ -200,37 +200,31 @@ impl Staged {
 
     /// Syncs the new copy to disk and renames it over the destination, replacing any old file.
     /// On error the destination is unchanged and the staging file is removed.
-    pub fn commit(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
-            .and_then(|()| self.sync())
-            .and_then(|()| rename_patiently(&self.part, &self.dest));
-        if result.is_err() {
-            self.file = None;
-            let _ = fs::remove_file(&self.part);
-        }
-        // Renamed or removed: nothing left for Drop.
-        self.part = PathBuf::new();
-        result
+    pub fn commit(self) -> io::Result<()> {
+        self.finish(rename_patiently)
     }
 
     /// [`Staged::commit`] for a destination that must not be there: when a file has the name,
     /// even one that took it a moment ago, it is left as it is and this fails with
     /// `AlreadyExists`. On any error the staging file is removed.
-    pub fn commit_new(mut self) -> io::Result<()> {
-        let result = reach(Step::Sync)
+    pub fn commit_new(self) -> io::Result<()> {
+        self.finish(|part, dest| {
+            reach(Step::Rename)?;
+            patiently(std::time::Duration::from_millis(100), || {
+                rename_new(part, dest)
+            })
+        })
+    }
+
+    /// Syncs the staging file and renames it into place with `rename`, then disarms Drop so the
+    /// copy stays once renamed. On any error Drop closes and removes the staging file.
+    fn finish(mut self, rename: impl FnOnce(&Path, &Path) -> io::Result<()>) -> io::Result<()> {
+        reach(Step::Sync)
             .and_then(|()| self.sync())
-            .and_then(|()| reach(Step::Rename))
-            .and_then(|()| {
-                patiently(std::time::Duration::from_millis(100), || {
-                    rename_new(&self.part, &self.dest)
-                })
-            });
-        if result.is_err() {
-            self.file = None;
-            let _ = fs::remove_file(&self.part);
-        }
+            .and_then(|()| rename(&self.part, &self.dest))?;
+        // Renamed: nothing left for Drop.
         self.part = PathBuf::new();
-        result
+        Ok(())
     }
 
     /// Syncs the staging file, opening it first when an outside tool wrote it by path.
@@ -646,14 +640,109 @@ pub fn rename_patiently(from: &Path, to: &Path) -> io::Result<()> {
     })
 }
 
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. Never replaces a file that took `to`, even on a drive without hard links.
+#[cfg(windows)]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    patiently(std::time::Duration::from_millis(100), || {
+        rename_new(from, to)
+    })
+}
+
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A rename that refuses to replace is atomic; a drive that cannot do one falls
+/// back to a hard link, and then to claiming the name before renaming over it.
+#[cfg(target_os = "linux")]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    match rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        rustix::fs::RenameFlags::NOREPLACE,
+    ) {
+        Ok(()) => Ok(()),
+        Err(e @ rustix::io::Errno::EXIST) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+        Err(rustix::io::Errno::INVAL | rustix::io::Errno::NOSYS | rustix::io::Errno::OPNOTSUPP) => {
+            match fs::hard_link(from, to) {
+                Ok(()) => fs::remove_file(from),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Err(e),
+                // A filesystem such as FUSE may support neither: claim `to` as a new empty
+                // file or folder, then rename over it, removing the claim if the rename fails.
+                Err(_) => claim_and_rename(from, to),
+            }
+        }
+        Err(e) => Err(io::Error::from_raw_os_error(e.raw_os_error())),
+    }
+}
+
+/// Claims `to` as a new empty file or folder, then renames `from` over it, removing the claim
+/// if the rename fails.
+#[cfg(target_os = "linux")]
+fn claim_and_rename(from: &Path, to: &Path) -> io::Result<()> {
+    let is_dir = fs::symlink_metadata(from)?.is_dir();
+    if is_dir {
+        fs::create_dir(to)?;
+    } else {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(to)?;
+    }
+    if let Err(e) = fs::rename(from, to) {
+        let _ = if is_dir {
+            fs::remove_dir(to)
+        } else {
+            fs::remove_file(to)
+        };
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Moves `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
+/// left as it is. A hard link gives the name only if it is free.
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn move_if_free(from: &Path, to: &Path) -> io::Result<()> {
+    reach(Step::Rename)?;
+    match fs::hard_link(from, to) {
+        Ok(()) => fs::remove_file(from),
+        Err(e) => Err(e),
+    }
+}
+
+/// `path` made absolute and in Windows' verbatim form, so names longer than 260 characters work.
+#[cfg(windows)]
+fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+    use std::os::windows::ffi::OsStrExt;
+    let abs = std::path::absolute(path)?;
+    let raw: Vec<u16> = abs.as_os_str().encode_wide().collect();
+    let bs = u16::from(b'\\');
+    let double = [bs, bs];
+    let mut out = Vec::with_capacity(raw.len() + 8);
+    if raw.starts_with(&[bs, bs, u16::from(b'?'), bs])
+        || raw.starts_with(&[bs, bs, u16::from(b'.'), bs])
+    {
+        out.extend_from_slice(&raw);
+    } else if let Some(rest) = raw.strip_prefix(&double) {
+        out.extend("\\\\?\\UNC\\".encode_utf16());
+        out.extend_from_slice(rest);
+    } else {
+        out.extend("\\\\?\\".encode_utf16());
+        out.extend_from_slice(&raw);
+    }
+    out.push(0);
+    Ok(out)
+}
+
 /// Renames `from` to `to` only when nothing is at `to`: `AlreadyExists` otherwise, and `to` is
 /// left as it is.
 #[cfg(windows)]
 fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
-    use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW};
-    let wide = |p: &Path| -> Vec<u16> { p.as_os_str().encode_wide().chain([0]).collect() };
-    let (from, to) = (wide(from), wide(to));
+    let (from, to) = (verbatim(from)?, verbatim(to)?);
     // SAFETY: both names are NUL-terminated and outlive the call. Without
     // MOVEFILE_REPLACE_EXISTING, Windows refuses a name that is taken.
     let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), MOVEFILE_WRITE_THROUGH) };
@@ -715,6 +804,39 @@ impl Drop for Staged {
     }
 }
 
+/// A test process that runs until dropped, then is killed and reaped, even when an assertion
+/// panics first. Used by the staging and pull-folder tests as another live process.
+#[cfg(test)]
+pub(crate) struct LiveChild {
+    child: std::process::Child,
+}
+
+#[cfg(test)]
+impl LiveChild {
+    /// Starts a process that waits until its input closes: `cmd` on Windows, `cat` elsewhere.
+    pub(crate) fn start() -> Self {
+        let child = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        Self { child }
+    }
+
+    /// The process number, for staging or pull-folder names.
+    pub(crate) fn id(&self) -> u32 {
+        self.child.id()
+    }
+}
+
+#[cfg(test)]
+impl Drop for LiveChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -736,6 +858,43 @@ mod tests {
             fs::metadata(&page).unwrap().permissions().mode() & 0o777,
             0o600
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn claiming_a_free_name_moves_a_folder_or_a_file_without_overwriting() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("folder");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("inside.txt"), b"data").unwrap();
+        let moved_folder = dir.path().join("moved-folder");
+        claim_and_rename(&folder, &moved_folder).unwrap();
+        assert!(!folder.exists());
+        assert_eq!(fs::read(moved_folder.join("inside.txt")).unwrap(), b"data");
+
+        let file = dir.path().join("file.txt");
+        fs::write(&file, b"old").unwrap();
+        let moved_file = dir.path().join("moved-file.txt");
+        claim_and_rename(&file, &moved_file).unwrap();
+        assert!(!file.exists());
+        assert_eq!(fs::read(&moved_file).unwrap(), b"old");
+
+        let source = dir.path().join("source.txt");
+        fs::write(&source, b"new").unwrap();
+        let taken = dir.path().join("taken.txt");
+        fs::write(&taken, b"keep").unwrap();
+        let err = claim_and_rename(&source, &taken).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&taken).unwrap(), b"keep");
+        assert_eq!(fs::read(&source).unwrap(), b"new");
+
+        let source_folder = dir.path().join("source-folder");
+        fs::create_dir(&source_folder).unwrap();
+        let taken_folder = dir.path().join("taken-folder");
+        fs::create_dir(&taken_folder).unwrap();
+        let err = claim_and_rename(&source_folder, &taken_folder).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert!(source_folder.exists());
     }
 
     #[test]
@@ -870,11 +1029,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         // Another process that runs until its input closes.
-        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let other = LiveChild::start();
         let live = [
             format!(".phone-backup-{}-0.part", other.id()),
             format!(".phone-backup-write-{}-0.part", other.id()),
@@ -885,8 +1040,6 @@ mod tests {
         }
 
         let left = remove_stale_staging(dir.path());
-        let _ = other.kill();
-        let _ = other.wait();
 
         assert!(left.is_empty(), "{left:?}");
         assert!(live.iter().all(|name| at(name).exists()));
@@ -898,11 +1051,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let at = |name: &str| dir.path().join(name);
         // A running process that took the number of the one that crashed.
-        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let other = LiveChild::start();
         let old = at(&format!(".phone-backup-{}-0.part", other.id()));
         let fresh = at(&format!(".phone-backup-{}-1.part", other.id()));
         fs::write(&old, "x").unwrap();
@@ -917,8 +1066,6 @@ mod tests {
             .unwrap();
 
         let left = remove_stale_staging(dir.path());
-        let _ = other.kill();
-        let _ = other.wait();
 
         assert!(left.is_empty(), "{left:?}");
         assert!(!old.exists());
@@ -949,6 +1096,51 @@ mod tests {
         remove_stale_staging(dir.path());
 
         assert!(theirs.exists());
+    }
+
+    #[test]
+    fn moving_a_file_refuses_to_replace_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let from = dir.path().join("from");
+        let to = dir.path().join("to");
+        fs::write(&from, "moving").unwrap();
+        fs::write(&to, "already there").unwrap();
+
+        let e = move_if_free(&from, &to).unwrap_err();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "moving");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "already there");
+
+        fs::remove_file(&to).unwrap();
+        move_if_free(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "moving");
+    }
+
+    /// Windows' older APIs stop at 260 characters; `move_if_free` must reach farther.
+    #[cfg(windows)]
+    #[test]
+    fn moving_a_file_with_a_long_path_refuses_to_replace_another() {
+        let dir = tempfile::tempdir().unwrap();
+        let deep = dir.path().join("d".repeat(240));
+        fs::create_dir_all(&deep).unwrap();
+        let from = deep.join("from");
+        let to = deep.join("to");
+        assert!(from.to_string_lossy().len() > 260);
+        fs::write(&from, "moving").unwrap();
+        fs::write(&to, "already there").unwrap();
+
+        let e = move_if_free(&from, &to).unwrap_err();
+
+        assert_eq!(e.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read_to_string(&from).unwrap(), "moving");
+        assert_eq!(fs::read_to_string(&to).unwrap(), "already there");
+
+        fs::remove_file(&to).unwrap();
+        move_if_free(&from, &to).unwrap();
+        assert!(!from.exists());
+        assert_eq!(fs::read_to_string(&to).unwrap(), "moving");
     }
 
     #[test]

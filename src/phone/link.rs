@@ -262,9 +262,9 @@ impl Link {
                 break End::Late;
             }
             match socket.read(&mut buf) {
-                // Protocol v2 ends with the exit code; a connection that closes before it
-                // was cut.
-                Ok(0) if v2 && unpack.exit.is_none() => break End::Cut,
+                // Protocol v2 ends with the exit code; a connection that closes before it,
+                // or in the middle of a packet or header, was cut.
+                Ok(0) if !unpack.complete() || (v2 && unpack.exit.is_none()) => break End::Cut,
                 Ok(0) => break End::Done,
                 Ok(n) => {
                     heard = Instant::now();
@@ -307,7 +307,7 @@ impl Link {
         Ok((out, end, unpack.exit))
     }
 
-    /// What `line` printed, read as `watch` says, as `run_logged` gives it for adb.exe: cut
+    /// What `line` printed, read as `watch` says, as `run` gives it for adb.exe: cut
     /// short on Stop, on a phone that is gone or stalled, or past the most it may print.
     pub(crate) fn run(&self, serial: &str, line: Line, watch: Watch) -> Vec<u8> {
         self.run_counted(serial, line, watch, &|_| {})
@@ -401,12 +401,12 @@ impl Link {
         }
     }
 
-    /// The list of devices, as `adb devices -l` prints it (the direct way without its first
-    /// line). None when neither way answered.
-    pub(crate) fn devices(&self) -> Option<String> {
+    /// Asks the server `service`, or adb.exe with `exe_args`, for a short text answer. None when
+    /// neither answered.
+    fn query(&self, service: &str, exe_args: &[&str]) -> Option<String> {
         let started = Instant::now();
-        let args = words(&["devices", "-l"]);
-        match self.server.query("host:devices-l") {
+        let args = words(exe_args);
+        match self.server.query(service) {
             Ok(list) => {
                 log_direct(&args, Some(0), "", started);
                 Some(list)
@@ -420,24 +420,17 @@ impl Link {
         }
     }
 
+    /// The list of devices, as `adb devices -l` prints it (the direct way without its first
+    /// line). None when neither way answered.
+    pub(crate) fn devices(&self) -> Option<String> {
+        self.query("host:devices-l", &["devices", "-l"])
+    }
+
     /// The services the adb server sees on the Wi-Fi, as `adb mdns services` lists them, or None
     /// when it could not be asked. Asked the direct way, so waiting for a phone to show up does
     /// not start adb.exe once a second.
     pub(crate) fn mdns_services(&self) -> Option<String> {
-        let started = Instant::now();
-        let args = words(&["mdns", "services"]);
-        match self.server.query("host:mdns:services") {
-            Ok(list) => {
-                log_direct(&args, Some(0), "", started);
-                Some(list)
-            }
-            Err(miss) => {
-                self.hand_over(&args, &miss, started);
-                self.exe_quick(&args, QUICK, MAX_QUICK_OUTPUT)
-                    .ok()
-                    .map(|o| String::from_utf8_lossy(&o).into_owned())
-            }
-        }
+        self.query("host:mdns:services", &["mdns", "services"])
     }
 
     /// A connection on which the adb server tells of each change to its list of devices, or
@@ -594,18 +587,13 @@ impl Link {
         let folders = stream_folders(files, to);
         if !folders.is_empty() && self.streams(serial) {
             let mut go_on = self.go_on(serial);
-            for (dir, all) in &folders {
-                for part in stream_parts(dir, all, files) {
-                    let streamed = self.stream(serial, dir, part, files, count, to, &mut go_on);
-                    for (i, copy) in streamed.copies {
-                        if let Some(slot) = landed.get_mut(i) {
-                            *slot = copy;
-                        }
-                    }
-                    if streamed.halted {
-                        return landed;
-                    }
-                }
+            let went_on = for_each_stream_part(&folders, files, |dir, part| {
+                let streamed = self.stream(serial, dir, part, files, to, &mut go_on);
+                place_copies(&mut landed, streamed.at, streamed.copies);
+                !streamed.halted
+            });
+            if !went_on {
+                return landed;
             }
         }
         let rest: Vec<(usize, &str)> = files
@@ -622,23 +610,21 @@ impl Link {
         landed
     }
 
-    /// One `tar` stream of the files `part` of `files` (one of `count`, in the phone folder
-    /// `dir`) into `to`, split as it arrives (see [`tar::split`]). Gives each copy that came as
-    /// listed, with its place; the others are for [`Link::pull_listed`] to copy alone. Never
-    /// handed to adb.exe: copying each file alone is how a stream that failed is made good.
-    #[allow(clippy::too_many_arguments)]
+    /// One `tar` stream of the files `part` of `files` (in the phone folder `dir`) into `to`, split
+    /// as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
+    /// the others are for [`Link::pull_listed`] to copy alone. Never handed to adb.exe: copying
+    /// each file alone is how a stream that failed is made good.
     fn stream(
         &self,
         serial: &str,
         dir: &str,
         part: &[usize],
         files: &[Listed<'_>],
-        count: usize,
         to: &Path,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Streamed {
         let started = Instant::now();
-        let (wants, at) = tar_wants(part, files, count, to);
+        let (wants, at) = tar_wants(part, files, to);
         let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
         let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
         copies.resize_with(wants.len(), || None);
@@ -673,7 +659,8 @@ impl Link {
         };
         log_direct(&Line::Exec(&line).args(serial), None, &note, started);
         Streamed {
-            copies: at.into_iter().zip(copies).collect(),
+            at,
+            copies,
             halted: halted || matches!(ended, Err(Miss::Halted)),
         }
     }
@@ -871,14 +858,41 @@ fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<
     folders
 }
 
-/// What a stream of the files `part` of `files` (one of `count`) asks for, each with where its
-/// copy goes in `to`, and each one's place in `files`.
-fn tar_wants(
-    part: &[usize],
-    files: &[Listed<'_>],
-    count: usize,
-    to: &Path,
-) -> (Vec<tar::Want>, Vec<usize>) {
+/// Visits each `tar` stream `files` into `to` needs, as its phone folder and the files (their
+/// places in `files`) its part carries, until `visit` returns false. True when every part was
+/// visited.
+fn for_each_stream_part<'a>(
+    folders: &BTreeMap<&'a str, Vec<usize>>,
+    files: &[Listed<'a>],
+    mut visit: impl FnMut(&'a str, &[usize]) -> bool,
+) -> bool {
+    for (&dir, all) in folders {
+        for part in stream_parts(dir, all, files) {
+            if !visit(dir, part) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Puts the copies a stream brought in `landed` at the places `at` gives, in the same order.
+fn place_copies(
+    landed: &mut [Option<Landed>],
+    at: impl IntoIterator<Item = usize>,
+    copies: impl IntoIterator<Item = Option<Landed>>,
+) {
+    for (i, copy) in at.into_iter().zip(copies) {
+        if let Some(slot) = landed.get_mut(i) {
+            *slot = copy;
+        }
+    }
+}
+
+/// What a stream of the files `part` of `files` asks for, each with where its copy goes in `to`,
+/// and each one's place in `files`.
+fn tar_wants(part: &[usize], files: &[Listed<'_>], to: &Path) -> (Vec<tar::Want>, Vec<usize>) {
+    let count = files.len();
     let mut wants = Vec::with_capacity(part.len());
     let mut at = Vec::with_capacity(part.len());
     for &i in part {
@@ -917,35 +931,32 @@ pub fn pull_listed_by_streams(
     let count = files.len();
     let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
     landed.resize_with(count, || None);
-    for (dir, all) in &stream_folders(files, to) {
-        for part in stream_parts(dir, all, files) {
-            let (wants, at) = tar_wants(part, files, count, to);
-            let names: Vec<String> = wants
-                .iter()
-                .map(|w| String::from_utf8_lossy(&w.name).into_owned())
-                .collect();
-            let names: Vec<&str> = names.iter().map(String::as_str).collect();
-            let Some(stream) = open(dir, &names) else {
-                continue;
-            };
-            let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
-            copies.resize_with(wants.len(), || None);
-            // A stream that breaks keeps what came whole before the break, as on a phone.
-            let _ = tar::split(stream, &wants, &mut copies);
-            for (i, copy) in at.into_iter().zip(copies) {
-                if let Some(slot) = landed.get_mut(i) {
-                    *slot = copy;
-                }
-            }
-        }
-    }
+    let folders = stream_folders(files, to);
+    let _ = for_each_stream_part(&folders, files, |dir, part| {
+        let (wants, at) = tar_wants(part, files, to);
+        let names: Vec<String> = wants
+            .iter()
+            .map(|w| String::from_utf8_lossy(&w.name).into_owned())
+            .collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let Some(stream) = open(dir, &names) else {
+            return true;
+        };
+        let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
+        copies.resize_with(wants.len(), || None);
+        // A stream that breaks keeps what came whole before the break, as on a phone.
+        let _ = tar::split(stream, &wants, &mut copies);
+        place_copies(&mut landed, at, copies);
+        true
+    });
     landed
 }
 
-/// What one `tar` stream brought: each copy with its place in the pull, and whether Stop or an
+/// What one `tar` stream brought: the copies, where they go in the pull, and whether Stop or an
 /// unplug ended it.
 struct Streamed {
-    copies: Vec<(usize, Option<Landed>)>,
+    at: Vec<usize>,
+    copies: Vec<Option<Landed>>,
     halted: bool,
 }
 
@@ -1222,6 +1233,23 @@ pub(crate) mod tests {
             assert!(quick.is_err(), "{fault:?}: {quick:?}");
             assert_eq!(link.took_over(), 0, "{fault:?}");
         }
+    }
+
+    #[test]
+    fn a_quick_answer_with_a_truncated_exit_packet_is_cut_off() {
+        let fake = FakeServer::start(&[], true);
+        fake.fail_with(Fault::CutExit);
+        let link = link(&fake);
+
+        let quick = link.quick(
+            SERIAL,
+            Line::Shell("echo 0123456789"),
+            QUICK,
+            MAX_QUICK_OUTPUT,
+        );
+
+        assert_eq!(quick.unwrap_err().kind(), ErrorKind::UnexpectedEof);
+        assert_eq!(link.took_over(), 0);
     }
 
     #[test]

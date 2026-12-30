@@ -95,8 +95,8 @@ pub(super) struct Published {
 
 /// Reads the answer `out` to the publish line holding steps `steps`.
 pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Published) {
-    let lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
-    if lines.last() != Some(&DONE) {
+    let mut lines = out.lines().map(|l| l.trim_end_matches('\r'));
+    if lines.next_back() != Some(DONE) {
         into.unanswered.extend(steps);
         return;
     }
@@ -110,41 +110,79 @@ pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Pub
     }
 }
 
+/// What opens a publish line that moves copies: the one `stat` of every copy on it.
+const STAT_HEAD: &str = "nl=$(printf '\\nx'); nl=${nl%x}; s=$(stat -c '%n|%s' ";
+/// What closes that `stat`'s list of copies, before the steps.
+const STAT_TAIL: &str = " 2>/dev/null); ";
+
 /// One shell line of the publish steps: when it moves any copy, it opens with the one `stat`
 /// of every copy on it, and each step's `case` matches its own copy and size in that answer, so
 /// a line starts one `stat` beside its moves, not one per file.
-fn publish_line(steps: &[Step], end: &str) -> String {
-    let temps: Vec<String> = steps
-        .iter()
-        .filter(|s| !s.temp.is_empty())
-        .map(|s| sh_quote(&s.temp))
-        .collect();
+fn publish_line(steps: &[Step], quoted: &[Option<String>], end: &str) -> String {
+    let temps: Vec<&str> = quoted.iter().filter_map(Option::as_deref).collect();
     let mut line = String::new();
     if !temps.is_empty() {
-        line += &format!(
-            "nl=$(printf '\\nx'); nl=${{nl%x}}; s=$(stat -c '%n|%s' {} 2>/dev/null); ",
-            temps.join(" ")
-        );
+        line.push_str(STAT_HEAD);
+        line.push_str(&temps.join(" "));
+        line.push_str(STAT_TAIL);
     }
     for step in steps {
-        line += &step.shell;
-        line += "; ";
+        line.push_str(&step.shell);
+        line.push_str("; ");
     }
-    line + "echo " + end
+    line.push_str("echo ");
+    line.push_str(end);
+    line
+}
+
+/// The byte length of a publish line with `step_bytes` of step shells and separators, and
+/// `temps` quoted copies taking `temp_bytes` bytes together.
+fn publish_line_len(step_bytes: usize, temps: usize, temp_bytes: usize, end: &str) -> usize {
+    let stat = if temps == 0 {
+        0
+    } else {
+        STAT_HEAD.len() + temp_bytes + temps - 1 + STAT_TAIL.len()
+    };
+    stat + step_bytes + "echo ".len() + end.len()
 }
 
 /// The publish steps as shell lines of at most [`LINE`] bytes, each ending with `echo <end>` so
 /// that an answer cut short shows, with the numbers of the steps on each. A step too long for
 /// a line with its `stat` goes alone, as in [`step_lines`].
 fn publish_lines(steps: &[Step], end: &str) -> Vec<(Range<usize>, String)> {
+    let quoted: Vec<Option<String>> = steps
+        .iter()
+        .map(|s| (!s.temp.is_empty()).then(|| sh_quote(&s.temp)))
+        .collect();
     let mut lines = Vec::new();
     let mut first = 0;
     while first < steps.len() {
         let mut last = first + 1;
-        while last < steps.len() && publish_line(&steps[first..=last], end).len() <= LINE {
+        let mut step_bytes = steps[first].shell.len() + 2;
+        let mut temps = usize::from(quoted[first].is_some());
+        let mut temp_bytes = quoted[first].as_ref().map_or(0, String::len);
+        while last < steps.len() {
+            let add_steps = steps[last].shell.len() + 2;
+            let add_temps = usize::from(quoted[last].is_some());
+            let add_temp_bytes = quoted[last].as_ref().map_or(0, String::len);
+            let candidate = publish_line_len(
+                step_bytes + add_steps,
+                temps + add_temps,
+                temp_bytes + add_temp_bytes,
+                end,
+            );
+            if candidate > LINE {
+                break;
+            }
+            step_bytes += add_steps;
+            temps += add_temps;
+            temp_bytes += add_temp_bytes;
             last += 1;
         }
-        lines.push((first..last, publish_line(&steps[first..last], end)));
+        lines.push((
+            first..last,
+            publish_line(&steps[first..last], &quoted[first..last], end),
+        ));
         first = last;
     }
     lines
@@ -253,6 +291,8 @@ pub(super) struct Temps {
     root: std::path::PathBuf,
     id: String,
     folders: Vec<String>,
+    /// Whether the saved list holds these folders.
+    saved: bool,
 }
 
 impl Temps {
@@ -269,23 +309,26 @@ impl Temps {
         // Another phone, or one whose identity could not be confirmed, is left alone and the
         // saved list stays as it was.
         if !crate::job::same_phone_now(device) {
+            let saved = folders.is_empty();
             let mut all = earlier;
             all.extend(folders);
             return Temps {
                 root: root.to_path_buf(),
                 id,
                 folders: all,
+                saved,
             };
         }
         let mut all = remove_folders(device, &earlier);
         all.extend(folders);
         // Without the list the folders are still removed at the end; only a restore cut short
         // would then leave them.
-        let _ = save_pending(root, &id, &all);
+        let saved = save_pending(root, &id, &all).is_ok();
         Temps {
             root: root.to_path_buf(),
             id,
             folders: all,
+            saved,
         }
     }
 
@@ -298,13 +341,14 @@ impl Temps {
             let listed = save_pending(&self.root, &self.id, &left).is_ok();
             (left, listed)
         } else {
-            (self.folders, true)
+            (self.folders, self.saved)
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::SwapIdentity;
     use super::*;
     use crate::disk::{Killable, PhonePath, cut_here, odd, walk};
     use crate::phone::STORAGES;
@@ -314,43 +358,31 @@ mod tests {
 
     /// A phone whose identity a test can swap, and which records folder removals.
     struct CleanPhone {
-        serial: String,
-        id: std::sync::Mutex<String>,
-        android_id: std::sync::Mutex<Option<String>>,
-        tag: std::sync::Mutex<Option<String>>,
+        identity: SwapIdentity,
         removed: std::sync::Mutex<Vec<String>>,
     }
 
     impl CleanPhone {
         fn new() -> Self {
             Self {
-                serial: "adb-a".into(),
-                id: std::sync::Mutex::new("PHONEA".into()),
-                android_id: std::sync::Mutex::new(Some("aaa111".into())),
-                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                identity: SwapIdentity::new(),
                 removed: std::sync::Mutex::new(Vec::new()),
             }
-        }
-
-        fn swap(&self) {
-            *self.id.lock().unwrap() = "PHONEB".into();
-            *self.android_id.lock().unwrap() = Some("bbb222".into());
-            *self.tag.lock().unwrap() = Some("tag-b".into());
         }
     }
 
     impl Device for CleanPhone {
         fn serial(&self) -> &str {
-            &self.serial
+            &self.identity.serial
         }
         fn id(&self) -> String {
-            self.id.lock().unwrap().clone()
+            self.identity.id.lock().unwrap().clone()
         }
         fn android_id(&self) -> Option<String> {
-            self.android_id.lock().unwrap().clone()
+            self.identity.android_id.lock().unwrap().clone()
         }
         fn tag(&self) -> Result<Option<String>, String> {
-            Ok(self.tag.lock().unwrap().clone())
+            Ok(self.identity.tag.lock().unwrap().clone())
         }
         fn shell(&self, _: &str) -> Result<String, String> {
             Ok(String::new())
@@ -384,13 +416,31 @@ mod tests {
         let pending = Temps::start(&phone, dir.path(), vec![folder.clone()]);
         let listed = pending_lines(dir.path()).unwrap();
         cancel.pause(true);
-        phone.swap();
+        phone.identity.swap();
         cancel.stop();
         let (left, saved) = pending.finish(&phone);
         assert!(phone.removed.lock().unwrap().is_empty());
         assert_eq!(pending_lines(dir.path()).unwrap(), listed);
         assert_eq!(left, vec![folder]);
         assert!(saved);
+    }
+
+    #[test]
+    fn finish_after_a_failed_list_save_and_a_swap_says_the_list_was_not_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let phone = CleanPhone::new();
+        let cancel = crate::job::Cancel::new();
+        let _job = cancel.enter();
+        crate::job::watch_phone(&phone);
+        fs::write(dir.path().join(PENDING), b"\xff").unwrap();
+        let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
+        let pending = Temps::start(&phone, dir.path(), vec![folder.clone()]);
+        cancel.pause(true);
+        phone.identity.swap();
+        cancel.stop();
+        let (left, saved) = pending.finish(&phone);
+        assert_eq!(left, vec![folder]);
+        assert!(!saved);
     }
 
     #[test]
@@ -405,8 +455,8 @@ mod tests {
         let listed = pending_lines(dir.path()).unwrap();
         cancel.pause(true);
         // Same serial and id, as two phones that share a serial: start still finds the list.
-        *phone.android_id.lock().unwrap() = Some("bbb222".into());
-        *phone.tag.lock().unwrap() = Some("tag-b".into());
+        *phone.identity.android_id.lock().unwrap() = Some("bbb222".into());
+        *phone.identity.tag.lock().unwrap() = Some("tag-b".into());
         cancel.stop();
         let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
         let _pending = Temps::start(&phone, dir.path(), vec![folder]);
@@ -422,7 +472,7 @@ mod tests {
         let _job = cancel.enter();
         crate::job::watch_phone(phone.as_ref());
         let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
-        let pending = Temps::start(phone.as_ref(), dir.path(), vec![folder]);
+        let pending = Temps::start(phone.as_ref(), dir.path(), vec![folder.clone()]);
         cancel.pause(true);
         let worker_cancel = cancel.clone();
         let worker_phone = std::sync::Arc::clone(&phone);
@@ -435,7 +485,9 @@ mod tests {
         }
         let waited = cancel.waiting() > 0;
         cancel.pause(false);
-        let _ = worker.join();
+        let (left, saved) = worker.join().unwrap();
+        assert_eq!(left, vec![folder]);
+        assert!(saved);
         assert!(!waited, "folder cleanup must not wait for Resume");
         assert!(
             phone

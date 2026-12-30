@@ -53,7 +53,7 @@ for tool in curl xdg-open; do
 done
 # What the file dialogs need, which the package recommends: without it no folder can be chosen.
 command -v zenity >/dev/null || { echo "The package did not bring zenity." >&2; exit 1; }
-ldconfig -p | grep -q libdbus-1.so.3 || { echo "The package did not bring libdbus-1.so.3." >&2; exit 1; }
+grep -qF libdbus-1.so.3 <<<"$libs" || { echo "The package did not bring libdbus-1.so.3." >&2; exit 1; }
 
 # The program starts and its window stays open, drawn by Mesa on a screen in memory (Xvfb): a
 # library the window loads as it opens, if missing, ends it at once. Still running after 20

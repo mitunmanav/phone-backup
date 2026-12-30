@@ -1,6 +1,7 @@
 package org.phonebackup.companion
 
 import android.database.Cursor
+import kotlin.io.encoding.Base64
 import org.json.JSONArray
 import org.json.JSONObject
 
@@ -22,7 +23,7 @@ internal fun eachRow(rows: Cursor, bytes: Set<String> = emptySet(), each: (JSONO
                 Cursor.FIELD_TYPE_BLOB -> if (names[column] in bytes) {
                     val kept = rows.getBlob(column)
                     if (kept != null && kept.isNotEmpty() && kept.size <= MAX_KEPT_BYTES) {
-                        item.put(names[column] + BASE64_SUFFIX, toBase64(kept))
+                        item.put(names[column] + BASE64_SUFFIX, Base64.encode(kept))
                     }
                 }
                 else -> item.put(names[column], rows.getString(column))

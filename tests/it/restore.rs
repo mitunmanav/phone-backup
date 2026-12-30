@@ -3,7 +3,7 @@
 
 use crate::common::{
     Asked, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only, put,
-    wait_until_paused,
+    wait_until_paused, while_paused,
 };
 use phone_backup::backup::{FolderAnswer, ID_PUT_BACK, Pick, adb_backup, update_sums};
 use phone_backup::disk::Staged;
@@ -48,6 +48,22 @@ fn backed_up(dest: &std::path::Path) -> (FakePhone, std::path::PathBuf) {
     phone.put("/sdcard/Documents/notes.txt", "notes");
     let root = back_up(&phone, dest);
     (phone, root)
+}
+
+/// Backs up two files in each of four folders from `old`. Returns the destination and backup
+/// folder.
+fn eight_file_backup(old: &FakePhone) -> (tempfile::TempDir, std::path::PathBuf) {
+    for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
+        for name in ["a", "b"] {
+            old.put(
+                &format!("/sdcard/{dir}/{name}.bin"),
+                format!("{dir} {name}"),
+            );
+        }
+    }
+    let dest = folder();
+    let root = back_up(old, dest.path());
+    (dest, root)
 }
 
 #[test]
@@ -710,6 +726,28 @@ fn a_listing_and_a_restore_of_everything_keep_both_copies_of_one_phone_path() {
     );
 }
 
+/// Restores a backup's files as of the first version `first` onto a fresh phone, all of them
+/// or only `only`.
+fn restore_first_version(
+    root: &std::path::Path,
+    first: &str,
+    only: Option<&std::collections::HashSet<std::path::PathBuf>>,
+) -> (FakePhone, String, usize) {
+    let new = FakePhone::new();
+    let (said, failed) = restore_version(
+        &new,
+        "Pixel",
+        root,
+        files_only(),
+        only,
+        Some(first),
+        false,
+        &quiet,
+    )
+    .unwrap();
+    (new, said, failed)
+}
+
 /// `b.jpg` differs from `a.jpg` only in capital letters on the phone, but in the first version
 /// `a.jpg` was not there yet: then nothing is in its way, whether it changed since or not.
 #[test]
@@ -733,18 +771,7 @@ fn a_file_goes_back_in_a_version_from_before_the_one_with_the_same_name_in_capit
         let picked: std::collections::HashSet<_> = [saved].into_iter().collect();
 
         for only in [None, Some(&picked)] {
-            let new = FakePhone::new();
-            let (said, failed) = restore_version(
-                &new,
-                "Pixel",
-                &root,
-                files_only(),
-                only,
-                Some(&first),
-                false,
-                &quiet,
-            )
-            .unwrap();
+            let (new, said, failed) = restore_first_version(&root, &first, only);
 
             let at = format!("changed {changed}, picked {}", only.is_some());
             assert_eq!(new.paths(), ["/sdcard/DCIM/A.jpg"], "{at}: {said}");
@@ -772,19 +799,7 @@ fn an_older_version_goes_back_though_the_latest_copy_is_damaged() {
     let picked: std::collections::HashSet<_> = [old.unwrap().unwrap()].into_iter().collect();
 
     for only in [None, Some(&picked)] {
-        let new = FakePhone::new();
-        let version = Some(first.as_str());
-        let (said, failed) = restore_version(
-            &new,
-            "Pixel",
-            &root,
-            files_only(),
-            only,
-            version,
-            false,
-            &quiet,
-        )
-        .unwrap();
+        let (new, said, failed) = restore_first_version(&root, &first, only);
 
         let bytes = new.file("/sdcard/DCIM/a.jpg");
         assert_eq!(bytes.as_deref(), Some(&b"first"[..]), "{said}");
@@ -795,19 +810,7 @@ fn an_older_version_goes_back_though_the_latest_copy_is_damaged() {
     let renamed = "files/DCIM/a.jpg\t/sdcard/../../data/a.jpg\n";
     fs::write(root.join("renamed.txt"), renamed).unwrap();
     for only in [None, Some(&picked)] {
-        let new = FakePhone::new();
-        let version = Some(first.as_str());
-        let (said, failed) = restore_version(
-            &new,
-            "Pixel",
-            &root,
-            files_only(),
-            only,
-            version,
-            false,
-            &quiet,
-        )
-        .unwrap();
+        let (new, said, failed) = restore_first_version(&root, &first, only);
 
         assert!(!new.paths().iter().any(|p| p.contains("a.jpg")), "{said}");
         assert!(said.contains("not safe to write to"), "{said}");
@@ -2230,40 +2233,44 @@ fn a_duplicate_removed_by_tools_can_still_come_back_from_an_old_version() {
     );
 }
 
+/// Checks a transfer from `old` to `new` in `dest`, lets `change` alter the checked backup,
+/// then transfers to `new` as model `to` with `safety`. The transfer must refuse with the same
+/// error and push nothing. Returns the checked backup folder.
+fn transfer_rejects_changed_backup(
+    old: &FakePhone,
+    new: &FakePhone,
+    dest: &std::path::Path,
+    to: &str,
+    safety: bool,
+    change: impl FnOnce(&std::path::Path, &std::collections::HashSet<std::path::PathBuf>),
+) -> std::path::PathBuf {
+    let (made, checked) = transfer_check((old, "Old"), (new, "New"), dest, files_only(), &quiet);
+    assert!(checked.is_ok(), "{checked:?}");
+    let (root, ran) = made.unwrap();
+    change(&root, &ran);
+    let r = transfer_now((new, to), dest, &root, &ran, files_only(), safety, &quiet);
+    let changed = "The backup changed since the check. Press Check transfer again.";
+    if safety {
+        assert!(r.as_ref().is_err_and(|e| e.ends_with(changed)), "{r:?}");
+    } else {
+        assert_eq!(r, Err(changed.into()));
+    }
+    assert!(new.pushed().is_empty());
+    root
+}
+
 #[test]
 fn sealing_a_checked_backup_makes_the_transfer_ask_for_a_new_check() {
     let dest = folder();
     let old = FakePhone::new();
     old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
     let new = FakePhone::new();
-    let (made, checked) = transfer_check(
-        (&old, "Old"),
-        (&new, "New"),
-        dest.path(),
-        files_only(),
-        &quiet,
-    );
-    assert!(checked.is_ok(), "{checked:?}");
-    let (root, ran) = made.unwrap();
-    set_password(&root, "pw", Scope::All).unwrap();
-    protect(&root, &quiet).unwrap();
-
-    let r = transfer_now(
-        (&new, "New"),
-        dest.path(),
-        &root,
-        &ran,
-        files_only(),
-        false,
-        &quiet,
-    );
+    let root = transfer_rejects_changed_backup(&old, &new, dest.path(), "New", false, |root, _| {
+        set_password(root, "pw", Scope::All).unwrap();
+        protect(root, &quiet).unwrap();
+    });
 
     forget(&root);
-    assert_eq!(
-        r,
-        Err("The backup changed since the check. Press Check transfer again.".into())
-    );
-    assert!(new.pushed().is_empty());
 }
 
 #[test]
@@ -2272,34 +2279,11 @@ fn a_file_changed_after_the_check_makes_the_transfer_ask_for_a_new_check() {
     let old = FakePhone::new();
     old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
     let new = FakePhone::new();
-    let (made, checked) = transfer_check(
-        (&old, "Old"),
-        (&new, "New"),
-        dest.path(),
-        files_only(),
-        &quiet,
-    );
-    assert!(checked.is_ok(), "{checked:?}");
-    let (root, ran) = made.unwrap();
-    for file in &ran {
-        fs::write(file, "edited on this computer since the check").unwrap();
-    }
-
-    let r = transfer_now(
-        (&new, "New"),
-        dest.path(),
-        &root,
-        &ran,
-        files_only(),
-        false,
-        &quiet,
-    );
-
-    assert_eq!(
-        r,
-        Err("The backup changed since the check. Press Check transfer again.".into())
-    );
-    assert!(new.pushed().is_empty());
+    transfer_rejects_changed_backup(&old, &new, dest.path(), "New", false, |_, ran| {
+        for file in ran {
+            fs::write(file, "edited on this computer since the check").unwrap();
+        }
+    });
 }
 
 const SHARED_SERIAL: &str = "0123456789ABCDEF";
@@ -2357,14 +2341,26 @@ fn a_transfer_check_goes_on_with_the_answer_to_its_folder_question() {
     assert_eq!(made.unwrap().0, old_folder);
 }
 
-#[test]
-fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
+/// An old phone with one photo and a new shared-serial phone that refuses its ID file, with an
+/// existing destination folder under the new phone's name: checks the transfer and returns the
+/// destination, both phones, the existing folder, the checked backup and its run.
+fn shared_serial_safety_check(
+    configure: impl FnOnce(&FakePhone),
+) -> (
+    tempfile::TempDir,
+    FakePhone,
+    FakePhone,
+    std::path::PathBuf,
+    std::path::PathBuf,
+    std::collections::HashSet<std::path::PathBuf>,
+) {
     let dest = folder();
     let old = FakePhone::new();
     old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
     let new = FakePhone::named("adb-new", SHARED_SERIAL);
     new.set_android_id("");
     new.refuse_id_file();
+    configure(&new);
     let old_folder = dest.path().join(format!("New_{SHARED_SERIAL}"));
     put(&old_folder, &[(phone_backup::backup::REPORT, "report")]);
     let (made, checked) = transfer_check(
@@ -2376,6 +2372,12 @@ fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
     );
     assert!(checked.is_ok(), "{checked:?}");
     let (source, ran) = made.unwrap();
+    (dest, old, new, old_folder, source, ran)
+}
+
+#[test]
+fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
+    let (dest, _old, new, old_folder, source, ran) = shared_serial_safety_check(|_| {});
     let asked = std::cell::RefCell::new(Vec::new());
     let report = |m: Msg| {
         if let Msg::AskFolder(q) = m {
@@ -2420,27 +2422,12 @@ fn a_safety_backup_goes_on_with_the_answer_to_its_folder_question() {
 /// stay-awake: a plain backup asks that question before it keeps the phone awake.
 #[test]
 fn a_safety_backup_asks_whose_folder_it_is_before_changing_the_phone() {
-    let dest = folder();
     let marks = folder();
     let awake = folder();
-    let old = FakePhone::new();
-    old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
-    let new = FakePhone::named("adb-new", SHARED_SERIAL);
-    new.set_android_id("");
-    new.refuse_id_file();
-    new.airplane_mode(false);
-    new.set_stay_on(Some(0));
-    let old_folder = dest.path().join(format!("New_{SHARED_SERIAL}"));
-    put(&old_folder, &[(phone_backup::backup::REPORT, "report")]);
-    let (made, checked) = transfer_check(
-        (&old, "Old"),
-        (&new, "New"),
-        dest.path(),
-        files_only(),
-        &quiet,
-    );
-    assert!(checked.is_ok(), "{checked:?}");
-    let (source, ran) = made.unwrap();
+    let (dest, _old, new, _old_folder, source, ran) = shared_serial_safety_check(|new| {
+        new.airplane_mode(false);
+        new.set_stay_on(Some(0));
+    });
     let asked = std::cell::Cell::new(false);
     let airplane_when_asked = std::cell::Cell::new(None);
     let stay_when_asked = std::cell::Cell::new(None);
@@ -2550,26 +2537,20 @@ fn another_target_after_a_pause_in_the_source_backup_ends_the_transfer_check() {
     other.set_android_id("a1b2c3d4e5f60002");
     let cancel = Cancel::new();
     cancel.pause(true);
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    let (made, checked) = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let _job = cancel.enter();
-            let r = transfer_check(
+    let (made, checked) = while_paused(
+        &cancel,
+        |_| new.swap_with(&other),
+        || {
+            transfer_check(
                 (&old, "Old"),
                 (&new, "New"),
                 dest.path(),
                 files_only(),
                 &quiet,
-            );
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        new.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the transfer check thread")
-    });
+            )
+        },
+    );
 
     let another = JobError::AnotherPhone.to_string();
     let said = checked.as_ref().err().cloned().unwrap_or_default();
@@ -2787,10 +2768,7 @@ fn a_picture_whose_copy_never_reached_the_phone_is_named_as_the_reason() {
     let new = FakePhone::with_helper();
     // The helper's inbox cannot be written, as on a phone whose storage is full.
     new.read_only("/sdcard/Android/data/org.phonebackup.companion");
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) =
         restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
@@ -2810,10 +2788,7 @@ fn a_picture_cut_short_on_its_way_keeps_its_message_off_the_phone() {
     let new = FakePhone::with_helper();
     // Half of each file arrives, as when the cable is pulled during a push.
     new.break_pushes();
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) =
         restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
@@ -2834,10 +2809,7 @@ fn a_picture_cut_short_that_the_phone_will_not_remove_keeps_its_message_off_the_
     let new = FakePhone::with_helper();
     new.break_pushes();
     new.stick("/sdcard/Android/data/org.phonebackup.companion/files/in");
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) =
         restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet).unwrap();
@@ -3178,10 +3150,7 @@ fn messages_and_picture_messages_come_back_once() {
     let dest = folder();
     let (old, root) = personal_backed_up(dest.path());
     let new = FakePhone::with_helper();
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) = restore_version(
         &new,
@@ -3241,10 +3210,7 @@ fn a_second_restore_does_not_add_a_picture_message_twice_when_another_lost_a_pic
         .expect("parts.txt lists the first message's b.jpg");
     fs::remove_file(root.join("data/mms").join(unsaved)).unwrap();
     let new = FakePhone::with_helper();
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) = restore_version(
         &new,
@@ -3442,10 +3408,7 @@ fn a_protected_message_restore_deletes_each_batchs_opened_pictures_before_the_ne
     set_password(&s.root, "pw", Scope::All).unwrap();
     protect(&s.root, &quiet).unwrap();
     let new = FakePhone::with_helper();
-    let pick = Pick {
-        personal: [false, false, false, true],
-        ..personal_only()
-    };
+    let pick = messages_only();
 
     let (said, failed) =
         restore_version(&new, "Pixel", &s.root, pick, None, None, false, &quiet).unwrap();
@@ -3458,17 +3421,8 @@ fn a_protected_message_restore_deletes_each_batchs_opened_pictures_before_the_ne
 
 #[test]
 fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
-    let dest = folder();
     let old = FakePhone::new();
-    for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
-        for name in ["a", "b"] {
-            old.put(
-                &format!("/sdcard/{dir}/{name}.bin"),
-                format!("{dir} {name}"),
-            );
-        }
-    }
-    let root = back_up(&old, dest.path());
+    let (_dest, root) = eight_file_backup(&old);
     let new = FakePhone::new();
     new.unplug_after_pushes(2);
 
@@ -3509,17 +3463,8 @@ fn a_restore_by_push_alone_unplugged_at_any_push_replaces_and_doubles_nothing() 
 /// once plugged in.
 fn unplugged_at_every_push(ways: fn(&FakePhone)) {
     const MINE: &str = "/sdcard/Documents/b.bin";
-    let dest = folder();
     let old = FakePhone::new();
-    for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
-        for name in ["a", "b"] {
-            old.put(
-                &format!("/sdcard/{dir}/{name}.bin"),
-                format!("{dir} {name}"),
-            );
-        }
-    }
-    let root = back_up(&old, dest.path());
+    let (_dest, root) = eight_file_backup(&old);
     let cut_restore = |n: usize| -> bool {
         let new = FakePhone::new();
         ways(&new);
@@ -3957,33 +3902,7 @@ fn a_backup_changed_by_the_safety_backup_makes_the_transfer_ask_for_a_new_check(
     old.put("/sdcard/DCIM/Camera/a.jpg", "photo a");
     let new = FakePhone::new();
     new.put("/sdcard/DCIM/Camera/a.jpg", "the new phone's own a");
-    let (made, checked) = transfer_check(
-        (&old, "Old"),
-        (&new, "New"),
-        dest.path(),
-        files_only(),
-        &quiet,
-    );
-    assert!(checked.is_ok(), "{checked:?}");
-    let (root, ran) = made.unwrap();
-
-    let r = transfer_now(
-        (&new, "Old"),
-        dest.path(),
-        &root,
-        &ran,
-        files_only(),
-        true,
-        &quiet,
-    );
-
-    assert!(
-        r.as_ref().is_err_and(
-            |e| e.ends_with("The backup changed since the check. Press Check transfer again.")
-        ),
-        "{r:?}"
-    );
-    assert!(new.pushed().is_empty());
+    transfer_rejects_changed_backup(&old, &new, dest.path(), "Old", true, |_, _| {});
 }
 
 #[test]
@@ -4271,20 +4190,8 @@ fn restore_paused<T: Send>(
     other: &FakePhone,
     job: impl FnOnce() -> T + Send,
 ) -> T {
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     cancel.pause(true);
-    std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let _job = cancel.enter();
-            let r = job();
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(cancel, &done_rx);
-        phone.swap_with(other);
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    })
+    while_paused(cancel, |_| phone.swap_with(other), job)
 }
 
 #[test]
@@ -4371,21 +4278,13 @@ fn a_phone_that_does_not_answer_at_resume_counts_as_disconnected() {
     let (_, root) = backed_up(dest.path());
     let phone = FakePhone::new();
     let cancel = Cancel::new();
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
     cancel.pause(true);
 
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let _job = cancel.enter();
-            let r = restore_files(&phone, &root, None, None, false, &quiet);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        phone.unplug();
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |_| phone.unplug(),
+        || restore_files(&phone, &root, None, None, false, &quiet),
+    );
 
     let err = ended.unwrap_err();
     let another = JobError::AnotherPhone.to_string();
@@ -4409,23 +4308,29 @@ fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
             let _ = paused_tx.send(());
         }
     };
-    let (done_tx, done_rx) = std::sync::mpsc::channel();
 
-    let ended = std::thread::scope(|s| {
-        let handle = s.spawn(|| {
-            let _job = cancel.enter();
-            let r = restore_files(&phone, &root, None, None, false, &report);
-            let _ = done_tx.send(());
-            r
-        });
-        wait_until_paused(&cancel, &done_rx);
-        cancel.pause(false);
-        paused_rx.recv().unwrap();
-        wait_until_paused(&cancel, &done_rx);
-        phone.swap_with(&other);
-        cancel.pause(false);
-        handle.join().expect("the restore thread")
-    });
+    let ended = while_paused(
+        &cancel,
+        |done| {
+            cancel.pause(false);
+            loop {
+                match paused_rx.try_recv() {
+                    Ok(()) => break,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        panic!("the job ended before it paused again");
+                    }
+                }
+                if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
+                    panic!("the job ended before it paused again");
+                }
+                std::thread::yield_now();
+            }
+            wait_until_paused(&cancel, done);
+            phone.swap_with(&other);
+        },
+        || restore_files(&phone, &root, None, None, false, &report),
+    );
 
     assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
     assert!(!phone.paths().iter().any(|p| p.contains("Documents")));
@@ -4440,22 +4345,42 @@ fn a_phone_swapped_when_pause_is_pressed_in_a_message_is_caught() {
     other.set_android_id("a1b2c3d4e5f60002");
     let cancel = Cancel::new();
     let swapped = std::cell::Cell::new(false);
-    let report = |m: Msg| {
-        if matches!(&m, Msg::Progress { now, .. } if !now.is_empty()) && !swapped.replace(true) {
-            cancel.pause(true);
-            phone.swap_with(&other);
-            let c = cancel.clone();
-            std::thread::spawn(move || {
-                while c.waiting() == 0 {
-                    std::thread::yield_now();
-                }
-                c.pause(false);
-            });
-        }
-    };
+    let stop = std::sync::atomic::AtomicBool::new(false);
     let _job = cancel.enter();
 
-    let ended = restore_files(&phone, &root, None, None, false, &report);
+    let ended = std::thread::scope(|scope| {
+        struct StopOnDrop<'a>(&'a std::sync::atomic::AtomicBool);
+        impl Drop for StopOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let stop_guard = StopOnDrop(&stop);
+        let resumer = std::cell::RefCell::new(None);
+        let report = |m: Msg| {
+            if matches!(&m, Msg::Progress { now, .. } if !now.is_empty()) && !swapped.replace(true)
+            {
+                cancel.pause(true);
+                phone.swap_with(&other);
+                let c = cancel.clone();
+                let stop = &stop;
+                *resumer.borrow_mut() = Some(scope.spawn(move || {
+                    while c.waiting() == 0 && !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        std::thread::yield_now();
+                    }
+                    if c.waiting() > 0 {
+                        c.pause(false);
+                    }
+                }));
+            }
+        };
+        let ended = restore_files(&phone, &root, None, None, false, &report);
+        drop(stop_guard);
+        if let Some(resumer) = resumer.into_inner() {
+            resumer.join().expect("the resume thread");
+        }
+        ended
+    });
 
     assert_eq!(ended.unwrap_err(), JobError::AnotherPhone.to_string());
     assert!(phone.paths().is_empty(), "{:?}", phone.paths());

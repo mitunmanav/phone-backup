@@ -360,28 +360,41 @@ mod tests {
         )));
     }
 
+    /// A backup report for the tests, with one file already held and nothing wrong yet.
+    fn blank_report(root: &Path) -> Summary {
+        Summary {
+            name: "Pixel 8".into(),
+            root: root.to_path_buf(),
+            files: 1,
+            copied: 0,
+            errors: vec![],
+            data: vec![],
+            notes: vec![],
+            problems: vec![],
+            full: false,
+            pick: Pick::default(),
+            report_saved: true,
+        }
+    }
+
     #[test]
     fn contacts_result_says_photos_are_not_included() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Summary {
-            name: "Pixel 8".into(),
-            root: dir.path().to_path_buf(),
-            files: 0,
-            copied: 0,
-            errors: vec![],
-            data: vec![("Contacts", Kept::Saved)],
-            notes: vec![],
-            problems: vec![],
-            full: true,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let mut s = blank_report(dir.path());
+        s.files = 0;
+        s.full = true;
+        s.data = vec![("Contacts", Kept::Saved)];
 
         write_report(&mut s, &[], Some(0));
 
         let text = fs::read_to_string(dir.path().join(REPORT)).unwrap();
+        assert!(text.contains("Contacts: saved\n"), "{text}");
         assert!(
-            text.contains(&format!("Contacts: saved\n{CONTACT_PHOTOS}\n")),
+            text.contains("Contact photos are saved small and come back with a restore"),
+            "{text}"
+        );
+        assert!(
+            text.contains("The contacts.vcf file has no photos"),
             "{text}"
         );
     }
@@ -389,19 +402,8 @@ mod tests {
     #[test]
     fn the_report_lists_problems_under_their_own_heading() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Summary {
-            name: "Pixel 8".into(),
-            root: dir.path().to_path_buf(),
-            files: 1,
-            copied: 0,
-            errors: vec![],
-            data: vec![],
-            notes: vec![],
-            problems: vec!["The checksum file could not be saved.".into()],
-            full: false,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let mut s = blank_report(dir.path());
+        s.problems = vec!["The checksum file could not be saved.".into()];
 
         write_report(&mut s, &[], Some(1));
 
@@ -415,19 +417,7 @@ mod tests {
     #[test]
     fn report_leaves_out_the_total_when_checksums_could_not_be_read() {
         let dir = tempfile::tempdir().unwrap();
-        let mut s = Summary {
-            name: "Pixel 8".into(),
-            root: dir.path().to_path_buf(),
-            files: 1,
-            copied: 0,
-            errors: vec![],
-            data: vec![],
-            notes: vec![],
-            problems: vec![],
-            full: false,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let mut s = blank_report(dir.path());
 
         write_report(&mut s, &[], None);
 
@@ -439,19 +429,7 @@ mod tests {
     fn a_report_that_cannot_be_saved_says_so() {
         let dir = tempfile::tempdir().unwrap();
         fs::create_dir_all(dir.path().join(REPORT).join("x")).unwrap();
-        let mut s = Summary {
-            name: "Pixel 8".into(),
-            root: dir.path().to_path_buf(),
-            files: 1,
-            copied: 0,
-            errors: vec![],
-            data: vec![],
-            notes: vec![],
-            problems: vec![],
-            full: false,
-            pick: Pick::default(),
-            report_saved: true,
-        };
+        let mut s = blank_report(dir.path());
 
         write_report(&mut s, &[], Some(1));
 

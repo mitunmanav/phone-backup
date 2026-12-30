@@ -33,6 +33,19 @@ class StartsTest {
     }
 
     @Test
+    fun aStartKeepsItsNoteIdApartFromTheProof() {
+        val starts = Starts()
+        starts.start("t", "p", "n1")
+
+        assertEquals("t", starts.token)
+        assertEquals("p", starts.proof)
+        assertEquals("n1", starts.note)
+
+        starts.start(null, null)
+        assertEquals("n1", starts.note)
+    }
+
+    @Test
     fun aStartWithNoTokenLeavesTheTokenAndTheConnectionAlone() {
         val starts = Starts()
         starts.start("t", "p")
@@ -141,5 +154,23 @@ class StartsTest {
         starts.start("new", "p2")
 
         assertTrue(waiting.closed)
+    }
+
+    @Test
+    fun aStaleConnectionGreetedAfterANewStartLeavesTheNewOneServed() {
+        val starts = Starts()
+        starts.start("old", "p1")
+        val stale = Connection()
+        starts.accepted(stale)
+        starts.start("new", "p2")
+        val fresh = Connection()
+        starts.accepted(fresh)
+        assertTrue(starts.greeted(fresh))
+
+        assertFalse(starts.greeted(stale))
+
+        assertTrue(stale.closed)
+        assertFalse(fresh.closed)
+        assertTrue(starts.busy)
     }
 }

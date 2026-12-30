@@ -48,22 +48,26 @@ function Measure-Once([string]$Exe, [string]$Backend, [string]$Fixture, [bool]$M
         $pattern = "pid_$($p.Id)_*"
         $engines = @{}
         $shared = @(); $dedicated = @(); $committed = @()
+        $missingShared = 0; $missingDedicated = 0; $missingCommitted = 0
         for ($i = 0; $i -lt $Samples; $i++) {
             $s = Get-Counter -ErrorAction SilentlyContinue -Counter "\GPU Engine(*)\Utilization Percentage", "\GPU Process Memory(*)\Shared Usage", "\GPU Process Memory(*)\Dedicated Usage", "\GPU Process Memory(*)\Total Committed"
             $tick = @{}
-            $sh = 0; $de = 0; $co = 0
+            $sh = $null; $de = $null; $co = $null
             foreach ($c in $s.CounterSamples) {
+                if ($c.Status -ne 0 -and $c.Status -ne 1) { continue }
                 if ($c.InstanceName -notlike $pattern) { continue }
                 if ($c.Path -like "*utilization percentage") {
                     $type = ($c.InstanceName -split "engtype_")[1]
                     $tick[$type] = [double]$tick[$type] + $c.CookedValue
                 }
-                elseif ($c.Path -like "*shared usage") { $sh += $c.CookedValue }
-                elseif ($c.Path -like "*dedicated usage") { $de += $c.CookedValue }
-                elseif ($c.Path -like "*total committed") { $co += $c.CookedValue }
+                elseif ($c.Path -like "*shared usage") { if ($null -eq $sh) { $sh = 0.0 }; $sh += $c.CookedValue }
+                elseif ($c.Path -like "*dedicated usage") { if ($null -eq $de) { $de = 0.0 }; $de += $c.CookedValue }
+                elseif ($c.Path -like "*total committed") { if ($null -eq $co) { $co = 0.0 }; $co += $c.CookedValue }
             }
-            foreach ($k in $tick.Keys) { if (-not $engines[$k]) { $engines[$k] = @() }; $engines[$k] += $tick[$k] }
-            $shared += $sh; $dedicated += $de; $committed += $co
+            foreach ($k in $tick.Keys) { if (-not $engines.ContainsKey($k)) { $engines[$k] = @() }; $engines[$k] += $tick[$k] }
+            if ($null -ne $sh) { $shared += $sh } else { $missingShared++ }
+            if ($null -ne $de) { $dedicated += $de } else { $missingDedicated++ }
+            if ($null -ne $co) { $committed += $co } else { $missingCommitted++ }
         }
         $p.Refresh()
         $t1 = Get-Date
@@ -80,9 +84,12 @@ function Measure-Once([string]$Exe, [string]$Backend, [string]$Fixture, [bool]$M
             PrivateMB    = $p.PrivateMemorySize64 / 1MB
             GpuEngine    = $busiest
             GpuPercent   = $load
-            SharedMB     = ($shared | Measure-Object -Average).Average / 1MB
-            DedicatedMB  = ($dedicated | Measure-Object -Average).Average / 1MB
-            CommittedMB  = ($committed | Measure-Object -Average).Average / 1MB
+            SharedMB     = if ($shared.Count) { ($shared | Measure-Object -Average).Average / 1MB } else { $null }
+            DedicatedMB  = if ($dedicated.Count) { ($dedicated | Measure-Object -Average).Average / 1MB } else { $null }
+            CommittedMB  = if ($committed.Count) { ($committed | Measure-Object -Average).Average / 1MB } else { $null }
+            MissingShared = $missingShared
+            MissingDedicated = $missingDedicated
+            MissingCommitted = $missingCommitted
             From         = ([DateTimeOffset]$t0).ToUnixTimeMilliseconds()
             To           = ([DateTimeOffset]$t1).ToUnixTimeMilliseconds()
             Secs         = $secs
@@ -112,7 +119,8 @@ function Get-Redraws($m, [string]$Fixture) {
 
 function Get-Median([double[]]$Values) {
     $sorted = $Values | Sort-Object
-    $sorted[[int][math]::Floor($sorted.Count / 2)]
+    $mid = [int][math]::Floor($sorted.Count / 2)
+    if ($sorted.Count % 2 -eq 0) { ($sorted[$mid - 1] + $sorted[$mid]) / 2.0 } else { $sorted[$mid] }
 }
 
 # Shown(pid): the process's first visible top-level window that has a title, the one the user
@@ -148,11 +156,21 @@ foreach ($case in $cases) {
     if (-not (Test-Path $case.Exe)) { throw "$($case.Exe) is missing: build it first." }
 }
 
+function Format-MB($Value) {
+    if ($null -eq $Value) { "N/A" } else { "{0:N0} MB" -f $Value }
+}
+
+function Get-OptionalMedian($Values) {
+    $valid = @($Values | Where-Object { $null -ne $_ })
+    if (-not $valid.Count) { return "N/A" }
+    [math]::Round((Get-Median $valid))
+}
+
 $summary = foreach ($case in $cases) {
     $results = for ($r = 1; $r -le $Runs; $r++) {
         $m = Measure-Once $case.Exe $case.Backend $case.Fixture $case.Minimize
         $m | Add-Member Redraws (Get-Redraws $m $case.Fixture)
-        "{0}, run {1}: start {2:N0} ms; CPU {3:N2} % of a core; private {4:N0} MB; GPU {5} {6:N2} %; GPU memory shared {7:N0} MB, dedicated {8:N0} MB, committed {9:N0} MB; redraws {10:N1} a second" -f $case.Name, $r, $m.StartMs, $m.CpuPercent, $m.PrivateMB, $m.GpuEngine, $m.GpuPercent, $m.SharedMB, $m.DedicatedMB, $m.CommittedMB, $m.Redraws | Write-Host
+        "{0}, run {1}: start {2:N0} ms; CPU {3:N2} % of a core; private {4:N0} MB; GPU {5} {6:N2} %; GPU memory shared {7}, dedicated {8}, committed {9} (missing samples shared {11}, dedicated {12}, committed {13}); redraws {10:N1} a second" -f $case.Name, $r, $m.StartMs, $m.CpuPercent, $m.PrivateMB, $m.GpuEngine, $m.GpuPercent, (Format-MB $m.SharedMB), (Format-MB $m.DedicatedMB), (Format-MB $m.CommittedMB), $m.Redraws, $m.MissingShared, $m.MissingDedicated, $m.MissingCommitted | Write-Host
         $m
         # A new copy started at once finds the last one still closing, and ends.
         Start-Sleep -Seconds 3
@@ -163,9 +181,12 @@ $summary = foreach ($case in $cases) {
         "CPU %"       = [math]::Round((Get-Median $results.CpuPercent), 2)
         "Private MB"  = [math]::Round((Get-Median $results.PrivateMB))
         "GPU %"       = [math]::Round((Get-Median $results.GpuPercent), 2)
-        "Shared MB"   = [math]::Round((Get-Median $results.SharedMB))
-        "Dedicated MB" = [math]::Round((Get-Median $results.DedicatedMB))
-        "Committed MB" = [math]::Round((Get-Median $results.CommittedMB))
+        "Shared MB"   = Get-OptionalMedian $results.SharedMB
+        "Dedicated MB" = Get-OptionalMedian $results.DedicatedMB
+        "Committed MB" = Get-OptionalMedian $results.CommittedMB
+        "Missing shared" = ($results | Measure-Object -Property MissingShared -Sum).Sum
+        "Missing dedicated" = ($results | Measure-Object -Property MissingDedicated -Sum).Sum
+        "Missing committed" = ($results | Measure-Object -Property MissingCommitted -Sum).Sum
         "Redraws/s"   = [math]::Round((Get-Median $results.Redraws), 1)
     }
 }

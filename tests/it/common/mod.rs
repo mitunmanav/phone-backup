@@ -10,7 +10,7 @@ pub use fake_helper::{Asked, Personal, serve};
 pub use fake_mtp::FakeMtp;
 pub use fake_phone::{FakePhone, ID_FILE, TIME};
 
-use phone_backup::backup::{Pick, adb_backup};
+use phone_backup::backup::{PHONE_ID, Pick, adb_backup};
 use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
@@ -62,6 +62,29 @@ pub fn back_up(phone: &FakePhone, dest: &Path) -> PathBuf {
     s.root
 }
 
+/// A destination holding a backup folder renamed by hand, with the phone's saved id inside.
+pub fn renamed_backup_folder() -> (TempDir, PathBuf) {
+    let dest = folder();
+    let old = dest.path().join("Holiday photos");
+    put(
+        &old,
+        &[
+            ("files/a.txt", "a"),
+            ("report.txt", "report"),
+            (PHONE_ID, "a1b2c3d4e5f60001\n"),
+        ],
+    );
+    (dest, old)
+}
+
+/// A destination holding a backup folder whose name matches a phone with another Android id.
+pub fn ambiguous_backup_folder() -> (TempDir, PathBuf) {
+    let dest = folder();
+    let old = dest.path().join("Pixel_0123456789ABCDEF");
+    put(&old, &[("files/a.txt", "a"), ("report.txt", "report")]);
+    (dest, old)
+}
+
 /// Waits without sleeping until the job on `done` really waits in a pause, or panics when it
 /// ends before it waits.
 pub fn wait_until_paused(cancel: &phone_backup::job::Cancel, done: &std::sync::mpsc::Receiver<()>) {
@@ -69,9 +92,33 @@ pub fn wait_until_paused(cancel: &phone_backup::job::Cancel, done: &std::sync::m
         if cancel.waiting() > 0 {
             return;
         }
-        if done.try_recv().is_ok() {
+        if !matches!(done.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)) {
             panic!("the job ended before it waited in the pause");
         }
         std::thread::yield_now();
     }
+}
+
+/// Runs `job` on a thread under `cancel`, waits for it to pause, runs `intervene`, resumes it and
+/// returns its result. `cancel` must already be paused when the job should pause at once;
+/// `intervene` gets the completion signal to watch for a later pause or an early end.
+pub fn while_paused<T: Send>(
+    cancel: &phone_backup::job::Cancel,
+    intervene: impl FnOnce(&std::sync::mpsc::Receiver<()>),
+    job: impl FnOnce() -> T + Send,
+) -> T {
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    std::thread::scope(|s| {
+        let handle = s.spawn(|| {
+            let done_tx = done_tx;
+            let _job = cancel.enter();
+            let r = job();
+            let _ = done_tx.send(());
+            r
+        });
+        wait_until_paused(cancel, &done_rx);
+        intervene(&done_rx);
+        cancel.pause(false);
+        handle.join().expect("the paused job thread")
+    })
 }

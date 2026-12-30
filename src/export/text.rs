@@ -74,7 +74,7 @@ pub fn rows<const N: usize>(text: &str, keys: &[&str; N]) -> Vec<[String; N]> {
 /// one value per key, but nothing checks it at compile time, so only code that pairs each value
 /// with its key uses this; code that reads a column by its place uses [`rows`].
 pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
-    let Some(first) = keys.first() else {
+    let Some(&first) = keys.first() else {
         return Vec::new();
     };
     let lines: Vec<&str> = text.lines().collect();
@@ -83,8 +83,9 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
         .iter()
         .enumerate()
         .filter_map(|(i, line)| {
-            let (n, rest) = line.strip_prefix("Row: ")?.split_once(' ')?;
+            let rest = row_head(line)?;
             rest.strip_prefix(first)?.strip_prefix('=')?;
+            let (n, _) = line.strip_prefix("Row: ")?.split_once(' ')?;
             let n = n
                 .parse()
                 .ok()
@@ -100,16 +101,116 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             count = usize::saturating_add(count, 1);
         }
     }
-    // A line counts as a row's start only when the row it starts holds every key: a line in a
-    // message's text that merely looks like one does not.
+    // Where each part of a row must sit, checked line by line so rejected candidates never
+    // copy the whole tail after them.
+    let last = keys.last().copied().unwrap_or("");
+    let from_end = keys.len() > 1 && FROM_END.contains(&last);
+    let middle: &[&str] = if from_end {
+        keys.get(1..keys.len().saturating_sub(1))
+            .unwrap_or_default()
+    } else {
+        keys.get(1..).unwrap_or_default()
+    };
+    let delimiters: Vec<String> = middle.iter().map(|k| format!(", {k}=")).collect();
+    let last_delimiter = from_end.then(|| format!(", {last}="));
+    let lines_with = |delimiter: &str| -> Vec<usize> {
+        lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, line)| line.contains(delimiter).then_some(i))
+            .collect()
+    };
+    let delimiter_lines: Vec<Vec<usize>> = delimiters.iter().map(|d| lines_with(d)).collect();
+    let last_lines = last_delimiter
+        .as_deref()
+        .map(lines_with)
+        .unwrap_or_default();
+    let valid = |start: usize, end: usize| -> bool {
+        let Some(head) = lines.get(start).copied().and_then(row_head) else {
+            return false;
+        };
+        let Some(rest) = head.strip_prefix(first).and_then(|r| r.strip_prefix('=')) else {
+            return false;
+        };
+        let rest_off = head.len().saturating_sub(rest.len());
+        let (limit_line, limit_off) = match last_delimiter.as_deref() {
+            None => (end, 0),
+            Some(d) => {
+                let before = last_lines.partition_point(|&i| i < end);
+                let on_later_line = before
+                    .checked_sub(1)
+                    .and_then(|i| last_lines.get(i).copied())
+                    .filter(|&i| i > start)
+                    .and_then(|i| lines.get(i).and_then(|l| l.rfind(d)).map(|pos| (i, pos)));
+                let Some(pos) = on_later_line.or_else(|| {
+                    rest.rfind(d)
+                        .map(|pos| (start, rest_off.saturating_add(pos)))
+                }) else {
+                    return false;
+                };
+                pos
+            }
+        };
+        let mut line = start;
+        let mut off = rest_off;
+        for (delimiter, where_) in delimiters.iter().zip(&delimiter_lines) {
+            let piece = if line == start {
+                head
+            } else {
+                let Some(line_text) = lines.get(line).copied() else {
+                    return false;
+                };
+                line_text
+            };
+            let upper = if line == limit_line {
+                limit_off.min(piece.len())
+            } else {
+                piece.len()
+            };
+            let here = if off <= upper {
+                piece
+                    .get(off..upper)
+                    .and_then(|s| s.find(delimiter.as_str()))
+            } else {
+                None
+            };
+            if let Some(pos) = here {
+                off = off.saturating_add(pos).saturating_add(delimiter.len());
+                continue;
+            }
+            let from = line.saturating_add(1);
+            let at = where_.partition_point(|&i| i < from);
+            let Some(&next) = where_.get(at) else {
+                return false;
+            };
+            if next > limit_line {
+                return false;
+            }
+            let Some(piece) = lines.get(next).copied() else {
+                return false;
+            };
+            let upper = if next == limit_line {
+                limit_off.min(piece.len())
+            } else {
+                piece.len()
+            };
+            let Some(pos) = piece.get(..upper).and_then(|s| s.find(delimiter.as_str())) else {
+                return false;
+            };
+            line = next;
+            off = pos.saturating_add(delimiter.len());
+        }
+        true
+    };
+    // A selected row is put together once, only now that it is known to hold every key.
     let record = |start: usize, end: usize| {
-        let head = lines.get(start)?.split_once(' ')?.1.split_once(' ')?.1;
+        let head = lines.get(start).copied().and_then(row_head)?;
         let more = lines.get(start.saturating_add(1)..end).unwrap_or_default();
         let text = std::iter::once(head)
             .chain(more.iter().copied())
             .collect::<Vec<_>>()
             .join("\n");
-        values(&text, keys)
+        values(&text, keys, &delimiters, last_delimiter.as_deref())
     };
     // The lines numbered for each row, in order, so each step looks only at its own row's lines:
     // looking through every candidate for each row slowed a 100,000-message phone to minutes.
@@ -119,33 +220,17 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
             lines_for.push(i);
         }
     }
-    let mut starts = vec![0; count];
+    let mut rows: Vec<Option<Vec<String>>> = vec![None; count];
     let mut before = lines.len();
-    for want in (0..count).rev() {
-        let all = by_row.get(want).map_or(&[][..], Vec::as_slice);
-        let (numbered, _) = all.split_at(all.partition_point(|&i| i < before));
-        let Some(&last) = numbered.last() else {
-            break;
+    for (row, lines_for) in rows.iter_mut().rev().zip(by_row.iter().rev()) {
+        let (numbered, _) = lines_for.split_at(lines_for.partition_point(|&i| i < before));
+        let Some(start) = numbered.iter().rev().copied().find(|&i| valid(i, before)) else {
+            continue;
         };
-        let start = numbered
-            .iter()
-            .rev()
-            .copied()
-            .find(|&i| record(i, before).is_some())
-            .unwrap_or(last);
-        if let Some(at) = starts.get_mut(want) {
-            *at = start;
-        }
+        *row = record(start, before);
         before = start;
     }
-    starts
-        .iter()
-        .enumerate()
-        .filter_map(|(k, &start)| {
-            let end = starts.get(k.saturating_add(1)).copied();
-            record(start, end.unwrap_or(lines.len()))
-        })
-        .collect()
+    rows.into_iter().flatten().collect()
 }
 
 /// Keys whose values are never free text, so they are found from the record's end: text before
@@ -153,19 +238,25 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
 const FROM_END: [&str; 1] = ["rrule"];
 
 /// One record, "a=1, b=x, y" without its "Row: n ", as its values in `keys` order. NULL is "".
-fn values(record: &str, keys: &[&str]) -> Option<Vec<String>> {
-    let (first, mut middle) = keys.split_first()?;
+/// `delimiters` are the `, key=` separators of the middle keys, and `last_delimiter` that of a
+/// key found from the end.
+fn values(
+    record: &str,
+    keys: &[&str],
+    delimiters: &[String],
+    last_delimiter: Option<&str>,
+) -> Option<Vec<String>> {
+    let (first, _) = keys.split_first()?;
     let mut rest = record.strip_prefix(*first)?.strip_prefix('=')?;
     let mut tail = None;
-    if let Some((last, before)) = middle.split_last()
-        && FROM_END.contains(last)
-    {
-        let (r, t) = rest.rsplit_once(&format!(", {last}="))?;
-        (rest, tail, middle) = (r, Some(t), before);
+    if let Some(last) = last_delimiter {
+        let (r, t) = rest.rsplit_once(last)?;
+        rest = r;
+        tail = Some(t);
     }
     let mut values = Vec::new();
-    for key in middle {
-        let (value, next) = rest.split_once(&format!(", {key}="))?;
+    for delimiter in delimiters {
+        let (value, next) = rest.split_once(delimiter.as_str())?;
         values.push(value);
         rest = next;
     }
@@ -218,12 +309,13 @@ pub fn people(text: &str) -> Vec<Person> {
         if value.is_empty() {
             continue;
         }
-        let entry = by_id
-            .entry(id)
-            .or_insert_with(|| (name.clone(), Vec::new()));
-        let field = (kind, value.clone());
-        if !entry.1.contains(&field) {
-            entry.1.push(field);
+        let entry = by_id.entry(id).or_insert_with(|| (name, Vec::new()));
+        if !entry
+            .1
+            .iter()
+            .any(|(k, v)| *k == kind && v.as_str() == value.as_str())
+        {
+            entry.1.push((kind, value));
         }
     }
     by_id.into_values().collect()
@@ -236,8 +328,11 @@ pub(crate) fn number_key(number: &str) -> String {
     let phone = number
         .chars()
         .all(|c| c.is_ascii_digit() || "+-(). ".contains(c));
+    if !phone {
+        return number.to_lowercase();
+    }
     let digits: Vec<char> = number.chars().filter(char::is_ascii_digit).collect();
-    if !phone || digits.is_empty() {
+    if digits.is_empty() {
         return number.to_lowercase();
     }
     digits
@@ -257,7 +352,9 @@ pub(crate) fn names(contacts: &[Person]) -> BTreeMap<String, String> {
     for (name, fields) in contacts {
         for (kind, value) in fields {
             if *kind == "TEL" && !name.is_empty() {
-                names.entry(number_key(value)).or_insert(name.clone());
+                names
+                    .entry(number_key(value))
+                    .or_insert_with(|| name.clone());
             }
         }
     }
@@ -301,6 +398,11 @@ pub(crate) fn messages(text: &str, names: &BTreeMap<String, String>) -> Vec<Mess
         .collect()
 }
 
+/// A `Row: n ...` line's text after the row number.
+fn row_head(line: &str) -> Option<&str> {
+    Some(line.strip_prefix("Row: ")?.split_once(' ')?.1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,6 +434,15 @@ mod tests {
 
         assert_eq!(read.len(), 100_000);
         assert_eq!(read[99_999], ["+155599999", "99999", "1", "Hi 99999"]);
+    }
+
+    #[test]
+    fn many_incomplete_row_lines_are_checked_without_copying_their_tails() {
+        let text: String = (0..20_000)
+            .map(|n| format!("Row: {n} address=+1\n"))
+            .collect();
+
+        assert!(rows(&text, &SMS).is_empty());
     }
 
     #[test]
@@ -375,6 +486,13 @@ mod tests {
         assert_eq!(r.len(), 2);
         assert_eq!(r[0][3], "hi");
         assert_eq!(r[1][3], "look\nRow: 1 address=evil");
+    }
+
+    #[test]
+    fn a_fake_row_line_without_every_key_does_not_cut_the_message_before_it() {
+        let text = "Row: 0 address=1, date=5, type=1, body=hi\nRow: 1 address=unfinished";
+        let r = rows(text, &["address", "date", "type", "body"]);
+        assert_eq!(r, [["1", "5", "1", "hi\nRow: 1 address=unfinished"]]);
     }
 
     #[test]

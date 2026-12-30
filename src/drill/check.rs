@@ -1,17 +1,20 @@
 //! Reading a backup's sample back the way a restore reads it, into a temporary folder on this
 //! computer, and checking every copy against the backup's checksums.
 
-use crate::backup::load_sums;
-use crate::disk::{BackupRel, BackupRoot};
+use crate::backup::{SUMS_CHANGED, load_sum_file_inside};
+use crate::disk::{BackupRel, BackupRoot, Inside};
 use crate::drill::sample::{Sample, pick};
 use crate::job::{Msg, stopped};
-use crate::restore::{Scratch, saved_counts};
-use crate::store::{needs_password, own_sum_until, plain_path, plain_sha256_until};
+use crate::password::ListCheck;
+use crate::restore::{Scratch, saved_counts_inside};
+use crate::store::{
+    needs_password, own_sum_inside_until, plain_path, plain_sha256_inside_until, plain_sha256_until,
+};
 use crate::words::{count, files, or_list};
 use std::collections::BTreeSet;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// What went wrong with one file read back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -49,6 +52,10 @@ struct Found {
     /// Test copies this computer did not keep as they were written, each with true for an app
     /// installer.
     no_copy: Vec<(String, bool)>,
+    /// A test copy or its folder that could not be deleted.
+    temp_left: Option<PathBuf>,
+    /// The drive holding the test copies, in words for the user.
+    scratch_drive: &'static str,
 }
 
 /// What a test restore says when Stop ends it.
@@ -74,18 +81,41 @@ fn drill_until(
     if needs_password(root, true) {
         return Err("This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".into());
     }
-    let sums = load_sums(root).map_err(|e| {
+    let scratch = Scratch::new().map_err(no_room)?;
+    drill_in(root, seed, scratch, report, stop)
+}
+
+/// [`drill_until`] with the temporary folder already made, so a test can hold it undeletable.
+fn drill_in(
+    root: &Path,
+    seed: u64,
+    mut scratch: Scratch,
+    report: &dyn Fn(Msg),
+    stop: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let inside = Inside::new(root);
+    let file = load_sum_file_inside(&inside).map_err(|e| {
         format!(
             "The checksum file could not be read ({e}). Close any program using it, then try again."
         )
     })?;
+    if file.signed == ListCheck::Changed {
+        return Err(SUMS_CHANGED.into());
+    }
+    if file.bad_lines > 0 || file.twice > 0 {
+        return Err("The checksum file has lines that could not be read or that disagree, so it cannot be trusted. Verify the backup, then back up the phone again to write a new one.".into());
+    }
+    let sums = file.sums;
     if sums.is_empty() {
         return Err("This backup has no checksums yet, so a test restore has nothing to check against. Back it up again to add them.".into());
     }
     let listed: Vec<(String, u64)> = sums
         .keys()
         .map(|rel| {
-            let len = fs::metadata(root.at(rel)).map_or(0, |m| m.len());
+            let len = inside
+                .open(&inside.root().at(rel))
+                .and_then(|f| f.metadata())
+                .map_or(0, |m| m.len());
             (rel.as_str().to_string(), len)
         })
         .collect();
@@ -93,8 +123,10 @@ fn drill_until(
     if files.is_empty() && data.is_empty() && apps.is_empty() {
         return Err("This backup holds no files, personal data or apps to read back.".into());
     }
-    let mut scratch = Scratch::new().map_err(no_room)?;
-    let into = scratch.batch().map_err(no_room)?;
+    let into = match scratch.batch() {
+        Ok(into) => into,
+        Err(e) => return Err(no_room_on(e, scratch.drive_words())),
+    };
     let mut found = Found::default();
     let all: Vec<(&String, bool)> = files
         .iter()
@@ -112,10 +144,13 @@ fn drill_until(
             now: rel.to_string(),
         });
         let sum = BackupRel::new(rel).and_then(|r| sums.get(r.as_str()));
-        let checked = match sum {
-            Some(sum) => read_back(root, rel, sum, &into, n, *app, stop),
-            None => Err(Problem::Unread),
+        let (checked, left) = match sum {
+            Some(sum) => read_back_inside(&inside, rel, sum, &into, n, *app, stop),
+            None => (Err(Problem::Unread), None),
         };
+        if let Some(left) = left {
+            found.temp_left = Some(left);
+        }
         if stop() {
             return Err(STOPPED_TEST.into());
         }
@@ -130,13 +165,19 @@ fn drill_until(
     found.files = files.len() + data.len();
     found.apps = app_count(apps.iter().map(String::as_str));
     found.installers = apps.len();
-    for (name, items) in saved_counts(root) {
+    for (name, items) in saved_counts_inside(&inside) {
         match items {
             Some(n) => found.kinds.push((name, n)),
             None => found.unread_kinds.push(name),
         }
     }
-    drop(scratch);
+    found.scratch_drive = scratch.drive_words();
+    let dir = scratch.path().to_path_buf();
+    if scratch.close().is_ok() {
+        found.temp_left = None;
+    } else {
+        found.temp_left = Some(dir);
+    }
     words(&found)
 }
 
@@ -149,8 +190,12 @@ const SCRATCH_DRIVE: &str = if cfg!(target_os = "linux") {
 };
 
 fn no_room(e: io::Error) -> String {
+    no_room_on(e, SCRATCH_DRIVE)
+}
+
+fn no_room_on(e: io::Error, drive: &str) -> String {
     format!(
-        "No temporary folder could be made on this computer ({e}). Free some space on {SCRATCH_DRIVE}, then try again."
+        "No temporary folder could be made on this computer ({e}). Free some space on {drive}, then try again."
     )
 }
 
@@ -159,6 +204,7 @@ fn no_room(e: io::Error) -> String {
 /// checksums, and the copy must hold the file's own bytes. An app installer must also open as
 /// one. The copy is deleted after. When the backup's own file is whole, a test copy this
 /// computer did not keep, or could not open, is [`Problem::NoCopy`], not a fault of the backup.
+#[cfg(test)]
 fn read_back(
     root: &Path,
     rel: &str,
@@ -168,53 +214,78 @@ fn read_back(
     app: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(), Problem> {
-    let path = root.at(&BackupRel::new(rel).ok_or(Problem::Unread)?);
-    let name = plain_path(&path)
+    let inside = Inside::new(root);
+    read_back_inside(&inside, rel, sum, into, n, app, stop).0
+}
+
+/// [`read_back`], opening every backup file through `inside`, never through a link. A test copy
+/// that could not be deleted is returned beside the result.
+fn read_back_inside(
+    inside: &Inside,
+    rel: &str,
+    sum: &str,
+    into: &Path,
+    n: usize,
+    app: bool,
+    stop: &dyn Fn() -> bool,
+) -> (Result<(), Problem>, Option<PathBuf>) {
+    let path = match BackupRel::new(rel) {
+        Some(rel) => inside.root().at(&rel),
+        None => return (Err(Problem::Unread), None),
+    };
+    let Some(name) = plain_path(&path)
         .file_name()
         .map(|f| format!("{n}-{}", f.to_string_lossy()))
-        .ok_or(Problem::Unread)?;
-    let copy = match Scratch::opened_if_whole_until(&path, &name, Some(into), sum, stop) {
-        Ok(Some(copy)) => copy,
-        Ok(None) => return Err(Problem::Changed),
-        Err(e) => {
-            let problem = problem(&e);
-            if matches!(problem, Problem::Missing | Problem::Unread)
-                && !stop()
-                && whole_in_backup(&path, sum, stop)
-            {
-                return Err(Problem::NoCopy);
-            }
-            return Err(problem);
-        }
+    else {
+        return (Err(Problem::Unread), None);
     };
-    let checked = check_copy(&path, &copy, sum, app, stop);
-    let _ = fs::remove_file(&copy);
-    checked
+    let copy =
+        match Scratch::opened_if_whole_until_inside(inside, &path, &name, Some(into), sum, stop) {
+            Ok(Some(copy)) => copy,
+            Ok(None) => return (Err(Problem::Changed), None),
+            Err(e) => {
+                let problem = problem(&e);
+                if matches!(problem, Problem::Missing | Problem::Unread)
+                    && !stop()
+                    && whole_in_backup(inside, &path, sum, stop)
+                {
+                    return (Err(Problem::NoCopy), None);
+                }
+                return (Err(problem), None);
+            }
+        };
+    let checked = check_copy(inside, &path, &copy, sum, app, stop);
+    let left = match fs::remove_file(&copy) {
+        Err(e) if e.kind() != io::ErrorKind::NotFound => Some(copy),
+        _ => None,
+    };
+    (checked, left)
 }
 
 /// True when the copy at `copy` reads whole with the SHA-256 `want`.
 fn copy_reads_whole(copy: &Path, want: &str, stop: &dyn Fn() -> bool) -> bool {
     plain_sha256_until(copy, stop)
         .ok()
-        .is_some_and(|read| hex_text(&read).eq_ignore_ascii_case(want))
+        .is_some_and(|read| crate::password::hex(&read).eq_ignore_ascii_case(want))
 }
 
 /// Checks the made copy at `copy` against the backup's file at `path`, whose checksum line is
 /// `sum`, and opens it as an installer when `app` is true. A copy this computer did not keep is
 /// [`Problem::NoCopy`]. A sealed file whose own sum cannot be taken is a fault of the backup.
 fn check_copy(
+    inside: &Inside,
     path: &Path,
     copy: &Path,
     sum: &str,
     app: bool,
     stop: &dyn Fn() -> bool,
 ) -> Result<(), Problem> {
-    let Some(want) = own_sum_until(path, Some(sum), stop) else {
+    let Some(want) = own_sum_inside_until(inside, path, Some(sum), stop) else {
         if stop() {
             return Err(Problem::Unread);
         }
         // The backup's drive may be gone: a file that cannot be read is not called different.
-        return Err(match plain_sha256_until(path, stop) {
+        return Err(match plain_sha256_inside_until(inside, path, stop) {
             Ok(_) => Problem::Changed,
             Err(e) if e.kind() == io::ErrorKind::NotFound => Problem::Missing,
             Err(_) => Problem::Unread,
@@ -236,16 +307,11 @@ fn check_copy(
 
 /// True when the backup's own file at `path` is whole: its stored bytes hash to `sum`, its
 /// line in the checksums, and a sealed file opens with its key.
-fn whole_in_backup(path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> bool {
-    plain_sha256_until(path, stop)
+fn whole_in_backup(inside: &Inside, path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> bool {
+    plain_sha256_inside_until(inside, path, stop)
         .ok()
-        .is_some_and(|own| hex_text(&own).eq_ignore_ascii_case(sum))
-        && own_sum_until(path, Some(sum), stop).is_some()
-}
-
-/// SHA-256 bytes as 64 lower-case hex digits, as `checksums.sha256` holds them.
-fn hex_text(hash: &[u8; 32]) -> String {
-    hash.iter().map(|b| format!("{b:02x}")).collect()
+        .is_some_and(|own| crate::password::hex(&own).eq_ignore_ascii_case(sum))
+        && own_sum_inside_until(inside, path, Some(sum), stop).is_some()
 }
 
 /// What an error from making the test copy says about the backup. [`read_back`] turns Missing
@@ -289,10 +355,10 @@ fn words(found: &Found) -> Result<String, String> {
         (found.files + found.installers).saturating_sub(found.no_room.len() + found.no_copy.len());
     if found.bad.is_empty() && found.unread_kinds.is_empty() {
         if !found.no_room.is_empty() {
-            return Err(no_room_words(found));
+            return Err(no_room_words(found) + &left_behind(found));
         }
         if !found.no_copy.is_empty() {
-            return Err(no_copy_words(found));
+            return Err(no_copy_words(found) + &left_behind(found));
         }
         let apps = match found.apps {
             0 => String::new(),
@@ -304,7 +370,11 @@ fn words(found: &Found) -> Result<String, String> {
             files(found.files)
         );
         said += &read_fine(found);
-        return Ok(said + " The test copies were deleted.");
+        let copies = match found.temp_left {
+            Some(_) => left_behind(found),
+            None => " The test copies were deleted.".into(),
+        };
+        return Ok(said + &copies);
     }
     let mut said = String::from("Test restore failed.");
     for (what, words) in [
@@ -351,7 +421,18 @@ fn words(found: &Found) -> Result<String, String> {
         );
     }
     said += " Verify the backup to find every damaged file, then back up the phone again to copy them while it still has them.";
-    Err(said)
+    Err(said + &left_behind(found))
+}
+
+/// The warning for test copies that could not be deleted, or nothing.
+fn left_behind(found: &Found) -> String {
+    match &found.temp_left {
+        Some(path) => format!(
+            " Some of the test copies could not be deleted: they are still in {}. Delete that folder yourself.",
+            path.display()
+        ),
+        None => String::new(),
+    }
 }
 
 /// " Personal data read back fine: 812 contacts, 1 call.", or nothing when none was read.
@@ -458,10 +539,16 @@ fn no_room_words(found: &Found) -> String {
         said += &format!(" The other {other} came back exactly as they were backed up.");
     }
     said += &read_fine(found);
+    let drive = match found.scratch_drive {
+        "" => "the system drive",
+        drive => drive,
+    };
     if found.no_copy.is_empty() {
-        said + " Free some space on the system drive, then try again. The backup was not changed."
+        said + &format!(" Free some space on {drive}, then try again. The backup was not changed.")
     } else {
-        said + " Free some space on the system drive and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        said + &format!(
+            " Free some space on {drive} and look in your antivirus program for what it blocked, then try again. The backup was not changed."
+        )
     }
 }
 
@@ -494,7 +581,6 @@ fn no_copy_words(found: &Found) -> String {
 mod tests {
     use super::*;
     use std::cell::Cell;
-    use std::path::PathBuf;
 
     #[test]
     fn no_room_for_the_temporary_folder_says_which_drive_to_free() {
@@ -604,6 +690,202 @@ mod tests {
     }
 
     #[test]
+    fn a_drill_refuses_a_checksum_file_with_unreadable_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\nnot a checksum line\n"),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+
+        let got = drill(root.path(), 1, &quiet);
+
+        assert!(
+            matches!(&got, Err(e) if e.contains("cannot be trusted")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_drill_refuses_a_checksum_file_with_conflicting_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        let other = "0".repeat(64);
+        let second = "1".repeat(64);
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!(
+                "{sum}  {REL}\n{other}  files/DCIM/other.jpg\n{second}  files/DCIM/other.jpg\n"
+            ),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+
+        let got = drill(root.path(), 1, &quiet);
+
+        assert!(
+            matches!(&got, Err(e) if e.contains("cannot be trusted")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_drill_refuses_a_checksum_file_whose_signature_was_tampered_with() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\n"),
+        )
+        .unwrap();
+        crate::password::set_password(root.path(), "pw", crate::password::Scope::All).unwrap();
+        let root = SealedTemp(root);
+        let other = "0".repeat(64);
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{other}  {REL}\n"),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+
+        let got = drill(root.path(), 1, &quiet);
+
+        assert!(
+            matches!(&got, Err(e) if e.contains("cannot be trusted")),
+            "{got:?}"
+        );
+    }
+
+    #[test]
+    fn a_drill_refuses_a_backup_file_replaced_by_a_link_to_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\n"),
+        )
+        .unwrap();
+        fs::write(outside.path().join("big.bin"), b"photo").unwrap();
+        let folder = root.path().join("files").join("DCIM");
+        fs::remove_dir_all(&folder).unwrap();
+        crate::disk::link_folder(outside.path(), &folder);
+        let quiet = |_: Msg| {};
+
+        let got = drill(root.path(), 1, &quiet);
+
+        assert!(got.is_err(), "{got:?}");
+        assert_eq!(fs::read(outside.path().join("big.bin")).unwrap(), b"photo");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drill_refuses_a_checksum_file_replaced_by_a_link_to_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            outside.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join(crate::backup::CHECKSUMS),
+            root.path().join(crate::backup::CHECKSUMS),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+
+        let got = drill(root.path(), 1, &quiet);
+
+        assert!(
+            matches!(&got, Err(e) if e.contains("checksum file could not be read")),
+            "{got:?}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_drill_does_not_read_personal_data_replaced_by_a_link_to_outside() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\n"),
+        )
+        .unwrap();
+        fs::create_dir_all(root.path().join("data")).unwrap();
+        let contacts = "Row: 0 contact_id=1, mimetype=vnd.android.cursor.item/name, display_name=Outside, data1=1\n";
+        fs::write(outside.path().join("contacts.txt"), contacts).unwrap();
+        std::os::unix::fs::symlink(
+            outside.path().join("contacts.txt"),
+            root.path().join("data").join("contacts.txt"),
+        )
+        .unwrap();
+        let quiet = |_: Msg| {};
+
+        let said = drill(root.path(), 1, &quiet).unwrap();
+
+        assert!(!said.contains("Personal data"), "{said}");
+        assert_eq!(
+            fs::read_to_string(outside.path().join("contacts.txt")).unwrap(),
+            contacts
+        );
+    }
+
+    #[test]
+    fn a_test_restore_whose_copies_could_not_be_deleted_does_not_say_they_were() {
+        let root = tempfile::tempdir().unwrap();
+        let sum = plain_file(root.path(), REL, b"photo");
+        fs::write(
+            root.path().join(crate::backup::CHECKSUMS),
+            format!("{sum}  {REL}\n"),
+        )
+        .unwrap();
+        let mut scratch = Scratch::new().unwrap();
+        let stuck = scratch.batch().unwrap();
+        let leftover = scratch.path().to_path_buf();
+        #[cfg(windows)]
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let at = stuck.join("held");
+            fs::write(&at, "held").unwrap();
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(0)
+                .open(&at)
+                .unwrap()
+        };
+        #[cfg(unix)]
+        let locked = {
+            use std::os::unix::fs::PermissionsExt;
+            let at = stuck.join("stuck");
+            fs::create_dir(&at).unwrap();
+            fs::write(at.join("held"), "held").unwrap();
+            fs::set_permissions(&at, fs::Permissions::from_mode(0o500)).unwrap();
+            at
+        };
+        let quiet = |_: Msg| {};
+
+        let said =
+            drill_in(root.path(), 1, scratch, &quiet, &|| false).unwrap_or_else(|e| panic!("{e}"));
+
+        #[cfg(windows)]
+        drop(held);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o700));
+        }
+        assert!(!said.contains("The test copies were deleted."), "{said}");
+        assert!(said.contains(&leftover.display().to_string()), "{said}");
+        let _ = fs::remove_dir_all(&leftover);
+    }
+
+    #[test]
     fn a_drill_counts_an_app_with_several_parts_once() {
         let root = tempfile::tempdir().unwrap();
         let file_sum = plain_file(root.path(), "files/DCIM/photo.jpg", b"photo");
@@ -616,14 +898,7 @@ mod tests {
         for part in parts {
             let at = root.path().join(part);
             fs::create_dir_all(at.parent().unwrap()).unwrap();
-            let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
-            zip.start_file(
-                "AndroidManifest.xml",
-                zip::write::SimpleFileOptions::default(),
-            )
-            .unwrap();
-            io::Write::write_all(&mut zip, b"manifest").unwrap();
-            zip.finish().unwrap();
+            write_installer(&at);
             checksums += &format!("{}  {part}\n", crate::backup::sha256(&at).unwrap());
         }
         fs::write(root.path().join(crate::backup::CHECKSUMS), checksums).unwrap();
@@ -665,14 +940,7 @@ mod tests {
     fn a_zip_with_a_manifest_opens_as_an_installer_and_text_does_not() {
         let dir = tempfile::tempdir().unwrap();
         let apk = dir.path().join("base.apk");
-        let mut zip = zip::ZipWriter::new(fs::File::create(&apk).unwrap());
-        zip.start_file(
-            "AndroidManifest.xml",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        io::Write::write_all(&mut zip, b"manifest").unwrap();
-        zip.finish().unwrap();
+        write_installer(&apk);
         let text = dir.path().join("split.apk");
         fs::write(&text, "not an installer").unwrap();
 
@@ -731,6 +999,29 @@ mod tests {
             "The test restore could not finish: this computer has no room for test copies of 2 files, for example files/DCIM/a.mp4, files/DCIM/b.mp4. The other 50 files and 2 apps came back exactly as they were backed up. Free some space on the system drive, then try again. The backup was not changed."
         );
         assert!(!said.starts_with("Test restore failed"), "{said}");
+    }
+
+    #[test]
+    fn no_room_names_the_drive_the_test_copies_are_on() {
+        let said = |drive| {
+            words(&Found {
+                files: 1,
+                no_room: vec![("files/DCIM/film.mp4".into(), false)],
+                scratch_drive: drive,
+                ..Found::default()
+            })
+            .unwrap_err()
+        };
+
+        assert!(
+            said("the drive that holds your home folder").contains(
+                "Free some space on the drive that holds your home folder, then try again."
+            )
+        );
+        assert!(
+            said("the system drive")
+                .contains("Free some space on the system drive, then try again.")
+        );
     }
 
     #[test]
@@ -937,6 +1228,18 @@ mod tests {
         fs::create_dir_all(at.parent().unwrap()).unwrap();
         fs::write(&at, bytes).unwrap();
         crate::backup::sha256(&at).unwrap()
+    }
+
+    /// Writes a minimal Android app installer (a zip holding a manifest) at `path`.
+    fn write_installer(path: &Path) {
+        let mut zip = zip::ZipWriter::new(fs::File::create(path).unwrap());
+        zip.start_file(
+            "AndroidManifest.xml",
+            zip::write::SimpleFileOptions::default(),
+        )
+        .unwrap();
+        io::Write::write_all(&mut zip, b"manifest").unwrap();
+        zip.finish().unwrap();
     }
 
     struct SealedTemp(tempfile::TempDir);
@@ -1165,14 +1468,7 @@ mod tests {
         let rel = "apps/com.a/base.apk";
         let at = root.path().join(rel);
         fs::create_dir_all(at.parent().unwrap()).unwrap();
-        let mut zip = zip::ZipWriter::new(fs::File::create(&at).unwrap());
-        zip.start_file(
-            "AndroidManifest.xml",
-            zip::write::SimpleFileOptions::default(),
-        )
-        .unwrap();
-        io::Write::write_all(&mut zip, b"manifest").unwrap();
-        zip.finish().unwrap();
+        write_installer(&at);
         let sum = crate::backup::sha256(&at).unwrap();
         let into = tempfile::tempdir().unwrap();
         let copy = into.path().join("0-base.apk");

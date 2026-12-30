@@ -12,12 +12,12 @@
     )
 )]
 
-use crate::backup::{SavedFile, saved_attachments};
-use crate::disk::{BackupRel, BackupRoot};
+use crate::backup::{SavedFile, saved_attachments_inside};
+use crate::disk::{BackupRel, BackupRoot, Inside};
 use crate::export::{EVENT_KEYS, duration_ms, mms_tables, number_key, records};
 use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
-use crate::store::{plain_path, read_text, stored};
+use crate::store::{plain_path, read_text_inside, stored};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,10 +53,20 @@ pub(super) fn saved_items(
     version: Option<&AsOf>,
     kind: &str,
 ) -> Option<(Vec<Value>, bool)> {
+    saved_items_inside(&Inside::new(root), version, kind)
+}
+
+/// [`saved_items`], opening the backup's files through `inside`: never through a link.
+pub(super) fn saved_items_inside(
+    inside: &Inside<'_>,
+    version: Option<&AsOf>,
+    kind: &str,
+) -> Option<(Vec<Value>, bool)> {
+    let root = inside.root();
     let read = |name: &str| -> Option<Option<zeroize::Zeroizing<String>>> {
         match data_path(root, version, name) {
             None => Some(None),
-            Some(at) => read_text(&at).map(Some),
+            Some(at) => read_text_inside(inside, &at).map(Some),
         }
     };
     let text = read(data_file(kind))?.unwrap_or_default();
@@ -89,7 +99,7 @@ pub(super) fn saved_items(
         "calllog" => items(&CALL_KEYS),
         "calendar" => live_events(items(&EVENT_KEYS)),
         "sms" => items(&SMS_KEYS),
-        "mms" => mms_items(&attachments(root, version), &text),
+        "mms" => mms_items(&attachments_inside(inside, version), &text),
         _ => Vec::new(),
     };
     Some((items, json_unused))
@@ -114,7 +124,12 @@ pub(super) fn has_rows(root: &Path, name: &str) -> bool {
 
 /// The attachments saved in data/mms as of run `version`, by part id (see `saved_attachments`).
 pub(super) fn attachments(root: &Path, version: Option<&AsOf>) -> HashMap<String, SavedFile> {
-    saved_attachments(root, version).0
+    attachments_inside(&Inside::new(root), version)
+}
+
+/// [`attachments`], opening the backup's files through `inside`: never through a link.
+fn attachments_inside(inside: &Inside<'_>, version: Option<&AsOf>) -> HashMap<String, SavedFile> {
+    saved_attachments_inside(inside, version).0
 }
 
 /// Leaves out events the phone deleted or cancelled, a cancelled single occurrence of a
@@ -327,8 +342,11 @@ pub(super) fn mms_items(saved: &HashMap<String, SavedFile>, text: &str) -> Vec<V
 }
 
 /// A phone shows a contact with no name by its number or email; that is not a name to save.
-fn names_a_detail(name: &str, details: &[Map<String, Value>]) -> bool {
-    details.iter().any(|d| {
+fn names_a_detail<'a>(
+    name: &str,
+    details: impl IntoIterator<Item = &'a Map<String, Value>>,
+) -> bool {
+    details.into_iter().any(|d| {
         let value = d.get("data1").and_then(Value::as_str).unwrap_or("");
         match d.get("mimetype").and_then(Value::as_str) {
             Some(m) if m == format!("{MIME}phone_v2") => number_key(value) == number_key(name),
@@ -367,7 +385,8 @@ fn event_length(item: &Value) -> Option<String> {
     })
 }
 
-/// An event's key without its length: the title, start, repeat, all-day, place and notes.
+/// An event's key without its length: the title, start, repeat, all-day, place and notes, each
+/// with its length so a `|` in a field cannot look like the next field's start.
 fn event_key(item: &Value) -> String {
     let fields = [
         "title",
@@ -377,7 +396,14 @@ fn event_key(item: &Value) -> String {
         "eventLocation",
         "description",
     ];
-    fields.map(|k| text_of(item, k)).join("|")
+    fields
+        .iter()
+        .map(|k| {
+            let v = text_of(item, k);
+            format!("{}:{v}", v.len())
+        })
+        .collect::<Vec<_>>()
+        .join("|")
 }
 
 /// A message box or type that a messages app could send again (outbox 4, queued 6) as failed
@@ -403,7 +429,7 @@ fn put(item: &mut Value, key: &str, value: Value) {
 /// What tells contacts apart: the name, and the numbers, emails and other details, each
 /// normalised and sorted.
 #[derive(Debug, PartialEq, Eq, Hash, Clone)]
-struct Contact {
+pub(super) struct Contact {
     name: String,
     numbers: BTreeSet<String>,
     emails: BTreeSet<String>,
@@ -412,14 +438,14 @@ struct Contact {
 
 impl Contact {
     fn of(item: &Value) -> Self {
-        let details: Vec<Map<String, Value>> = item["rows"]
+        let details: Vec<&Map<String, Value>> = item["rows"]
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|d| d.as_object().cloned())
+            .filter_map(Value::as_object)
             .collect();
         let name = match str_of(item, "name") {
-            n if names_a_detail(n, &details) => String::new(),
+            n if names_a_detail(n, details.iter().copied()) => String::new(),
             n => n.to_lowercase(),
         };
         let mut c = Contact {
@@ -428,7 +454,7 @@ impl Contact {
             emails: BTreeSet::new(),
             others: BTreeSet::new(),
         };
-        for d in &details {
+        for d in details {
             let kind = d
                 .get("mimetype")
                 .and_then(Value::as_str)
@@ -481,7 +507,9 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     match kind {
         "contacts" => {
             let c = Contact::of(item);
-            let join = |set: &BTreeSet<String>| set.iter().cloned().collect::<Vec<_>>().join(",");
+            let join = |set: &BTreeSet<String>| {
+                set.iter().map(String::as_str).collect::<Vec<_>>().join(",")
+            };
             format!(
                 "{}|{}|{}|{}",
                 c.name,
@@ -520,29 +548,62 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     }
 }
 
-/// How many saved contacts the phone already has, but with fewer details: a phone contact
-/// covers each (see `missing`), yet none that does holds all its other details, such as an
-/// address, a company, a note or a birthday. Restore leaves those contacts as they are.
-pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
+/// The phone's contacts, normalized and grouped by name, for matching saved contacts against.
+pub(super) fn contacts_by_name(on_phone: &[Value]) -> HashMap<String, Vec<Contact>> {
     let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
     for c in on_phone.iter().map(Contact::of) {
         by_name.entry(c.name.clone()).or_default().push(c);
     }
+    by_name
+}
+
+/// How many saved contacts the phone already has, but with fewer details: a phone contact
+/// covers each (see `missing`), yet none that does holds all its other details, such as an
+/// address, a company, a note or a birthday. Restore leaves those contacts as they are.
+#[cfg(any(test, feature = "fuzzing"))]
+pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
+    more_details_in(saved, &contacts_by_name(on_phone))
+}
+
+/// `more_details`, matching against the phone contacts already normalized in `by_name`.
+pub(super) fn more_details_in(saved: &[Value], by_name: &HashMap<String, Vec<Contact>>) -> usize {
     let mut seen = HashSet::new();
     saved
         .iter()
         .map(Contact::of)
         .filter(|c| seen.insert(c.clone()))
         .filter(|c| {
-            let covering: Vec<&Contact> = by_name
-                .get(&c.name)
-                .into_iter()
-                .flatten()
-                .filter(|p| p.covers(c))
-                .collect();
-            !covering.is_empty() && !covering.iter().any(|p| p.others.is_superset(&c.others))
+            let mut covered = false;
+            for p in by_name.get(&c.name).into_iter().flatten() {
+                if p.covers(c) {
+                    if p.others.is_superset(&c.others) {
+                        return false;
+                    }
+                    covered = true;
+                }
+            }
+            covered
         })
         .count()
+}
+
+/// `missing` for contacts, matching against the phone contacts already normalized in `by_name`.
+pub(super) fn missing_contacts<'a>(
+    saved: &'a [Value],
+    by_name: &HashMap<String, Vec<Contact>>,
+) -> (usize, Vec<&'a Value>) {
+    let mut seen = HashSet::new();
+    let mut new = Vec::new();
+    for item in saved {
+        let c = Contact::of(item);
+        let present = by_name
+            .get(&c.name)
+            .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
+        if seen.insert(record_key("contacts", item)) && !present {
+            new.push(item);
+        }
+    }
+    (seen.len(), new)
 }
 
 /// The keys a phone item can be matched by: its own, and for an event also the key without its
@@ -629,22 +690,7 @@ pub(super) fn missing<'a>(
     on_phone: &[Value],
 ) -> (usize, Vec<&'a Value>) {
     if kind == "contacts" {
-        let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
-        for c in on_phone.iter().map(Contact::of) {
-            by_name.entry(c.name.clone()).or_default().push(c);
-        }
-        let mut seen = HashSet::new();
-        let mut new = Vec::new();
-        for item in saved {
-            let c = Contact::of(item);
-            let present = by_name
-                .get(&c.name)
-                .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
-            if seen.insert(record_key(kind, item)) && !present {
-                new.push(item);
-            }
-        }
-        return (seen.len(), new);
+        return missing_contacts(saved, &contacts_by_name(on_phone));
     }
     let mut free: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, item) in on_phone.iter().enumerate().rev() {
@@ -653,26 +699,175 @@ pub(super) fn missing<'a>(
         }
     }
     let mut taken = vec![false; on_phone.len()];
-    let mut take = |key: &str| {
-        let list = free.get_mut(key)?;
-        while let Some(i) = list.pop() {
-            if taken
-                .get_mut(i)
-                .is_some_and(|t| !std::mem::replace(t, true))
-            {
-                return Some(i);
-            }
-        }
-        None
-    };
     let keys: Vec<(Vec<String>, bool)> = saved.iter().map(|i| saved_keys(kind, i)).collect();
     let mut found = vec![false; saved.len()];
     // Exact keys first, so a looser one never takes the phone item an exact one needs.
-    for loose in [false, true] {
+    {
+        let mut take = |key: &str| {
+            let list = free.get_mut(key)?;
+            while let Some(i) = list.pop() {
+                if taken
+                    .get_mut(i)
+                    .is_some_and(|t| !std::mem::replace(t, true))
+                {
+                    return Some(i);
+                }
+            }
+            None
+        };
         for ((keys, is_loose), found) in keys.iter().zip(found.iter_mut()) {
-            if *is_loose == loose {
+            if !*is_loose {
                 *found = keys.iter().any(|key| take(key).is_some());
             }
+        }
+    }
+    // Phones still free, grouped by the keys they match: phones that match the same keys are
+    // interchangeable, so a class holds a capacity rather than one by one candidates.
+    let mut class_of: HashMap<Vec<String>, usize> = HashMap::new();
+    let mut capacity: Vec<usize> = Vec::new();
+    let mut key_classes: HashMap<String, Vec<usize>> = HashMap::new();
+    for (phone, item) in on_phone.iter().enumerate() {
+        if taken.get(phone).is_some_and(|t| *t) {
+            continue;
+        }
+        let mut sig = phone_keys(kind, item);
+        sig.sort_unstable();
+        sig.dedup();
+        let class = match class_of.get(&sig) {
+            Some(&class) => class,
+            None => {
+                let class = capacity.len();
+                for key in &sig {
+                    key_classes.entry(key.clone()).or_default().push(class);
+                }
+                class_of.insert(sig, class);
+                capacity.push(0);
+                class
+            }
+        };
+        if let Some(n) = capacity.get_mut(class) {
+            *n = n.saturating_add(1);
+        }
+    }
+    let loose_saved: Vec<usize> = keys
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, is_loose))| *is_loose)
+        .map(|(i, _)| i)
+        .collect();
+    let candidates: Vec<Vec<usize>> = loose_saved
+        .iter()
+        .map(|&i| {
+            let mut classes: Vec<usize> = keys
+                .get(i)
+                .map_or(&[][..], |(saved, _)| saved.as_slice())
+                .iter()
+                .filter_map(|key| key_classes.get(key))
+                .flatten()
+                .copied()
+                .collect();
+            classes.sort_unstable();
+            classes.dedup();
+            classes
+        })
+        .collect();
+    // Which loose items each class currently holds, and where each item came from on a path.
+    let mut occupants: Vec<Vec<usize>> = vec![Vec::new(); capacity.len()];
+    let mut left_seen = vec![0u32; loose_saved.len()];
+    let mut right_seen = vec![0u32; capacity.len()];
+    let mut from_left = vec![0usize; capacity.len()];
+    let mut from_class = vec![0usize; loose_saved.len()];
+    let mut generation = 0u32;
+    for local in 0..loose_saved.len() {
+        let Some(classes) = candidates.get(local) else {
+            continue;
+        };
+        // A free phone item for this one is taken at once.
+        if let Some(&class) = classes.iter().find(|&&class| {
+            occupants
+                .get(class)
+                .zip(capacity.get(class))
+                .is_some_and(|(held, cap)| held.len() < *cap)
+        }) {
+            if let Some(held) = occupants.get_mut(class) {
+                held.push(local);
+            }
+            if let Some(found) = loose_saved.get(local).and_then(|&i| found.get_mut(i)) {
+                *found = true;
+            }
+            continue;
+        }
+        // None is free: look for an augmenting path to one, without recursion.
+        generation = generation.wrapping_add(1);
+        let mut queue: Vec<usize> = vec![local];
+        if let Some(seen) = left_seen.get_mut(local) {
+            *seen = generation;
+        }
+        let mut end: Option<usize> = None;
+        let mut next = 0usize;
+        while next < queue.len() && end.is_none() {
+            let Some(&left) = queue.get(next) else {
+                break;
+            };
+            next = next.saturating_add(1);
+            let Some(classes) = candidates.get(left) else {
+                continue;
+            };
+            for &class in classes {
+                if right_seen.get(class).copied() == Some(generation) {
+                    continue;
+                }
+                if let Some(seen) = right_seen.get_mut(class) {
+                    *seen = generation;
+                }
+                if let Some(entry) = from_left.get_mut(class) {
+                    *entry = left;
+                }
+                let full = occupants
+                    .get(class)
+                    .zip(capacity.get(class))
+                    .is_some_and(|(held, cap)| held.len() >= *cap);
+                if !full {
+                    end = Some(class);
+                    break;
+                }
+                let Some(held) = occupants.get(class) else {
+                    continue;
+                };
+                for &other in held {
+                    if left_seen.get(other).copied() != Some(generation) {
+                        if let Some(seen) = left_seen.get_mut(other) {
+                            *seen = generation;
+                        }
+                        if let Some(entry) = from_class.get_mut(other) {
+                            *entry = class;
+                        }
+                        queue.push(other);
+                    }
+                }
+            }
+        }
+        let Some(mut class) = end else {
+            continue;
+        };
+        // Move each item on the path to the class that was free before it, freeing its own.
+        while let Some(&item) = from_left.get(class) {
+            if let Some(held) = occupants.get_mut(class) {
+                held.push(item);
+            }
+            if item == local {
+                break;
+            }
+            let old = from_class.get(item).copied().unwrap_or(class);
+            if let Some(held) = occupants.get_mut(old)
+                && let Some(at) = held.iter().position(|&x| x == item)
+            {
+                held.swap_remove(at);
+            }
+            class = old;
+        }
+        if let Some(found) = loose_saved.get(local).and_then(|&i| found.get_mut(i)) {
+            *found = true;
         }
     }
     let new = saved.iter().zip(found).filter(|(_, f)| !f).map(|(i, _)| i);
@@ -959,6 +1154,21 @@ mod tests {
     }
 
     #[test]
+    fn events_differing_only_by_a_bar_in_their_fields_stay_apart() {
+        let first = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":"A|B","description":"C"});
+        let second = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000","eventLocation":"A","description":"B|C"});
+        let saved = [first.clone(), second.clone()];
+        let on_phone = [first.clone()];
+        let (_, new) = missing("calendar", &saved, &on_phone);
+        assert_eq!(new, [&saved[1]]);
+        // The phone holds the second event: the first is not already there under another split.
+        let saved = [first];
+        let on_phone = [second];
+        let (_, new) = missing("calendar", &saved, &on_phone);
+        assert_eq!(new, [&saved[0]]);
+    }
+
+    #[test]
     fn two_identical_saved_events_both_come_back_once() {
         let event = json!({"title":"Lunch","dtstart":"100000","dtend":"3700000"});
         let events = [event.clone(), event.clone()];
@@ -1095,6 +1305,33 @@ mod tests {
         let on_phone = [
             look(&[("image/jpeg", "a.jpg")], &[]),
             look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+        ];
+
+        let (_, new) = missing("mms", &saved, &on_phone);
+
+        assert!(new.is_empty(), "{new:?}");
+    }
+
+    #[test]
+    fn many_identical_loose_items_are_matched_without_deep_recursion() {
+        let event = json!({"title":"Gym","dtstart":"100000","dtend":"NULL","rrule":"FREQ=WEEKLY"});
+        let saved = vec![event.clone(); 500];
+        let on_phone = vec![event; 500];
+
+        let (_, new) = missing("calendar", &saved, &on_phone);
+
+        assert!(new.is_empty(), "{} left over", new.len());
+    }
+
+    #[test]
+    fn two_partly_saved_picture_messages_can_take_the_phone_copies_they_fit() {
+        let saved = [
+            look(&[("image/jpeg", "a.jpg")], &[("image/jpeg", "b.jpg")]),
+            look(&[("image/jpeg", "b.jpg")], &[("image/jpeg", "a.jpg")]),
+        ];
+        let on_phone = [
+            look(&[("image/jpeg", "a.jpg"), ("image/jpeg", "b.jpg")], &[]),
+            look(&[("image/jpeg", "a.jpg")], &[]),
         ];
 
         let (_, new) = missing("mms", &saved, &on_phone);

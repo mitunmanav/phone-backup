@@ -389,11 +389,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         // Another process that runs until its input closes.
-        let mut other = std::process::Command::new(if cfg!(windows) { "cmd" } else { "cat" })
-            .stdin(std::process::Stdio::piped())
-            .stdout(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
+        let other = crate::disk::LiveChild::start();
         let theirs = root.join(format!(".phone-backup-pulling-{}.part", other.id()));
         let crashed = root.join(".phone-backup-pulling-999999.part");
         let crashed_next = root.join(".phone-backup-pulling-999999-next.part");
@@ -403,8 +399,6 @@ mod tests {
         }
 
         remove_stale_pulling(root);
-        let _ = other.kill();
-        let _ = other.wait();
 
         assert!(theirs.join("batch").exists());
         assert!(!crashed.exists());

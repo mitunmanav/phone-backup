@@ -10,7 +10,7 @@ use crate::disk::{
     stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold_phone, stopped};
-use crate::library::{AsOf, HISTORY, as_of, changed_records};
+use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
 use crate::password::{ListCheck, check_list};
 use crate::phone::{
     Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
@@ -21,7 +21,7 @@ use crate::restore::preview::{self, EXAMPLES, Part, Row};
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{
-    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_size,
+    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel, plain_size,
     same_contents,
 };
 use crate::words::{count, files, or_list, size, were};
@@ -189,11 +189,13 @@ impl Taken {
     }
 }
 
-/// Why a copy stays when its phone name was taken, as `take` says (never `Take::New`).
+/// Why a missing older copy stays left out, as `look` says: `MissingOld` when the name is free,
+/// else why the name is taken.
 fn why_not(take: Take) -> Why {
     match take {
+        Take::New => Why::MissingOld,
         Take::Twin => Why::Twin,
-        Take::New | Take::Same => Why::Same,
+        Take::Same => Why::Same,
     }
 }
 
@@ -234,22 +236,18 @@ fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job
 /// one phone file goes back, equal times keep the copy already there, and a copy whose name
 /// differs only in capital letters is a twin.
 fn place_copy(jobs: &mut Vec<Job>, left: &mut Vec<Left>, taken: &mut Taken, job: Job) {
-    match taken.look(&job.remote) {
-        Take::New => {
-            let at = jobs.len();
-            let _ = taken.take(&job.remote, at);
-            jobs.push(job);
-        }
+    let at = jobs.len();
+    match taken.take(&job.remote, at) {
+        Take::New => jobs.push(job),
         Take::Same => {
             let at = taken.place(&job.remote);
-            let there = jobs[at].clone();
-            if job.mtime > there.mtime {
+            if job.mtime > jobs[at].mtime {
+                let there = std::mem::replace(&mut jobs[at], job);
                 left.push(Left {
                     local: there.local,
                     remote: there.remote,
                     why: Why::Same,
                 });
-                jobs[at] = job;
             } else {
                 left.push(Left {
                     local: job.local,
@@ -286,12 +284,17 @@ fn scan(
         fs::read_dir(folder).map_err(|e| format!("Cannot open {}: {e}", folder.display()))?
     {
         // An entry that cannot be read may be a whole storage: it is counted, never dropped.
-        let Some(entry) = entry.ok().filter(|e| e.file_type().is_ok()) else {
+        let Ok(entry) = entry else {
             out.unreadable += 1;
             out.unlisted += 1;
             continue;
         };
-        if !entry.file_type().is_ok_and(|t| t.is_dir()) {
+        let Ok(file_type) = entry.file_type() else {
+            out.unreadable += 1;
+            out.unlisted += 1;
+            continue;
+        };
+        if !file_type.is_dir() {
             continue;
         }
         let name = entry.file_name().to_string_lossy().into_owned();
@@ -363,10 +366,7 @@ fn scan(
             if !wanted {
                 continue;
             }
-            let plain_rel = f
-                .rel
-                .strip_suffix(&format!(".{}", crate::password::crypt::EXT))
-                .unwrap_or(&f.rel);
+            let plain_rel = plain_rel(&f.rel);
             // First of all: an older copy of a damaged file goes back under this name too.
             let remote = match restore_destination(
                 &out.renamed,
@@ -565,10 +565,7 @@ fn scan_as_of(
                     continue;
                 }
                 None => {
-                    l.why = match taken.look(&l.remote) {
-                        Take::New => Why::MissingOld,
-                        take => why_not(take),
-                    };
+                    l.why = why_not(taken.look(&l.remote));
                 }
             }
         }
@@ -673,10 +670,7 @@ fn scan_as_of(
         match old_copy(root, local.clone(), remote.clone()) {
             Some(job) => place_copy(&mut scan.jobs, &mut scan.left, &mut taken, job),
             None => {
-                let why = match taken.look(&remote) {
-                    Take::New => Why::MissingOld,
-                    take => why_not(take),
-                };
+                let why = why_not(taken.look(&remote));
                 scan.left.push(Left { local, remote, why });
             }
         }
@@ -795,12 +789,6 @@ fn leftovers(root: &Path, scan: &Scan, only: &HashSet<PathBuf>, jobs: &[Job]) ->
     found
 }
 
-/// `path` inside the backup without `.pbenc`.
-fn plain_rel(path: &str) -> &str {
-    path.strip_suffix(&format!(".{}", crate::password::crypt::EXT)[..])
-        .unwrap_or(path)
-}
-
 /// True for a path in a phone storage that lies in an app folder (Android/data, Android/obb).
 fn in_app_folder(inner: &str) -> bool {
     let mut parts = inner.split('/');
@@ -901,8 +889,6 @@ pub fn no_files_saved(e: &str) -> bool {
     e.starts_with(NO_FILES)
 }
 
-/// Lines for the files and folders of a backup that could not be read and the links left
-/// alone; what they hold is `what` ("not put back", "left out").
 /// What is said of files `what` (left out, not put back) as their phone names are not safe to
 /// write to (`unsafe_names`), as the older copies of the version are missing (`missing_old`), or
 /// as another file's name differs only in capital letters (`case_twins`).
@@ -947,6 +933,8 @@ fn name_lines(
     said
 }
 
+/// Lines for the files and folders of a backup that could not be read and the links left
+/// alone; what they hold is `what` ("not put back", "left out").
 fn unread_lines(unreadable: usize, links: usize, what: &str) -> Vec<String> {
     let mut said = Vec::new();
     if unreadable > 0 {
@@ -1981,13 +1969,7 @@ fn same_size<'a>(device: &dyn Device, skipped: &[&'a Job]) -> (usize, Vec<&'a Jo
 
 /// `same_size` from what `stat -c '%s %n'` printed for the skipped files.
 fn split_by_size<'a>(skipped: &[&'a Job], stat: &str) -> (usize, Vec<&'a Job>) {
-    let sizes: HashMap<&str, u64> = stat
-        .lines()
-        .filter_map(|l| {
-            let (n, path) = l.trim_end_matches('\r').split_once(' ')?;
-            Some((path, n.parse().ok()?))
-        })
-        .collect();
+    let sizes = super::stat_sizes(stat);
     let other: Vec<&Job> = skipped
         .iter()
         .filter(|j| sizes.get(j.remote.as_str()).is_some_and(|n| *n != j.size))
@@ -2307,12 +2289,19 @@ pub(crate) fn restore_in(
     }
     // Fail closed: lists changed since they were signed stop the restore before anything is
     // copied, until the user, asked, chooses to go on (the same choice as for unknown space).
-    let mut changed: Vec<String> = version
-        .map(|n| changed_records(root, n))
-        .unwrap_or_default()
-        .into_iter()
-        .map(|title| format!("{RECORD_CHANGED} {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."))
-        .collect();
+    let (mut changed, history_err): (Vec<String>, Option<String>) = match version {
+        Some(n) => match try_changed_records(root, n) {
+            Ok(titles) => (
+                titles
+                    .into_iter()
+                    .map(|title| format!("{RECORD_CHANGED} {title} was changed since Phone Backup last saved it, so the checksums it lists for older copies cannot be trusted."))
+                    .collect(),
+                None,
+            ),
+            Err(e) => (Vec::new(), Some(e.to_string())),
+        },
+        None => (Vec::new(), None),
+    };
     if (pick.files || pick.apps) && sums_changed(root) {
         changed.insert(0, SUMS_CHANGED.to_string());
     }
@@ -2322,6 +2311,11 @@ pub(crate) fn restore_in(
     }
     let stop = (asks && !check).then(|| CHANGED_STOPS.to_string());
     said.extend(changed);
+    if let Some(e) = &history_err
+        && stop.is_some()
+    {
+        said.push(e.clone());
+    }
     let mut keep = |(m, n)| {
         said.push(m);
         failed += n;
@@ -2331,7 +2325,11 @@ pub(crate) fn restore_in(
     let found = version.map(|name| as_of(root, name)).transpose();
     let mut result = match stop {
         Some(e) => Err(e),
-        None => found.as_ref().map(|_| ()).map_err(String::clone),
+        None => match (&found, &history_err) {
+            (_, Some(e)) => Err(e.clone()),
+            (Err(e), _) => Err(e.clone()),
+            (Ok(_), _) => Ok(()),
+        },
     };
     let version = found.ok().flatten();
     let version = version.as_ref();
@@ -2387,6 +2385,7 @@ fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
 
 #[cfg(test)]
 mod tests {
+    use super::super::SwapIdentity;
     use super::*;
 
     fn listed(said: &str) -> Option<Vec<&str>> {
@@ -2395,43 +2394,31 @@ mod tests {
 
     /// A phone whose identity a test can swap, and which records `mkdir -p`.
     struct MkPhone {
-        serial: String,
-        id: std::sync::Mutex<String>,
-        android_id: std::sync::Mutex<Option<String>>,
-        tag: std::sync::Mutex<Option<String>>,
+        identity: SwapIdentity,
         made: std::sync::Mutex<Vec<String>>,
     }
 
     impl MkPhone {
         fn new() -> Self {
             Self {
-                serial: "adb-a".into(),
-                id: std::sync::Mutex::new("PHONEA".into()),
-                android_id: std::sync::Mutex::new(Some("aaa111".into())),
-                tag: std::sync::Mutex::new(Some("tag-a".into())),
+                identity: SwapIdentity::new(),
                 made: std::sync::Mutex::new(Vec::new()),
             }
-        }
-
-        fn swap(&self) {
-            *self.id.lock().unwrap() = "PHONEB".into();
-            *self.android_id.lock().unwrap() = Some("bbb222".into());
-            *self.tag.lock().unwrap() = Some("tag-b".into());
         }
     }
 
     impl Device for MkPhone {
         fn serial(&self) -> &str {
-            &self.serial
+            &self.identity.serial
         }
         fn id(&self) -> String {
-            self.id.lock().unwrap().clone()
+            self.identity.id.lock().unwrap().clone()
         }
         fn android_id(&self) -> Option<String> {
-            self.android_id.lock().unwrap().clone()
+            self.identity.android_id.lock().unwrap().clone()
         }
         fn tag(&self) -> Result<Option<String>, String> {
-            Ok(self.tag.lock().unwrap().clone())
+            Ok(self.identity.tag.lock().unwrap().clone())
         }
         fn shell(&self, line: &str) -> Result<String, String> {
             if line == STORAGES {
@@ -2471,7 +2458,7 @@ mod tests {
         let _job = cancel.enter();
         crate::job::watch_phone(&phone);
         cancel.pause(true);
-        phone.swap();
+        phone.identity.swap();
         cancel.pause(false);
         let pick = Pick {
             check_before_restore: false,
@@ -2533,17 +2520,22 @@ mod tests {
         dir
     }
 
+    /// Gives the test file at `path` the time `secs` after 1_700_000_000 (after 1980, so FAT32
+    /// and exFAT drives keep the distinct times instead of clamping them).
+    fn set_test_time(path: &Path, secs: u64) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
+            .unwrap();
+    }
+
     fn put_at_time(dir: &tempfile::TempDir, rel: &str, bytes: &str, secs: u64) {
         let p = dir.path().join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(&p, bytes).unwrap();
-        // After 1980, so FAT32 and exFAT drives keep the distinct times instead of clamping them.
-        fs::File::options()
-            .write(true)
-            .open(&p)
-            .unwrap()
-            .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + secs))
-            .unwrap();
+        set_test_time(&p, secs);
     }
 
     fn remotes(jobs: &[Job]) -> Vec<&str> {
@@ -3351,12 +3343,7 @@ mod tests {
         for (path, bytes, time) in [(&sdcard, "old card", 100u64), (&storage, "old other", 200)] {
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(path, bytes).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
-                .unwrap();
+            set_test_time(path, time);
         }
         let rec = crate::library::Recorder::named(root, "r1", 1);
         rec.added(&sdcard, 8);
@@ -3366,14 +3353,10 @@ mod tests {
         rec.keep_old(&sdcard).unwrap();
         rec.keep_old(&storage).unwrap();
         rec.finish();
-        for (path, bytes, time) in [(&sdcard, "new card", 300u64), (&storage, "new other", 400)] {
+        for (path, bytes, time) in [(&sdcard, "new card", 400u64), (&storage, "new other", 300)] {
+            fs::remove_file(path).unwrap();
             fs::write(path, bytes).unwrap();
-            fs::File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_modified(UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000 + time))
-                .unwrap();
+            set_test_time(path, time);
         }
         let first = as_of(root, "r1").unwrap();
 
@@ -3383,6 +3366,10 @@ mod tests {
         assert_eq!(
             scan.jobs[0].local,
             root.join("history/r2/storage_SD card/DCIM/a.jpg")
+        );
+        assert_eq!(
+            fs::read_to_string(&scan.jobs[0].local).unwrap(),
+            "old other"
         );
     }
 

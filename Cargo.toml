@@ -72,7 +72,7 @@ sha1 = "0.11"
 # src/job.rs), with the same version and features the window's screen-reader support already
 # builds in. Only with the window: the library alone, as in the fuzz targets, goes without.
 [target.'cfg(target_os = "linux")'.dependencies.zbus]
-version = "5.19.0"
+version = "5.19.2"
 default-features = false
 features = ["async-io"]
 optional = true

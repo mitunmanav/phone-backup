@@ -12,7 +12,7 @@ pub fn whole_apk(bytes: &[u8]) -> bool {
         return false;
     }
     let from = bytes.len().saturating_sub(END + usize::from(u16::MAX));
-    let ends_whole = (from..=bytes.len().saturating_sub(END)).rev().any(|at| {
+    let ends_whole = (from..=bytes.len() - END).rev().any(|at| {
         bytes[at..].starts_with(b"PK\x05\x06")
             && at + END + usize::from(u16::from_le_bytes([bytes[at + 20], bytes[at + 21]]))
                 == bytes.len()
@@ -63,8 +63,10 @@ mod tests {
 
     #[test]
     fn a_file_that_is_no_zip_is_refused() {
-        assert!(!whole_apk(b""));
         assert!(!whole_apk(b"<html>Not found</html>"));
+        let mut bad_start = zip(b"");
+        bad_start[..4].copy_from_slice(b"XXXX");
+        assert!(!whole_apk(&bad_start));
     }
 
     #[test]

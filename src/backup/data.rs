@@ -2,13 +2,13 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{BackupRel, BackupRoot, Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Inside, Staged, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
 use crate::phone::Device;
-use crate::store::{self, plain_size, read_text};
+use crate::store::{self, plain_size, read_text_inside};
 use crate::tools::folded;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -162,17 +162,29 @@ pub(crate) fn saved_attachments(
     root: &Path,
     version: Option<&AsOf>,
 ) -> (HashMap<String, SavedFile>, bool) {
-    let list = file_in(root, version, &format!("data/mms/{PARTS}")).and_then(|at| read_text(&at));
-    if let Some(list) = list {
-        let files = parts_list(&list)
-            .into_iter()
-            .filter_map(|(id, p)| {
-                let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
-                let len = fs::metadata(&at).ok()?.len();
-                (plain_size(&at, len) == Some(p.size)).then_some(())?;
-                Some((id.to_string(), SavedFile { at, of: Some(p) }))
+    saved_attachments_inside(&Inside::new(root), version)
+}
+
+/// [`saved_attachments`], opening the backup's files through `inside`: never through a link.
+pub(crate) fn saved_attachments_inside(
+    inside: &Inside<'_>,
+    version: Option<&AsOf>,
+) -> (HashMap<String, SavedFile>, bool) {
+    let root = inside.root();
+    if let Some(at) = file_in(root, version, &format!("data/mms/{PARTS}")) {
+        let files = read_text_inside(inside, &at)
+            .map(|list| {
+                parts_list(&list)
+                    .into_iter()
+                    .filter_map(|(id, p)| {
+                        let at = file_in(root, version, &format!("data/mms/{}", p.file))?;
+                        let len = inside.open(&at).and_then(|f| f.metadata()).ok()?.len();
+                        (plain_size(&at, len) == Some(p.size)).then_some(())?;
+                        Some((id.to_string(), SavedFile { at, of: Some(p) }))
+                    })
+                    .collect()
             })
-            .collect();
+            .unwrap_or_default();
         return (files, true);
     }
     let dir = root
@@ -269,13 +281,24 @@ fn save_attachments(
             return out;
         }
     };
-    let before = list.clone();
+    let mut before: HashMap<u64, Option<SavedPart>> = HashMap::new();
     let mut by_id: HashMap<u64, Vec<PathBuf>> = HashMap::new();
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if let Some(id) = name.split_once('_').and_then(|(id, _)| id.parse().ok()) {
-            by_id.entry(id).or_default().push(entry.path());
+    match fs::read_dir(dir) {
+        Ok(entries) => {
+            for entry in entries {
+                match entry {
+                    Ok(entry) => {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if let Some(id) = name.split_once('_').and_then(|(id, _)| id.parse().ok()) {
+                            by_id.entry(id).or_default().push(entry.path());
+                        }
+                    }
+                    Err(_) => out.all_saved = false,
+                }
+            }
         }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => out.all_saved = false,
     }
     // Each picture is counted as it is reached, whether it is read or already saved.
     let total = parts
@@ -316,6 +339,11 @@ fn save_attachments(
             .map(|_| form);
         if let Some(there) = held {
             out.held.push(there.clone());
+            for other in by_id.get(&id).into_iter().flatten() {
+                if !same_alias(other, &plain, &sealed) && rec.move_old(other).is_err() {
+                    out.all_saved = false;
+                }
+            }
             continue;
         }
         let said = match read(id) {
@@ -339,29 +367,33 @@ fn save_attachments(
         };
         // Files of an earlier message that had this part id leave the latest folder.
         for other in by_id.get(&id).into_iter().flatten() {
-            if *other != plain && *other != sealed {
-                let _ = rec.move_old(other);
+            if !same_alias(other, &plain, &sealed) && rec.move_old(other).is_err() {
+                out.all_saved = false;
             }
         }
         if written {
             out.written.push(at.clone());
         }
         out.held.push(at);
-        list.insert(
-            id,
-            SavedPart {
-                mid: mid.to_string(),
-                date: date.to_string(),
-                size: bytes.len() as u64,
-                file: file.into_owned(),
-            },
-        );
+        let part = SavedPart {
+            mid: mid.to_string(),
+            date: date.to_string(),
+            size: bytes.len() as u64,
+            file: file.into_owned(),
+        };
+        if list.get(&id) != Some(&part) {
+            let prev = list.insert(id, part);
+            before.entry(id).or_insert(prev);
+        }
     }
     if out.stop.is_none() && total > 0 {
         saving(total, total);
     }
     // Also after a Stop: the list must name the files saved so far.
-    if list != before {
+    if before
+        .iter()
+        .any(|(id, prev)| list.get(id) != prev.as_ref())
+    {
         match keep_data(rec, &list_path, &parts_text(&list)) {
             Ok(at) => out.written.push(at),
             Err(_) => out.all_saved = false,
@@ -376,6 +408,20 @@ pub fn sums_lost(e: &std::io::Error) -> String {
     format!(
         "The checksum file could not be saved ({e}), so Verify may report this backup's new files as problems."
     )
+}
+
+/// True when `other` is the part's own plain or sealed file, even under another spelling of its
+/// name that reaches the same file on disk, as a change of letter case does on Windows.
+fn same_alias(other: &Path, plain: &Path, sealed: &Path) -> bool {
+    if other == plain || other == sealed {
+        return true;
+    }
+    let Ok(id) = crate::disk::file_id(other) else {
+        return false;
+    };
+    [plain, sealed]
+        .iter()
+        .any(|&path| crate::disk::file_id(path).is_ok_and(|own| own == id))
 }
 
 /// One line of the listing of picture message parts.
@@ -775,6 +821,58 @@ mod tests {
     }
 
     #[test]
+    fn another_name_of_the_same_part_is_not_moved_into_history() {
+        let (_root, dir, rec) = backup();
+        saved_before(&dir, "saved before", "4", "100");
+        let alias = dir.join("1_alias.jpg");
+        crate::disk::link(&dir.join("1_a.jpg"), &alias).unwrap();
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        let got = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec.finish();
+
+        assert!(got.all_saved);
+        assert!(alias.exists());
+        assert_eq!(fs::read_to_string(alias).unwrap(), "saved before");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_differing_only_in_letter_case_is_the_same_part_on_windows() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("1_a.jpg");
+        fs::write(&plain, "photo").unwrap();
+        let alias = dir.path().join("1_A.JPG");
+        assert!(same_alias(
+            &alias,
+            &plain,
+            &dir.path().join("1_a.jpg.pbenc")
+        ));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn names_differing_in_letter_case_are_different_parts_on_linux() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("1_a.jpg");
+        let other = dir.path().join("1_A.JPG");
+        fs::write(&plain, "photo").unwrap();
+        fs::write(&other, "other").unwrap();
+        assert!(!same_alias(
+            &other,
+            &plain,
+            &dir.path().join("1_a.jpg.pbenc")
+        ));
+    }
+
+    #[test]
     fn an_unchanged_part_is_not_read_again() {
         let (_root, dir, rec) = backup();
         saved_before(&dir, "saved before", "4", "100");
@@ -915,6 +1013,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unreadable_attachment_list_stays_a_listed_backup() {
+        let (root, dir, _rec) = backup();
+        saved_before(&dir, "old photo", "4", "100");
+        fs::write(dir.join(PARTS), b"\xff\xfe").unwrap();
+        fs::write(dir.join("1_old.jpg"), "stale").unwrap();
+
+        let (files, listed) = saved_attachments(root.path(), None);
+
+        assert!(files.is_empty(), "{:?}", files.keys().collect::<Vec<_>>());
+        assert!(listed);
+    }
+
+    /// Saves message 9's part 1 with "new photo", replacing the saved copy, and finishes `rec`.
+    fn save_new_photo(dir: &Path, rec: Recorder) {
+        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        save_attachments(
+            parts,
+            MMS,
+            dir,
+            &rec,
+            &|_| Ok(whole(b"new photo")),
+            &|_, _| {},
+        );
+        rec.finish();
+    }
+
+    #[test]
     fn an_older_version_gives_the_attachment_listed_then() {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path().join("data").join("mms");
@@ -922,16 +1047,7 @@ mod tests {
         saved_before(&dir, "old photo", "4", "100");
         Recorder::named(root.path(), "r1", 1).finish();
         let rec = Recorder::named(root.path(), "r2", 2);
-        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
-        rec.finish();
+        save_new_photo(&dir, rec);
         let first = crate::library::as_of(root.path(), "r1").unwrap();
 
         let (files, _) = saved_attachments(root.path(), Some(&first));
@@ -945,17 +1061,8 @@ mod tests {
     fn the_replaced_attachment_goes_to_history() {
         let (root, dir, rec) = backup();
         saved_before(&dir, "old photo", "4", "100");
-        let parts = "Row: 0 _id=1, mid=9, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
 
-        save_attachments(
-            parts,
-            MMS,
-            &dir,
-            &rec,
-            &|_| Ok(whole(b"new photo")),
-            &|_, _| {},
-        );
-        rec.finish();
+        save_new_photo(&dir, rec);
 
         let runs = crate::library::runs(root.path());
         let kept: Vec<&str> = runs[0].replaced.iter().map(|r| r.path.as_str()).collect();
@@ -972,6 +1079,66 @@ mod tests {
         assert!(got.all_saved);
         assert!(!dir.join("1_old.jpg").exists());
         assert!(dir.join("1_a.jpg").exists());
+    }
+
+    #[test]
+    fn a_stale_attachment_that_cannot_be_moved_is_not_all_saved() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let mms = root.join("data/mms");
+        fs::create_dir_all(&mms).unwrap();
+        fs::create_dir_all(root.join("history")).unwrap();
+        fs::write(root.join("history/r1"), "not a folder").unwrap();
+        fs::write(mms.join("1_old.jpg"), "old photo").unwrap();
+        let rec = Recorder::named(root, "r1", 1);
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+
+        let got = save_attachments(parts, MMS, &mms, &rec, &|_| Ok(whole(b"new")), &|_, _| {});
+        rec.finish();
+
+        assert!(!got.all_saved);
+        assert!(mms.join("1_old.jpg").exists());
+        assert_eq!(fs::read_to_string(mms.join("1_a.jpg")).unwrap(), "new");
+    }
+
+    #[test]
+    fn a_held_attachment_still_moves_stale_ones_out_of_the_latest_folder() {
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data/mms");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(root.path().join("history")).unwrap();
+        saved_before(&dir, "saved before", "4", "100");
+        fs::write(dir.join("1_old.jpg"), "stale").unwrap();
+        let parts = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\n\n__pb_end=0\n";
+        fs::write(root.path().join("history/r1"), "not a folder").unwrap();
+        let rec1 = Recorder::named(root.path(), "r1", 1);
+
+        let first = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec1,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec1.finish();
+
+        assert!(!first.all_saved);
+        assert!(dir.join("1_old.jpg").exists());
+        let rec2 = Recorder::named(root.path(), "r2", 2);
+        let second = save_attachments(
+            parts,
+            MMS,
+            &dir,
+            &rec2,
+            &|_| panic!("the listed part is read again"),
+            &|_, _| {},
+        );
+        rec2.finish();
+
+        assert!(second.all_saved);
+        assert!(!dir.join("1_old.jpg").exists());
+        assert!(root.path().join("history/r2/data/mms/1_old.jpg").exists());
     }
 
     #[test]
@@ -1052,6 +1219,31 @@ mod tests {
 
         assert!(!got.all_saved);
         assert_eq!(got.held[0], dir.join("2_b.png"));
+    }
+
+    #[cfg(unix)]
+    #[cfg_attr(
+        as_root,
+        ignore = "root reads any file or folder, so none can be made unreadable"
+    )]
+    #[test]
+    fn an_unreadable_attachments_folder_is_not_all_saved() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_root, dir, rec) = backup();
+        // Execute without read: the known PARTS file is absent, but listing the folder fails.
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o111)).unwrap();
+        assert!(fs::read_dir(&dir).is_err());
+        let got = save_attachments(
+            "No result\n\n__pb_end=0\n",
+            MMS,
+            &dir,
+            &rec,
+            &|_| panic!("nothing to read"),
+            &|_, _| {},
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        assert!(!got.all_saved);
     }
 
     #[test]

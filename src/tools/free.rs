@@ -67,11 +67,7 @@ fn same_size(wanted: &[OnPhone], stat: &str) -> Vec<OnPhone> {
 /// The wanted files whose SHA-256 on the phone, from `sha256sum` output, equals the backup's.
 /// A file with no sum in the backup never matches, nor does a name `sha256sum` escapes.
 fn same_sum(wanted: &[OnPhone], out: &str) -> Vec<OnPhone> {
-    let on_phone: HashMap<&str, &str> = out
-        .lines()
-        .filter_map(|l| l.split_once("  "))
-        .map(|(sum, p)| (p, sum))
-        .collect();
+    let on_phone = backup::phone_sums(out);
     wanted
         .iter()
         .filter(|(p, _, sum, _)| {
@@ -202,25 +198,48 @@ fn aside(run: &str, i: usize, path: &str) -> String {
     format!("{dir}/.phone-backup-del-{run}-{i}.part")
 }
 
-/// The shell step for file number `i` at `path`: it moves the file aside to `aside`, hashes
-/// that very file and deletes it only when its SHA-256 is still `sum`, saying `DEL:<i>`. A file
-/// that changed goes back to `path`; if a new file took `path` meanwhile, the old one stays
-/// under the private name and the step says `KEPT:<i>`.
+/// The shell step for file number `i` at `path`: it moves the file aside to `aside` only when
+/// no file or link already has that name, hashes that very file and deletes it only when its
+/// SHA-256 is still `sum`, saying `DEL:<i>`. A file that changed goes back to `path`; if a file
+/// or link took `path` meanwhile, the old one stays under the private name and the step says
+/// `KEPT:<i>`.
 fn delete_step(i: usize, path: &str, aside: &str, sum: &str) -> String {
     let (p, q) = (phone::sh_quote(path), phone::sh_quote(aside));
     let sum = sum.to_ascii_lowercase();
     format!(
-        "mv {p} {q} && {{ [ \"$(sha256sum < {q} | cut -d' ' -f1)\" = '{sum}' ] && rm -f {q} && [ ! -e {q} ] && echo DEL:{i} || {{ [ -e {p} ] && echo KEPT:{i} || mv {q} {p}; }}; }}"
+        "[ ! -e {q} ] && [ ! -L {q} ] && mv {p} {q} && {{ [ \"$(sha256sum < {q} | cut -d' ' -f1)\" = '{sum}' ] && rm -f {q} && [ ! -e {q} ] && echo DEL:{i} || {{ [ -e {p} ] || [ -L {p} ] && echo KEPT:{i} || mv {q} {p}; }}; }}"
+    )
+}
+
+/// A name for one run of deletes, different on every call even within the same second.
+fn delete_run_id() -> String {
+    let mut random = [0u8; 8];
+    if getrandom::fill(&mut random).is_ok() {
+        return format!("{}-{}", std::process::id(), hex(&random));
+    }
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{}-{:x}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
     )
 }
 
 /// The numbers of the files the phone said it deleted, and of those it kept under their
-/// private name. Anything else it printed is ignored.
-fn deleted(out: &str, count: usize) -> (HashSet<usize>, HashSet<usize>) {
+/// private name, in one reply for the files numbered `indices`. Anything else it printed is
+/// ignored, and so is a last line the phone was cut off midway through.
+fn deleted_in(reply: &str, indices: &[usize]) -> (HashSet<usize>, HashSet<usize>) {
+    let complete = if reply.ends_with('\n') {
+        reply
+    } else {
+        reply.rsplit_once('\n').map_or("", |(before, _)| before)
+    };
     let said = |tag: &str| -> HashSet<usize> {
-        out.lines()
+        complete
+            .lines()
             .filter_map(|l| l.trim().strip_prefix(tag)?.parse().ok())
-            .filter(|&i| i < count)
+            .filter(|i| indices.contains(i))
             .collect()
     };
     (said("DEL:"), said("KEPT:"))
@@ -258,13 +277,7 @@ fn delete_from_phone_with(
         .filter(|(p, ..)| safe_to_delete(p))
         .cloned()
         .collect();
-    let id = format!(
-        "{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs())
-    );
+    let id = delete_run_id();
     let asides: Vec<String> = safe
         .iter()
         .enumerate()
@@ -276,10 +289,12 @@ fn delete_from_phone_with(
         .enumerate()
         .map(|(i, ((path, _, sum, _), q))| delete_step(i, path, q, sum))
         .collect();
-    let mut out = String::new();
     // The files whose step was sent, those whose copy in the backup did not match, and those
     // never reached.
     let (mut sent, mut unmatched, mut not_reached) = (Vec::new(), 0, 0);
+    let (mut gone, mut kept) = (HashSet::new(), HashSet::new());
+    // Files in a delete line whose reply did not end with the end marker, so their fate is unknown.
+    let mut unanswered = HashSet::new();
     // Whether the backup's drive has written out everything it kept in memory.
     #[cfg(target_os = "linux")]
     let mut flushed = false;
@@ -330,19 +345,33 @@ fn delete_from_phone_with(
             .collect();
         unmatched += range.len() - good.len();
         let these: Vec<String> = good.iter().map(|&i| steps[i].clone()).collect();
-        for (_, line) in step_lines(&these, DELETED) {
+        for (sub, line) in step_lines(&these, DELETED) {
             // A cable pulled mid-line must not stop a file half way, moved aside and not back.
             // Each step hashes its file again, so a line of big videos can take the phone
             // minutes: it runs as long as the phone answers, and is never cut off with files
             // deleted unsaid.
-            out += &phone
+            let reply = phone
                 .shell_through(&format!("trap '' HUP PIPE; {line}"))
                 .unwrap_or_default();
+            let ended = reply
+                .lines()
+                .last()
+                .is_some_and(|l| l.trim_end_matches('\r') == DELETED);
+            let batch = &good[sub];
+            if !ended {
+                unanswered.extend(batch.iter().copied());
+            }
+            let (deleted, left) = deleted_in(&reply, batch);
+            gone.extend(deleted);
+            kept.extend(left);
         }
         sent.extend(good);
         drop(held);
     }
-    let (gone, kept) = deleted(&out, safe.len());
+    let cut_short = unanswered
+        .iter()
+        .filter(|&&i| !gone.contains(&i) && !kept.contains(&i))
+        .count();
     // A phone unplugged midway answers nothing; files may be gone that it did not report.
     if !phone.connected() {
         return Err("The phone was disconnected while deleting. Plug it back in and choose the files again to see which are left.".into());
@@ -397,12 +426,21 @@ fn delete_from_phone_with(
             names[0]
         );
     }
-    let phone_kept = sent.len().saturating_sub(gone.len() + kept.len());
+    let phone_kept = sent
+        .len()
+        .saturating_sub(gone.len() + kept.len() + cut_short);
     if phone_kept > 0 {
         let it = if phone_kept == 1 { "it" } else { "they" };
         msg += &format!(
             " {} stayed on the phone because {it} changed there or could not be deleted.",
             files(phone_kept)
+        );
+    }
+    if cut_short > 0 {
+        let it = if cut_short == 1 { "it" } else { "they" };
+        msg += &format!(
+            " The phone's answer was cut short for {}, so {it} may already have been deleted from the phone. Check the phone again to see what is left.",
+            files(cut_short)
         );
     }
     if !gone.is_empty() && !rescanned {
@@ -476,14 +514,10 @@ mod tests {
         (dir, root, one, sum)
     }
 
-    #[test]
-    fn a_damaged_copy_does_not_hide_a_good_copy_with_the_same_sum() {
-        let (_dir, root, good, sum) = two_copies_of_one_phone_file();
-        let damaged = root.join("files/a_b (2).jpg");
-        fs::write(&damaged, "broken").unwrap();
-        let wanted =
-            chosen_on_phone(&root, &HashSet::from([good.clone(), damaged.clone()])).unwrap();
-        let phone = ShellOnly {
+    /// A phone that answers the checksum probe, the file's size, and its digest `sum`.
+    fn phone_with_sum(sum: &str) -> impl Device {
+        let sum = sum.to_string();
+        ShellOnly {
             run: move |line: &str| {
                 Some(if line.contains("sha256sum /dev/null") {
                     format!(
@@ -499,7 +533,17 @@ mod tests {
                 })
             },
             there: || true,
-        };
+        }
+    }
+
+    #[test]
+    fn a_damaged_copy_does_not_hide_a_good_copy_with_the_same_sum() {
+        let (_dir, root, good, sum) = two_copies_of_one_phone_file();
+        let damaged = root.join("files/a_b (2).jpg");
+        fs::write(&damaged, "broken").unwrap();
+        let wanted =
+            chosen_on_phone(&root, &HashSet::from([good.clone(), damaged.clone()])).unwrap();
+        let phone = phone_with_sum(&sum);
 
         let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
 
@@ -515,23 +559,7 @@ mod tests {
         fs::write(&one, "broken").unwrap();
         fs::write(&two, "broken").unwrap();
         let wanted = chosen_on_phone(&root, &HashSet::from([one, two])).unwrap();
-        let phone = ShellOnly {
-            run: move |line: &str| {
-                Some(if line.contains("sha256sum /dev/null") {
-                    format!(
-                        "{}\n",
-                        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-                    )
-                } else if line.starts_with("stat -c") {
-                    "5 /sdcard/a:b.jpg\n".into()
-                } else if line.starts_with("sha256sum") {
-                    format!("{sum}  /sdcard/a:b.jpg\nphone-backup-done\n")
-                } else {
-                    String::new()
-                })
-            },
-            there: || true,
-        };
+        let phone = phone_with_sum(&sum);
         let (found, left) = match_on_phone(&phone, &root, &wanted).unwrap();
 
         assert!(found.is_empty());
@@ -693,6 +721,52 @@ mod tests {
     }
 
     #[test]
+    fn two_deletes_in_one_second_use_different_staging_names() {
+        let (_dir, dir) = real_dir();
+        let run_once = || {
+            let file = saved(&dir, "/sdcard/a.jpg", "photo");
+            let lines = std::sync::Mutex::new(Vec::new());
+            let phone = ShellOnly {
+                run: |line: &str| {
+                    if line.contains("echo DEL:") {
+                        lines.lock().unwrap().push(line.to_string());
+                    }
+                    Some(String::new())
+                },
+                there: || true,
+            };
+            delete_from_phone(&phone, &dir, &[file]).unwrap();
+            let lines = lines.into_inner().unwrap();
+            let line = lines.first().expect("a delete line was sent");
+            let start = line.find(".phone-backup-del-").unwrap();
+            let rest = &line[start..];
+            let end = rest.find(".part").unwrap() + ".part".len();
+            rest[..end].to_string()
+        };
+
+        let first = run_once();
+        let second = run_once();
+
+        assert_ne!(first, second);
+    }
+
+    #[test]
+    fn the_delete_step_does_not_overwrite_an_existing_staging_file() {
+        let path = "/sdcard/a.jpg";
+        let aside = aside("9-1", 0, path);
+        let step = delete_step(0, path, &aside, "AB");
+
+        assert!(
+            step.contains("[ ! -e '/sdcard/.phone-backup-del-9-1-0.part' ] && [ ! -L '/sdcard/.phone-backup-del-9-1-0.part' ] && mv '/sdcard/a.jpg'"),
+            "{step}"
+        );
+        assert!(
+            step.contains("[ -e '/sdcard/a.jpg' ] || [ -L '/sdcard/a.jpg' ] && echo KEPT:0 || mv '/sdcard/.phone-backup-del-9-1-0.part' '/sdcard/a.jpg'"),
+            "{step}"
+        );
+    }
+
+    #[test]
     fn the_delete_step_quotes_awkward_names() {
         let path = "/sdcard/it's $x.txt";
 
@@ -700,16 +774,24 @@ mod tests {
 
         assert_eq!(
             step,
-            "mv '/sdcard/it'\\''s $x.txt' '/sdcard/.phone-backup-del-9-1-3.part' && { [ \"$(sha256sum < '/sdcard/.phone-backup-del-9-1-3.part' | cut -d' ' -f1)\" = 'ab' ] && rm -f '/sdcard/.phone-backup-del-9-1-3.part' && [ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && echo DEL:3 || { [ -e '/sdcard/it'\\''s $x.txt' ] && echo KEPT:3 || mv '/sdcard/.phone-backup-del-9-1-3.part' '/sdcard/it'\\''s $x.txt'; }; }"
+            "[ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && [ ! -L '/sdcard/.phone-backup-del-9-1-3.part' ] && mv '/sdcard/it'\\''s $x.txt' '/sdcard/.phone-backup-del-9-1-3.part' && { [ \"$(sha256sum < '/sdcard/.phone-backup-del-9-1-3.part' | cut -d' ' -f1)\" = 'ab' ] && rm -f '/sdcard/.phone-backup-del-9-1-3.part' && [ ! -e '/sdcard/.phone-backup-del-9-1-3.part' ] && echo DEL:3 || { [ -e '/sdcard/it'\\''s $x.txt' ] || [ -L '/sdcard/it'\\''s $x.txt' ] && echo KEPT:3 || mv '/sdcard/.phone-backup-del-9-1-3.part' '/sdcard/it'\\''s $x.txt'; }; }"
         );
     }
 
     #[test]
     fn only_files_the_phone_reports_count_as_deleted() {
         let out = "DEL:0\nDEL:2\nsha256sum: x: No such file\nDEL:9\nDEL:x\n  DEL:1  \nKEPT:7\n";
-        assert_eq!(deleted(out, 3).0, HashSet::from([0, 1, 2]));
-        assert!(deleted(out, 3).1.is_empty());
-        assert!(deleted("", 3).0.is_empty());
+        let all = [0, 1, 2];
+        assert_eq!(deleted_in(out, &all).0, HashSet::from([0, 1, 2]));
+        assert!(deleted_in(out, &all).1.is_empty());
+        assert!(deleted_in("", &all).0.is_empty());
+        // A reply for one batch cannot report a file that is not in it.
+        assert_eq!(deleted_in(out, &[2]).0, HashSet::from([2]));
+        // A last line cut off midway is not trusted.
+        assert_eq!(
+            deleted_in("DEL:1\nDEL:13", &[1, 13]),
+            (HashSet::from([1]), HashSet::new())
+        );
     }
 
     /// A phone where every shell line works, but checking or deleting big files takes it past
@@ -837,6 +919,29 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_off_delete_answer_is_not_counted_as_left_on_the_phone() {
+        let (_dir, dir) = real_dir();
+        let file = saved(&dir, "/sdcard/DCIM/a.jpg", "photo");
+        let phone = ShellOnly {
+            run: |line: &str| {
+                Some(if line.contains("mv ") {
+                    "phone-backup-del".to_string()
+                } else {
+                    String::new()
+                })
+            },
+            there: || true,
+        };
+
+        let msg = delete_from_phone(&phone, &dir, &[file]).unwrap();
+
+        assert!(!msg.contains("stayed on the phone"), "{msg}");
+        assert!(msg.contains("answer was cut short"), "{msg}");
+        assert!(msg.contains("may already have been deleted"), "{msg}");
+        assert!(msg.contains("Check the phone again"), "{msg}");
+    }
+
+    #[test]
     fn a_phone_that_does_not_answer_deletes_nothing() {
         let (_dir, dir) = real_dir();
         let file = saved(&dir, "/sdcard/a.jpg", "photo");
@@ -844,7 +949,11 @@ mod tests {
         let msg = delete_from_phone(&silent(), &dir, &[file]).unwrap();
 
         assert!(msg.starts_with("Deleted 0 files"), "{msg}");
-        assert!(msg.contains("1 file stayed on the phone"), "{msg}");
+        assert!(
+            msg.contains("The phone's answer was cut short for 1 file"),
+            "{msg}"
+        );
+        assert!(!msg.contains("stayed on the phone"), "{msg}");
     }
 
     /// Windows keeps the hold; elsewhere any program can still change a file.
@@ -1303,6 +1412,32 @@ mod tests {
     mod on_phone {
         use super::*;
 
+        /// Pushes the backup folder `free` to /sdcard/E2E/, replacing any earlier copy.
+        fn push_to_phone(serial: &str, free: &Path) {
+            let name = free.file_name().unwrap().to_str().unwrap();
+            let on_phone = format!("/sdcard/E2E/{name}");
+            phone::shell_each(serial, "rm -rf", &[on_phone.as_str()]);
+            let pushed = phone::adb()
+                .args(["-s", serial, "push"])
+                .arg(free)
+                .arg("/sdcard/E2E/")
+                .output()
+                .unwrap();
+            assert!(pushed.status.success(), "{pushed:?}");
+        }
+
+        /// The backup in `dir` with its checksums saved, and the files to match on the phone.
+        fn wanted_of(dir: &Path) -> Vec<OnPhone> {
+            let chosen: HashSet<PathBuf> = restore::backup_files(dir, None)
+                .unwrap()
+                .into_iter()
+                .map(|(p, ..)| p)
+                .collect();
+            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
+            backup::update_sums(dir, &[], &all, &|_| {}).unwrap();
+            chosen_on_phone(dir, &chosen).unwrap()
+        }
+
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn free_up_space_keeps_a_file_replaced_just_before_its_delete() {
@@ -1358,24 +1493,10 @@ mod tests {
             for name in names {
                 fs::write(free.join(name), "same\n").unwrap();
             }
-            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free"]);
-            let pushed = phone::adb()
-                .args(["-s", &serial, "push"])
-                .arg(&free)
-                .arg("/sdcard/E2E/")
-                .output()
-                .unwrap();
-            assert!(pushed.status.success(), "{pushed:?}");
+            push_to_phone(&serial, &free);
             // A backup copy of the same size but other contents: that phone file must stay.
             fs::write(free.join("-dash.txt"), "SAME\n").unwrap();
-            let chosen: HashSet<PathBuf> = restore::backup_files(dir.path(), None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect();
-            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
-            backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
-            let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
+            let wanted = wanted_of(dir.path());
             let device = phone::AdbDevice::new(&serial);
             if !device.can_hash() {
                 let e = match_on_phone(&device, dir.path(), &wanted).unwrap_err();
@@ -1423,22 +1544,8 @@ mod tests {
                 .unwrap();
             }
             fs::write(free.join("edited.txt"), "same\n").unwrap();
-            phone::shell_each(&serial, "rm -rf", &["/sdcard/E2E/free-long"]);
-            let pushed = phone::adb()
-                .args(["-s", &serial, "push"])
-                .arg(&free)
-                .arg("/sdcard/E2E/")
-                .output()
-                .unwrap();
-            assert!(pushed.status.success(), "{pushed:?}");
-            let chosen: HashSet<PathBuf> = restore::backup_files(dir.path(), None)
-                .unwrap()
-                .into_iter()
-                .map(|(p, ..)| p)
-                .collect();
-            let all: Vec<PathBuf> = chosen.iter().cloned().collect();
-            backup::update_sums(dir.path(), &[], &all, &|_| {}).unwrap();
-            let wanted = chosen_on_phone(dir.path(), &chosen).unwrap();
+            push_to_phone(&serial, &free);
+            let wanted = wanted_of(dir.path());
             let device = phone::AdbDevice::new(&serial);
             let on_phone =
                 || phone::shell_each(&serial, "find", &["/sdcard/E2E/free-long", "-type", "f"]);

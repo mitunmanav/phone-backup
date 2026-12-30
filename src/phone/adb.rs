@@ -426,7 +426,7 @@ pub(crate) fn printed_text(bytes: Vec<u8>) -> String {
 /// otherwise keep running after the window closes. It is also ended when the phone it names
 /// (`-s`) is gone.
 pub fn run(c: Command) -> Vec<u8> {
-    run_logged(c, COPY)
+    run_logged_counted(c, COPY, &|_| {})
 }
 
 /// Runs an adb command that may wait on the phone for as long as it takes, such as an install
@@ -447,12 +447,8 @@ pub(crate) fn said_success(said: &str) -> bool {
     said.lines().any(|l| l.trim() == "Success")
 }
 
-/// `run_with`, with the command in the debug log.
-pub(super) fn run_logged(c: Command, watch: Watch) -> Vec<u8> {
-    run_logged_counted(c, watch, &|_| {})
-}
-
-/// `run_logged`, telling `on_lines` how many lines the command has printed so far as they come.
+/// `run`, with the command in the debug log and `on_lines` told how many lines it has printed
+/// so far as they come.
 pub(super) fn run_logged_counted(
     mut c: Command,
     watch: Watch,
@@ -648,12 +644,13 @@ fn run_counted(c: &mut Command, watch: Watch, on_lines: &dyn Fn(usize)) -> Ran {
             Err(_) => break,
         }
     }
-    // A command can end by itself once the reader stops taking its output.
+    // Wait for all the output before checking whether there was too much: a command can end
+    // with its last bytes still in the pipe.
+    let out = reader.join().unwrap_or_default();
     stalled |= printed.load(Ordering::Relaxed) > watch.most;
     if stalled && let Some(serial) = &serial {
         stall(serial);
     }
-    let out = reader.join().unwrap_or_default();
     tell();
     Ran {
         out,
@@ -798,17 +795,13 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
     let (closed, mut ending) = closing();
     let read_all = |pipe: Option<Box<dyn Read + Send>>| {
         let (too_long, closed) = (too_long.clone(), closed.clone());
-        std::thread::spawn(move || {
+        std::thread::spawn(move || -> std::io::Result<Vec<u8>> {
             let _closed = closed;
             let mut out = Vec::new();
             if let Some(pipe) = pipe {
-                // One past the most marks the answer as too long.
-                let _ = pipe.take(most as u64 + 1).read_to_end(&mut out);
-                if out.len() > most {
-                    too_long.store(true, Ordering::Relaxed);
-                }
+                read_output(pipe, most, &too_long, &mut out)?;
             }
-            out
+            Ok(out)
         })
     };
     let stdout = read_all(
@@ -848,10 +841,31 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
             }
         }
     };
-    let (stdout, stderr) = (
-        stdout.join().unwrap_or_default(),
-        stderr.join().unwrap_or_default(),
-    );
+    // A child the command started may still hold its output open: wait for both readers only
+    // while the time limit allows.
+    while ending.is_some() {
+        if too_long.load(Ordering::Relaxed) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "the answer was too long",
+            ));
+        }
+        if started.elapsed() >= limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "no answer in time",
+            ));
+        }
+        let left = limit.saturating_sub(started.elapsed());
+        nap = wait(&mut ending, nap.min(left));
+    }
+    let (stdout, stderr) = (joined(stdout), joined(stderr));
+    if started.elapsed() >= limit {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "no answer in time",
+        ));
+    }
     if too_long.load(Ordering::Relaxed) {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
@@ -860,9 +874,32 @@ fn output_within(c: &mut Command, limit: Duration, most: usize) -> std::io::Resu
     }
     Ok(Output {
         status,
-        stdout,
-        stderr,
+        stdout: stdout?,
+        stderr: stderr?,
     })
+}
+
+/// Reads one output up to one past `most` bytes, marking `too_long` when it passes.
+fn read_output(
+    pipe: impl Read,
+    most: usize,
+    too_long: &AtomicBool,
+    out: &mut Vec<u8>,
+) -> std::io::Result<()> {
+    // One past the most marks the answer as too long.
+    pipe.take(most as u64 + 1).read_to_end(out)?;
+    if out.len() > most {
+        too_long.store(true, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+/// The bytes a reader thread read, or the error it hit: a thread that panicked is an error too,
+/// never empty output.
+fn joined(handle: std::thread::JoinHandle<std::io::Result<Vec<u8>>>) -> std::io::Result<Vec<u8>> {
+    handle
+        .join()
+        .map_err(|_| std::io::Error::other("the output reader stopped unexpectedly"))?
 }
 
 /// With PB_LOG set, adds the command, its exit code, its time and the end of its error output
@@ -1090,10 +1127,10 @@ pub fn batches<'p, 'a>(cmd: &str, paths: &'p [&'a str], max: usize) -> Vec<&'p [
 
 /// `<cmd> 'path' 'path'...` lines, as few as fit in [`LINE`] bytes each.
 fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
-    let words: Vec<String> = paths.iter().map(|p| sh_quote(p)).collect();
     let mut lines = Vec::new();
     let mut line = String::new();
-    for word in words {
+    for path in paths {
+        let word = sh_quote(path);
         if !line.is_empty() && line.len() + word.len() + 1 > LINE {
             lines.push(std::mem::take(&mut line));
         }
@@ -1133,6 +1170,28 @@ mod tests {
         let out = output_within(&mut endless(), Duration::from_secs(30), 64 << 10);
 
         assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    struct FailingRead;
+
+    impl Read for FailingRead {
+        fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::other("read broke"))
+        }
+    }
+
+    #[test]
+    fn a_failed_or_lost_output_reader_is_an_error_not_empty_output() {
+        let too_long = AtomicBool::new(false);
+        let mut out = Vec::new();
+        let err = read_output(FailingRead, 64, &too_long, &mut out).unwrap_err();
+        assert_eq!(err.to_string(), "read broke");
+        assert!(out.is_empty() && !too_long.load(Ordering::Relaxed));
+
+        let panicked =
+            std::thread::spawn(|| -> std::io::Result<Vec<u8>> { panic!("reader broke") });
+        let err = joined(panicked).unwrap_err();
+        assert!(err.to_string().contains("output reader"), "{err}");
     }
 
     use crate::phone::device::answered;
@@ -1948,6 +2007,60 @@ mod tests {
         assert_eq!(ran.out.len(), 10_000);
     }
 
+    /// A command that exits at once, while a child it started prints "hello" later.
+    #[cfg(windows)]
+    fn printing_after_exit() -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg("/c start /b cmd /c \"ping -n 2 127.0.0.1 >nul & echo hello\"");
+        c
+    }
+
+    /// A command that exits at once, while a child it started prints "hello" later.
+    #[cfg(not(windows))]
+    fn printing_after_exit() -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", "(sleep 0.2; echo hello) &"]);
+        c
+    }
+
+    #[test]
+    fn output_printed_after_a_quick_command_exits_still_counts_as_cut() {
+        let ran = run_with(&mut printing_after_exit(), Watch { most: 3, ..COPY });
+
+        assert_eq!(ran.code, Some(0));
+        assert!(ran.stalled);
+        assert_eq!(ran.out.as_slice(), b"hel");
+    }
+
+    /// A command that exits at once while a child keeps its output open for about a second.
+    #[cfg(windows)]
+    fn holding_output_after_exit() -> Command {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("cmd");
+        c.raw_arg("/c start /b cmd /c \"ping -n 2 127.0.0.1\"");
+        c
+    }
+
+    /// A command that exits at once while a child keeps its output open for about a second.
+    #[cfg(not(windows))]
+    fn holding_output_after_exit() -> Command {
+        let mut c = Command::new("sh");
+        c.args(["-c", "(sleep 1) &"]);
+        c
+    }
+
+    #[test]
+    fn a_child_still_holding_the_output_past_the_limit_times_out() {
+        let out = output_within(
+            &mut holding_output_after_exit(),
+            Duration::from_millis(150),
+            64 << 10,
+        );
+
+        assert_eq!(out.unwrap_err().kind(), std::io::ErrorKind::TimedOut);
+    }
+
     #[test]
     fn a_stalled_phone_is_reported_by_interrupted() {
         stall("stalled-test-phone");
@@ -2072,7 +2185,6 @@ mod tests {
     mod speed {
         use super::*;
 
-        /// `args` as a command.
         fn command(args: &[&str]) -> Command {
             let mut c = Command::new(args[0]);
             c.args(&args[1..]);

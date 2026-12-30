@@ -117,11 +117,12 @@ internal class Protocol(
 ) {
     /**
      * Runs one connection from `reader`. Returns false once the PC says bye. `greeted` runs
-     * once hello is answered. A connection that drops, says anything but a hello with the token
-     * first, or takes longer than [HELLO_MS] in all to say it, is closed on its own; a failure to
-     * read after hello is thrown.
+     * once hello is answered; false closes the connection without serving a request. A
+     * connection that drops, says anything but a hello with the token first, or takes longer
+     * than [HELLO_MS] in all to say it, is closed on its own; a failure to read after hello is
+     * thrown.
      */
-    fun connection(reader: Reader, greeted: () -> Unit = {}): Boolean {
+    fun connection(reader: Reader, greeted: () -> Boolean = { true }): Boolean {
         // In all, not for each read: an app sending a letter now and then must not hold the helper.
         val helloBy = clock() + HELLO_MS
         val line = try {
@@ -136,7 +137,7 @@ internal class Protocol(
             return true
         }
         send(hello(id), true)
-        greeted()
+        if (!greeted()) return true
         while (true) {
             val request = parse(reader.readLimitedLine()) ?: return true
             if (request.optString("op") == "bye") {
@@ -175,15 +176,12 @@ internal class Protocol(
             }
         } catch (_: SecurityException) {
             send(failure(id, "permission_denied"), true)
-        } catch (_: IllegalArgumentException) {
-            // A column this Android version lacks. Answering keeps the helper alive for the other
-            // lists; the PC reads this one the older way.
-            send(failure(id, "query_failed"), true)
         } catch (e: IOException) {
             // The connection itself failed: nothing can be answered.
             throw e
         } catch (_: Exception) {
-            // Any other provider failure ends only this request, not the helper.
+            // A column this Android version lacks, or any other provider failure, ends only this
+            // request, not the helper; the PC reads the list the older way.
             send(failure(id, "query_failed"), true)
         }
     }
@@ -271,9 +269,9 @@ internal fun smsRow(item: JSONObject): Map<String, Any> = fields(item, SMS_FIELD
  * repeating event gets a duration and no end; any other an end. `zone` is the phone's time zone,
  * for an event that names none.
  */
-internal fun eventRow(item: JSONObject, zone: String): Map<String, Any>? {
+internal fun eventRow(item: JSONObject, zone: String, reminders: List<Map<String, Int>> = eventReminders(item)): Map<String, Any>? {
     val event = fields(item, EVENT_FIELDS)
-    event["hasAlarm"] = if (eventReminders(item).isEmpty()) 0 else 1
+    event["hasAlarm"] = if (reminders.isEmpty()) 0 else 1
     val allDay = item.optString("allDay") == "1"
     // Android keeps all-day events in UTC.
     if (allDay) event["eventTimezone"] = "UTC"
@@ -334,6 +332,19 @@ internal fun contactRows(item: JSONObject): List<Map<String, Any>>? {
     }
 }
 
+/**
+ * A contact's rows as the helper writes them: a group row becomes the phone's own group id, and
+ * one the phone will not make is left out. Null when no row is left, so no empty contact is made.
+ */
+internal fun contactValues(rows: List<Map<String, Any>>, groupId: (String) -> Long?): List<Map<String, Any>>? {
+    val values = rows.mapNotNull { row ->
+        val title = row[GROUP_TITLE] as? String ?: return@mapNotNull row
+        val group = groupId(title) ?: return@mapNotNull null
+        mapOf<String, Any>("mimetype" to GROUP_MIMETYPE, "data1" to group)
+    }
+    return values.ifEmpty { null }
+}
+
 /** Outbox (4) and queued (6) text messages as failed (5): kept, but never sent again. */
 internal fun smsType(type: Int) = if (type == 4 || type == 6) 5 else type
 
@@ -349,20 +360,49 @@ internal data class EventSpan(val end: Long?, val duration: String?)
  * neither is.
  */
 internal fun eventSpan(start: Long, end: Long?, duration: String, allDay: Boolean, repeating: Boolean): EventSpan {
-    val length = end?.takeIf { it >= start }?.let { it - start }
-        ?: durationMillis(duration)
+    val given = durationMillis(duration)
+    val length = end?.takeIf { it >= start }?.let {
+        try {
+            Math.subtractExact(it, start)
+        } catch (_: ArithmeticException) {
+            null
+        }
+    } ?: given
         ?: if (allDay) 86_400_000L else 3_600_000L
-    if (!repeating) return EventSpan(start + length, null)
-    if (duration.isNotEmpty() && durationMillis(duration) != null) return EventSpan(null, duration)
+    if (!repeating) {
+        val end = try {
+            Math.addExact(start, length)
+        } catch (_: ArithmeticException) {
+            Long.MAX_VALUE
+        }
+        return EventSpan(end, null)
+    }
+    if (duration.isNotEmpty() && given != null) return EventSpan(null, duration)
     val text = if (allDay) "P${maxOf(1, length / 86_400_000)}D" else "P${length / 1000}S"
     return EventSpan(null, text)
 }
 
-/** An RFC 2445 duration such as P1D, PT1H or P3600S in milliseconds; null if it is not one. */
+private val DURATION = Regex("""[+]?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
+
+/** An RFC 2445 duration such as P1D or PT1H, or Android's P3600S without the T, in milliseconds; null if it is not one. */
 internal fun durationMillis(text: String): Long? {
-    val parts = Regex("""[+]?P(?:(\d+)W)?(?:(\d+)D)?T?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?""")
-        .matchEntire(text.trim()) ?: return null
-    if (parts.groupValues.drop(1).all { it.isEmpty() }) return null
-    val (w, d, h, m, sec) = parts.groupValues.drop(1).map { it.toLongOrNull() ?: 0L }
-    return ((((w * 7 + d) * 24 + h) * 60 + m) * 60 + sec) * 1000
+    val groups = (DURATION.matchEntire(text.trim()) ?: return null).groupValues
+    val w = groups[1]
+    val d = groups[2]
+    val h = groups[3]
+    val m = groups[4]
+    val sec = groups[5]
+    if (w.isEmpty() && d.isEmpty() && h.isEmpty() && m.isEmpty() && sec.isEmpty()) return null
+    val (weeks, days, hours, minutes, seconds) = listOf(w, d, h, m, sec).map {
+        it.ifEmpty { "0" }.toLongOrNull() ?: return null
+    }
+    return try {
+        val totalDays = Math.addExact(Math.multiplyExact(weeks, 7), days)
+        val totalHours = Math.addExact(Math.multiplyExact(totalDays, 24), hours)
+        val totalMinutes = Math.addExact(Math.multiplyExact(totalHours, 60), minutes)
+        val totalSeconds = Math.addExact(Math.multiplyExact(totalMinutes, 60), seconds)
+        Math.multiplyExact(totalSeconds, 1000)
+    } catch (_: ArithmeticException) {
+        null
+    }
 }

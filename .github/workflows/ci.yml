@@ -651,6 +651,22 @@ jobs:
               --skip library::tests::a_link_to_another_backups_marks_makes_no_card_backup
               --skip phone::setup::tests::a_linked_old_platform_tools_folder_is_left_as_it_was
               --skip restore::files::tests::a_card_folder_that_became_a_link_adds_nothing_to_the_count_of_an_older_version
+              --skip backup::adb::tests::save_sums_reports_unread_personal_files_with_the_other_unread_ones
+              --skip backup::data::tests::an_unreadable_attachments_folder_is_not_all_saved
+              --skip backup::data::tests::another_name_of_the_same_part_is_not_moved_into_history
+              --skip backup::data::tests::names_differing_in_letter_case_are_different_parts_on_linux
+              --skip drill::check::tests::a_drill_does_not_read_personal_data_replaced_by_a_link_to_outside
+              --skip drill::check::tests::a_drill_refuses_a_backup_file_replaced_by_a_link_to_outside
+              --skip drill::check::tests::a_drill_refuses_a_checksum_file_replaced_by_a_link_to_outside
+              --skip export::photos::tests::an_export_that_is_a_hard_link_to_the_backup_is_not_taken_as_exported
+              --skip export::photos::tests::an_export_that_is_a_link_to_the_backup_is_not_taken_as_exported
+              --skip library::tests::try_saved_backups_reports_an_unreadable_folder
+              --skip restore::apps::tests::a_backup_without_apps_and_an_unreadable_history_says_no_apps_and_restores_the_rest
+              --skip restore::apps::tests::a_partly_readable_app_folder_is_left_out_whole_and_counted_once
+              --skip restore::apps::tests::an_already_installed_app_with_an_unreadable_folder_is_not_a_failure
+              --skip restore::apps::tests::an_unreadable_app_folder_is_an_error_not_a_missing_app
+              --skip restore::apps::tests::an_unreadable_app_folder_is_reported_while_the_readable_app_still_installs
+              --skip restore::apps::tests::an_unreadable_apps_folder_is_reported_and_personal_data_is_still_restored
           - drive: exfat
             fs: exfat
             skip: >-
@@ -739,6 +755,22 @@ jobs:
               --skip library::tests::a_link_to_another_backups_marks_makes_no_card_backup
               --skip phone::setup::tests::a_linked_old_platform_tools_folder_is_left_as_it_was
               --skip restore::files::tests::a_card_folder_that_became_a_link_adds_nothing_to_the_count_of_an_older_version
+              --skip backup::adb::tests::save_sums_reports_unread_personal_files_with_the_other_unread_ones
+              --skip backup::data::tests::an_unreadable_attachments_folder_is_not_all_saved
+              --skip backup::data::tests::another_name_of_the_same_part_is_not_moved_into_history
+              --skip backup::data::tests::names_differing_in_letter_case_are_different_parts_on_linux
+              --skip drill::check::tests::a_drill_does_not_read_personal_data_replaced_by_a_link_to_outside
+              --skip drill::check::tests::a_drill_refuses_a_backup_file_replaced_by_a_link_to_outside
+              --skip drill::check::tests::a_drill_refuses_a_checksum_file_replaced_by_a_link_to_outside
+              --skip export::photos::tests::an_export_that_is_a_hard_link_to_the_backup_is_not_taken_as_exported
+              --skip export::photos::tests::an_export_that_is_a_link_to_the_backup_is_not_taken_as_exported
+              --skip library::tests::try_saved_backups_reports_an_unreadable_folder
+              --skip restore::apps::tests::a_backup_without_apps_and_an_unreadable_history_says_no_apps_and_restores_the_rest
+              --skip restore::apps::tests::a_partly_readable_app_folder_is_left_out_whole_and_counted_once
+              --skip restore::apps::tests::an_already_installed_app_with_an_unreadable_folder_is_not_a_failure
+              --skip restore::apps::tests::an_unreadable_app_folder_is_an_error_not_a_missing_app
+              --skip restore::apps::tests::an_unreadable_app_folder_is_reported_while_the_readable_app_still_installs
+              --skip restore::apps::tests::an_unreadable_apps_folder_is_reported_and_personal_data_is_still_restored
           - drive: ntfs
             fs: ntfs
             lib-skip: >-
@@ -767,6 +799,15 @@ jobs:
               --skip backup::checksums::tests::verify_does_not_say_all_match_when_a_folder_cannot_be_read
               --skip backup::data::tests::a_copy_that_could_not_be_read_is_replaced_not_added
               --skip phone::setup::tests::linux_download::a_download_that_matches_the_list_is_installed_and_runnable
+              --skip backup::adb::tests::save_sums_reports_unread_personal_files_with_the_other_unread_ones
+              --skip backup::data::tests::an_unreadable_attachments_folder_is_not_all_saved
+              --skip library::tests::try_saved_backups_reports_an_unreadable_folder
+              --skip restore::apps::tests::a_backup_without_apps_and_an_unreadable_history_says_no_apps_and_restores_the_rest
+              --skip restore::apps::tests::a_partly_readable_app_folder_is_left_out_whole_and_counted_once
+              --skip restore::apps::tests::an_already_installed_app_with_an_unreadable_folder_is_not_a_failure
+              --skip restore::apps::tests::an_unreadable_app_folder_is_an_error_not_a_missing_app
+              --skip restore::apps::tests::an_unreadable_app_folder_is_reported_while_the_readable_app_still_installs
+              --skip restore::apps::tests::an_unreadable_apps_folder_is_reported_and_personal_data_is_still_restored
           - drive: btrfs
             fs: btrfs
           - drive: btrfs-subvolume

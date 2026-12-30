@@ -79,6 +79,8 @@ pub fn pick(listed: &[(String, u64)], seed: u64) -> Sample {
     for list in &mut lists {
         shuffle.mix(list);
     }
+    // Shuffle the folder order too, so it is not always the first folders that fill the sample.
+    shuffle.mix(&mut lists);
     let mut turn = 0;
     while sample.files.len() < SAMPLE && lists.iter().any(|l| l.len() > turn) {
         for list in &lists {
@@ -144,13 +146,13 @@ mod tests {
         let mut paths: Vec<(String, u64)> = (0..500)
             .map(|i| (format!("files/DCIM/{i}.jpg"), 10))
             .collect();
-        paths.push(("files/Movies/trip.mp4".into(), 4_000_000_000));
+        paths.push(("files/DCIM/trip.mp4".into(), 4_000_000_000));
 
         for seed in 1..20 {
             assert!(
                 pick(&paths, seed)
                     .files
-                    .contains(&"files/Movies/trip.mp4".to_string())
+                    .contains(&"files/DCIM/trip.mp4".to_string())
             );
         }
     }
@@ -185,5 +187,19 @@ mod tests {
         files.sort();
 
         assert_eq!(files, ["files/DCIM/a.jpg", "files/DCIM/b.jpg"]);
+    }
+
+    #[test]
+    fn every_folder_can_be_sampled_not_only_the_first_fifty() {
+        let mut paths: Vec<(String, u64)> = (0..60)
+            .map(|i| (format!("files/f{i:02}/a.jpg"), 10))
+            .collect();
+        paths[0].1 = 20;
+        let last = "files/f59/a.jpg".to_string();
+
+        assert!(
+            (1..40).any(|seed| pick(&paths, seed).files.contains(&last)),
+            "the last folder was never sampled"
+        );
     }
 }

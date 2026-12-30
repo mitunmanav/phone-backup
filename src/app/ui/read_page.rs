@@ -756,6 +756,23 @@ mod tests {
         r.lower_made = Some(rx);
     }
 
+    /// A fresh reading of one conversation with `Ann` holding `messages`, and a context.
+    fn ann_reading(messages: Vec<crate::export::Said>) -> (Reading, egui::Context) {
+        let book = Book {
+            threads: vec![Thread {
+                who: "Ann".into(),
+                messages,
+            }],
+            contacts: Vec::new(),
+            calls: Vec::new(),
+            events: Vec::new(),
+            note: None,
+        };
+        let mut r = Reading::new(String::new(), book);
+        made(&mut r);
+        (r, egui::Context::default())
+    }
+
     #[test]
     fn search_uses_the_lower_case_copy_made_when_the_backup_opened() {
         let row = |a: &str, b: &str| [a.to_string(), b.to_string()];
@@ -817,19 +834,7 @@ mod tests {
             files: vec![(file.into(), Some(PathBuf::from(file)))],
         };
         let messages = vec![said("beach day", "a.jpg"), said("park day", "b.jpg")];
-        let book = Book {
-            threads: vec![Thread {
-                who: "Ann".into(),
-                messages,
-            }],
-            contacts: Vec::new(),
-            calls: Vec::new(),
-            events: Vec::new(),
-            note: None,
-        };
-        let mut r = Reading::new(String::new(), book);
-        made(&mut r);
-        let ctx = egui::Context::default();
+        let (mut r, ctx) = ann_reading(messages);
         let asked = |r: &Reading| r.preview_gen.load(Ordering::Relaxed);
         r.open(0);
 
@@ -865,19 +870,7 @@ mod tests {
                 files: vec![("p".into(), Some(PathBuf::from(format!("{n}.jpg"))))],
             })
             .collect();
-        let book = Book {
-            threads: vec![Thread {
-                who: "Ann".into(),
-                messages,
-            }],
-            contacts: Vec::new(),
-            calls: Vec::new(),
-            events: Vec::new(),
-            note: None,
-        };
-        let mut r = Reading::new(String::new(), book);
-        made(&mut r);
-        let ctx = egui::Context::default();
+        let (mut r, ctx) = ann_reading(messages);
         // The worker's requests come here instead.
         let (ask, asks) = mpsc::channel();
         r.preview_ask = Some(ask);

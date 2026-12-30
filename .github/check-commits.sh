@@ -10,6 +10,7 @@
 # commits already on main. Prints one error per problem and exits 1 if any commit fails. Tested by
 # check-scripts-test.sh.
 set -euo pipefail
+shopt -s inherit_errexit
 
 : "${OWNER:?set OWNER to the name and email of the owner}"
 DEPENDABOT='dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>'
@@ -26,7 +27,15 @@ versionless() {
 
 # The lines a commit removes from or adds to one file ($2 is - or +), without the file headers.
 changed_lines() {
-  git diff -U0 "$1~1" "$1" -- "$3" | grep -E "^[$2]" | grep -vE '^(---|\+\+\+) ' | cut -c2- || true
+  local diff_out
+  diff_out="$(git diff -U0 "$1~1" "$1" -- "$3")" || return 1
+  grep -E "^[$2]" <<<"$diff_out" | grep -vE '^(---|\+\+\+) ' | cut -c2- || true
+}
+
+# The full action names of a workflow change's `uses:` lines, without their refs after `@` or
+# trailing version comments, so changing an action's name is not taken for a version bump.
+workflow_actions() {
+  sed -nE 's/^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]*([^@[:space:]]+)@.*$/\2/p'
 }
 
 # Why Dependabot's commit $1 may not change file $2; nothing when it may.
@@ -34,19 +43,37 @@ not_a_version_bump() {
   case "$2" in
     Cargo.lock | */Cargo.lock | .github/site/package-lock.json) ;;
     Cargo.toml | */Cargo.toml | .github/site/package.json | companion/*.gradle.kts | .github/workflows/*.yml)
-      if [ "$(changed_lines "$1" - "$2" | versionless | sort)" != "$(changed_lines "$1" + "$2" | versionless | sort)" ]; then
+      local removed added
+      removed="$(changed_lines "$1" - "$2")" || return 1
+      added="$(changed_lines "$1" + "$2")" || return 1
+      if [ "$(versionless <<<"$removed")" != "$(versionless <<<"$added")" ]; then
         echo "changes more than version numbers in $2"
+        return
       fi
+      case "$2" in
+        .github/workflows/*.yml)
+          local lines
+          lines="$(printf '%s\n' "$removed" "$added" | grep -v '^$')" || true
+          if grep -qvE '^[[:space:]]*(-[[:space:]]*)?uses:[[:space:]]' <<<"$lines"; then
+            echo "changes a workflow line that is not an action pin in $2"
+          fi
+          if [ "$(workflow_actions <<<"$removed")" != "$(workflow_actions <<<"$added")" ]; then
+            echo "changes the action a workflow uses in $2"
+          fi
+          ;;
+      esac
       ;;
     *) echo "changes $2, which is not a dependency version file" ;;
   esac
 }
 
 bad=0
-for c in $(git rev-list "$range" "$@"); do
+commits="$(git rev-list "$range" "$@")"
+for c in $commits; do
   author="$(git log -1 --format='%an <%ae>' "$c")"
   if [ "$author" = "$DEPENDABOT" ]; then
-    for f in $(git diff --name-only "$c~1" "$c"); do
+    files="$(git diff --name-only "$c~1" "$c")"
+    for f in $files; do
       why="$(not_a_version_bump "$c" "$f")"
       if [ -n "$why" ]; then
         echo "::error::Commit $c is Dependabot's and $why. Redo the update as your own commit."

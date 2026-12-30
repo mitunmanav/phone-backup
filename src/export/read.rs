@@ -65,26 +65,36 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
         )
         .collect();
     all.sort_by(|a, b| (&a.0, a.1.0).cmp(&(&b.0, b.1.0)));
-    let mut threads: Vec<(i64, Thread)> = all
-        .chunk_by(|a, b| a.0 == b.0)
-        .filter_map(|chat| {
-            let (_, last, _) = chat.last()?;
-            let who = match who(&last.1, &last.2) {
+    let mut threads: Vec<(i64, Thread)> = Vec::new();
+    let mut rows = all.into_iter().peekable();
+    while let Some((key, message, files)) = rows.next() {
+        let mut chat = vec![(message, files)];
+        while rows.peek().is_some_and(|(k, _, _)| k == &key) {
+            if let Some((_, message, files)) = rows.next() {
+                chat.push((message, files));
+            }
+        }
+        let Some((last, _)) = chat.last() else {
+            continue;
+        };
+        let (at, who) = (
+            last.0,
+            match who(&last.1, &last.2) {
                 w if w.is_empty() => "Unknown number".to_string(),
                 w => w,
-            };
-            let messages = chat
-                .iter()
-                .map(|(_, (ms, _, _, me, text), files)| Said {
-                    when: when_ms(*ms),
-                    me: *me,
-                    text: text.clone(),
-                    files: files.clone(),
-                })
-                .collect();
-            Some((last.0, Thread { who, messages }))
-        })
-        .collect();
+            },
+        );
+        let messages = chat
+            .into_iter()
+            .map(|((ms, _, _, me, text), files)| Said {
+                when: when_ms(ms),
+                me,
+                text,
+                files,
+            })
+            .collect();
+        threads.push((at, Thread { who, messages }));
+    }
     threads.sort_by_key(|t| std::cmp::Reverse(t.0));
     let threads: Vec<Thread> = threads.into_iter().map(|t| t.1).collect();
 
@@ -102,10 +112,10 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
             }
         })
         .collect();
-    contacts.sort_by_key(|c| c[0].to_lowercase());
+    contacts.sort_by_cached_key(|c| c[0].to_lowercase());
 
     let mut calls = calls(&read("call_log.txt")?, &names);
-    calls.sort_by_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
+    calls.sort_by_cached_key(|c| std::cmp::Reverse(c[2].parse::<i64>().unwrap_or(0)));
     let calls: Vec<[String; 2]> = call_rows(&calls)
         .map(|[date, number, name, kind, duration]| {
             let title = match who(&number, &name) {
@@ -124,7 +134,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     let note = events.is_none().then(|| DAMAGED_CALENDAR.to_string());
     let mut events = events.unwrap_or_default();
     events.retain(|e| !e.hidden);
-    events.sort_by_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
+    events.sort_by_cached_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
@@ -217,10 +227,14 @@ pub(crate) fn picture_messages(
 /// [title, "2026-10-31 14:05, place, Repeats, description"], on one line.
 pub(crate) fn event_row(e: &Event) -> [String; 2] {
     // All-day events are stored as UTC midnights, so local time could show the day before.
-    let date = e.start.parse().ok().and_then(utc).filter(|_| e.all_day);
-    let start = date.map_or(when(&e.start), |[y, m, d, ..]| {
-        format!("{y}-{m:02}-{d:02}, all day")
-    });
+    let start = if e.all_day {
+        e.start.parse().ok().and_then(utc).map_or_else(
+            || when(&e.start),
+            |[y, m, d, ..]| format!("{y}-{m:02}-{d:02}, all day"),
+        )
+    } else {
+        when(&e.start)
+    };
     let about = e.about.split_whitespace().collect::<Vec<_>>().join(" ");
     let repeats = if e.rrule.is_empty() { "" } else { "Repeats" };
     let details = [start.as_str(), &e.place, repeats, &about]

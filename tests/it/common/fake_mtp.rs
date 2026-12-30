@@ -99,6 +99,16 @@ impl FakeMtp {
     pub fn put(&self, n: usize, files: &[(&str, &str)]) {
         super::put(&self.storages[n], files);
     }
+
+    /// Writes `files` (`(path inside storage n, raw bytes)`) on the phone.
+    pub fn put_bytes(&self, n: usize, files: &[(&str, &[u8])]) {
+        for (path, bytes) in files {
+            let at = self.storages[n].join(path);
+            std::fs::create_dir_all(at.parent().expect("a file has a folder"))
+                .expect("create folder");
+            std::fs::write(at, bytes).expect("write file");
+        }
+    }
 }
 
 impl Drop for FakeMtp {

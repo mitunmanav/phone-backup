@@ -352,9 +352,9 @@
     body.addEventListener("pointercancel", drop);
     body.addEventListener("click", () => { if (dragged) { dragged = false; return; } say(pick(JOKES)); if (s.floor && !still.matches) { pose("hop"); idle(1); } });
 
-    bye.addEventListener("click", () => leave(true));
-    function leave(remember) {
-      if (remember) try { localStorage.setItem("courier", "away"); } catch {}
+    bye.addEventListener("click", () => leave());
+    function leave() {
+      try { localStorage.setItem("courier", "away"); } catch {}
       seen?.disconnect(); parts.disconnect(); clearTimeout(quiet); clearTimeout(hush);
       removeEventListener("scroll", onScroll); removeEventListener("resize", onSize);
       s.run = true; el.remove(); shell.remove(); pal = null; label();
@@ -382,7 +382,7 @@
   if (!away) hire();
   if (call) {
     call.hidden = false;
-    call.addEventListener("click", () => pal ? pal.leave(true) : back());
+    call.addEventListener("click", () => pal ? pal.leave() : back());
   }
   label();
   // --- Back to the top: an arrow over his head, once two screens have gone by. You can see through it
@@ -560,17 +560,20 @@
       globalThis.CSS?.highlights?.delete("found");
       if (!on) return;
       const used = [], score = new Map(all.map(a => [a, 0]));
-      let hits = 0;
       for (const q of ask) {
-        const test = [same, close, typo].find(t => all.some(a => best(a, q, t)));
+        let test, marks;
+        for (const candidate of [same, close, typo]) {
+          const m = all.map(a => best(a, q, candidate));
+          if (m.some(Boolean)) { test = candidate; marks = m; break; }
+        }
         if (!test) continue;
         used.push([q, test]);
-        const marks = all.map(a => best(a, q, test)), rare = Math.log(1 + all.length / marks.filter(Boolean).length);
+        const rare = Math.log(1 + all.length / marks.filter(Boolean).length);
         marks.forEach((m, i) => { if (m) score.set(all[i], score.get(all[i]) + m * rare + 3 * rare); });
       }
       const order = all.filter(a => score.get(a)).sort((a, b) => score.get(b) - score.get(a)), top = order.length && score.get(order[0]);
       const show = order.filter(a => score.get(a) > top * 0.45).slice(0, 6);
-      hits = show.length;
+      const hits = show.length;
       list.replaceChildren(...show.map(a => a.d));
       list.hidden = !hits;
       if (hits) show[0].d.open = true;

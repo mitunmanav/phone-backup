@@ -3,7 +3,7 @@
 use crate::job::{JobError, par_map};
 use crate::words::files;
 use crate::{restore, store, words};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -312,25 +312,48 @@ fn is_heic(folder: &Path, path: &Path) -> bool {
 }
 
 /// Where each photo's JPG goes: `jpg/<path>.jpg`. When two photos would share a JPG (`x.heic`
-/// and `x.heif`), the later ones keep their whole name: `x.heif.jpg`.
+/// and `x.heif`), every one of them keeps its whole name: `x.heic.jpg` and `x.heif.jpg`; if a
+/// name is taken too, they get ` (2).jpg`, ` (3).jpg` and so on.
 fn targets(folder: &Path, heic: &[PathBuf]) -> Vec<PathBuf> {
     let out_root = folder.join("jpg");
-    let mut seen: HashMap<String, usize> = HashMap::new();
-    heic.iter()
+    let fold = |path: &Path| crate::disk::fold_case(&path.to_string_lossy());
+    let paths: Vec<(PathBuf, PathBuf)> = heic
+        .iter()
         .map(|src| {
             let plain = store::plain_path(src);
             let rel = plain.strip_prefix(folder).unwrap_or(&plain);
             let dst = out_root.join(rel).with_extension("jpg");
-            let n = seen
-                .entry(crate::disk::fold_case(&dst.to_string_lossy()))
-                .or_default();
-            *n += 1;
-            if *n == 1 {
-                return dst;
-            }
             let mut whole = out_root.join(rel).into_os_string();
             whole.push(".jpg");
-            PathBuf::from(whole)
+            (dst, PathBuf::from(whole))
+        })
+        .collect();
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for (dst, _) in &paths {
+        *counts.entry(fold(dst)).or_default() += 1;
+    }
+    let mut used: HashSet<String> = HashSet::new();
+    paths
+        .into_iter()
+        .map(|(dst, whole)| {
+            let ambiguous = counts.get(&fold(&dst)).is_some_and(|&n| n > 1);
+            let wanted = if ambiguous { &whole } else { &dst };
+            if used.insert(fold(wanted)) {
+                return wanted.clone();
+            }
+            if wanted != &whole && used.insert(fold(&whole)) {
+                return whole;
+            }
+            let mut n = 2u32;
+            loop {
+                let mut name = whole.file_stem().unwrap_or_default().to_os_string();
+                name.push(format!(" ({n}).jpg"));
+                let candidate = whole.with_file_name(name);
+                if used.insert(fold(&candidate)) {
+                    return candidate;
+                }
+                n = n.saturating_add(1);
+            }
         })
         .collect()
 }
@@ -346,10 +369,14 @@ fn converted_before(folder: &Path, src: &Path, dst: &Path) -> Result<bool, Strin
     if !same_time(src, &at) {
         return Ok(false);
     }
-    // Sealed or not, asked here and not in store: a sealed JPG is whole, as its seal checks
-    // every chunk, while a plain one may be cut short and may still need sealing.
+    // Sealed or not, asked here and not in store: both are read to their end so a cut-short
+    // JPG is made again; a sealed one is checked by its seal and a plain one may need sealing.
     if store::is_sealed(&at) {
-        return Ok(true);
+        return match sealed_ends_whole(&at) {
+            Ok(whole) => Ok(whole),
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Ok(false),
+            Err(e) => Err(e.to_string()),
+        };
     }
     // Earlier versions wrote the file in place, so a crash could leave half a JPG.
     if !ends_whole(&at) {
@@ -391,6 +418,32 @@ fn ends_whole(path: &Path) -> bool {
             f.read_exact(&mut end)
         })
         .is_ok_and(|()| end == [0xff, 0xd9])
+}
+
+/// True when a sealed file's own bytes end with a JPG's end mark. Sealed files are read to
+/// the end so their seal checks every chunk, keeping only the last two bytes.
+fn sealed_ends_whole(path: &Path) -> std::io::Result<bool> {
+    use std::io::Read;
+    let mut reader = store::StoredFile::at(path).open()?;
+    let mut buf = [0u8; 16 * 1024];
+    let mut end = [0u8; 2];
+    let mut len = 0usize;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(len >= 2 && end == [0xff, 0xd9]),
+            Ok(n) => {
+                let got = buf.get(..n).unwrap_or_default();
+                if got.len() >= 2 {
+                    end = [got[got.len() - 2], got[got.len() - 1]];
+                } else if let Some(&b) = got.first() {
+                    end = [end[1], b];
+                }
+                len = len.saturating_add(n);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
 }
 
 /// True when both files have the same time, give or take the 2 seconds an older drive keeps.
@@ -625,12 +678,7 @@ mod tests {
         image::RgbImage::from_pixel(4, 3, image::Rgb([200, 30, 30]))
     }
 
-    fn put(root: &Path, rel: &str, body: &[u8]) -> PathBuf {
-        let path = root.join(rel);
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, body).unwrap();
-        path
-    }
+    use super::super::put;
 
     #[test]
     fn exif_orientation_becomes_upright() {
@@ -720,9 +768,46 @@ mod tests {
             root.join("files/DCIM/y.heic.pbenc"),
         ];
         let jpg = root.join("jpg/files/DCIM");
+        // The two photos sharing the stem x must not reuse an ambiguous x.jpg.
         assert_eq!(
             targets(root, &heic),
-            [jpg.join("x.jpg"), jpg.join("x.HEIF.jpg"), jpg.join("y.jpg")]
+            [
+                jpg.join("x.heic.jpg"),
+                jpg.join("x.HEIF.jpg"),
+                jpg.join("y.jpg")
+            ]
+        );
+    }
+
+    #[test]
+    fn every_photo_that_would_share_a_jpg_gets_another_name() {
+        let root = Path::new("backup");
+        let heic = [
+            root.join("files/DCIM/x.heic"),
+            root.join("files/DCIM/x.HEIF"),
+            root.join("files/DCIM/x.heif.heic"),
+        ];
+        let jpg = root.join("jpg/files/DCIM");
+        assert_eq!(
+            targets(root, &heic),
+            [
+                jpg.join("x.heic.jpg"),
+                jpg.join("x.HEIF.jpg"),
+                jpg.join("x.heif.heic.jpg")
+            ]
+        );
+        let heic = [
+            root.join("files/DCIM/a.heif"),
+            root.join("files/DCIM/a.heic.heic"),
+            root.join("files/DCIM/a.heic"),
+        ];
+        assert_eq!(
+            targets(root, &heic),
+            [
+                jpg.join("a.heif.jpg"),
+                jpg.join("a.heic.jpg"),
+                jpg.join("a.heic (2).jpg")
+            ]
         );
     }
 
@@ -756,6 +841,47 @@ mod tests {
         assert_eq!(*read.unwrap(), b"\xff\xd8jpg\xff\xd9");
         let names: Vec<_> = fs::read_dir(dst.parent().unwrap()).unwrap().collect();
         assert_eq!(names.len(), 1);
+    }
+
+    #[test]
+    fn a_sealed_jpg_that_does_not_end_whole_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = put(root, "files/DCIM/x.heic", TWO_COLORS);
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let dst = root.join("jpg/files/DCIM/x.jpg");
+        save(root, &src, &dst, b"\xff\xd8jp").unwrap();
+
+        let before = converted_before(root, &src, &dst);
+        password::forget(root);
+
+        assert_eq!(before, Ok(false));
+    }
+
+    #[test]
+    fn a_damaged_sealed_jpg_is_made_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let src = put(root, "files/DCIM/x.heic", TWO_COLORS);
+        password::set_password(root, "pw", password::Scope::All).unwrap();
+        let dst = root.join("jpg/files/DCIM/x.jpg");
+        save(root, &src, &dst, b"\xff\xd8jpg\xff\xd9").unwrap();
+        let sealed = store::stored(&dst).unwrap();
+        let mut bytes = fs::read(&sealed).unwrap();
+        bytes.truncate(bytes.len() / 2);
+        fs::write(&sealed, bytes).unwrap();
+        let made = fs::metadata(&src).unwrap().modified().unwrap();
+        set_time(&src, made);
+        set_time(&sealed, made);
+
+        let before = converted_before(root, &src, &dst);
+        let msg = heic_until(root, &|_| {}, &|| false).unwrap();
+        let jpg = store::read_file(&dst);
+        password::forget(root);
+
+        assert_eq!(before, Ok(false));
+        assert!(msg.starts_with("Saved 1 file as JPG"), "{msg}");
+        assert!(jpg.unwrap().ends_with(&[0xff, 0xd9]));
     }
 
     #[test]
@@ -925,7 +1051,7 @@ mod tests {
     #[test]
     fn a_photo_grown_past_the_limit_since_it_was_listed_is_not_read_whole() {
         let dir = tempfile::tempdir().unwrap();
-        let photo = put(dir.path(), "files/DCIM/p.heic", &[7; 20]);
+        let photo = put(dir.path(), "files/DCIM/p.heic", [7; 20]);
 
         assert!(read_at_most(&photo, 19, 10).unwrap().is_none());
         assert_eq!(*read_at_most(&photo, 20, 10).unwrap().unwrap(), [7; 20]);

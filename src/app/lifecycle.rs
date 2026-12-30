@@ -61,8 +61,7 @@ pub(crate) struct OneWindow {
     held: Option<windows_sys::Win32::Foundation::HANDLE>,
     /// Kept open only to hold its lock.
     #[cfg(not(windows))]
-    #[allow(dead_code)]
-    held: Option<fs::File>,
+    _lock: Option<fs::File>,
 }
 
 impl OneWindow {
@@ -104,19 +103,23 @@ impl OneWindow {
             .write(true)
             .open(&path)
         else {
-            return Some(OneWindow { held: None });
+            return Some(OneWindow { _lock: None });
         };
         match file.try_lock() {
-            Ok(()) => Some(OneWindow { held: Some(file) }),
+            Ok(()) => Some(OneWindow { _lock: Some(file) }),
             Err(fs::TryLockError::WouldBlock) => None,
-            Err(fs::TryLockError::Error(_)) => Some(OneWindow { held: None }),
+            Err(fs::TryLockError::Error(_)) => Some(OneWindow { _lock: None }),
         }
     }
 
     /// True when this window holds the claim, not only runs because the system could not tell.
     #[cfg(test)]
     fn holds(&self) -> bool {
-        self.held.is_some()
+        #[cfg(windows)]
+        let held = self.held.is_some();
+        #[cfg(not(windows))]
+        let held = self._lock.is_some();
+        held
     }
 }
 

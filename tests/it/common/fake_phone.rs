@@ -1218,9 +1218,7 @@ impl Device for FakePhone {
     }
 
     fn shell_to_end(&self, line: &str) -> Result<String, String> {
-        let out = self.run(line);
-        self.after_line(line);
-        out
+        self.shell(line)
     }
 
     /// Answers only `content read` of a picture message part, ended as the backup asks.
@@ -1684,11 +1682,15 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         return publish(s, line);
     }
     if line.contains("echo DEL:") {
-        return line
+        let mut out: String = line
             .split("; ")
-            .filter(|step| step.starts_with("mv "))
+            .filter(|step| step.contains("echo DEL:") && step.contains("mv "))
             .filter_map(|step| delete_if_same(s, step))
             .collect();
+        if let Some((_, end)) = line.rsplit_once("echo ") {
+            out += &format!("{}\n", end.trim());
+        }
+        return out;
     }
     if line == "ls /storage; echo __pb_end=$?" {
         let cards: BTreeSet<&str> = s
@@ -1772,7 +1774,7 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     }
 }
 
-/// `text` without its last line.
+/// `text` without its last line; a final newline ends that line rather than starting an empty one.
 fn without_last_line(text: &str) -> String {
     let body = text.strip_suffix('\n').unwrap_or(text);
     match body.rfind('\n') {
@@ -1887,7 +1889,8 @@ fn publish(s: &mut State, line: &str) -> String {
 /// Returns what the step prints.
 fn delete_if_same(s: &mut State, step: &str) -> Option<String> {
     let w = words(step);
-    let (path, aside) = (w.get(1)?.clone(), w.get(2)?.clone());
+    let mv = w.iter().position(|word| word == "mv")?;
+    let (path, aside) = (w.get(mv + 1)?.clone(), w.get(mv + 2)?.clone());
     let (_, after) = step.split_once("= '")?;
     let (sum, _) = after.split_once('\'')?;
     let (_, n) = step.split_once("echo DEL:")?;

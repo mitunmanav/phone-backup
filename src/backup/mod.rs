@@ -41,8 +41,8 @@ pub(crate) use checksums::{
     card_names_damage_note, load_names_counted, load_renamed_counted, renamed_damage_note,
     save_names, update_sums_with,
 };
-pub(crate) use checksums::{load_sum_file, read_inside, sign_sums};
-pub(crate) use data::{SavedFile, saved_attachments};
+pub(crate) use checksums::{load_sum_file, load_sum_file_inside, read_inside, sign_sums};
+pub(crate) use data::{SavedFile, saved_attachments, saved_attachments_inside};
 pub use data::{keep_data, sums_lost};
 pub(crate) use local::phone_sums;
 pub use mtp::{mtp_backup, mtp_backup_answers, mtp_folders};
@@ -61,10 +61,12 @@ pub use {
     listing::fuzz_listing,
 };
 
-use crate::disk::Bytes;
+use crate::disk::{BackupLock, Bytes, lock_backup};
+use crate::job::{FolderQuestion, JobError, Msg};
+use crate::password::locked;
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// What a backup did with one kind of personal data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -341,7 +343,80 @@ pub(crate) fn is_junk(path: &str) -> bool {
         || (path.contains("/Android/data/") && path.contains("/cache/"))
         || (path.contains("/WhatsApp/Media/") && path.contains("/WhatsApp Stickers/"))
         // Phone Backup's own ID file, which a restore must never put on another phone.
-        || path.ends_with(&format!("/{}", tag::ON_PHONE))
+        || path
+            .rsplit_once('/')
+            .is_some_and(|(_, name)| name == tag::ON_PHONE)
+}
+
+/// What identifies the phone whose backup folder is chosen: its serial or MTP location, model,
+/// Android ID (none in File transfer mode) and ID file.
+pub(crate) struct FolderPhone<'a> {
+    pub(crate) key: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) mtp: bool,
+    pub(crate) android_id: Option<&'a str>,
+    pub(crate) on_phone: Option<&'a str>,
+}
+
+/// Filters this job's folder `answers` to this phone's, picks its backup folder in `dest` (named
+/// after `name`), and reports a question when the folder is in doubt. Returns the chosen folder
+/// and whether an answer about this phone declined a folder.
+pub(crate) fn choose_folder(
+    dest: &Path,
+    name: &str,
+    phone: &FolderPhone<'_>,
+    shared: bool,
+    answers: &[tag::FolderAnswer],
+    report: &dyn Fn(Msg),
+) -> Result<(tag::Folder, bool), String> {
+    let answers: Vec<(PathBuf, bool)> = answers
+        .iter()
+        .filter(|a| {
+            a.phone == phone.key
+                && a.model == phone.model
+                && a.android_id.as_deref() == phone.android_id
+                && a.phone_id.as_deref() == phone.on_phone
+        })
+        .map(|a| (a.folder.clone(), a.yes))
+        .collect();
+    let chosen = match tag::choose(
+        dest,
+        name,
+        phone.model,
+        phone.on_phone,
+        phone.android_id,
+        shared,
+        &answers,
+    )? {
+        tag::Chosen::Folder(folder) => folder,
+        tag::Chosen::Ask(folder) => {
+            report(Msg::AskFolder(FolderQuestion {
+                phone: phone.key.to_string(),
+                model: phone.model.to_string(),
+                mtp: phone.mtp,
+                android_id: phone.android_id.map(str::to_string),
+                phone_id: phone.on_phone.map(str::to_string),
+                folder: folder.clone(),
+                last_backup: tag::last_backup(&folder),
+            }));
+            return Err(JobError::AskFolder.into());
+        }
+    };
+    let declined = answers.iter().any(|(_, yes)| !yes);
+    Ok((chosen, declined))
+}
+
+/// Checks the backup folder `root` is not locked for a password, then locks it for this run. The
+/// returned guard must stay in the caller's outer scope so the folder stays locked until the run
+/// ends.
+pub(crate) fn lock_folder(root: &Path, report: &dyn Fn(Msg)) -> Result<BackupLock, String> {
+    if locked(root) {
+        report(Msg::Locked(root.to_path_buf()));
+        return Err(JobError::Locked.into());
+    }
+    // Held to the end of the run, before anything here is cleaned up or written: another
+    // computer's unfinished copies are not this run's to remove.
+    lock_backup(root)
 }
 
 #[cfg(test)]

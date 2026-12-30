@@ -12,11 +12,12 @@
 //! list while locked takes its old signature away rather than leave one that no longer
 //! matches; no job does that (a backup asks for the password first).
 
-use crate::disk::{BackupRel, BackupRoot, delete, write_whole};
+use crate::disk::{BackupRel, BackupRoot, Inside, delete, write_whole};
 use crate::password::crypt::{self, Key};
 use crate::password::lock::{has_password, hex, key, signs_lists, unhex};
 use std::collections::BTreeMap;
 use std::io;
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
@@ -97,6 +98,20 @@ pub(crate) fn check_list(root: &Path, name: &str, bytes: &[u8]) -> ListCheck {
         return ListCheck::Unsigned;
     }
     let sigs = read_sigs(root).remove(name);
+    check_sigs(root, sigs, name, bytes)
+}
+
+/// [`check_list`], reading the signatures through `inside`: never through a link or junction.
+pub(crate) fn check_list_inside(inside: &Inside<'_>, name: &str, bytes: &[u8]) -> ListCheck {
+    let root = inside.root();
+    if !has_password(root) {
+        return ListCheck::Unsigned;
+    }
+    let sigs = read_sigs_inside(inside).remove(name);
+    check_sigs(root, sigs, name, bytes)
+}
+
+fn check_sigs(root: &Path, sigs: Option<Vec<String>>, name: &str, bytes: &[u8]) -> ListCheck {
     if sigs.is_none() && !signs_lists(root) {
         return ListCheck::Unsigned;
     }
@@ -138,8 +153,25 @@ fn try_read_sigs(root: &Path) -> io::Result<BTreeMap<String, Vec<String>>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
+    Ok(parse_sigs(&text))
+}
+
+/// [`try_read_sigs`], the file opened through `inside`: never through a link or junction.
+fn try_read_sigs_inside(inside: &Inside<'_>) -> io::Result<BTreeMap<String, Vec<String>>> {
+    let mut text = Vec::new();
+    match inside.open(&inside.root().at(&BackupRel::fixed(SIGNED_LISTS))) {
+        Ok(mut file) => {
+            file.read_to_end(&mut text)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(parse_sigs(&text))
+}
+
+fn parse_sigs(text: &[u8]) -> BTreeMap<String, Vec<String>> {
     let mut sigs: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    for line in String::from_utf8_lossy(&text).lines() {
+    for line in String::from_utf8_lossy(text).lines() {
         let Some((sig, name)) = line.split_once("  ") else {
             continue;
         };
@@ -149,12 +181,17 @@ fn try_read_sigs(root: &Path) -> io::Result<BTreeMap<String, Vec<String>>> {
                 .push(sig.to_string());
         }
     }
-    Ok(sigs)
+    sigs
 }
 
 /// [`try_read_sigs`], for checks that fail closed rather than report a read error.
 fn read_sigs(root: &Path) -> BTreeMap<String, Vec<String>> {
     try_read_sigs(root).unwrap_or_default()
+}
+
+/// [`try_read_sigs_inside`], for checks that fail closed rather than report a read error.
+fn read_sigs_inside(inside: &Inside<'_>) -> BTreeMap<String, Vec<String>> {
+    try_read_sigs_inside(inside).unwrap_or_default()
 }
 
 /// Saves `sigs` whole, or removes the file when there are none.

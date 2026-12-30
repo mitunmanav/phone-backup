@@ -70,6 +70,13 @@ pub fn plain_path(path: &Path) -> PathBuf {
     }
 }
 
+/// `path` inside a backup without `.pbenc`: the file's own name.
+pub(crate) fn plain_rel(path: &str) -> &str {
+    path.strip_suffix(crypt::EXT)
+        .and_then(|p| p.strip_suffix('.'))
+        .unwrap_or(path)
+}
+
 /// Where the copy of `path` is kept: `path` itself, or its sealed copy. None when neither is.
 pub fn stored(path: &Path) -> Option<PathBuf> {
     if path.exists() {
@@ -89,7 +96,7 @@ pub fn stored(path: &Path) -> Option<PathBuf> {
 ///
 /// ```compile_fail
 /// let key = phone_backup::password::crypt::Key::random();
-/// let sealed = phone_backup::password::crypt::encrypt_bytes(&key, b"messages");
+/// let sealed = phone_backup::password::crypt::encrypt_bytes(&key, "files/a.jpg", b"messages");
 /// ```
 pub struct Sealing(());
 
@@ -283,7 +290,10 @@ impl StoredFile {
 
     /// [`copy_plain`] of this file to `dst`.
     pub fn copy_to(&self, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
-        copy_with(self, dst, seal, false, false, &|| false).map(|c| c.at)
+        copy_with(self, dst, seal, false, false, &|| false, |at| {
+            fs::File::open(at)
+        })
+        .map(|c| c.at)
     }
 }
 
@@ -332,21 +342,10 @@ pub fn same_contents(a: &StoredFile, b: &StoredFile) -> bool {
     {
         return false;
     }
-    let (Ok(mut a), Ok(mut b)) = (a.open(), b.open()) else {
+    let (Ok(a), Ok(b)) = (a.open(), b.open()) else {
         return false;
     };
-    let (mut ba, mut bb) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    loop {
-        let Ok(n) = a.read(&mut ba) else {
-            return false;
-        };
-        if n == 0 {
-            return b.read(&mut bb[..1]).is_ok_and(|m| m == 0);
-        }
-        if b.read_exact(&mut bb[..n]).is_err() || ba[..n] != bb[..n] {
-            return false;
-        }
-    }
+    disk::same_bytes(a, b)
 }
 
 /// The sum `checksums.sha256` lists for the file at `path` when it is the sum of the file's
@@ -370,6 +369,25 @@ pub(crate) fn own_sum_until(
     listed: Option<&str>,
     stop: &dyn Fn() -> bool,
 ) -> Option<String> {
+    own_sum_with(path, listed, stop, |at| fs::File::open(at))
+}
+
+/// [`own_sum_until`], opening the backup's file through `inside`, never through a link.
+pub(crate) fn own_sum_inside_until(
+    inside: &crate::disk::Inside,
+    path: &Path,
+    listed: Option<&str>,
+    stop: &dyn Fn() -> bool,
+) -> Option<String> {
+    own_sum_with(path, listed, stop, |at| inside.open(at))
+}
+
+fn own_sum_with(
+    path: &Path,
+    listed: Option<&str>,
+    stop: &dyn Fn() -> bool,
+    open: impl FnOnce(&Path) -> io::Result<fs::File>,
+) -> Option<String> {
     let listed = listed?;
     let stored = StoredFile::at(path);
     let Some((at, home)) = stored.sealed_home() else {
@@ -378,7 +396,7 @@ pub(crate) fn own_sum_until(
     let (key, place) = key_and_place(home).ok()?;
     let mut sealed = Tee::new(
         BufReader::new(Stopping {
-            inner: fs::File::open(at).ok()?,
+            inner: open(at).ok()?,
             stop,
         }),
         true,
@@ -619,7 +637,15 @@ fn read_file_from(
 
 /// `read_file` as text, or None when it cannot be read. Wiped from memory when dropped.
 pub fn read_text(path: &Path) -> Option<Zeroizing<String>> {
-    let mut bytes = read_file(path).ok()?;
+    text_of(read_file(path).ok()?)
+}
+
+/// [`read_text`], the file opened through `inside`: never through a link or junction.
+pub fn read_text_inside(inside: &disk::Inside<'_>, path: &Path) -> Option<Zeroizing<String>> {
+    text_of(read_file_inside(inside, path).ok()?)
+}
+
+fn text_of(mut bytes: Zeroizing<Vec<u8>>) -> Option<Zeroizing<String>> {
     match String::from_utf8(std::mem::take(&mut *bytes)) {
         Ok(text) => Some(Zeroizing::new(text)),
         Err(e) => {
@@ -655,7 +681,19 @@ pub fn plain_sha256(path: &Path) -> io::Result<[u8; 32]> {
 
 /// [`plain_sha256`] of a plain file, ending early once `stop` says to.
 pub(crate) fn plain_sha256_until(path: &Path, stop: &dyn Fn() -> bool) -> io::Result<[u8; 32]> {
-    let file = fs::File::open(path)?;
+    sha256_opened(fs::File::open(path)?, stop)
+}
+
+/// [`plain_sha256_until`], opening the file through `inside`, never through a link.
+pub(crate) fn plain_sha256_inside_until(
+    inside: &crate::disk::Inside,
+    path: &Path,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<[u8; 32]> {
+    sha256_opened(inside.open(path)?, stop)
+}
+
+fn sha256_opened(file: fs::File, stop: &dyn Fn() -> bool) -> io::Result<[u8; 32]> {
     let mut r = BufReader::with_capacity(1 << 18, Stopping { inner: file, stop });
     let mut h = Hasher(sha2::Digest::new());
     io::copy(&mut r, &mut h)?;
@@ -754,13 +792,18 @@ pub(crate) struct Copied {
 /// are read a chunk at a time, so a large video is never held in memory. Returns where the copy is.
 pub fn copy_plain(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<PathBuf> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, false, false, &|| false).map(|c| c.at)
+    copy_with(&src, dst, seal, false, false, &|| false, |at| {
+        fs::File::open(at)
+    })
+    .map(|c| c.at)
 }
 
 /// [`copy_plain`] that also hashes what it reads and writes, in the same pass.
 pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> io::Result<Copied> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, seal, true, true, &|| false)
+    copy_with(&src, dst, seal, true, true, &|| false, |at| {
+        fs::File::open(at)
+    })
 }
 
 /// [`copy_plain`] that also hashes what it reads, in the same pass, and returns that SHA-256:
@@ -771,7 +814,18 @@ pub(crate) fn copy_read_hashed(
     stop: &dyn Fn() -> bool,
 ) -> io::Result<String> {
     let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
-    copy_with(&src, dst, None, true, false, stop).map(|c| c.source_sum)
+    copy_with(&src, dst, None, true, false, stop, |at| fs::File::open(at)).map(|c| c.source_sum)
+}
+
+/// [`copy_read_hashed`], opening the source through `inside`, never through a link.
+pub(crate) fn copy_read_hashed_inside(
+    src: &Path,
+    dst: &Path,
+    inside: &crate::disk::Inside,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<String> {
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, None, true, false, stop, |at| inside.open(at)).map(|c| c.source_sum)
 }
 
 /// [`copy_plain`] of the stored file `src`, hashing what it reads with `hash_source` and what it
@@ -784,13 +838,14 @@ fn copy_with(
     hash_source: bool,
     hash_copy: bool,
     stop: &dyn Fn() -> bool,
+    open: impl FnOnce(&Path) -> io::Result<fs::File>,
 ) -> io::Result<Copied> {
     let at = src.path();
     let target = match seal {
         Some(_) => crypt::sealed_path(dst),
         None => dst.to_path_buf(),
     };
-    let source = fs::File::open(at)?;
+    let source = open(at)?;
     let when = source.metadata()?.modified().ok();
     let mut staged = Staged::new(&target)?;
     let mut r = Tee::new(

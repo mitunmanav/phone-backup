@@ -43,7 +43,7 @@ private const val TIME_LIMIT = "time_limit"
 
 /** Answers the PC over a loopback socket that adb forwards. See docs/android-design.md section 3. */
 class BridgeService : Service() {
-    /** The token, the proof and the connection each start from the PC changes. */
+    /** The token, the proof, the note and the connection each start from the PC changes. */
     private val starts = Starts()
     /** The listening socket, closed when Android says time is up. */
     @Volatile private var server: ServerSocket? = null
@@ -71,7 +71,7 @@ class BridgeService : Service() {
             server?.close()
         } catch (_: IOException) {
         }
-        note(TIME_LIMIT)
+        note(TIME_LIMIT, starts.note)
         stopSelf()
     }
 
@@ -83,16 +83,25 @@ class BridgeService : Service() {
         } catch (_: IllegalStateException) {
             // Android 12 and later refuse after the day's time is used up, until the helper is
             // opened on the phone. Said to the PC through the note, not by ending the helper.
-            note(TIME_LIMIT)
+            note(TIME_LIMIT, intent?.getStringExtra("note"))
             stopSelf()
             return START_NOT_STICKY
         }
         // Made by the app, so the PC's `adb push` of message attachments lands in a folder it can read.
         getExternalFilesDir("in")
-        when (starts.start(intent?.getStringExtra("token"), intent?.getStringExtra("proof"))) {
+        when (
+            starts.start(
+                intent?.getStringExtra("token"),
+                intent?.getStringExtra("proof"),
+                intent?.getStringExtra("note"),
+            )
+        ) {
             Starts.Then.SERVE -> thread { serve() }
             Starts.Then.SERVING -> {}
-            Starts.Then.STOP -> stopSelf()
+            Starts.Then.STOP -> {
+                if (starts.isTimedOut) note(TIME_LIMIT, intent?.getStringExtra("note"))
+                stopSelf()
+            }
         }
         return START_NOT_STICKY
     }
@@ -116,16 +125,16 @@ class BridgeService : Service() {
     /** Where the PC reads why the helper is not listening; it asks only when hello gets no answer. */
     private fun stateFile() = getExternalFilesDir(null)?.let { File(it, "state") }
 
-    private fun note(why: String) {
+    private fun note(why: String, noteId: String?) {
         try {
-            stateFile()?.writeText("$why\n")
+            stateFile()?.writeText(noteLine(why, noteId))
         } catch (_: IOException) {
         }
     }
 
     private fun serve() {
         // A note from an earlier start must not explain this one.
-        stateFile()?.delete()
+        stateFile()?.let(::clearState)
         try {
             ServerSocket(PORT, 1, InetAddress.getByName("127.0.0.1")).use { listening ->
                 server = listening
@@ -144,7 +153,7 @@ class BridgeService : Service() {
             }
         } catch (_: BindException) {
             // Another app holds the port. Without this note the PC could only say "unlock the phone".
-            note("port_in_use")
+            note("port_in_use", starts.note)
         } catch (_: IOException) {
             // Closed after the PC's bye, or by Android: the PC starts the service again if it still needs it.
         } finally {
@@ -180,8 +189,12 @@ class BridgeService : Service() {
         val writer = socket.getOutputStream().bufferedWriter()
         val protocol = Protocol(androidPhone, starts.token, starts.proof) { message, flush -> writer.send(message, flush) }
         return protocol.connection(reader) {
-            socket.soTimeout = IDLE_MS
-            starts.greeted(socket)
+            if (starts.greeted(socket)) {
+                socket.soTimeout = IDLE_MS
+                true
+            } else {
+                false
+            }
         }
     }
 
@@ -353,23 +366,20 @@ class BridgeService : Service() {
     /** One raw contact in the phone's own (local) account, with every detail the PC sends. */
     private fun addContact(item: JSONObject): Boolean {
         val rows = contactRows(item) ?: return false
+        // A group the phone will not make leaves the contact out of it, not off the phone.
+        val values = contactValues(rows) { title ->
+            try { groupId(title) } catch (_: Exception) { null }
+        } ?: return false
         val ops = arrayListOf(
             ContentProviderOperation.newInsert(ContactsContract.RawContacts.CONTENT_URI)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_TYPE, null)
                 .withValue(ContactsContract.RawContacts.ACCOUNT_NAME, null)
                 .build(),
         )
-        for (row in rows) {
+        for (row in values) {
             val op = ContentProviderOperation.newInsert(ContactsContract.Data.CONTENT_URI)
                 .withValueBackReference(ContactsContract.Data.RAW_CONTACT_ID, 0)
-            val title = row[GROUP_TITLE] as? String
-            if (title != null) {
-                // A group the phone will not make leaves the contact out of it, not off the phone.
-                val group = try { groupId(title) } catch (_: Exception) { null } ?: continue
-                op.withValue("mimetype", GROUP_MIMETYPE).withValue("data1", group)
-            } else {
-                for ((key, value) in row) op.withValue(key, value)
-            }
+            for ((key, value) in row) op.withValue(key, value)
             ops += op.build()
         }
         contentResolver.applyBatch(ContactsContract.AUTHORITY, ops)
@@ -435,13 +445,12 @@ class BridgeService : Service() {
     }
 
     private fun addEvent(item: JSONObject): Boolean {
-        val event = eventRow(item, TimeZone.getDefault().id) ?: return false
+        val reminders = eventReminders(item)
+        val event = eventRow(item, TimeZone.getDefault().id, reminders) ?: return false
         val values = event.toValues()
         values.put("calendar_id", restoredCalendar())
-        val added = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
-        if (!added.added()) return false
-        val id = added?.lastPathSegment ?: return true
-        for (reminder in eventReminders(item)) {
+        val id = contentResolver.insert(CalendarContract.Events.CONTENT_URI, values).addedId() ?: return false
+        for (reminder in reminders) {
             // A reminder the phone refuses leaves the event without it, not off the calendar.
             try {
                 contentResolver.insert(
@@ -486,9 +495,8 @@ class BridgeService : Service() {
                 put("sub_cs", 106)
             }
         }
-        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message)
-        if (!uri.added()) return false
-        val mid = uri!!.lastPathSegment ?: return false
+        val uri = contentResolver.insert(Telephony.Mms.CONTENT_URI, message) ?: return false
+        val mid = uri.addedId() ?: return false
         try {
             for (person in people) {
                 contentResolver.insert(Uri.parse("content://mms/$mid/addr"), ContentValues().apply {
@@ -529,9 +537,6 @@ class BridgeService : Service() {
         return true
     }
 
-    /** A row Android really added: a refused message write still answers, with row 0. */
-    private fun Uri?.added() = this != null && lastPathSegment.let { it != null && it != "0" }
-
     private fun label(pkg: String): String = try {
         packageManager.getApplicationLabel(packageManager.getApplicationInfo(pkg, 0)).toString()
     } catch (_: PackageManager.NameNotFoundException) {
@@ -541,10 +546,33 @@ class BridgeService : Service() {
     private val BuildConfigVersion: String
         get() = packageManager.getPackageInfo(packageName, 0).versionName ?: ""
 
-    private fun BufferedWriter.send(message: JSONObject, flush: Boolean = true) {
+    private fun BufferedWriter.send(message: JSONObject, flush: Boolean) {
         write(message.toString())
         newLine()
         if (flush) flush()
+    }
+}
+
+/** The row ID Android gave a real insert, or null for a null URI or a refusal (row 0). */
+internal fun Uri?.addedId(): String? = this?.lastPathSegment?.takeIf { lastPathSegmentAdded(it) }
+
+/** A row Android really added: a refused message write still answers, with row 0. */
+internal fun Uri?.added(): Boolean = addedId() != null
+
+/** Whether an insert's last path segment names a row rather than a refusal. */
+internal fun lastPathSegmentAdded(segment: String?): Boolean = segment != null && segment != "0"
+
+/** The line the state file holds: why the helper stopped, tagged with this start's note ID when known. */
+internal fun noteLine(why: String, noteId: String?): String =
+    if (noteId.isNullOrEmpty()) "$why\n" else "$why $noteId\n"
+
+/** Removes an earlier note, or empties it when it cannot be removed, so it cannot explain this start. */
+internal fun clearState(state: File) {
+    if (state.exists() && !state.delete()) {
+        try {
+            state.writeText("")
+        } catch (_: IOException) {
+        }
     }
 }
 

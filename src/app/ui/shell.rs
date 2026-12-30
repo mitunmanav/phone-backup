@@ -89,14 +89,18 @@ impl App {
         // Messages stay in memory only while they are on screen.
         self.reading = None;
         if matches!(tab, Tab::Restore | Tab::Tools) {
-            // The folder last looked in, which "Find another…" may have changed: going to another
-            // page and back must not lose it.
-            let folder = if self.scanned.as_os_str().is_empty() {
-                self.dest.clone()
-            } else {
-                self.scanned.clone()
-            };
-            self.scan(&folder);
+            if let Some(dir) = self.pending_scan.clone() {
+                self.scan_another(&dir);
+            } else if !(self.scanning && self.scan_err.is_some()) {
+                // The folder last looked in, which "Find another…" may have changed: going to
+                // another page and back must not lose it, nor drop an in-flight fallback rescan.
+                let folder = if self.scanned.as_os_str().is_empty() {
+                    self.dest.clone()
+                } else {
+                    self.scanned.clone()
+                };
+                self.scan(&folder);
+            }
         }
         if tab == Tab::Tools {
             self.scrcpy = tools::scrcpy_path();

@@ -2,6 +2,7 @@ package org.phonebackup.companion
 
 import android.content.Context
 import android.content.Intent
+import android.util.Log
 import java.security.MessageDigest
 
 /**
@@ -15,17 +16,25 @@ internal object ScreenKey {
     private const val KEY = "key"
 
     /** Keeps the key a start of the service brought, if it brought one. */
-    fun remember(context: Context, intent: Intent?) {
+    fun remember(context: Context, intent: Intent?): Boolean {
         val key = intent?.getStringExtra(KEY)
-        if (key.isNullOrEmpty()) return
+        if (key.isNullOrEmpty()) return true
         // Written at once: the screen may open after Android has ended this process.
-        context.getSharedPreferences(STORE, Context.MODE_PRIVATE).edit().putString(KEY, key).commit()
+        // On Android 6 a second commit on the same editor can say true without writing, so each
+        // try uses a fresh editor.
+        val prefs = context.getSharedPreferences(STORE, Context.MODE_PRIVATE)
+        if (commitOrRetry { prefs.edit().clear().putString(KEY, key).commit() }) return true
+        Log.w("PhoneBackup", "Could not save the screen key.")
+        return false
     }
 
     /** Whether `intent` was sent by the PC: it carries the key the service was last given. */
     fun sentByPc(context: Context, intent: Intent?): Boolean =
         keyMatches(intent?.getStringExtra(KEY), context.getSharedPreferences(STORE, Context.MODE_PRIVATE).getString(KEY, null))
 }
+
+/** Runs `commit` once more when the first save fails. */
+internal fun commitOrRetry(commit: () -> Boolean): Boolean = commit() || commit()
 
 /** Whether `sent` is the `expected` key. With no key given yet, nothing matches. */
 internal fun keyMatches(sent: String?, expected: String?): Boolean {

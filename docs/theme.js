@@ -6,7 +6,10 @@
   const bg = { light: "#FFC997", dark: "#151A21" };
   let theme = "auto";
   let fades = 0;
-  try { theme = order.includes(localStorage.getItem("theme")) ? localStorage.getItem("theme") : "auto"; } catch {}
+  try {
+    const saved = localStorage.getItem("theme");
+    if (order.includes(saved)) theme = saved;
+  } catch {}
 
   function apply() {
     if (theme === "auto") root.removeAttribute("data-theme"); else root.dataset.theme = theme;

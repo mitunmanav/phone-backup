@@ -7,16 +7,21 @@ pub(crate) fn csv_field(s: &str) -> String {
     // A leading ' stops spreadsheets running a phone's text as a formula; Excel hides it.
     // Spaces and line breaks before the formula do not stop a spreadsheet from running it.
     const FORMULA: [char; 8] = ['=', '+', '-', '@', '|', '%', '\t', '\r'];
-    let s = &if s.starts_with(FORMULA) || s.starts_with('\n') || s.trim_start().starts_with(FORMULA)
-    {
+    let formula =
+        s.starts_with(FORMULA) || s.starts_with('\n') || s.trim_start().starts_with(FORMULA);
+    let quoted = s.contains([',', '"', '\n', '\r']);
+    if !formula && !quoted {
+        return s.to_string();
+    }
+    let field = if formula {
         format!("'{s}")
     } else {
         s.to_string()
     };
-    if s.contains([',', '"', '\n', '\r']) {
-        format!("\"{}\"", s.replace('"', "\"\""))
+    if quoted {
+        format!("\"{}\"", field.replace('"', "\"\""))
     } else {
-        s.to_string()
+        field
     }
 }
 

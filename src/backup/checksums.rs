@@ -4,7 +4,7 @@ use crate::backup::local::{Disk, HISTORY};
 use crate::disk::{self, BackupRel, BackupRoot, walk, write_whole};
 use crate::job::{Msg, par_map, par_map_on, stopped};
 use crate::library::{HistoryCheck, verify_history};
-use crate::password::{ListCheck, check_list, crypt::Key, sign_missing};
+use crate::password::{ListCheck, check_list, check_list_inside, crypt::Key, sign_missing};
 use crate::store::{StoredFile, plain_path};
 use crate::tools::MERGED;
 use crate::words::{count, files, were};
@@ -221,8 +221,6 @@ pub(crate) fn card_names_damage_note(bad: usize) -> Option<String> {
     })
 }
 
-/// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
-/// list that is there but cannot be read is never taken for an empty one and written over.
 /// Where the list named `list` ([`RENAMED`] or [`CARD_NAMES`]) is in the backup `root`.
 fn list_at(root: &Path, list: &str) -> io::Result<PathBuf> {
     let name = BackupRel::new(list).ok_or_else(|| {
@@ -234,8 +232,17 @@ fn list_at(root: &Path, list: &str) -> io::Result<PathBuf> {
     Ok(root.at(&name))
 }
 
+/// The text of `path`, or "" when there is no such file. Any other error is passed on, so a
+/// list that is there but cannot be read is never taken for an empty one and written over.
 fn read_or_empty(path: &Path) -> io::Result<String> {
-    match fs::read_to_string(path) {
+    read_or_empty_with(path, &|p| fs::read_to_string(p))
+}
+
+fn read_or_empty_with(
+    path: &Path,
+    read: &dyn Fn(&Path) -> io::Result<String>,
+) -> io::Result<String> {
+    match read(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
         other => other.map_err(|e| io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
     }
@@ -275,6 +282,18 @@ pub const CHECKSUMS: &str = "checksums.sha256";
 /// is written back or a check: those read them with [`load_sums`].
 pub fn read_sums(root: &Path) -> BTreeMap<BackupRel, String> {
     load_sums(root).unwrap_or_default()
+}
+
+/// The sums a run just saved, or when they were not saved, for its record only, the best effort
+/// read of `root`. A run's own sums are borrowed, never copied: a big backup's are tens of MB.
+pub(crate) fn saved_or_read<'a>(
+    saved: &'a Option<BTreeMap<BackupRel, String>>,
+    root: &Path,
+) -> std::borrow::Cow<'a, BTreeMap<BackupRel, String>> {
+    match saved {
+        Some(sums) => std::borrow::Cow::Borrowed(sums),
+        None => std::borrow::Cow::Owned(read_sums(root)),
+    }
 }
 
 /// [`read_sums`], or why the file could not be read. A backup without one has no sums yet.
@@ -358,6 +377,21 @@ pub(crate) fn load_sum_file(root: &Path) -> io::Result<SumFile> {
     let text = read_or_empty(&root.at(&BackupRel::fixed(CHECKSUMS)))?;
     Ok(SumFile {
         signed: check_list(root, CHECKSUMS, text.as_bytes()),
+        ..parse_sums(&text)
+    })
+}
+
+/// [`load_sum_file`], opening the checksum file and its signatures through `inside`: never
+/// through a link or junction.
+pub(crate) fn load_sum_file_inside(inside: &disk::Inside<'_>) -> io::Result<SumFile> {
+    let path = inside.root().at(&BackupRel::fixed(CHECKSUMS));
+    let text = read_or_empty_with(&path, &|p| {
+        let mut text = String::new();
+        inside.open(p)?.read_to_string(&mut text)?;
+        Ok(text)
+    })?;
+    Ok(SumFile {
+        signed: check_list_inside(inside, CHECKSUMS, text.as_bytes()),
         ..parse_sums(&text)
     })
 }
@@ -791,7 +825,7 @@ pub(crate) fn hasher_adds() -> usize {
 /// it is still in memory and the copy does not wait for it. Stop does not end it: every file
 /// queued has arrived on this computer and needs its sum.
 pub(crate) struct Hasher {
-    tx: Option<std::sync::mpsc::Sender<PathBuf>>,
+    tx: std::sync::mpsc::Sender<PathBuf>,
     workers: Vec<std::thread::JoinHandle<Vec<(PathBuf, String)>>>,
 }
 
@@ -815,25 +849,21 @@ impl Hasher {
                 })
             })
             .collect();
-        Hasher {
-            tx: Some(tx),
-            workers,
-        }
+        Hasher { tx, workers }
     }
 
     /// Queues a file that has arrived whole.
     pub(crate) fn add(&self, path: PathBuf) {
         #[cfg(test)]
         HASHER_ADDS.set(HASHER_ADDS.get() + 1);
-        if let Some(tx) = &self.tx {
-            let _ = tx.send(path);
-        }
+        let _ = self.tx.send(path);
     }
 
     /// Waits for the queued files and returns their sums.
-    pub(crate) fn finish(mut self) -> HashMap<PathBuf, String> {
-        drop(self.tx.take());
-        std::mem::take(&mut self.workers)
+    pub(crate) fn finish(self) -> HashMap<PathBuf, String> {
+        let Hasher { tx, workers } = self;
+        drop(tx);
+        workers
             .into_iter()
             .flat_map(|w| w.join().unwrap_or_default())
             .collect()
