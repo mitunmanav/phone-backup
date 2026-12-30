@@ -758,8 +758,10 @@ struct App {
     dupes: Option<(tools::Groups, Rows, Option<String>)>,
     /// Copies ticked for deleting; the first of each group starts unticked.
     ticked: HashSet<PathBuf>,
+    /// What the ticks come to, worked out again only when they change: the list can be long.
+    ticked_sum: DupesTicked,
     /// Files chosen to delete from the phone: (backup folder, files).
-    free_pick: Option<(PathBuf, HashSet<PathBuf>)>,
+    free_pick: Option<(PathBuf, Arc<HashSet<PathBuf>>)>,
     /// A delete waiting for the user's yes.
     confirm: Option<Confirm>,
     scrcpy: Option<PathBuf>,
@@ -1186,6 +1188,7 @@ impl App {
             merged_asked: 0,
             dupes: None,
             ticked: HashSet::new(),
+            ticked_sum: DupesTicked::default(),
             free_pick: None,
             confirm: None,
             scrcpy: None,

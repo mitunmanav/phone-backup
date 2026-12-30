@@ -1458,7 +1458,7 @@ impl App {
             && let Some(Ok(list)) = p.files
         {
             if p.delete {
-                self.free_pick = Some((p.folder, p.chosen.into_set()));
+                self.free_pick = Some((p.folder, Arc::new(p.chosen.into_set())));
                 return;
             }
             // All or none ticked: the backup goes by type, folder and size again.
@@ -2822,7 +2822,7 @@ mod tests {
         app.only = Some((root.clone(), Arc::new(gone.clone()), 2));
         assert!(ticked_once_listed(&mut app, &root, false).is_empty());
 
-        app.free_pick = Some((root.clone(), gone));
+        app.free_pick = Some((root.clone(), Arc::new(gone)));
         assert!(ticked_once_listed(&mut app, &root, true).is_empty());
     }
 

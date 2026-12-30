@@ -173,7 +173,10 @@ impl App {
                     ],
                 ], None);
                 self.tool_msg = Some(("contacts", Ok("Merged 1,284 contacts into 1,190, saved as contacts-merged.vcf next to contacts.vcf. The original is unchanged.".into())));
-                self.free_pick = Some((self.backups[0].path.clone(), [root.join("x")].into()));
+                self.free_pick = Some((
+                    self.backups[0].path.clone(),
+                    Arc::new([root.join("x")].into()),
+                ));
             }
             Fixture::Empty => {
                 self.phones = Some(Vec::new());

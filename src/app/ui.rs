@@ -29,6 +29,7 @@ pub(crate) use restore_preview::{lines_kept, narrows};
 pub(crate) use shell::side_page;
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};
+pub(crate) use tools_page::DupesTicked;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use tools_page::TOOL_COUNT;
 pub(crate) use widgets::*;
