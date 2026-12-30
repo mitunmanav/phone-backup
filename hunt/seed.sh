@@ -4,17 +4,12 @@
 content insert --uri content://sms --bind address:s:+15550001 --bind body:s:probe --bind type:i:1 --bind date:l:1000 2>&1
 echo "probe: $(content query --uri content://sms 2>&1 | tail -1)"
 stop; sleep 3
-T=""
-for d in /data/user_de/0/com.android.providers.telephony /data/data/com.android.providers.telephony; do
-  [ -f $d/databases/mmssms.db ] || continue
-  n=$(sqlite3 $d/databases/mmssms.db "SELECT count(*) FROM sms")
-  echo "$d holds $n texts"
-  [ "$n" = 1 ] && T=$d
-done
-[ -n "$T" ] || { ls -d /data/user_de/0/com.android.prov* /data/data/com.android.prov*; echo "no list of texts found"; start; exit 1; }
+# Android 7 and later keep the readable messages in the folder that opens with the first unlock.
+T=/data/data/com.android.providers.telephony
+[ -f $T/databases/mmssms.db ] || { echo "no list of texts found"; start; exit 1; }
 DB=$T/databases/mmssms.db
-sqlite3 -line $DB "SELECT * FROM sms"
-S=$(sqlite3 $DB "SELECT sub_id FROM sms LIMIT 1"); echo "sub_id $S"
+echo "SIMs: $(sqlite3 /data/user_de/0/com.android.providers.telephony/databases/telephony.db 'SELECT _id,sim_id FROM siminfo' 2>&1 | tr '\n' ' ')"
+S="CASE i%2 WHEN 0 THEN 1 ELSE -1 END"
 for t in $(sqlite3 $DB "SELECT name FROM sqlite_master WHERE type='trigger'"); do sqlite3 $DB "DROP TRIGGER $t"; done
 sqlite3 $DB "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<60000) INSERT INTO sms(address,date,read,type,body,thread_id,sub_id) SELECT '+1555'||(1000+i%500), 1500000000000+i*3600000, 1, 1+(i%2), 'Text number '||i||' '||hex(randomblob(40)), 1+(i%500), $S FROM n;"
 mkdir -p $T/app_parts
