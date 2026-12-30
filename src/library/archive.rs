@@ -2642,6 +2642,51 @@ mod tests {
         }
     }
 
+    /// The files' own headers are wiped one at a time, which the zip's list does not show: also
+    /// a folder's, a skipped password file's, and the last file's, met when all others are
+    /// unpacked.
+    #[test]
+    fn a_file_whose_own_header_is_damaged_refuses_the_archive_and_leaves_nothing() {
+        for pw in [None, Some("pw")] {
+            let out = tempfile::tempdir().unwrap();
+            let zip = out.path().join("Pixel.zip");
+            let names = ["files/DCIM/", "files/a.jpg", LOCK, "files/b.jpg"];
+            zip_with(&zip, &names.map(|name| (name, pw)));
+            let whole = fs::read(&zip).unwrap();
+            for (name, start) in names.iter().zip(own_headers(&whole)) {
+                let mut bytes = whole.clone();
+                bytes[start..start + 30].fill(0);
+                fs::write(&zip, bytes).unwrap();
+
+                let err = open_archive(&zip, out.path(), pw, &|_| {}, &|| false)
+                    .err()
+                    .unwrap();
+
+                assert_eq!(err, DAMAGED_OR_UNKNOWN, "{name}");
+                assert_eq!(left_beside_zip(out.path()), Vec::<String>::new(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zip_whose_list_points_outside_it_is_refused_and_leaves_nothing() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        zip_with(&zip, &[("files/a.jpg", None), ("files/b.jpg", None)]);
+        let mut bytes = fs::read(&zip).unwrap();
+        let last = bytes.windows(4).rposition(|w| w == [0x50, 0x4b, 1, 2]);
+        let place = last.unwrap() + 42;
+        bytes[place..place + 4].copy_from_slice(&0x7f00_0000u32.to_le_bytes());
+        fs::write(&zip, bytes).unwrap();
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(err, DAMAGED_OR_UNKNOWN);
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
     #[test]
     fn a_hand_made_zip_of_a_card_alone_opens_by_its_phone_id_or_a_runs_record() {
         for mark in ["phone-tag.txt", "history/r1/run.json"] {
