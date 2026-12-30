@@ -83,6 +83,8 @@ struct State {
     claimed: BTreeMap<String, u64>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
+    /// Picture message parts read by a program on the phone (`content read`).
+    part_programs: usize,
     /// Times the helper app was started.
     helpers: usize,
     /// The helper app left on the phone: its versionCode, and whether it still has its
@@ -890,6 +892,21 @@ impl FakePhone {
         self.state().mms_programs
     }
 
+    /// The helper is an older one, which cannot read picture message parts.
+    pub fn helper_knows_no_parts(&self) {
+        self.personal().knows_no_parts = true;
+    }
+
+    /// The helper sends picture message part `id` with a byte changed on the way.
+    pub fn helper_damages_part(&self, id: usize) {
+        self.personal().damages_part = Some(id);
+    }
+
+    /// Picture message parts read by a program on the phone (`content read`), not the helper.
+    pub fn part_programs(&self) -> usize {
+        self.state().part_programs
+    }
+
     /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
     pub fn push_only(&self) {
         self.state().push_only = true;
@@ -1226,6 +1243,7 @@ impl Device for FakePhone {
         if self.state().gone {
             return Vec::new();
         }
+        self.state().part_programs += 1;
         let id = line
             .split("content://mms/part/")
             .nth(1)

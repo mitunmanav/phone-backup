@@ -2025,7 +2025,7 @@ fn save_personal(
                     })
                 };
                 let mms = dir.at(&BackupRel::fixed("mms"));
-                let att = mms_attachments(phone, &mms, rec, &text, &saving);
+                let att = mms_attachments(phone, helper.as_ref(), &mms, rec, &text, &saving);
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }

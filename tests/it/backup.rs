@@ -19,6 +19,7 @@ use phone_backup::phone::helper_version;
 use phone_backup::restore::saved_apps;
 use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -2462,6 +2463,57 @@ fn picture_message_senders_are_saved_byte_for_byte_alike_with_or_without_the_hel
 
     assert_eq!(with, without);
     assert_eq!((helped.mms_programs(), alone.mms_programs()), (2, 2 + 4));
+}
+
+/// The pictures a personal data backup of `phone` with three of them saves, by name.
+fn pictures_saved(phone: &FakePhone) -> BTreeMap<String, Vec<u8>> {
+    let long: Vec<u8> = (0..200_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    phone.add_picture_message("+919900054321", TIME, "The view", "IMG_0001.jpg", b"jpeg");
+    phone.add_picture_message("+919900054321", TIME + 1, "Again", "IMG_0002.jpg", &long);
+    phone.add_picture_message("+919900054321", TIME + 2, "Nothing", "IMG_0003.jpg", b"");
+    let dest = folder();
+    let s = adb_backup(phone, "Pixel", dest.path(), personal_only(), &quiet).unwrap();
+    assert!(
+        s.data.contains(&("Picture messages", Kept::Saved)),
+        "{:?}",
+        s.data
+    );
+    let entries = fs::read_dir(s.root.join("data/mms")).unwrap();
+    entries
+        .map(|e| e.unwrap())
+        .map(|e| {
+            let name = e.file_name().to_string_lossy().into_owned();
+            (name, fs::read(e.path()).unwrap())
+        })
+        .collect()
+}
+
+#[test]
+fn the_helper_sends_the_pictures_of_picture_messages_with_no_phone_program() {
+    let helped = FakePhone::with_helper();
+    let alone = FakePhone::new();
+
+    let (with, without) = (pictures_saved(&helped), pictures_saved(&alone));
+
+    assert_eq!(with, without);
+    assert!(with.len() >= 3, "{:?}", with.keys());
+    assert_eq!((helped.part_programs(), alone.part_programs()), (0, 3));
+}
+
+#[test]
+fn a_picture_the_helper_does_not_give_whole_is_read_on_the_phone() {
+    let older = FakePhone::with_helper();
+    older.helper_knows_no_parts();
+    let damaging = FakePhone::with_helper();
+    damaging.helper_damages_part(1);
+    let alone = FakePhone::new();
+
+    let want = pictures_saved(&alone);
+
+    assert_eq!(pictures_saved(&older), want);
+    assert_eq!(older.part_programs(), 3);
+    assert_eq!(pictures_saved(&damaging), want);
+    assert_eq!(damaging.part_programs(), 1);
 }
 
 #[test]

@@ -247,6 +247,8 @@ class BridgeService : Service() {
             return true
         }
 
+        override fun openPart(part: Long) = contentResolver.openInputStream(Uri.parse("content://mms/part/$part"))
+
         override fun isMessagesApp() = Telephony.Sms.getDefaultSmsPackage(this@BridgeService) == packageName
 
         override fun dropHalfAddedMms() {
