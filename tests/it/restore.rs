@@ -3588,11 +3588,12 @@ fn files_of_one_name_in_many_folders_go_back_by_push_alone() {
 fn the_phone_and_its_card_never_share_a_line_or_a_temporary_folder() {
     let dest = folder();
     let old = FakePhone::new();
-    for (i, dir) in ["/sdcard/Music", "/storage/1234-AB/Music", "/sdcard/music"]
+    for (i, dir) in ["/sdcard/Music", "/storage/1234-AB/Music", "/sdcard/Music 2"]
         .iter()
         .enumerate()
     {
-        // The last two folders differ from the first only by the storage and by a capital.
+        // The second folder differs from the first only by the storage. None differs only by a
+        // capital: a phone's storage takes two such names for one folder.
         old.put(&format!("{dir}/{i}.mp3"), format!("song {i}"));
     }
     let root = back_up(&old, dest.path());
