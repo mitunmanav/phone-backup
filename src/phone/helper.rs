@@ -1108,15 +1108,15 @@ pub struct Fuller {
 /// no row is lost and the others keep every detail. A row the helper gave that `old` lacks is
 /// one that arrived after `old` was read when it is dated after every row of `old` (by a `date`
 /// key); any other such row means the two disagree beyond hiding, and `old` alone is kept.
-pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
-    let as_old = |old: String| Fuller {
+pub fn fuller(old: &str, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
+    let as_old = |old: &str| Fuller {
         plain: old.lines().filter(|l| l.starts_with("Row: ")).count(),
-        text: old,
+        text: old.to_string(),
         json: None,
     };
     let Some(mut items) = items else {
         return Fuller {
-            text: old,
+            text: old.to_string(),
             json: None,
             plain: 0,
         };
@@ -1129,7 +1129,7 @@ pub fn fuller(old: String, keys: &[&str], items: Option<Vec<Value>>) -> Fuller {
             plain: 0,
         };
     }
-    let old_rows = crate::export::records(&old, keys);
+    let old_rows = crate::export::records(old, keys);
     let helper_rows = crate::export::records(&helper_text, keys);
     // A message or call that came in while the backup ran is newer than all `old` gave.
     let date_at = keys.iter().position(|k| *k == "date");
@@ -1335,7 +1335,7 @@ pub fn fuzz_helper(text: &str) {
     let items = list_all(&mut conn, "contacts").ok();
     for file in ["contacts.txt", "sms.txt", "call_log.txt", "calendar.txt"] {
         if let Some((_, keys)) = kind_of(file) {
-            let _ = fuller(old.to_string(), keys, items.clone());
+            let _ = fuller(old, keys, items.clone());
         }
     }
 }
@@ -1987,7 +1987,7 @@ mod tests {
         let one = "Row: 0 a=1\n";
 
         let saved: Vec<String> = [refused, none, one]
-            .map(|old| fuller(old.to_string(), &["a"], two.clone()).text)
+            .map(|old| fuller(old, &["a"], two.clone()).text)
             .into();
 
         assert_eq!(saved, [text; 3]);
@@ -1997,7 +1997,7 @@ mod tests {
     fn without_the_helper_the_old_text_is_kept() {
         let old = "Row: 0 a=1\n";
 
-        let saved = fuller(old.to_string(), &["a"], None);
+        let saved = fuller(old, &["a"], None);
 
         assert_eq!(
             saved,
@@ -2014,7 +2014,7 @@ mod tests {
         let old = "Row: 0 a=1\nRow: 1 a=2\n";
         let helper = items(json!([{"a":"2","b":"x"},{"a":"1","b":"y"}]));
 
-        let saved = fuller(old.to_string(), &["a"], helper);
+        let saved = fuller(old, &["a"], helper);
 
         assert_eq!(saved.text, "Row: 0 a=2\nRow: 1 a=1\n");
         assert_eq!(saved.plain, 0);
@@ -2025,7 +2025,7 @@ mod tests {
         let old = "Row: 0 a=1, c=NULL\nRow: 1 a=2, c=NULL\nRow: 2 a=1, c=NULL\n";
         let helper = items(json!([{"a":"1","c":"","b":"x"}]));
 
-        let saved = fuller(old.to_string(), &["a", "c"], helper);
+        let saved = fuller(old, &["a", "c"], helper);
 
         let json: Value = serde_json::from_str(&saved.json.unwrap()).unwrap();
         assert_eq!(
@@ -2062,7 +2062,7 @@ mod tests {
         let old = "Row: 0 a=1, c=NULL\nRow: 1 a=2, c=z\n";
         let helper = items(json!([{"a":"2","c":"z","b":"x"}]));
 
-        let saved = fuller(old.to_string(), &keys, helper);
+        let saved = fuller(old, &keys, helper);
 
         let json: Vec<Value> = serde_json::from_str(&saved.json.unwrap()).unwrap();
         let text_of_json = crate::export::rows(&text_rows(&json, &keys), &keys);
@@ -2081,7 +2081,7 @@ mod tests {
             {"date":"4","a":"w","b":"rich"}
         ]));
 
-        let saved = fuller(old.to_string(), &keys, helper);
+        let saved = fuller(old, &keys, helper);
 
         let json: Value = serde_json::from_str(&saved.json.unwrap()).unwrap();
         assert_eq!(
@@ -2104,7 +2104,7 @@ mod tests {
         let old = "Row: 0 date=5, a=x\nRow: 1 date=6, a=y\n";
         let helper = items(json!([{"date":"4","a":"q"}]));
 
-        let saved = fuller(old.to_string(), &keys, helper);
+        let saved = fuller(old, &keys, helper);
 
         assert_eq!((saved.text.as_str(), saved.json), (old, None));
     }
@@ -2114,7 +2114,7 @@ mod tests {
         let old = "Row: 0 a=1\nRow: 1 a=2\n";
         let helper = items(json!([{"a":"3"}]));
 
-        let saved = fuller(old.to_string(), &["a"], helper);
+        let saved = fuller(old, &["a"], helper);
 
         assert_eq!(
             (saved.text.as_str(), saved.json, saved.plain),
@@ -2435,7 +2435,7 @@ mod tests {
 
             // Android 6 does not let the shell add messages, so the seed's own may be missing.
             let seeded = old.contains("E2E hello, 日本");
-            let kept = fuller(old, &keys, Some(items)).text;
+            let kept = fuller(&old, &keys, Some(items)).text;
             assert_eq!(kept.contains("E2E hello, 日本"), seeded, "{kept}");
             assert!(kept.contains("E2E incoming"), "{kept}");
         }
@@ -2549,7 +2549,7 @@ mod tests {
                     .map(|_| {
                         let (old, given) = (old.clone(), given.to_vec());
                         let started = Instant::now();
-                        let saved = fuller(old, &keys, Some(given));
+                        let saved = fuller(&old, &keys, Some(given));
                         let took = started.elapsed().as_secs_f64() * 1e3;
                         assert_eq!(saved.plain, plain);
                         took
