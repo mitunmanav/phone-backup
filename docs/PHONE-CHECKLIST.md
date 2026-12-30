@@ -606,6 +606,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      file. Look for: the whole copies move into place, the short copy is not put in place and
      stays in the temp folder, and the other app's file is left as it was. The test sets this
      up on the phone directly.
+163. [auto: `many_small_folders_go_back_whole`] Restore a backup with over a hundred small folders,
+     some with quotes, spaces or a `$` in their names. Look for: every file is back in its own
+     folder with its own date, no `.phone-backup-restore-` folder is left, and a second restore
+     copies nothing.
 
 ## Release 2.1.3
 

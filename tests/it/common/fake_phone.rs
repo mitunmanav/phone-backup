@@ -110,6 +110,8 @@ struct State {
     on_move: BTreeMap<String, Vec<u8>>,
     /// Starts of shell lines whose answer loses its last line, as if cut short.
     cut_answers: Vec<String>,
+    /// Texts of shell lines whose answer loses its last line too.
+    cut_answers_to: Vec<String>,
     /// Folders `mkdir` made, empty or not.
     dirs: BTreeSet<String>,
     /// Folders where nothing can be made or saved.
@@ -999,6 +1001,11 @@ impl FakePhone {
         self.state().cut_answers.push(start.into());
     }
 
+    /// [`FakePhone::cut_answers`] for each shell line that holds `text`.
+    pub fn cut_answers_to(&self, text: &str) {
+        self.state().cut_answers_to.push(text.into());
+    }
+
     /// From now on, the phone says it has only `bytes` free, as a nearly full phone does.
     pub fn set_free(&self, bytes: u64) {
         self.state().free = Some(bytes);
@@ -1194,7 +1201,9 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         Ok(
-            match s.cut_answers.iter().any(|c| line.starts_with(c.as_str())) {
+            match s.cut_answers.iter().any(|c| line.starts_with(c.as_str()))
+                || s.cut_answers_to.iter().any(|c| line.contains(c.as_str()))
+            {
                 true => without_last_line(&said),
                 false => said,
             },
@@ -1359,8 +1368,8 @@ impl Device for FakePhone {
         self.arrive(locals, files)
     }
 
-    /// Takes the files the way a push takes them, one batch a call; a file it could not read
-    /// goes by push. A phone gone, or unplugged during the batch, halts every file of it.
+    /// Takes each file as one push takes it; a file it could not read goes by push. A phone gone,
+    /// or unplugged during a file, halts that one and every file after it.
     fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
         self.sending_starts();
         {
@@ -1372,19 +1381,25 @@ impl Device for FakePhone {
                 return Some(vec![Sent::Push; files.len()]);
             }
         }
-        let (mut how, mut arriving) = (Vec::new(), Vec::new());
+        let mut how = Vec::new();
         for file in files.iter_mut() {
-            let mut bytes = Vec::new();
-            match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
-                Ok(_) => {
-                    arriving.push((format!("{dir}{}", file.name), bytes, file.mtime));
-                    how.push(Sent::Done);
-                }
-                Err(_) => how.push(Sent::Push),
+            if how.last() == Some(&Sent::Halted) {
+                how.push(Sent::Halted);
+                continue;
             }
-        }
-        if !arriving.is_empty() && self.arrive(&[], arriving).is_err() {
-            how = vec![Sent::Halted; how.len()];
+            let mut bytes = Vec::new();
+            how.push(
+                match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
+                    Err(_) => Sent::Push,
+                    Ok(_) => {
+                        let to = format!("{dir}{}", file.name);
+                        match self.arrive(&[], vec![(to, bytes, file.mtime)]) {
+                            Ok(()) => Sent::Done,
+                            Err(_) => Sent::Halted,
+                        }
+                    }
+                },
+            );
         }
         Some(how)
     }
