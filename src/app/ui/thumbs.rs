@@ -2,6 +2,7 @@
 //! freeing the ones off screen.
 
 use super::picker::{Media, media};
+use super::previews::{Room, Turn};
 use crate::*;
 use image::imageops::FilterType;
 
@@ -15,17 +16,19 @@ pub(crate) fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBu
 
 /// An 80 px square preview of a picture, turned the way the camera held it.
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
-    picture(path, |img| square(&img, 80), Some(80))
+    picture(path, |img| square(&img, 80), Some(80), None)
 }
 
 /// A video tile's picture: the one Windows makes, as File Explorer shows it, 128 px square.
-/// None for a protected video, which Windows cannot read, and for anything but a video.
-pub(super) fn video_picture(path: &Path) -> Option<egui::ColorImage> {
+/// None for a protected video, which Windows cannot read, and for anything but a video. Windows is
+/// asked for one at a time and takes all of the `room`, as it does not say how much it needs.
+pub(super) fn video_picture(path: &Path, room: &Room) -> Option<egui::ColorImage> {
     // Sealed or not, asked here and not in store: Windows makes the picture from the file on
     // disk itself, so it has none for a sealed one.
     if store::is_sealed(path) || media(path) != Some(Media::Video) {
         return None;
     }
+    let _place = room.turn()?.place(MAX_PREVIEW_PIXELS)?;
     Some(color_image(square(&windows_preview(path, 256)?, 128)))
 }
 
@@ -271,9 +274,10 @@ unsafe fn bitmap_picture(
     }
 }
 
-/// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile.
-pub(super) fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
-    picture(path, |img| square(&img, 128), Some(112))
+/// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile. Waits for its place
+/// in `room`, which the tiles made side by side share.
+pub(super) fn tile_picture(path: &Path, room: &Room) -> Option<egui::ColorImage> {
+    picture(path, |img| square(&img, 128), Some(112), Some(room))
 }
 
 /// A picture to look at, at most 1600 px on its long side.
@@ -288,14 +292,17 @@ pub(super) fn large(path: &Path) -> Option<egui::ColorImage> {
             }
         },
         None,
+        None,
     )
 }
 
-/// The picture at `path`, sealed or not, made smaller by `shape` and turned upright.
+/// The picture at `path`, sealed or not, made smaller by `shape` and turned upright, in its place
+/// in `room` if there is one.
 fn picture(
     path: &Path,
     shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
     preview_min_side: Option<u32>,
+    room: Option<&Room>,
 ) -> Option<egui::ColorImage> {
     // Only pictures are opened: a video would be read whole for nothing. A picture is read
     // whole, opened when sealed, so one past 64 MiB has no preview.
@@ -307,24 +314,29 @@ fn picture(
     if !picture || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20) {
         return None;
     }
+    let turn = match room {
+        Some(room) => Some(room.turn()?),
+        None => None,
+    };
     let bytes = store::read_file(path).ok()?;
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
-    small_pictured(reader, shape, MAX_PREVIEW_PIXELS, preview_min_side)
+    small_pictured(reader, shape, MAX_PREVIEW_PIXELS, preview_min_side, turn)
 }
 
 /// Most pixels a preview decodes: a 100-megapixel photo is about 400 MB in memory, sealed or
 /// not, so a larger one is shown without a preview.
-const MAX_PREVIEW_PIXELS: u64 = 100_000_000;
+pub(super) const MAX_PREVIEW_PIXELS: u64 = 100_000_000;
 
 /// The picture `reader` holds, made smaller by `shape` and turned upright. `most` is the most
 /// pixels its header may give before any are made; the photo's own small preview is used first
 /// when one is there for a thumbnail at least `preview_min_side` px on its short side and shaped
-/// like the photo.
+/// like the photo. The picture is made in the place that `reading` gets it, if there is one.
 fn small_pictured<R: std::io::BufRead + std::io::Seek>(
     reader: image::ImageReader<R>,
     shape: impl FnOnce(image::DynamicImage) -> image::DynamicImage,
     most: u64,
     preview_min_side: Option<u32>,
+    reading: Option<Turn>,
 ) -> Option<egui::ColorImage> {
     use image::ImageDecoder;
     let reader = reader.with_guessed_format().ok()?;
@@ -343,13 +355,18 @@ fn small_pictured<R: std::io::BufRead + std::io::Seek>(
         }
         _ => None,
     };
-    let before = match preview {
-        Some(img) => img,
+    let (before, _place) = match preview {
+        Some(img) => (img, None),
         None => {
-            if u64::from(w) * u64::from(h) > most {
+            let pixels = u64::from(w) * u64::from(h);
+            if pixels > most {
                 return None;
             }
-            image::DynamicImage::from_decoder(decoder).ok()?
+            let place = match reading {
+                Some(turn) => Some(turn.place(pixels)?),
+                None => None,
+            };
+            (image::DynamicImage::from_decoder(decoder).ok()?, place)
         }
     };
     let mut img = shape(before);
@@ -538,10 +555,22 @@ mod tests {
         .save(&pic)
         .unwrap();
 
-        let tile = tile_picture(&pic).unwrap();
+        let tile = tile_picture(&pic, &Room::default()).unwrap();
 
         assert_eq!(tile.size, [128, 128]);
         assert!(tile.pixels.iter().all(|px| px.r() == 200));
+    }
+
+    #[test]
+    fn a_photo_is_not_decoded_once_the_picker_has_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pic = save(&dir, "photo.jpg", &solid_jpeg(640, 480, [20, 20, 220]));
+        let room = Room::default();
+        assert!(tile_picture(&pic, &room).is_some());
+
+        room.close();
+
+        assert!(tile_picture(&pic, &room).is_none());
     }
 
     #[test]
@@ -551,8 +580,8 @@ mod tests {
         image::RgbImage::new(120, 60).save(&pic).unwrap();
         let open = || image::ImageReader::open(&pic).unwrap();
 
-        assert!(small_pictured(open(), |i| i, 120 * 60, None).is_some());
-        assert!(small_pictured(open(), |i| i, 120 * 60 - 1, None).is_none());
+        assert!(small_pictured(open(), |i| i, 120 * 60, None, None).is_some());
+        assert!(small_pictured(open(), |i| i, 120 * 60 - 1, None, None).is_none());
     }
 
     #[test]
@@ -735,7 +764,7 @@ mod tests {
         let px = thumb.pixels[40 * 80 + 40].to_array();
         assert!(px[0] > 150 && px[2] < 100, "preview colour: {px:?}");
 
-        let tile = tile_picture(&pic).expect("tile from the embedded preview");
+        let tile = tile_picture(&pic, &Room::default()).expect("tile from the embedded preview");
         assert_eq!(tile.size, [128, 128]);
     }
 
@@ -765,7 +794,7 @@ mod tests {
         let thumb = thumbnail(&pic).unwrap();
         let red = thumb.pixels[40 * 80 + 40].to_array();
         assert!(red[0] > 150 && red[2] < 100, "{red:?}");
-        let tile = tile_picture(&pic).unwrap();
+        let tile = tile_picture(&pic, &Room::default()).unwrap();
         let blue = tile.pixels[64 * 128 + 64].to_array();
         assert!(blue[2] > 150 && blue[0] < 100, "{blue:?}");
     }

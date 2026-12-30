@@ -6,6 +6,7 @@ mod courier;
 mod device;
 mod docs;
 mod picker;
+mod previews;
 mod progress;
 mod read_page;
 mod recovery_key;

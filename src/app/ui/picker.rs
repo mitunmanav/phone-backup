@@ -1,3 +1,4 @@
+use super::previews::{Queue, Room};
 use super::thumbs::{large, tile_picture, video_picture};
 use crate::*;
 
@@ -1044,38 +1045,40 @@ fn grid(
     });
 }
 
-/// The picker's worker: lists the backup, then makes previews of the rows asked for until the
-/// picker closes. A listing that fails inside is sent as an error, and a picture that makes
-/// the decoder fail inside has no preview, so the dialog never waits forever.
+/// The picker's worker: lists the backup, then makes previews of the rows asked for, `lanes` side
+/// by side, until the picker closes. A listing that fails inside is sent as an error, and a
+/// picture that makes the decoder fail inside has no preview, so the dialog never waits forever.
 fn picker_worker(
+    lanes: usize,
     listing: impl FnOnce() -> Result<FoundList, String>,
-    picture: impl Fn(&Path) -> Option<egui::ColorImage>,
+    picture: impl Fn(&Path, &Room) -> Option<egui::ColorImage> + Sync,
     asks: &mpsc::Receiver<Vec<PathBuf>>,
-    send: impl Fn(Found) -> bool,
+    send: impl Fn(Found) -> bool + Sync,
 ) {
     if !send(Found::List(
         crate::jobs::caught(listing).and_then(|l| l).map(Box::new),
     )) {
         return;
     }
-    let mut todo = std::collections::VecDeque::new();
-    loop {
-        // Only the rows in view now: rows scrolled past are never decoded.
-        while let Ok(rows) = asks.try_recv() {
-            todo = rows.into();
+    let (queue, room) = (Queue::default(), Room::default());
+    thread::scope(|s| {
+        for _ in 0..lanes {
+            s.spawn(|| {
+                while let Some(path) = queue.next() {
+                    let img = crate::jobs::caught(|| picture(&path, &room)).ok().flatten();
+                    queue.made(&path);
+                    if !send(Found::Thumb(path, img)) {
+                        return;
+                    }
+                }
+            });
         }
-        let Some(path) = todo.pop_front() else {
-            match asks.recv() {
-                Ok(rows) => todo = rows.into(),
-                Err(_) => return,
-            }
-            continue;
-        };
-        let img = crate::jobs::caught(|| picture(&path)).ok().flatten();
-        if !send(Found::Thumb(path, img)) {
-            return;
+        while let Ok(rows) = asks.recv() {
+            queue.ask(rows);
         }
-    }
+        queue.close();
+        room.close();
+    });
 }
 
 impl App {
@@ -1088,8 +1091,13 @@ impl App {
         let version = self.version_of(&folder).filter(|_| !delete);
         // The list's flags, folders and order are worked out here, off the window's thread.
         let sort = Sort::Name;
+        // As many as `job::par_map` works on at once.
+        let lanes = thread::available_parallelism()
+            .map_or(2, |n| n.get())
+            .clamp(1, 4);
         thread::spawn(move || {
             picker_worker(
+                lanes,
                 || {
                     let listing = restore::backup_listing(&dir, version.as_deref())?;
                     let now = std::time::SystemTime::now()
@@ -1098,11 +1106,13 @@ impl App {
                     let made = Made::of(&listing.files, &listing.remotes, &dir, sort, now);
                     Ok(FoundList { listing, made })
                 },
-                |path| tile_picture(path).or_else(|| video_picture(path)),
+                |path, room| tile_picture(path, room).or_else(|| video_picture(path, room)),
                 &asks,
                 |f| {
+                    // Sent first: a frame drawn between the two would leave it waiting.
+                    let sent = tx.send(f).is_ok();
                     ctx.request_repaint();
-                    tx.send(f).is_ok()
+                    sent
                 },
             );
         });
@@ -2260,46 +2270,83 @@ mod tests {
     fn a_listing_that_fails_inside_arrives_as_an_error() {
         let (ask, asks) = mpsc::channel();
         drop(ask);
-        let got = std::cell::RefCell::new(Vec::new());
+        let got = std::sync::Mutex::new(Vec::new());
 
         picker_worker(
+            2,
             || panic!("bad backup"),
-            |_| None,
+            |_, _| None,
             &asks,
             |f| {
-                got.borrow_mut().push(f);
+                got.lock().unwrap().push(f);
                 true
             },
         );
 
-        let got = got.into_inner();
+        let got = got.into_inner().unwrap();
         assert!(matches!(&got[..], [Found::List(Err(why))] if why.contains("bad backup")));
+    }
+
+    /// What the picker's worker sends for `rows`, made by `picture` on `lanes` lanes, until the
+    /// picker closes with every preview there: the list, then the previews as they are made.
+    fn previews_of(
+        rows: &[&str],
+        lanes: usize,
+        picture: impl Fn(&Path) -> Option<egui::ColorImage> + Sync,
+    ) -> Vec<Found> {
+        let (ask, asks) = mpsc::channel();
+        ask.send(rows.iter().map(PathBuf::from).collect()).unwrap();
+        let state = std::sync::Mutex::new((Some(ask), Vec::new()));
+
+        picker_worker(
+            lanes,
+            || Err("empty".into()),
+            |path, _| picture(path),
+            &asks,
+            |f| {
+                let (ask, got) = &mut *state.lock().unwrap();
+                got.push(f);
+                if got.len() > rows.len() {
+                    *ask = None;
+                }
+                true
+            },
+        );
+
+        state.into_inner().unwrap().1
     }
 
     #[test]
     fn a_picture_that_fails_inside_does_not_stop_the_next_previews() {
-        let (ask, asks) = mpsc::channel();
-        ask.send(vec![PathBuf::from("bad.jpg"), PathBuf::from("good.jpg")])
-            .unwrap();
-        drop(ask);
-        let got = std::cell::RefCell::new(Vec::new());
+        let got = previews_of(&["bad.jpg", "good.jpg"], 1, |path| {
+            assert_ne!(path, Path::new("bad.jpg"), "decoder broke");
+            Some(egui::ColorImage::new([1, 1], vec![egui::Color32::RED]))
+        });
 
-        picker_worker(
-            || Err("empty".into()),
-            |path| {
-                assert_ne!(path, Path::new("bad.jpg"), "decoder broke");
-                Some(egui::ColorImage::new([1, 1], vec![egui::Color32::RED]))
-            },
-            &asks,
-            |f| {
-                got.borrow_mut().push(f);
-                true
-            },
-        );
-
-        let got = got.into_inner();
         assert!(matches!(&got[1], Found::Thumb(p, None) if p == Path::new("bad.jpg")));
         assert!(matches!(&got[2], Found::Thumb(p, Some(_)) if p == Path::new("good.jpg")));
+        assert_eq!(got.len(), 3);
+    }
+
+    #[test]
+    fn previews_are_made_side_by_side() {
+        let (began, both) = (std::sync::Mutex::new(0), std::sync::Condvar::new());
+
+        let got = previews_of(&["a.jpg", "b.jpg"], 2, |_| {
+            // Each is made only once the other has begun too.
+            let mut began = began.lock().unwrap();
+            *began += 1;
+            both.notify_all();
+            let limit = Duration::from_secs(30);
+            let (_began, late) = both.wait_timeout_while(began, limit, |n| *n < 2).unwrap();
+            assert!(!late.timed_out());
+            Some(egui::ColorImage::new([1, 1], vec![egui::Color32::RED]))
+        });
+
+        assert!(matches!(
+            &got[1..],
+            [Found::Thumb(_, Some(_)), Found::Thumb(_, Some(_))]
+        ));
     }
 
     #[test]
