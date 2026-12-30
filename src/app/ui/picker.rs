@@ -1477,8 +1477,15 @@ impl App {
                 }
                 return;
             }
-            self.only = (p.chosen.len() < list.len())
-                .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
+            // The same files again stay the same shared set, which each redraw compares with what
+            // the last check covered.
+            let same = self.only.as_ref().is_some_and(|(folder, files, total)| {
+                *folder == p.folder && *total == list.len() && **files == *p.chosen
+            });
+            if !same {
+                self.only = (p.chosen.len() < list.len())
+                    .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
+            }
         }
     }
 
@@ -2847,6 +2854,43 @@ mod tests {
         p.chosen.replace(every.collect());
         close_the_picker(&mut app);
         assert!(app.pick.only.is_empty(), "every file: by type and folder");
+    }
+
+    #[test]
+    fn choosing_the_same_files_to_restore_again_keeps_the_very_set_chosen_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/a.jpg", "a");
+        write_at(&root, "files/b.jpg", "b");
+        let [a, b, c] = ["a", "b", "c"].map(|n| root.join(format!("files/{n}.jpg")));
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let chosen = Arc::new(HashSet::from([a.clone()]));
+        app.only = Some((root.clone(), chosen.clone(), 2));
+        let choose = |app: &mut App, tick: Option<&PathBuf>| {
+            let ticked = ticked_once_listed(app, &root, false);
+            let p = app.picker.as_mut().unwrap();
+            p.chosen = ticked.into();
+            p.chosen.extend(tick.cloned());
+            close_the_picker(app);
+            app.only.clone()
+        };
+
+        let (_, files, total) = choose(&mut app, None).unwrap();
+        assert!(Arc::ptr_eq(&files, &chosen));
+        assert_eq!(total, 2);
+
+        // Another file came into the backup: the same choice, now one of three.
+        write_at(&root, "files/c.jpg", "c");
+        let (_, files, total) = choose(&mut app, None).unwrap();
+        assert_eq!((&files, total), (&chosen, 3));
+
+        let (_, files, total) = choose(&mut app, Some(&b)).unwrap();
+        assert_eq!((&*files, total), (&HashSet::from([a, b]), 3));
+
+        assert!(choose(&mut app, Some(&c)).is_none(), "every file");
     }
 
     /// What the picker holds ticked once the backup `root` is listed, opened as `delete` says.
