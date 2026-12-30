@@ -187,7 +187,7 @@ type Listed = Result<Vec<(PathBuf, u64, i64)>, String>;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Measured {
     /// Every file as (path inside its storage, size); None when only apps were measured.
-    pub(crate) files: Option<Vec<(String, u64)>>,
+    pub(crate) files: Option<Arc<Vec<(String, u64)>>>,
     /// The total size of the installed apps.
     pub(crate) apps: u64,
 }
@@ -198,7 +198,7 @@ type TopFolders = Result<FolderList, String>;
 type ReadPart<T> = Option<Option<T>>;
 /// The files and apps size a phone's backup folder holds (None before its first backup there),
 /// or why they could not be read.
-type HeldReading = Result<Option<(PathBuf, ReadPart<estimate::Held>, ReadPart<u64>)>, String>;
+type HeldReading = Result<Option<(PathBuf, ReadPart<Arc<estimate::Held>>, ReadPart<u64>)>, String>;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
@@ -559,6 +559,8 @@ struct App {
     sizes: Option<(String, Option<Measured>)>,
     /// The sizes for the current choices, worked out again only when they change.
     tally: Option<(Pick, Tally)>,
+    /// The files the next backup will copy, worked out again only when what they come from changes.
+    fresh: Option<Fresh>,
     /// The "Choose folders and files" dialog is open.
     choosing: bool,
     /// The top folders `backup::read_folders` found on the phone with this serial, for the
@@ -1084,6 +1086,7 @@ impl App {
             pick: prefs.pick,
             sizes: None,
             tally: None,
+            fresh: None,
             choosing: false,
             adb_folders: None,
             adb_asked: 0,
