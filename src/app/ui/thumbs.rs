@@ -15,11 +15,7 @@ pub(crate) fn forget_thumbs<T>(thumbs: &mut HashMap<PathBuf, T>, shown: &[PathBu
 
 /// An 80 px square preview of a picture, turned the way the camera held it.
 pub(crate) fn thumbnail(path: &Path) -> Option<egui::ColorImage> {
-    picture(
-        path,
-        |img| img.resize_to_fill(80, 80, FilterType::Triangle),
-        Some(80),
-    )
+    picture(path, |img| square(&img, 80), Some(80))
 }
 
 /// A video tile's picture: the one Windows makes, as File Explorer shows it, 128 px square.
@@ -30,8 +26,118 @@ pub(super) fn video_picture(path: &Path) -> Option<egui::ColorImage> {
     if store::is_sealed(path) || media(path) != Some(Media::Video) {
         return None;
     }
-    let img = windows_preview(path, 256)?.resize_to_fill(128, 128, FilterType::Triangle);
-    Some(color_image(img))
+    Some(color_image(square(&windows_preview(path, 256)?, 128)))
+}
+
+/// `img` filling a square `side` px wide, with what sticks out cut off evenly: the picture
+/// `DynamicImage::resize_to_fill` makes.
+fn square(img: &image::DynamicImage, side: u32) -> image::DynamicImage {
+    let (w, h) = resized(img, side, f64::max);
+    resize(img, (w, h), ((w - side) / 2, (h - side) / 2), (side, side))
+}
+
+/// The whole of `img`, its long side `side` px: the picture `DynamicImage::resize` makes.
+fn within(img: &image::DynamicImage, side: u32) -> image::DynamicImage {
+    let size = resized(img, side, f64::min);
+    resize(img, size, (0, 0), size)
+}
+
+/// The size `img` gets when the side that `pick` chooses becomes `side` px, its shape kept.
+fn resized(img: &image::DynamicImage, side: u32, pick: fn(f64, f64) -> f64) -> (u32, u32) {
+    let (w, h) = (f64::from(img.width()), f64::from(img.height()));
+    let ratio = pick(f64::from(side) / w, f64::from(side) / h);
+    let px = |long: f64| ((long * ratio).round() as u32).max(1);
+    (px(w), px(h))
+}
+
+/// The part of `img` from `at`, `size` pixels, once the whole of it is made `whole` pixels: to the
+/// last bit what the image crate's own triangle filter gives. That one works a pixel and a column
+/// at a time, which on a photo takes several times as long as reading the photo itself, and makes
+/// the parts that are cut off too. Kinds of pixel photos and screenshots do not have go to it.
+fn resize(
+    img: &image::DynamicImage,
+    whole: (u32, u32),
+    at: (u32, u32),
+    size: (u32, u32),
+) -> image::DynamicImage {
+    use image::DynamicImage::{ImageLuma8, ImageLumaA8, ImageRgb8, ImageRgba8};
+    use image::ImageBuffer;
+    let (w, h) = size;
+    let (old, line) = (img.as_bytes(), img.width() as usize);
+    let columns = shares(img.width(), whole.0, at.0..at.0 + w);
+    let rows = shares(img.height(), whole.1, at.1..at.1 + h);
+    let ours = match img {
+        ImageRgb8(_) => {
+            ImageBuffer::from_raw(w, h, mixed::<3>(old, line, &columns, &rows)).map(ImageRgb8)
+        }
+        ImageRgba8(_) => {
+            ImageBuffer::from_raw(w, h, mixed::<4>(old, line, &columns, &rows)).map(ImageRgba8)
+        }
+        ImageLuma8(_) => {
+            ImageBuffer::from_raw(w, h, mixed::<1>(old, line, &columns, &rows)).map(ImageLuma8)
+        }
+        ImageLumaA8(_) => {
+            ImageBuffer::from_raw(w, h, mixed::<2>(old, line, &columns, &rows)).map(ImageLumaA8)
+        }
+        _ => None,
+    };
+    ours.unwrap_or_else(|| {
+        img.resize_exact(whole.0, whole.1, FilterType::Triangle)
+            .crop_imm(at.0, at.1, w, h)
+    })
+}
+
+/// Which rows (or columns) of a picture each of the new ones in `part` is made of when `from` of
+/// them become `to`: the first one, and the share of that one and of each after it. The sums are
+/// the image crate's, in its order, so they round the same way.
+fn shares(from: u32, to: u32, part: std::ops::Range<u32>) -> Vec<(usize, Vec<f32>)> {
+    let ratio = from as f32 / to as f32;
+    let reach = ratio.max(1.0);
+    part.map(|new| {
+        let middle = (new as f32 + 0.5) * ratio;
+        let first = ((middle - reach).floor() as i64).clamp(0, i64::from(from) - 1);
+        let end = ((middle + reach).ceil() as i64).clamp(first + 1, i64::from(from));
+        let middle = middle - 0.5;
+        let mut shares: Vec<f32> = (first..end)
+            .map(|old| (1.0 - ((old as f32 - middle) / reach).abs()).max(0.0))
+            .collect();
+        let sum: f32 = shares.iter().sum();
+        shares.iter_mut().for_each(|share| *share /= sum);
+        (first as usize, shares)
+    })
+    .collect()
+}
+
+/// The pixels that `columns` and `rows` (see [`shares`]) make of `old`, whose rows are `line`
+/// pixels of `CH` bytes. Each new row is mixed from whole old rows, then its pixels from that one.
+fn mixed<const CH: usize>(
+    old: &[u8],
+    line: usize,
+    columns: &[(usize, Vec<f32>)],
+    rows: &[(usize, Vec<f32>)],
+) -> Vec<u8> {
+    let line = line * CH;
+    let mut out = Vec::with_capacity(columns.len() * rows.len() * CH);
+    let mut row = vec![0f32; line];
+    for (first, shares) in rows {
+        row.fill(0.0);
+        for (bytes, &share) in old[first * line..].chunks_exact(line).zip(shares) {
+            for (sum, &byte) in row.iter_mut().zip(bytes) {
+                *sum += f32::from(byte) * share;
+            }
+        }
+        let row = row.as_chunks::<CH>().0;
+        for (first, shares) in columns {
+            let mut sums = [0f32; CH];
+            for (pixel, &share) in row[*first..].iter().zip(shares) {
+                for (sum, &colour) in sums.iter_mut().zip(pixel) {
+                    *sum += colour * share;
+                }
+            }
+            out.extend(sums.map(|sum| sum.clamp(0.0, 255.0).round() as u8));
+        }
+    }
+    out
 }
 
 /// The RGBA pixels of `img`, as egui shows them: unmultiplied.
@@ -167,11 +273,7 @@ unsafe fn bitmap_picture(
 
 /// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile.
 pub(super) fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
-    picture(
-        path,
-        |img| img.resize_to_fill(128, 128, FilterType::Triangle),
-        Some(112),
-    )
+    picture(path, |img| square(&img, 128), Some(112))
 }
 
 /// A picture to look at, at most 1600 px on its long side.
@@ -180,7 +282,7 @@ pub(super) fn large(path: &Path) -> Option<egui::ColorImage> {
         path,
         |img| {
             if img.width() > 1600 || img.height() > 1600 {
-                img.resize(1600, 1600, FilterType::Triangle)
+                within(&img, 1600)
             } else {
                 img
             }
@@ -366,6 +468,81 @@ fn read_u32(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A picture of made-up colours, the same ones every time.
+    fn made_up(w: u32, h: u32) -> image::RgbaImage {
+        let mut seed = w * 31 + h;
+        image::RgbaImage::from_fn(w, h, |_, _| {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            image::Rgba((seed ^ seed >> 15).to_le_bytes())
+        })
+    }
+
+    #[test]
+    fn a_smaller_picture_has_the_very_pixels_the_image_crate_gives_it() {
+        use image::DynamicImage;
+        // Photos both ways up, long strips, one pixel wide or high, squares, the size asked for
+        // and one pixel either side of it, and pictures that are made larger.
+        let sizes = [
+            (640, 480),
+            (479, 853),
+            (300, 3),
+            (2, 300),
+            (1, 1),
+            (1, 40),
+            (300, 1),
+            (7, 5),
+            (31, 32),
+            (32, 32),
+            (33, 32),
+            (64, 64),
+            (97, 61),
+            (128, 128),
+            (129, 600),
+        ];
+        for (w, h) in sizes {
+            let rgba = DynamicImage::ImageRgba8(made_up(w, h));
+            let kinds = [
+                DynamicImage::ImageRgb8(rgba.to_rgb8()),
+                DynamicImage::ImageLuma8(rgba.to_luma8()),
+                DynamicImage::ImageLumaA8(rgba.to_luma_alpha8()),
+                DynamicImage::ImageRgb16(rgba.to_rgb16()),
+                rgba,
+            ];
+            for img in &kinds {
+                for side in [1, 32, 128] {
+                    let about = format!("{w} x {h}, {:?}, to {side}", img.color());
+
+                    let (ours, theirs) = (
+                        [square(img, side), within(img, side)],
+                        [
+                            img.resize_to_fill(side, side, FilterType::Triangle),
+                            img.resize(side, side, FilterType::Triangle),
+                        ],
+                    );
+
+                    assert!(ours == theirs, "{about}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_long_thin_picture_gets_a_preview_of_its_middle() {
+        let dir = tempfile::tempdir().unwrap();
+        let pic = dir.path().join("line.png");
+        // 128 px wide, the whole of it would be 25 million px high.
+        image::GrayImage::from_fn(1, 200_000, |_, y| {
+            image::Luma([if y.abs_diff(100_000) < 10 { 200 } else { 0 }])
+        })
+        .save(&pic)
+        .unwrap();
+
+        let tile = tile_picture(&pic).unwrap();
+
+        assert_eq!(tile.size, [128, 128]);
+        assert!(tile.pixels.iter().all(|px| px.r() == 200));
+    }
 
     #[test]
     fn a_picture_over_the_pixel_limit_gets_no_preview() {
