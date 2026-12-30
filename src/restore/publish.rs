@@ -953,24 +953,28 @@ mod tests {
             |dir| assert_eq!(restore_to("MINE", dir).unwrap().1, 0),
         );
         let sweep = |other_waits: bool, next: &[&'static str]| {
-            let steps = (0..).find(|&n| {
-                let dir = phones_and_backup(other_waits);
-                let dir = dir.path();
-                let killed = app.run(n, dir);
-                let at = format!("killed at step {n}, other_waits {other_waits}, then {next:?}");
-                assert_nothing_lost(dir, &at);
-                for id in next {
-                    restore_to(id, dir).unwrap_or_else(|e| panic!("{at}: {e}"));
+            app.each_step(
+                None,
+                16, // more than 15 steps, checked below
+                |_| phones_and_backup(other_waits),
+                |dir| dir.path(),
+                |n, dir, killed| {
+                    let dir = dir.path();
+                    let at =
+                        format!("killed at step {n}, other_waits {other_waits}, then {next:?}");
                     assert_nothing_lost(dir, &at);
-                    assert_restored(dir, id, &at);
-                }
-                let left = pending_lines(&dir.join("backup")).unwrap();
-                let waits = other_waits && !next.contains(&"OTHER");
-                assert_eq!(left.len(), usize::from(waits), "{at}: {left:?}");
-                assert_eq!(pending_list(&dir.join("backup")).exists(), waits, "{at}");
-                !killed
-            });
-            steps.unwrap()
+                    for id in next {
+                        restore_to(id, dir).unwrap_or_else(|e| panic!("{at}: {e}"));
+                        assert_nothing_lost(dir, &at);
+                        assert_restored(dir, id, &at);
+                    }
+                    let left = pending_lines(&dir.join("backup")).unwrap();
+                    let waits = other_waits && !next.contains(&"OTHER");
+                    assert_eq!(left.len(), usize::from(waits), "{at}: {left:?}");
+                    assert_eq!(pending_list(&dir.join("backup")).exists(), waits, "{at}");
+                    killed
+                },
+            )
         };
         let cases = [false, true].into_iter().flat_map(|waits| {
             [["MINE"].as_slice(), &["OTHER", "MINE"]].map(move |next| (waits, next))

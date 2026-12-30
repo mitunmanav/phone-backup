@@ -1363,25 +1363,30 @@ mod tests {
     /// Has `app` do its job on a copy of the backup `made` makes, killed at each of its steps in
     /// turn. After each, the app starts again and the user does one of the two things they can do
     /// then: `finish` the change or `undo` it. Each gets the backup as the killed app left it
-    /// and words for where that was. Returns how many steps the job has.
+    /// and words for where that was. `safe_steps` leading steps are known to be killed by the
+    /// test's own step check. Returns how many steps the job has.
     fn killed_at_every_step(
         app: &Killable,
         made: fn() -> Backup,
         finish: fn(&Path, &str),
         undo: fn(&Path, &str),
+        safe_steps: usize,
     ) -> usize {
         let sweep = |choice: &str, next: fn(&Path, &str)| {
             let base = made();
-            let steps = (0..).find(|&n| {
-                let b = base.copy();
-                let killed = app.run(n, b.path());
-                let at = format!("killed at step {n}, then {choice}");
-                start_again(b.path(), &at);
-                next(b.path(), &at);
-                assert_tidied(b.path(), &at);
-                !killed
-            });
-            steps.unwrap()
+            app.each_step(
+                None,
+                safe_steps,
+                |_| base.copy(),
+                |b| b.path(),
+                |n, b, killed| {
+                    let at = format!("killed at step {n}, then {choice}");
+                    start_again(b.path(), &at);
+                    next(b.path(), &at);
+                    assert_tidied(b.path(), &at);
+                    killed
+                },
+            )
         };
         std::thread::scope(|s| {
             let undone = s.spawn(|| sweep("undone", undo));
@@ -1531,6 +1536,7 @@ mod tests {
                 start_again(root, at);
                 assert_finished(root, false, at);
             },
+            8 * FILES.len() + 1,
         );
 
         assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
@@ -1567,6 +1573,7 @@ mod tests {
                 start_again(root, at);
                 assert_finished(root, true, at);
             },
+            8 * FILES.len() + 1,
         );
 
         assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
@@ -1594,6 +1601,7 @@ mod tests {
                 unlock_all(root, at);
                 assert_both_copies(root, false, at);
             },
+            11,
         );
 
         assert!(steps > 10, "only {steps} steps were tried");

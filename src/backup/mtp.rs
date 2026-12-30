@@ -1828,24 +1828,27 @@ mod tests {
                 rec.finish();
             },
         );
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            fs::create_dir_all(root.join("files")).unwrap();
-
-            let killed = app.run(n, root);
-
-            if root.join("files/b.jpg").exists() {
-                let added: Vec<String> = runs(root)
-                    .iter()
-                    .flat_map(|r| r.added.iter().map(|(p, _)| p.to_string()))
-                    .collect();
-                assert_eq!(added, ["files/b.jpg"], "step {n}");
-            }
-            if !killed {
-                break;
-            }
-        }
+        app.each_step(
+            None,
+            0, // no step is known to be cut: count first
+            |_| {
+                let dir = tempfile::tempdir().unwrap();
+                fs::create_dir_all(dir.path().join("files")).unwrap();
+                dir
+            },
+            |dir| dir.path(),
+            |n, dir, killed| {
+                let root = dir.path();
+                if root.join("files/b.jpg").exists() {
+                    let added: Vec<String> = runs(root)
+                        .iter()
+                        .flat_map(|r| r.added.iter().map(|(p, _)| p.to_string()))
+                        .collect();
+                    assert_eq!(added, ["files/b.jpg"], "step {n}");
+                }
+                killed
+            },
+        );
     }
 
     #[test]
