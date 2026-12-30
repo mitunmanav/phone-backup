@@ -1980,7 +1980,7 @@ fn each_batchs_temp_folder_goes_before_the_next_batch_is_published() {
     let lines = new.shell_lines();
     let at = |f: &dyn Fn(&String) -> bool| lines.iter().position(f);
     let first_gone = at(&|l| l.contains("rm -rf ") && l.contains("-0.part"));
-    let second_published = at(&|l| l.contains("echo HAD:") && l.contains("-1.part"));
+    let second_published = at(&|l| l.contains("HAD:") && l.contains("-1.part"));
     assert!(
         first_gone.is_some() && first_gone < second_published,
         "{said}\n{lines:#?}"

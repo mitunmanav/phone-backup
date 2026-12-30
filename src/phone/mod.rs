@@ -29,6 +29,7 @@ pub use awake::{
 };
 pub use cable::{SlowCable, slow_cable};
 pub use changed::{Changed, mark_of};
+pub(crate) use device::answered;
 pub use device::{AdbDevice, Device, Each, Landed, Listed, Outgoing, Sent};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

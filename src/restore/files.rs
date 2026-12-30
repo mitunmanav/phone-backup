@@ -18,7 +18,9 @@ use crate::phone::{
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::preview::{self, EXAMPLES, Part, Row};
-use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
+use crate::restore::publish::{
+    Copy, Temps, hash_copies, make_folders, publish, remove_folders, temp_folders,
+};
 use crate::restore::scratch::Scratch;
 use crate::store::{
     ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel, plain_size,
@@ -1620,26 +1622,16 @@ fn restore_files_as(
     let temps = temp_folders(&dirs);
     // Listed before anything is pushed, so the next restore removes what this one leaves.
     let pending = Temps::start(device, backup_root(folder), temps.clone());
-    let make: Vec<&str> = by_dir
-        .keys()
-        .copied()
-        .chain(temps.iter().map(String::as_str))
-        .collect();
-    // Another phone after a pause: do not make folders on it. Stop still skips the folders.
-    if let Some(why) = hold_phone(device) {
-        if why != JobError::Stopped {
-            return Err(if why == JobError::AnotherPhone {
-                why.into()
-            } else {
-                DISCONNECTED_RESTORE.into()
-            });
-        }
-    } else {
-        device.shell_each("mkdir -p", &make);
-    }
     // A folder the phone would not make (a read-only SD card) is named, and its files are not
     // sent. When the phone does not say, each push is still checked on the phone.
-    let unmade = missing_dirs(device, &make).unwrap_or_default();
+    let unmade = match hold_phone(device) {
+        None => make_folders(device, &temps),
+        // Stop skips the folders.
+        Some(JobError::Stopped) => HashSet::new(),
+        // Another phone after a pause: do not make folders on it.
+        Some(JobError::AnotherPhone) => return Err(JobError::AnotherPhone.into()),
+        Some(_) => return Err(DISCONNECTED_RESTORE.into()),
+    };
     let mut not_made: BTreeMap<&str, usize> = BTreeMap::new();
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
@@ -1683,7 +1675,7 @@ fn restore_files_as(
             }
             break;
         }
-        if unmade.contains(dir) || unmade.contains(temp) {
+        if unmade.contains(temp) {
             *not_made.entry(dir).or_default() += batch.len();
             continue;
         }
@@ -1778,7 +1770,7 @@ fn restore_files_as(
                 .map(|j| format!("{temp}/{}", phone_name(&j.remote)))
                 .collect();
             let paths: Vec<&str> = at.iter().map(String::as_str).collect();
-            let said = device.hash_each(&paths);
+            let said = hash_copies(device, &paths);
             let bad = differ_on_phone(&said, &paths, &sent_sums);
             let (wrong, right): (Vec<_>, Vec<_>) = sending
                 .into_iter()
@@ -1787,19 +1779,18 @@ fn restore_files_as(
             broken.extend(wrong.into_iter().map(|(_, j)| j));
             sending = right.into_iter().map(|(_, j)| j).collect();
         }
-        // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
-        // temp folder and goes with it, in the same line, so broken copies never wait on the
-        // phone for the rest of the restore. The folder stays listed until the end, in case.
-        let mut steps: Vec<_> = sending
+        let copies: Vec<Copy> = sending
             .iter()
-            .enumerate()
-            .map(|(i, j)| {
-                let at = format!("{temp}/{}", phone_name(&j.remote));
-                publish_step(i, &at, &j.remote, j.size)
+            .map(|j| Copy {
+                at: format!("{temp}/{}", phone_name(&j.remote)),
+                size: j.size,
             })
             .collect();
-        steps.push(format!("rm -rf {}", sh_quote(temp)).into());
-        let done = publish(device, &steps);
+        let done = publish(device, &copies);
+        // A wrong size means the copy broke off (Stop or a pulled cable): it stays in its temp
+        // folder and goes with it, before the next batch, so broken copies never wait on the
+        // phone for the rest of the restore. The folder stays listed until the end, in case.
+        remove_folders(device, std::slice::from_ref(temp));
         for (i, job) in sending.into_iter().enumerate() {
             if done.moved.contains(&i) {
                 copied += 1;
@@ -2139,33 +2130,6 @@ fn phone_files(said: &str) -> Option<impl Iterator<Item = &str>> {
 
 /// The error of `scan` for a folder with no saved files.
 const NO_FILES: &str = "This folder has no saved files.";
-
-/// Which of the phone folders `dirs` are not there, or None when the phone did not answer in
-/// full. Asked in lines short enough for any phone.
-fn missing_dirs(device: &dyn Device, dirs: &[&str]) -> Option<HashSet<String>> {
-    let mut missing = HashSet::new();
-    for part in batches(&dirs_line(&[]), dirs, LINE) {
-        missing.extend(parse_missing(
-            &device.shell(&dirs_line(part)).unwrap_or_default(),
-        )?);
-    }
-    Some(missing)
-}
-
-/// The shell line that prints each of `dirs` that is not a folder, then `END`.
-fn dirs_line(dirs: &[&str]) -> String {
-    let quoted: Vec<String> = dirs.iter().map(|d| sh_quote(d)).collect();
-    format!(
-        r#"for d in {}; do [ -d "$d" ] || echo "$d"; done; echo {END}"#,
-        quoted.join(" ")
-    )
-}
-
-/// Reads what `dirs_line` printed; None when it was cut short.
-fn parse_missing(out: &str) -> Option<Vec<String>> {
-    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
-    (lines.pop() == Some(END)).then(|| lines.into_iter().map(String::from).collect())
-}
 
 /// The line for files not sent because the phone would not make their folders: each folder
 /// with how many files were meant for it.
@@ -3893,15 +3857,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_check_names_the_missing_folders_unless_cut_off() {
-        assert_eq!(
-            parse_missing("/storage/1234-AB/Music\r\nphone-backup-checked\r\n"),
-            Some(vec!["/storage/1234-AB/Music".to_string()])
-        );
-        assert_eq!(parse_missing("/storage/1234-AB/Music\n"), None);
-    }
-
-    #[test]
     fn a_cut_off_answer_is_none() {
         assert_eq!(parse_present("Y /sdcard/a.jpg\n"), None);
         assert_eq!(parse_present(""), None);
@@ -4373,24 +4328,22 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn a_publish_line_moves_whole_copies_only_and_replaces_nothing() {
             let device = AdbDevice::new(serial());
-            let (dir, temp) = ("/sdcard/E2E-publish", "/sdcard/E2E-publish-temp");
-            let _gone = Gone(vec![dir.into(), temp.into()]);
-            device.shell(&format!("rm -rf {dir} {temp}")).unwrap();
+            let (dir, temp) = ("/sdcard/E2E-publish", "/sdcard/E2E-publish/temp");
+            let _gone = Gone(vec![dir.into()]);
+            device.shell(&format!("rm -rf {dir}")).unwrap();
             device
                 .shell(&format!(
-                    "mkdir -p {dir} {temp} && printf restored > {temp}/whole && printf rest > {temp}/short && printf restored > {temp}/taken && printf kept > {dir}/taken"
+                    "mkdir -p {temp} && printf restored > {temp}/whole && printf rest > {temp}/short && printf restored > {temp}/taken && printf kept > {dir}/taken"
                 ))
                 .unwrap();
-            let steps = [
-                // First, so the phone proves its one stat still prints the copies after one it
-                // cannot find.
-                publish_step(0, &format!("{temp}/missing"), &format!("{dir}/missing"), 8),
-                publish_step(1, &format!("{temp}/whole"), &format!("{dir}/whole"), 8),
-                publish_step(2, &format!("{temp}/short"), &format!("{dir}/short"), 8),
-                publish_step(3, &format!("{temp}/taken"), &format!("{dir}/taken"), 8),
-            ];
+            // The missing one first, so the phone proves its one stat still prints the copies
+            // after one it cannot find.
+            let copies = ["missing", "whole", "short", "taken"].map(|name| Copy {
+                at: format!("{temp}/{name}"),
+                size: 8,
+            });
 
-            let done = publish(&device, &steps);
+            let done = publish(&device, &copies);
 
             assert_eq!(done.moved, HashSet::from([1]));
             assert_eq!(done.had, HashSet::from([3]));

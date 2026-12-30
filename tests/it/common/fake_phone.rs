@@ -1648,18 +1648,6 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out + "__pb_end=0\n";
     }
-    if let Some(rest) = line.strip_prefix("for d in ") {
-        let list = rest.split_once("; do").map_or("", |(l, _)| l);
-        let mut out: String = words(list)
-            .into_iter()
-            .filter(|d| !s.dirs.contains(d) && !exists(s, d))
-            .map(|d| format!("{d}\n"))
-            .collect();
-        if let Some((_, end)) = line.rsplit_once("echo ") {
-            out += &format!("{}\n", end.trim());
-        }
-        return out;
-    }
     if line.starts_with("for f in ") {
         let list = line
             .strip_prefix("for f in ")
@@ -1675,11 +1663,14 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out;
     }
-    if line.starts_with("rm -rf ") && line.contains("[ -e ") {
-        return clean_up(s, line);
+    if let Some((folders, rest)) = folders_named(line) {
+        return about_folders(s, &folders, rest);
     }
-    if line.contains("echo HAD:") {
-        return publish(s, line);
+    if let Some((at, rest)) = copies_named(line) {
+        if rest == "sha256sum \"$@\"" {
+            return hashes(s, &at);
+        }
+        return publish(s, &at, rest);
     }
     if line.contains("echo DEL:") {
         let mut out: String = line
@@ -1746,20 +1737,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
                 })
             })
             .collect(),
-        ("sha256sum", _) if s.no_sha256sum => String::new(),
-        ("sha256sum", "/dev/null") => format!("{}  /dev/null\n", sha256_hex(b"")),
-        ("sha256sum", _) => w[1..]
-            .iter()
-            .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
-            .collect(),
+        ("sha256sum", "/dev/null") if !s.no_sha256sum => {
+            format!("{}  /dev/null\n", sha256_hex(b""))
+        }
+        ("sha256sum", _) => hashes(s, &w[1..]),
         ("mkdir", "-p") => {
-            for dir in w[2..].iter().filter(|d| !held(&s.read_only, d)) {
-                let mut at = dir.trim_end_matches('/');
-                while !at.is_empty() {
-                    s.dirs.insert(at.to_string());
-                    at = at.rsplit_once('/').map_or("", |(up, _)| up);
-                }
-            }
+            make(s, &w[2..]);
             String::new()
         }
         ("rm", _) => {
@@ -1806,79 +1789,116 @@ fn exists(s: &State, path: &str) -> bool {
     s.files.contains_key(path) || s.files.keys().any(|f| f.starts_with(&inside))
 }
 
-/// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`.
-fn clean_up(s: &mut State, line: &str) -> String {
-    let mut out = String::new();
-    for step in line.split("rm -rf ").skip(1) {
-        let Some(dir) = words(step).into_iter().next() else {
-            continue;
-        };
-        let dir = dir.trim_end_matches(';').to_string();
-        remove(s, &dir);
-        if exists(s, &dir) {
-            out += &format!("{dir}\n");
-        }
-    }
-    out
+/// What `sha256sum` prints for the files `paths`: nothing for one not there, or on a phone
+/// without it.
+fn hashes(s: &State, paths: &[String]) -> String {
+    paths
+        .iter()
+        .filter(|_| !s.no_sha256sum)
+        .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
+        .collect()
 }
 
-/// A restore's publish line: one `stat` of the line's copies, then a `case` step per copy
-/// that moves `T` to `F` when the `stat` found `T` with the given size and no file is at `F`,
-/// printing `OK:i`, or `HAD:i` when one is.
-fn publish(s: &mut State, line: &str) -> String {
-    // What the line's one `stat` prints for the copies it finds: `path|size`, a line each,
-    // with a line break on each side as the `case`s see it.
-    let mut seen = String::from("\n");
-    if let Some((_, rest)) = line.split_once("s=$(stat -c '%n|%s' ")
-        && let Some((args, _)) = rest.split_once(" 2>/dev/null);")
-    {
-        for temp in words(args) {
-            if let Some((bytes, _)) = s.files.get(&temp) {
-                let size = s.size(&temp, bytes);
-                seen += &format!("{temp}|{size}\n");
-            }
+/// Makes the folders `dirs` with the folders they are in, but none where nothing can be made.
+fn make(s: &mut State, dirs: &[String]) {
+    for dir in dirs.iter().filter(|d| !held(&s.read_only, d)) {
+        let mut at = dir.trim_end_matches('/');
+        while !at.is_empty() {
+            s.dirs.insert(at.to_string());
+            at = at.rsplit_once('/').map_or("", |(up, _)| up);
         }
     }
-    seen += "\n";
+}
+
+/// A restore's line about folders of its own: makes them and prints each one not there then, or
+/// removes them and prints each one still there.
+fn about_folders(s: &mut State, folders: &[String], rest: &str) -> String {
+    let named: Vec<&String> = match rest {
+        r#"mkdir -p "$@"; for d; do [ -d "$d" ] || echo "$d"; done"# => {
+            make(s, folders);
+            let there = |d: &String| s.dirs.contains(d) || exists(s, d);
+            folders.iter().filter(|d| !there(d)).collect()
+        }
+        r#"rm -rf "$@"; for d; do [ -e "$d" ] && echo "$d"; done"# => {
+            folders.iter().for_each(|d| remove(s, d));
+            folders.iter().filter(|d| exists(s, d)).collect()
+        }
+        _ => Vec::new(),
+    };
+    named.into_iter().map(|d| format!("{d}\n")).collect()
+}
+
+/// The folders the start of a restore's line puts in the shell's list `$@`, and the rest of the
+/// line: each word's last part goes behind `$p`. None for any other line, or one that differs in
+/// a character.
+fn folders_named(line: &str) -> Option<(Vec<String>, &str)> {
+    const EACH: &str = r#"; do set -- "$@" "${z%/*}/$p${z##*/}"; done; "#;
+    let (p, list) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+    let (list, rest) = list.split_once(EACH)?;
+    let p = words(p).concat();
+    let folder = |word: String| {
+        let (place, own) = word.rsplit_once('/')?;
+        Some(format!("{place}/{p}{own}"))
+    };
+    Some((words(list).into_iter().filter_map(folder).collect(), rest))
+}
+
+/// The copies the start of a restore's line puts in the shell's list `$@`, and the rest of the
+/// line. Each word with a `/` is a folder, its last part put behind `$p`; each other one is a
+/// file in the folder before it. None for any other line, or one that differs in a character.
+fn copies_named(line: &str) -> Option<(Vec<String>, &str)> {
+    const EACH: &str = r#"; do case "$z" in */*) d="${z%/*}/$p${z##*/}" ;; *) set -- "$@" "$d/$z" ;; esac; done; "#;
+    let (p, list) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+    let (list, rest) = list.split_once(EACH)?;
+    let p = words(p).concat();
+    let (mut folder, mut at) = (String::new(), Vec::new());
+    for word in words(list) {
+        match word.rsplit_once('/') {
+            Some((place, own)) => folder = format!("{place}/{p}{own}"),
+            None => at.push(format!("{folder}/{word}")),
+        }
+    }
+    Some((at, rest))
+}
+
+/// The rest of a restore's publish line for the copies `at`: one `stat` of them all, then for
+/// each, when the `stat` found it with the size given, a move to its place (its path without
+/// the folder it is in) if no file is there, printing `OK:i`, or `HAD:i` when one is.
+fn publish(s: &mut State, at: &[String], rest: &str) -> String {
+    const STAT: &str =
+        r#"nl=$(printf '\nx'); nl=${nl%x}; s=$nl$(stat -c '%n|%s' "$@" 2>/dev/null)$nl; i="#;
+    const EACH: &str = r#"; do f="${1%/*/*}/${1##*/}"; case "$s" in *"$nl$1|$z$nl"*) if [ -e "$f" ] || [ -L "$f" ]; then echo "HAD:$i"; else mv "$1" "$f" && echo "OK:$i"; fi ;; esac; shift; i=$((i+1)); done"#;
+    let Some((first, sizes)) = rest
+        .strip_prefix(STAT)
+        .and_then(|r| r.strip_suffix(EACH))
+        .and_then(|r| r.split_once("; for z in "))
+    else {
+        return String::new();
+    };
+    let seen: Vec<Option<u64>> = at
+        .iter()
+        .map(|p| Some(s.size(p, &s.files.get(p)?.0)))
+        .collect();
     let mut out = String::new();
-    for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
-        // The pattern holds the copy and its size, quoted; the body names its place and step.
-        let Some((pattern, body)) = step.split_once("\"$nl\"*) ") else {
-            continue;
-        };
-        let Some((pattern, size)) = pattern
-            .strip_prefix("*\"$nl\"")
-            .and_then(|p| p.rsplit_once("\"|\""))
-        else {
-            continue;
-        };
-        let temp = words(pattern).into_iter().next().unwrap_or_default();
-        let size = words(size).into_iter().next().unwrap_or_default();
-        let w = words(body);
-        let after = |key: &str| {
-            let at = w.iter().position(|x| x == key)?;
-            w.get(at + 1).cloned()
-        };
-        let (Some(to), Some(n)) = (after("-e"), after("echo")) else {
-            continue;
-        };
-        let Some(i) = n.strip_prefix("HAD:") else {
-            continue;
-        };
-        if !seen.contains(&format!("\n{temp}|{size}\n")) {
+    let first: usize = first.parse().expect("the first copy's number");
+    for (n, (copy, size)) in at.iter().zip(sizes.split(' ')).enumerate() {
+        if seen[n].map(|n| n.to_string()).as_deref() != Some(size) {
             continue;
         }
+        let i = first + n;
+        let (folder, name) = copy.rsplit_once('/').expect("a copy in a folder");
+        let place = folder
+            .rsplit_once('/')
+            .expect("a folder beside its place")
+            .0;
+        let to = format!("{place}/{name}");
         if exists(s, &to) {
             out += &format!("HAD:{i}\n");
-        } else if let Some(file) = s.files.remove(&temp) {
+        } else if !held(&s.read_only, &to)
+            && let Some(file) = s.files.remove(copy)
+        {
             s.files.insert(to, file);
             out += &format!("OK:{i}\n");
-        }
-    }
-    // The batch's temp folder goes at the end of the line.
-    for step in line.split("; ").filter(|step| step.starts_with("rm -rf ")) {
-        if let Some(dir) = words(step).get(2) {
-            remove(s, dir);
         }
     }
     out
