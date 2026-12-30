@@ -45,6 +45,15 @@
       ]
     },
     {
+      "source": "/(.*)\\.(mp4|webm|gif)",
+      "headers": [
+        {
+          "key": "Cache-Control",
+          "value": "public, max-age=86400"
+        }
+      ]
+    },
+    {
       "source": "/(.*)\\.(css|js)",
       "headers": [
         {

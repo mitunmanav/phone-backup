@@ -13,11 +13,14 @@ const STORE_ID = "9P7VJDB8QS36";
     a.href = href;
     // Microsoft's own badge, unchanged (docs/store/badge-light.svg and badge-dark.svg). Until those
     // files are added, or if one cannot load, a plain button says the same thing.
-    a.innerHTML = '<picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark>' +
-      '<img src="store/badge-light.svg" width="190" height="52" alt="Download from the Microsoft Store"></picture>';
-    a.querySelector("img").addEventListener("error", () => {
-      a.className = "btn";
-      a.textContent = "Download from the Microsoft Store";
-    }, { once: true });
+    let img = a.querySelector("img");
+    if (!img) {
+      a.innerHTML = '<picture><source srcset="store/badge-dark.svg" media="(prefers-color-scheme: dark)" data-dark>' +
+        '<img src="store/badge-light.svg" width="190" height="52" alt="Download from the Microsoft Store"></picture>';
+      img = a.querySelector("img");
+    }
+    const fail = () => { a.className = "btn"; a.textContent = "Download from the Microsoft Store"; };
+    if (img.complete && img.naturalWidth === 0) fail();
+    else img.addEventListener("error", fail, { once: true });
   }
 })();
