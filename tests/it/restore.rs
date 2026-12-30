@@ -3339,6 +3339,40 @@ fn a_protected_restore_deletes_each_batchs_opened_copies_before_the_next() {
     assert_eq!(new.earlier_pushes_left(), [0, 0, 0]);
 }
 
+/// Without the direct way, locked files are opened into copies, and files not checked before are
+/// hashed, before their push: Stop meanwhile sends none of them.
+#[test]
+fn stop_while_files_are_made_ready_for_a_push_sends_none_of_them() {
+    for locked in [false, true] {
+        let dest = folder();
+        let (_, root) = backed_up(dest.path());
+        if locked {
+            set_password(&root, "pw", Scope::All).unwrap();
+            protect(&root, &quiet).unwrap();
+        }
+        let new = FakePhone::new();
+        new.push_only();
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        new.before_sending(move || cancel.stop());
+        let pick = Pick {
+            check_before_restore: false,
+            ..files_only()
+        };
+
+        let said = restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet);
+
+        forget(&root);
+        assert_eq!(
+            said.unwrap_err(),
+            "You stopped the restore. 0 files were copied back and stay on the phone.",
+            "locked: {locked}"
+        );
+        assert_eq!(new.pushed(), Vec::<String>::new(), "locked: {locked}");
+        assert_eq!(new.paths(), Vec::<String>::new(), "locked: {locked}");
+    }
+}
+
 /// A protected backup of 150 files in 2 folders, the phone it was made from, and the folder.
 fn protected_150() -> (tempfile::TempDir, FakePhone, std::path::PathBuf) {
     let dest = folder();

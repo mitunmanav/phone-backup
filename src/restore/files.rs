@@ -3,7 +3,7 @@
 use crate::backup::{
     CARD_NAMES, CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied,
     card_names_damage_note, load_names_counted, load_renamed_counted, load_sums, phone_sums, rel,
-    renamed_damage_note, report_lost, save_report, sha256, tag,
+    renamed_damage_note, report_lost, save_report, tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
@@ -1744,14 +1744,21 @@ fn restore_files_as(
                 let name = plain_path(&job.local);
                 let name = name.file_name().unwrap_or_default().to_string_lossy();
                 let local = &job.local;
-                match Scratch::pushable(local, &name, job.mtime, into.as_deref(), check_after) {
+                match Scratch::pushable(
+                    local,
+                    &name,
+                    job.mtime,
+                    into.as_deref(),
+                    check_after,
+                    &stopped,
+                ) {
                     Ok((src, copy_sum)) => {
                         // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
                         // just checked against, or else the file's own.
                         if check_after {
-                            let sum = copy_sum
-                                .or_else(|| want.get(local).cloned())
-                                .or_else(|| sha256(&src).ok());
+                            let sum = copy_sum.or_else(|| want.get(local).cloned()).or_else(|| {
+                                plain_sha256_until(&src, &stopped).ok().map(|h| hex(&h))
+                            });
                             sent_sums.push(sum);
                         }
                         sources.push(src);
@@ -1759,6 +1766,10 @@ fn restore_files_as(
                     }
                     Err(_) => broken.push(job),
                 }
+            }
+            // Stop may have cut their copies or their sums short: nothing more is pushed.
+            if stopped() {
+                pushing.clear();
             }
             if let Some(first) = pushing.first() {
                 let to = if alone(first) {
@@ -2395,6 +2406,7 @@ fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
 mod tests {
     use super::super::SwapIdentity;
     use super::*;
+    use crate::backup::sha256;
 
     fn listed(said: &str) -> Option<Vec<&str>> {
         phone_files(said).map(Iterator::collect)
