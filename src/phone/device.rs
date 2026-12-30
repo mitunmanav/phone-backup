@@ -160,6 +160,19 @@ pub trait Device: Send + Sync {
         self.pull_landed(&remotes, to)
     }
 
+    /// [`Device::pull_listed`] for files of any folders, few of each: each to the path of its own
+    /// that `to` gives in the same order, in a folder that is there.
+    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        let mut landed = Vec::with_capacity(files.len());
+        for (file, to) in files.iter().zip(to) {
+            landed.push(match self.interrupted() {
+                Some(_) => None,
+                None => self.pull_landed(&[file.remote], to).pop().flatten(),
+            });
+        }
+        landed
+    }
+
     /// Copies files from this computer to the phone: one file to the phone path `to`, or several
     /// into the phone folder `to` (ending in `/`) under their own names. Ok says only that the
     /// copy ran; what arrived is checked on the phone afterwards.
@@ -366,6 +379,10 @@ impl Device for AdbDevice {
 
     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
         self.link.pull_listed(&self.serial, files, to)
+    }
+
+    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        self.link.pull_apart(&self.serial, files, to)
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {

@@ -8,7 +8,7 @@ mod fake_phone;
 
 pub use fake_helper::{Asked, Personal, serve};
 pub use fake_mtp::FakeMtp;
-pub use fake_phone::{FakePhone, ID_FILE, TIME};
+pub use fake_phone::{FOLDER, FakePhone, ID_FILE, TIME};
 
 use phone_backup::backup::{PHONE_ID, Pick, adb_backup};
 use std::fs;

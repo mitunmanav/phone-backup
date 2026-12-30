@@ -2,8 +2,8 @@
 //! Verify, a password that seals the files, and the lists restore and the tools take from it.
 
 use crate::common::{
-    FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder, personal_only,
-    put, while_paused,
+    FOLDER, FakeMtp, FakePhone, ID_FILE, TIME, all_but_apps, back_up, files_only, folder,
+    personal_only, put, while_paused,
 };
 use phone_backup::backup::{
     CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
@@ -337,15 +337,15 @@ fn a_backup_never_writes_through_a_linked_folder() {
 #[test]
 fn an_unplug_mid_backup_keeps_the_old_copies_and_right_checksums() {
     let phone = FakePhone::new();
-    for dir in ["A", "B", "C"] {
-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    for dir in ["/sdcard/A", "/sdcard/B", "/sdcard/C"] {
+        phone.put_folder(dir, "f.txt", "first", TIME);
     }
     let dest = folder();
     let root = back_up(&phone, dest.path());
-    for dir in ["A", "B", "C"] {
-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second, longer", TIME + 60);
+    for dir in ["/sdcard/A", "/sdcard/B", "/sdcard/C"] {
+        phone.put_folder(dir, "f.txt", "second, longer", TIME + 60);
     }
-    // One pull per folder: A arrives whole, B is cut off by the unplug.
+    // One pull for each of these folders: A arrives whole, B is cut off by the unplug.
     phone.unplug_after_pulls(1);
 
     let r = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet);
@@ -464,8 +464,8 @@ fn cut_at_every_pull(cut: fn(&FakePhone, usize), why: JobError) {
         was_cut
     };
 
-    // A pull for each of the four folders and one for the app.
-    assert_eq!((0..).find(|&n| !cut_run(n)), Some(5));
+    // The five files, which come in one pull as their folders are small, then the app.
+    assert_eq!((0..).find(|&n| !cut_run(n)), Some(6));
 }
 
 /// The unfinished copies anywhere under `dir`, which walks pass over.
@@ -520,8 +520,8 @@ fn a_protected_backup_seals_every_file() {
 #[test]
 fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
     let phone = FakePhone::new();
-    phone.put("/sdcard/A/a.txt", "first folder");
-    phone.put("/sdcard/B/b.txt", "second folder");
+    phone.put_folder("/sdcard/A", "a.txt", "first folder", TIME);
+    phone.put_folder("/sdcard/B", "b.txt", "second folder", TIME);
     phone.stop_after_pulls(1);
     let dest = folder();
 
@@ -534,7 +534,9 @@ fn stop_in_a_first_backup_keeps_whole_files_and_no_half_one() {
         .map(|f| f.rel)
         .filter(|r| r.contains("/files/"))
         .collect();
-    assert_eq!(saved, ["Pixel_FAKE0001/files/A/a.txt"]);
+    assert!(saved.contains(&"Pixel_FAKE0001/files/A/a.txt".to_string()));
+    assert!(saved.iter().all(|r| r.contains("/files/A/")), "{saved:?}");
+    assert_eq!(saved.len(), FOLDER);
 }
 
 #[test]
@@ -2743,13 +2745,14 @@ fn a_file_transfer_backup_cut_short_keeps_checksums_sha256sum_passes_and_its_nam
 #[test]
 fn a_backup_cut_short_after_some_replaced_files_leaves_checksums_sha256sum_passes() {
     let phone = FakePhone::new();
-    for dir in ["A", "B", "C", "D"] {
-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    let dirs = ["/sdcard/A", "/sdcard/B", "/sdcard/C", "/sdcard/D"];
+    for dir in dirs {
+        phone.put_folder(dir, "f.txt", "first", TIME);
     }
     let dest = folder();
     let root = back_up(&phone, dest.path());
-    for dir in ["A", "B", "C", "D"] {
-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
+    for dir in dirs {
+        phone.put_folder(dir, "f.txt", "second", TIME + 60);
     }
     // Two folders' files arrive, then the cable is pulled.
     phone.unplug_after_pulls(2);
@@ -3263,8 +3266,8 @@ fn a_paused_backup_goes_on_when_the_same_phone_is_plugged_back_in() {
 #[test]
 fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
     let phone = FakePhone::new();
-    phone.put("/sdcard/DCIM/a.jpg", "old a");
-    phone.put("/sdcard/Docs/b.txt", "old b");
+    phone.put_folder("/sdcard/DCIM", "a.jpg", "old a", TIME);
+    phone.put_folder("/sdcard/Docs", "b.txt", "old b", TIME);
     let dest = folder();
     let cancel = Cancel::new();
     let report = |m: Msg| {
@@ -3278,8 +3281,8 @@ fn another_phone_at_resume_during_the_copy_ahead_is_not_copied_from() {
         |_| {
             let other = FakePhone::new();
             other.set_android_id("a1b2c3d4e5f60002");
-            other.put("/sdcard/DCIM/a.jpg", "new a");
-            other.put("/sdcard/Docs/b.txt", "new b");
+            other.put_folder("/sdcard/DCIM", "a.jpg", "new a", TIME);
+            other.put_folder("/sdcard/Docs", "b.txt", "new b", TIME);
             phone.swap_with(&other);
         },
         || adb_backup(&phone, "Pixel", dest.path(), files_only(), &report),
