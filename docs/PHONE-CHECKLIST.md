@@ -7,11 +7,11 @@ Each step says what to look for; write down any step that does not match.
 
 Each step starts with a mark. ``[auto: `test_name`]``: the tests named check all of the step, and
 the Phone tests workflow (`.github/workflows/phone.yml`) runs them on Android emulators for every
-push, so the step needs no hand run. `[manual]`: a person checks it, on a real phone or on
-Windows. A step a test checks only in part is manual and names that test in its text. A
-layout test fails if a step has neither mark. Write each hand run down in
-`docs/checklist-runs/<version>.md`: who, when, which phone, and each manual step passed, failed
-or skipped.
+push that changes more than the website, the notes or the readme, so the step needs no hand run.
+`[manual]`: a person checks it, on a real phone or on Windows. A step a test checks only in part
+is manual and names that test in its text. A layout test fails if a step has neither mark. Write
+each hand run down in `docs/checklist-runs/<version>.md`: who, when, which phone, and each manual
+step passed, failed or skipped.
 
 ## The short run before 2.0.0
 
@@ -59,8 +59,9 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
    On Linux or macOS: `PB_E2E_SERIAL=emulator-5554 cargo phone`. They run one at a time and
    touch only `/sdcard/E2E`, folders of their own that they remove again (named `E2E-` and a
    word), a test contact, call, event and text, and the helper app. Look for: every test
-   passes. GitHub runs them on two emulators for every push; this step is for a real phone: use
-   its serial from `adb devices`.
+   passes. GitHub runs them on two Android versions for every push that changes more than the
+   website, the notes or the readme; this step is for a real phone: use its serial from
+   `adb devices`.
 
    The steps below name the tests that go with them. These have no step of their own:
 
