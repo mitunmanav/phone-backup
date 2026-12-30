@@ -4309,6 +4309,56 @@ mod tests {
             assert!(wrong.is_empty(), "{wrong:?} are not in {folders:?}");
         }
 
+        /// The app list, which looks into the apps' folders, names the same installers as
+        /// `pm path` does app by app, and Android lets it look into them. The helper is on the
+        /// phone meanwhile, as a fresh emulator has no app of its own.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_app_list_names_the_installers_pm_path_names() {
+            let serial = serial();
+            let helper = phone().helper(helper::Put::Fresh, &|_| {}).unwrap();
+            let said = shell(&serial, APPS);
+            // Without `pm path`, only the apps read from their folders are left.
+            let from_folders = shell(&serial, &APPS.replace("pm path", "false"));
+            let apps = shell(&serial, "pm list packages -3");
+            let mut wanted = Vec::new();
+            for pkg in apps
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("package:"))
+            {
+                let paths = shell(&serial, &format!("pm path {pkg}"));
+                for path in paths.lines().filter_map(|l| l.strip_prefix("package:")) {
+                    wanted.push(format!("{pkg} {}", path.trim_end()));
+                }
+            }
+            drop(helper);
+
+            // Read line by line, as `parse_apps` leaves the helper out.
+            let installers = |said: &str| -> Vec<String> {
+                let lines = said.lines().map(|l| l.trim_end_matches('\r'));
+                let mut all: Vec<String> = lines
+                    .filter_map(|l| parse_stat(l).map(|(_, _, rest)| rest.to_string()))
+                    .collect();
+                all.sort();
+                all
+            };
+            wanted.sort();
+            assert!(!wanted.is_empty(), "{apps}");
+            assert_eq!(installers(&said), wanted, "{said}");
+            assert!(parse_apps(&said).is_some(), "{said}");
+            let read = installers(&from_folders);
+            println!(
+                "{} installers, {} read from folders",
+                wanted.len(),
+                read.len()
+            );
+            assert!(
+                read.iter()
+                    .any(|l| l.starts_with("org.phonebackup.companion ")),
+                "{from_folders}"
+            );
+        }
+
         /// The files under files/E2E that the backup's report lists as copied by its latest run,
         /// with `/` between folders.
         fn copied_in_e2e(root: &Path) -> Vec<String> {
