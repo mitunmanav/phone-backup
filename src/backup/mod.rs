@@ -67,6 +67,7 @@ use crate::password::locked;
 use crate::words::size;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// What a backup did with one kind of personal data.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,8 +128,9 @@ pub struct Pick {
     /// Files bigger than this many bytes are skipped.
     pub max_size: Option<u64>,
     /// Backup only: single files picked by hand, as paths inside the phone's storage. When any
-    /// are picked, only they are copied, whatever the folders, types and size say.
-    pub only: BTreeSet<String>,
+    /// are picked, only they are copied, whatever the folders, types and size say. Shared, as it can
+    /// hold every path on the phone: a copy costs nothing, and is known to be equal at a glance.
+    pub only: Arc<BTreeSet<String>>,
     /// Backup only: a file whose size and time are unchanged is still compared by contents, and
     /// copied when they differ. Off by default, as it reads every file again.
     pub check_contents: bool,
@@ -160,7 +162,7 @@ impl Default for Pick {
             folders: BTreeSet::new(),
             kinds: [true; 5],
             max_size: None,
-            only: BTreeSet::new(),
+            only: Arc::default(),
             check_contents: false,
             personal: [true; 4],
             space_unknown_ok: false,
@@ -438,7 +440,7 @@ mod tests {
         pick.data = false;
         assert!(pick.saves_nothing());
 
-        pick.only.insert("DCIM/a.jpg".into());
+        pick.only = Arc::new(["DCIM/a.jpg".into()].into());
         assert!(pick.saves_files() && !pick.saves_nothing());
 
         let pick = Pick {
@@ -468,7 +470,7 @@ mod tests {
             });
         }
         picks.push(Pick {
-            only: folders(&["Download/x/a.pdf", "a.jpg"]),
+            only: Arc::new(folders(&["Download/x/a.pdf", "a.jpg"])),
             ..Pick::default()
         });
         for pick in &picks {
@@ -497,7 +499,7 @@ mod tests {
             folders: ["Music".to_string()].into(),
             ..Pick::default()
         };
-        pick.only = ["DCIM/a.jpg".to_string(), "b.txt".to_string()].into();
+        pick.only = Arc::new(["DCIM/a.jpg".to_string(), "b.txt".to_string()].into());
         assert!(pick.wants("DCIM/a.jpg", 1) && pick.wants("b.txt", 1));
         assert!(!pick.wants("DCIM/c.jpg", 1) && !pick.wants("Music/a.jpg", 1));
         assert_eq!(pick.limits(), "Only 2 picked files.");

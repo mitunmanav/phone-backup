@@ -56,7 +56,7 @@ fn pick_json(p: &Pick) -> serde_json::Value {
         "folders": p.folders,
         "kinds": p.kinds,
         "max_size": p.max_size,
-        "only": p.only,
+        "only": *p.only,
         "check_contents": p.check_contents,
         "personal": p.personal,
         "keep_helper": p.keep_helper,
@@ -103,7 +103,7 @@ fn pick_from_json(v: &serde_json::Value) -> Option<Pick> {
             None | Some(serde_json::Value::Null) => None,
             Some(m) => Some(m.as_u64()?),
         },
-        only: names("only")?,
+        only: names("only")?.into(),
         check_contents: flag("check_contents", base.check_contents)?,
         personal: flags(v.get("personal"), base.personal)?,
         keep_helper: flag("keep_helper", base.keep_helper)?,
@@ -184,7 +184,7 @@ impl Prefs {
             // One per line; none: all folders. A blank line is "files in no folder".
             folders: lines_of(&text("folders")),
             // One per line; none: by folder, type and size.
-            only: lines_of(&text("only")),
+            only: lines_of(&text("only")).into(),
             kinds: std::array::from_fn(|k| on(3 + k)),
             // As 0/1 digits in the order of `restore::PERSONAL`. Settings saved before backups
             // picked each kind have none: all four are on, as personal data was then.
@@ -383,12 +383,14 @@ mod tests {
                 kinds: [true, false, true, false, true],
                 personal: [true, false, false, true],
                 max_size: Some(4_000_000_000),
-                only: [
-                    "DCIM/a.jpg".into(),
-                    "Download/new\r\nline.txt".into(),
-                    r"odd\name\n.txt".into(),
-                ]
-                .into(),
+                only: Arc::new(
+                    [
+                        "DCIM/a.jpg".into(),
+                        "Download/new\r\nline.txt".into(),
+                        r"odd\name\n.txt".into(),
+                    ]
+                    .into(),
+                ),
                 check_contents: true,
                 check_before_restore: false,
                 check_after_restore: false,
@@ -493,6 +495,35 @@ mod tests {
             "not saved: the default"
         );
         assert_eq!(p.auto_picks.len(), 1, "two kinds of five is not a choice");
+    }
+
+    #[test]
+    fn files_picked_by_hand_are_saved_as_the_same_text_they_were_read_from() {
+        let saved = [
+            (
+                "only",
+                "DCIM/a.jpg\nDownload/new\\r\\nline.txt\nodd\\\\name.txt\n",
+            ),
+            (
+                "auto_picks",
+                concat!(
+                    r#"{"folder":"/home/asha/Backups/Pixel 8","pick":{"apps":false,"check_contents":false,"#,
+                    r#""data":true,"files":true,"folders":["DCIM"],"keep_helper":false,"#,
+                    r#""kinds":[true,false,true,true,true],"max_size":null,"#,
+                    r#""only":["DCIM/a.jpg","Music/é.mp3"],"personal":[true,true,true,true]}}"#,
+                    "\n",
+                ),
+            ),
+        ];
+
+        let p = read(&saved);
+        let again: HashMap<_, _> = p.to_kv().into_iter().collect();
+
+        let names = ["DCIM/a.jpg", "Download/new\r\nline.txt", r"odd\name.txt"];
+        assert!(p.pick.only.iter().eq(names));
+        for (key, text) in saved {
+            assert_eq!(again[key], text);
+        }
     }
 
     #[test]

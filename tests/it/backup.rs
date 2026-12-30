@@ -21,6 +21,7 @@ use phone_backup::store::{is_sealed, needs_password, read_text, write_file};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 fn quiet(_: phone_backup::job::Msg) {}
 
@@ -139,7 +140,7 @@ fn a_pick_of_two_single_files_backs_up_only_those_two() {
     let phone = phone_with_photos();
     let dest = folder();
     let pick = Pick {
-        only: ["DCIM/Camera/a.jpg".into(), "Documents/notes.txt".into()].into(),
+        only: Arc::new(["DCIM/Camera/a.jpg".into(), "Documents/notes.txt".into()].into()),
         ..files_only()
     };
 
@@ -161,7 +162,7 @@ fn a_pick_of_single_files_copies_only_them_with_every_type_off_or_files_off() {
             apps: false,
             data: false,
             kinds,
-            only: ["DCIM/Camera/a.jpg".into()].into(),
+            only: Arc::new(["DCIM/Camera/a.jpg".into()].into()),
             ..Pick::default()
         };
 
@@ -2934,7 +2935,7 @@ fn a_file_transfer_backup_of_single_files_copies_only_them() {
             apps: false,
             data: false,
             kinds,
-            only: ["DCIM/c.jpg".into()].into(),
+            only: Arc::new(["DCIM/c.jpg".into()].into()),
             ..Pick::default()
         };
 
