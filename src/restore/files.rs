@@ -11,7 +11,7 @@ use crate::disk::{
 };
 use crate::job::{JobError, Msg, hold_phone, stopped};
 use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
-use crate::password::{ListCheck, check_list};
+use crate::password::{ListCheck, check_list, hex};
 use crate::phone::{
     Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
 };
@@ -21,8 +21,8 @@ use crate::restore::preview::{self, EXAMPLES, Part, Row};
 use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
 use crate::restore::scratch::Scratch;
 use crate::store::{
-    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel, plain_size,
-    same_contents,
+    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel,
+    plain_sha256_until, plain_size, same_contents,
 };
 use crate::words::{count, files, or_list, size, were};
 use std::cell::RefCell;
@@ -1032,22 +1032,28 @@ fn expected_sums(
         .collect()
 }
 
-/// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read.
-fn matches_sum(path: &Path, sum: &str) -> Option<bool> {
-    sha256(path).ok().map(|h| h.eq_ignore_ascii_case(sum))
+/// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read, or `stop`
+/// ended the reading.
+fn matches_sum(path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> Option<bool> {
+    plain_sha256_until(path, stop)
+        .ok()
+        .map(|h| hex(&h).eq_ignore_ascii_case(sum))
 }
 
 /// `batch` split into the files whose copy on this computer no longer has its SHA-256 in
 /// `want` (changed or damaged since the backup), and the rest. A file with no sum in `want` is
-/// not checked; nor is one that cannot be read, which fails when it is sent.
+/// not checked; nor is one that cannot be read, which fails when it is sent. None once `stop`
+/// says to end: a file not read to its end is neither changed nor checked.
 fn changed_since_backup<'a>(
     batch: Vec<&'a Job>,
     want: &HashMap<PathBuf, String>,
-) -> (Vec<&'a Job>, Vec<&'a Job>) {
-    batch.into_iter().partition(|j| {
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<&'a Job>, Vec<&'a Job>)> {
+    let split = batch.into_iter().partition(|j| {
         want.get(&j.local)
-            .is_some_and(|sum| matches_sum(&j.local, sum) == Some(false))
-    })
+            .is_some_and(|sum| !stop() && matches_sum(&j.local, sum, stop) == Some(false))
+    });
+    (!stop()).then_some(split)
 }
 
 /// The numbers of the copies at `at` whose SHA-256 on the phone, from `sha256sum` output, is
@@ -1711,7 +1717,9 @@ fn restore_files_as(
             .partition(|j| there.there.contains(&j.remote));
         late.extend(now_there);
         // A file that no longer holds what the backup saved is never sent.
-        let (rotted, batch) = changed_since_backup(batch, &want);
+        let Some((rotted, batch)) = changed_since_backup(batch, &want, &stopped) else {
+            break;
+        };
         tried.extend(&rotted);
         changed.extend(rotted);
         if batch.is_empty() {
@@ -3536,7 +3544,8 @@ mod tests {
         let sums = backup_sums(root).unwrap();
         let want = expected_sums(root, sums.as_ref(), &jobs, None);
 
-        let (changed, sent) = changed_since_backup(jobs.iter().collect(), &want);
+        let (changed, sent) =
+            changed_since_backup(jobs.iter().collect(), &want, &|| false).unwrap();
 
         assert_eq!(
             remotes(&changed.into_iter().cloned().collect::<Vec<_>>()),
@@ -3546,6 +3555,49 @@ mod tests {
             remotes(&sent.into_iter().cloned().collect::<Vec<_>>()),
             ["/sdcard/a.jpg", "/sdcard/c.jpg"]
         );
+    }
+
+    /// Every read of a file asks whether to stop first, so the asks count the reads.
+    #[test]
+    fn stop_while_files_are_checked_ends_without_reading_the_rest() {
+        let dir = backup(&["files/a.mp4", "files/b.mp4", "files/c.mp4"]);
+        let root = dir.path();
+        // a.mp4 is as saved, and the others have changed.
+        for (name, byte) in [("a", 1), ("b", 2), ("c", 2)] {
+            fs::write(
+                root.join(format!("files/{name}.mp4")),
+                vec![byte; 32 * (1 << 18)],
+            )
+            .unwrap();
+        }
+        let saved = sha256(&root.join("files/a.mp4")).unwrap();
+        let (jobs, _) = saved_files(root, None).unwrap();
+        let want: HashMap<_, _> = jobs
+            .iter()
+            .map(|j| (j.local.clone(), saved.clone()))
+            .collect();
+        let asked = std::cell::Cell::new(0);
+        let check = |stop_at: usize| {
+            asked.set(0);
+            changed_since_backup(jobs.iter().collect(), &want, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= stop_at
+            })
+            .map(|(changed, rest)| (changed.len(), rest.len()))
+        };
+
+        assert_eq!(check(usize::MAX), Some((2, 1)));
+        // Before each file, before each of its 32 reads and the one that finds its end, and
+        // once at the end.
+        assert_eq!(asked.get(), 3 * 34 + 1);
+        for in_file in [0, 34] {
+            // In the third read of a.mp4, then of b.mp4: once more before each file left, and
+            // once at the end.
+            assert_eq!(check(in_file + 4), None);
+            assert_eq!(asked.get(), in_file + 4 + (2 - in_file / 34) + 1);
+        }
+        // After the last read: every file was read whole, and still none is sent.
+        assert_eq!(check(3 * 34 + 1), None);
     }
 
     #[test]
