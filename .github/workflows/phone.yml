@@ -53,6 +53,8 @@ jobs:
           one before
           git apply hunt/wins.patch
           one after
+          git apply hunt/ahead.patch
+          one ahead
           ls -l test-programs
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -66,7 +68,7 @@ jobs:
     name: Emulator API ${{ matrix.api-level }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:

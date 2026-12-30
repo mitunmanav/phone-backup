@@ -1,8 +1,8 @@
 diff --git a/src/backup/adb.rs b/src/backup/adb.rs
-index 159ec00..022720a 100644
+index 159ec003..5726a51b 100644
 --- a/src/backup/adb.rs
 +++ b/src/backup/adb.rs
-@@ -4946,3 +4946,86 @@ mod tests {
+@@ -4946,3 +4946,96 @@ mod tests {
          }
      }
  }
@@ -47,6 +47,16 @@ index 159ec00..022720a 100644
 +        for part in ["files", "data"] {
 +            for f in crate::disk::walk(&s.root.join(part), |_| false).files {
 +                kept.push(format!("{part}/{} {}", f.rel, crate::backup::sha256(&f.path).unwrap()));
++            }
++        }
++        if what == "small folders of 2" {
++            for i in 1..=400 {
++                for n in ["cover", "song"] {
++                    let name = format!("HUNT2/f{i}/{n}.txt");
++                    if !kept.iter().any(|k| k.contains(&name)) {
++                        println!("HUNT {variant} MISSING {name}");
++                    }
++                }
 +            }
 +        }
 +        kept.sort();

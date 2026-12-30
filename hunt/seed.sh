@@ -1,10 +1,10 @@
 #!/system/bin/sh
 # As root on an emulator: texts and picture messages, written into the phone's own list of them.
-T=/data/user_de/0/com.android.providers.telephony
-[ -d $T/databases ] || T=/data/data/com.android.providers.telephony
+T=/data/data/com.android.providers.telephony
 DB=$T/databases/mmssms.db
 stop_provider() { for p in $(ps -A 2>/dev/null | grep com.android.phone | sed 's/  */ /g' | cut -d' ' -f2) $(ps | grep com.android.phone | sed 's/  */ /g' | cut -d' ' -f2); do kill -9 $p 2>/dev/null; done; }
 stop_provider
+ls -l $T/databases
 echo "sqlite $(sqlite3 -version)"
 for t in $(sqlite3 $DB "SELECT name FROM sqlite_master WHERE type='trigger'"); do sqlite3 $DB "DROP TRIGGER $t"; done
 echo "triggers gone"
