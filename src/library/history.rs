@@ -307,7 +307,7 @@ fn read_run(name: String, dir: &Path) -> Run {
 
 /// True when the run's folder `dir` holds a record this app wrote: one that says when it started.
 pub(super) fn is_record(dir: &Path) -> bool {
-    let run = read_record(String::new(), dir);
+    let run = read_record_of(String::new(), dir, Want::Started);
     !run.damaged && run.when > 0
 }
 
@@ -352,8 +352,8 @@ fn read_record_of(name: String, dir: &Path, want: Want) -> Run {
     match want {
         Want::All => add_logged(&mut run, dir),
         Want::Seq => seq_logged(&mut run, dir),
-        // A run's log lists no file gone from the phone.
-        Want::Gone => {}
+        // A run's log lists no file gone from the phone, and a check for its start needs no log.
+        Want::Gone | Want::Started => {}
     }
     run
 }
@@ -3432,6 +3432,23 @@ mod tests {
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
                 peak_memory()
             );
+        }
+
+        /// Checking whether a finished record with 200,000 added files says when its run started.
+        #[test]
+        #[ignore = "timing run"]
+        fn is_record_of_a_200_000_file_run() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            put_run(root, "r01", 1, added(0, 200_000));
+            let run_dir = root.join(HISTORY).join("r01");
+
+            let started = Instant::now();
+            let ours = is_record(&run_dir);
+            let took = started.elapsed();
+
+            assert!(ours);
+            println!("is_record: 200,000-file record {took:?}; {}", peak_memory());
         }
 
         /// A run of 200,000 new files recorded from its start to its end, in batches of 200 as

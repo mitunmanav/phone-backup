@@ -255,6 +255,7 @@ pub(super) enum Want {
     All,
     Seq,
     Gone,
+    Started,
 }
 
 /// A run's `run.json` as written, its paths not yet checked.
@@ -294,7 +295,9 @@ impl<'de> Visitor<'de> for Want {
                 Key::Gone if all || self == Want::Gone => {
                     r.gone = map.next_value::<List<Scalar>>()?.0;
                 }
-                Key::Started if all => r.started = map.next_value::<Scalar>()?.i64(),
+                Key::Started if all || self == Want::Started => {
+                    r.started = map.next_value::<Scalar>()?.i64();
+                }
                 Key::How if all => r.how = map.next_value::<Scalar>()?.str(),
                 Key::Finished if all => r.finished = map.next_value::<Scalar>()?.bool(),
                 Key::PhoneTimes if all => r.phone_times = map.next_value::<Scalar>()?.bool(),
