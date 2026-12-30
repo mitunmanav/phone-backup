@@ -169,17 +169,7 @@ impl Scratch {
     /// The plain copy, named `name` in `into`, of the file at `local` (one [`needs_copy`] sends
     /// through a copy), whose bytes as stored must have the SHA-256 `sum`. They are hashed as the
     /// copy is made, so the file is read once. Ok(None), with no copy left, when they do not
-    /// match: the file is damaged.
-    pub(crate) fn opened_if_whole(
-        local: &Path,
-        name: &str,
-        into: Option<&Path>,
-        sum: &str,
-    ) -> std::io::Result<Option<PathBuf>> {
-        Self::opened_if_whole_until(local, name, into, sum, &|| false)
-    }
-
-    /// [`Scratch::opened_if_whole`], ending early once `stop` says to.
+    /// match: the file is damaged. Fails once `stop` says to end.
     pub(crate) fn opened_if_whole_until(
         local: &Path,
         name: &str,
@@ -662,7 +652,9 @@ mod tests {
 
         let pushed =
             Scratch::pushable(&sealed, "film.mp4", 0, Some(&into), false, &|| false).unwrap_err();
-        let opened = Scratch::opened_if_whole(&sealed, "film.mp4", Some(&into), "00").unwrap_err();
+        let opened =
+            Scratch::opened_if_whole_until(&sealed, "film.mp4", Some(&into), "00", &|| false)
+                .unwrap_err();
 
         assert_eq!(pushed.kind(), std::io::ErrorKind::StorageFull);
         assert_eq!(opened.kind(), std::io::ErrorKind::StorageFull);

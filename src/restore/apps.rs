@@ -2,13 +2,14 @@
 
 use super::files::backup_sums;
 use super::scratch::{Scratch, needs_copy};
-use crate::backup::{PIECES, rel, sha256};
+use crate::backup::{PIECES, rel};
 use crate::disk::{BackupRel, BackupRoot, walk};
-use crate::job::{JobError, Msg, hold_phone, par_map};
+use crate::job::{JobError, Msg, hold_phone, par_map, stopped};
+use crate::password::hex;
 use crate::phone::Device;
 use crate::phone::helper::{is_helper, refused_why};
 use crate::restore::preview::{Part, Row};
-use crate::store::{first_locked, plain_path, plain_size, read_text, stored};
+use crate::store::{first_locked, plain_path, plain_sha256_until, plain_size, read_text, stored};
 use crate::words::{count, were};
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
@@ -215,10 +216,17 @@ fn apps_root(folder: &Path) -> PathBuf {
     }
 }
 
-/// True when the installer at `apk` has a checksum in `sums` and still matches it.
-fn saved_whole(root: &Path, apk: &Path, sums: &BTreeMap<crate::disk::BackupRel, String>) -> bool {
-    sums.get(rel(root, apk).as_str())
-        .is_some_and(|sum| sha256(apk).is_ok_and(|now| now.eq_ignore_ascii_case(sum)))
+/// True when the installer at `apk` has a checksum in `sums` and still matches it. False too
+/// when `stop` ended the reading: only an answer from before Stop says anything of the file.
+fn saved_whole(
+    root: &Path,
+    apk: &Path,
+    sums: &BTreeMap<crate::disk::BackupRel, String>,
+    stop: &dyn Fn() -> bool,
+) -> bool {
+    sums.get(rel(root, apk).as_str()).is_some_and(|sum| {
+        plain_sha256_until(apk, stop).is_ok_and(|now| hex(&now).eq_ignore_ascii_case(sum))
+    })
 }
 
 /// The line for apps left out because an installer does not match its checksum, or None.
@@ -384,7 +392,10 @@ pub fn restore_apps(
     let whole = match &sums {
         Some(sums) => par_map(
             &apks,
-            |apk| hold_phone(device).is_none() && (later(apk) || saved_whole(&root, apk, sums)),
+            |apk| {
+                hold_phone(device).is_none()
+                    && (later(apk) || saved_whole(&root, apk, sums, &stopped))
+            },
             &mut |done| {
                 report(Msg::Progress {
                     done,
@@ -487,7 +498,9 @@ pub fn restore_apps(
             let name = name.file_name().unwrap_or_default().to_string_lossy();
             let got = match needs_copy(apk) {
                 true => match sums.as_ref().and_then(|s| s.get(rel(&root, apk).as_str())) {
-                    Some(sum) => Scratch::opened_if_whole(apk, &name, into.as_deref(), sum),
+                    Some(sum) => {
+                        Scratch::opened_if_whole_until(apk, &name, into.as_deref(), sum, &stopped)
+                    }
                     None => Ok(None),
                 },
                 false => Ok(Some(apk.to_path_buf())),
@@ -502,11 +515,17 @@ pub fn restore_apps(
                     // A sealed file changed in any way no longer opens: its checksum tells
                     // damage from a file this computer could not read.
                     whole = !needs_copy(apk)
-                        || sums.as_ref().is_none_or(|s| saved_whole(&root, apk, s));
+                        || sums
+                            .as_ref()
+                            .is_none_or(|s| saved_whole(&root, apk, s, &stopped));
                     opened.clear();
                     break;
                 }
             }
+        }
+        // An installer whose reading Stop ended is neither damaged nor unreadable.
+        if stopped() {
+            return Err(STOPPED_APPS.into());
         }
         let installed = match (whole, opened.is_empty()) {
             (false, _) => None,
@@ -575,7 +594,7 @@ fn apps_ended(why: JobError) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::CHECKSUMS;
+    use crate::backup::{CHECKSUMS, sha256};
 
     #[test]
     fn finds_saved_apps() {
@@ -1054,7 +1073,32 @@ mod tests {
         fs::write(&apk, "bad!").unwrap();
         let sums = backup_sums(dir.path()).unwrap().unwrap();
 
-        assert!(!saved_whole(dir.path(), &apk, &sums));
+        assert!(!saved_whole(dir.path(), &apk, &sums, &|| false));
+    }
+
+    /// Every read of a file asks whether to stop first, so the asks count the reads.
+    #[test]
+    fn stop_while_an_installer_is_checked_ends_without_reading_the_rest() {
+        let (dir, apk) = summed_app();
+        fs::write(&apk, vec![7; 32 * (1 << 18)]).unwrap();
+        let sums = BTreeMap::from([(
+            BackupRel::new("apps/com.example/base.apk").unwrap(),
+            sha256(&apk).unwrap(),
+        )]);
+        let asked = std::cell::Cell::new(0);
+        let whole = |stop_at: usize| {
+            asked.set(0);
+            saved_whole(dir.path(), &apk, &sums, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= stop_at
+            })
+        };
+
+        assert!(whole(usize::MAX));
+        // Its 32 reads and the one that finds its end.
+        assert_eq!(asked.get(), 33);
+        assert!(!whole(3));
+        assert_eq!(asked.get(), 3);
     }
 
     #[test]
@@ -1066,7 +1110,7 @@ mod tests {
             sum,
         )]);
 
-        assert!(saved_whole(dir.path(), &apk, &sums));
+        assert!(saved_whole(dir.path(), &apk, &sums, &|| false));
     }
 
     #[test]
@@ -1085,8 +1129,8 @@ mod tests {
         fs::write(&split, "en").unwrap();
         let sums = backup_sums(dir.path()).unwrap().unwrap();
 
-        assert!(saved_whole(dir.path(), &apk, &sums));
-        assert!(!saved_whole(dir.path(), &split, &sums));
+        assert!(saved_whole(dir.path(), &apk, &sums, &|| false));
+        assert!(!saved_whole(dir.path(), &split, &sums, &|| false));
         assert_eq!(
             damaged_line(&["com.example".into()]).unwrap(),
             "Left out 1 app whose installer is damaged or was not saved whole: com.example. Run Verify, then back up the phone again."
