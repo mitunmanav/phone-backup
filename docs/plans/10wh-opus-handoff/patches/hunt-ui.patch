@@ -1,0 +1,171 @@
+diff --git a/src/app/main.rs b/src/app/main.rs
+index 4a909437..5a9f5612 100644
+--- a/src/app/main.rs
++++ b/src/app/main.rs
+@@ -6,6 +6,8 @@
+ mod clip;
+ mod events;
+ mod fixture;
++#[cfg(test)]
++mod hunt;
+ mod jobs;
+ mod lifecycle;
+ mod prefs;
+diff --git a/src/app/ui.rs b/src/app/ui.rs
+index 51ab2b48..38ab2e09 100644
+--- a/src/app/ui.rs
++++ b/src/app/ui.rs
+@@ -14,7 +14,7 @@ mod restore_tab;
+ mod settings;
+ mod shell;
+ mod theme;
+-mod thumbs;
++pub(crate) mod thumbs;
+ mod tools_page;
+ mod transfer_tab;
+ mod widgets;
+@@ -28,7 +28,7 @@ pub(crate) use read_page::*;
+ pub(crate) use restore_preview::{lines_kept, narrows};
+ pub(crate) use shell::side_page;
+ pub(crate) use theme::*;
+-pub(crate) use thumbs::{forget_thumbs, thumbnail};
++pub(crate) use thumbs::{forget_thumbs, thumbnail, tile_picture};
+ #[cfg(any(debug_assertions, test))]
+ pub(crate) use tools_page::TOOL_COUNT;
+ pub(crate) use widgets::*;
+diff --git a/src/app/ui/backup_tab.rs b/src/app/ui/backup_tab.rs
+index 78bd7251..837329cc 100644
+--- a/src/app/ui/backup_tab.rs
++++ b/src/app/ui/backup_tab.rs
+@@ -1848,7 +1848,7 @@ impl App {
+     /// the backup drive is short of room. None until the phone's sizes and its backup folder are
+     /// read, when either could not be read, or with files picked when the backup's files could
+     /// not be read, or with apps picked when the backup's apps folder could not be read.
+-    fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
++    pub(crate) fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
+         if !files_on && !apps_on {
+             return None;
+         }
+@@ -1898,6 +1898,13 @@ impl App {
+             None => (&none, 0),
+         };
+         let mut new = if files_on {
++            #[cfg(test)]
++            if crate::hunt::PROTO.load(Ordering::Relaxed) {
++                crate::hunt::cached_new(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
++            } else {
++                estimate::new_since(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
++            }
++            #[cfg(not(test))]
+             estimate::new_since(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
+         } else {
+             estimate::New::default()
+diff --git a/src/app/ui/picker.rs b/src/app/ui/picker.rs
+index 6d399b7f..60734f3f 100644
+--- a/src/app/ui/picker.rs
++++ b/src/app/ui/picker.rs
+@@ -33,7 +33,7 @@ pub(crate) struct Made {
+ }
+ 
+ impl Made {
+-    fn of(
++    pub(crate) fn of(
+         list: &[(PathBuf, u64, i64)],
+         remotes: &[String],
+         root: &Path,
+diff --git a/src/app/ui/read_page.rs b/src/app/ui/read_page.rs
+index d081d806..e8da7c39 100644
+--- a/src/app/ui/read_page.rs
++++ b/src/app/ui/read_page.rs
+@@ -30,14 +30,14 @@ pub(crate) struct Reading {
+     /// Shared with the worker that makes `lower`.
+     book: Arc<Book>,
+     pub(crate) part: Part,
+-    query: String,
++    pub(crate) query: String,
+     /// What the search leaves of the current part: rows, or conversations on Messages.
+     shown: Vec<usize>,
+     /// The open conversation, and what the search leaves of its messages.
+     open: Option<usize>,
+     open_shown: Vec<usize>,
+     /// How many of the open conversation's newest messages are drawn.
+-    limit: usize,
++    pub(crate) limit: usize,
+     /// Previews of the open conversation's attachments on screen, made on a worker. None: not
+     /// a picture. Another conversation drops them.
+     previews: HashMap<PathBuf, Option<egui::TextureHandle>>,
+@@ -58,14 +58,14 @@ pub(crate) struct Reading {
+     /// The one worker that makes previews, started at the first request.
+     preview_ask: Option<mpsc::Sender<PreviewAsk>>,
+     /// Everything search looks in, in lower case, made once instead of on every key press.
+-    lower: Option<Lower>,
++    pub(crate) lower: Option<Lower>,
+     /// Where `lower` comes from: a worker starts making it when the backup opens, so the first
+     /// key press of a search finds it made instead of freezing the window on a big backup.
+     lower_made: Option<mpsc::Receiver<Lower>>,
+ }
+ 
+ /// Lower-case copies of what search compares, in the same order as the book.
+-struct Lower {
++pub(crate) struct Lower {
+     who: Vec<String>,
+     texts: Vec<Vec<String>>,
+     /// Contacts, calls and calendar: both columns of each row.
+@@ -200,7 +200,7 @@ impl Reading {
+         });
+     }
+ 
+-    fn open(&mut self, thread: usize) {
++    pub(crate) fn open(&mut self, thread: usize) {
+         self.open = Some(thread);
+         self.limit = PAGE;
+         self.heights.clear();
+diff --git a/src/app/ui/thumbs.rs b/src/app/ui/thumbs.rs
+index 8373ec07..c8a0c4d0 100644
+--- a/src/app/ui/thumbs.rs
++++ b/src/app/ui/thumbs.rs
+@@ -166,7 +166,7 @@ unsafe fn bitmap_picture(
+ }
+ 
+ /// A picker tile's picture: 128 px square, so it stays sharp on the 112 px tile.
+-pub(super) fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
++pub(crate) fn tile_picture(path: &Path) -> Option<egui::ColorImage> {
+     picture(
+         path,
+         |img| img.resize_to_fill(128, 128, FilterType::Triangle),
+@@ -364,7 +364,7 @@ fn read_u32(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
+ }
+ 
+ #[cfg(test)]
+-mod tests {
++pub(crate) mod tests {
+     use super::*;
+ 
+     #[test]
+@@ -432,7 +432,7 @@ mod tests {
+         assert!(windows_preview(&text, 64).is_none());
+     }
+ 
+-    fn encode_jpeg(img: &image::RgbImage) -> Vec<u8> {
++    pub(crate) fn encode_jpeg(img: &image::RgbImage) -> Vec<u8> {
+         use image::ImageEncoder;
+         let mut out = Vec::new();
+         let enc = image::codecs::jpeg::JpegEncoder::new(&mut out);
+@@ -458,7 +458,7 @@ mod tests {
+     }
+ 
+     /// TIFF bytes with IFD0 holding optional orientation and IFD1 holding a preview JPEG.
+-    fn exif_with_preview(preview: &[u8], orientation: Option<u8>, big_endian: bool) -> Vec<u8> {
++    pub(crate) fn exif_with_preview(preview: &[u8], orientation: Option<u8>, big_endian: bool) -> Vec<u8> {
+         let u16b = |v: u16| {
+             if big_endian {
+                 v.to_be_bytes()
+@@ -505,7 +505,7 @@ mod tests {
+         exif
+     }
+ 
+-    fn with_exif(main: &[u8], exif: &[u8]) -> Vec<u8> {
++    pub(crate) fn with_exif(main: &[u8], exif: &[u8]) -> Vec<u8> {
+         assert_eq!(&main[..2], &[0xff, 0xd8]);
+         let payload = 2 + 6 + exif.len();
+         assert!(payload <= usize::from(u16::MAX));

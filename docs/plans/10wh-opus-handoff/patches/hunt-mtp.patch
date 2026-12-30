@@ -1,0 +1,297 @@
+diff --git a/Cargo.lock b/Cargo.lock
+index 34947b04..594635f0 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -2255,8 +2255,6 @@ dependencies = [
+ [[package]]
+ name = "mtp-rs"
+ version = "0.38.1"
+-source = "registry+https://github.com/rust-lang/crates.io-index"
+-checksum = "0b85f4c2595077769722d07772af222e518e59810c0dbeb52fbb2fd4584cef13"
+ dependencies = [
+  "async-trait",
+  "bytes",
+diff --git a/Cargo.toml b/Cargo.toml
+index 418d5793..d05075d2 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -170,3 +170,4 @@ debug = "line-tables-only"
+ # changed and when to go back to the published one.
+ [patch.crates-io]
+ zune-heic = { path = "vendor/zune-heic" }
++mtp-rs = { path = ".hunt-mtp-rs" }
+diff --git a/src/backup/mtp.rs b/src/backup/mtp.rs
+index ff427daf..cfdf57d7 100644
+--- a/src/backup/mtp.rs
++++ b/src/backup/mtp.rs
+@@ -1078,11 +1078,26 @@ async fn download(
+         fs::create_dir_all(dir)?;
+     }
+     let mut staged = Staged::new(&plain)?;
+-    let mut dl = storage.download(handle, ByteRange::Full).await?;
++    // HUNT prototype: a small file in one request, without asking about it first; the phone's word
++    // on it afterwards is still asked. Whatever the phone refuses goes today's way.
++    let small = if std::env::var_os("HUNT_SMALL").is_some() && (1..=8 << 20).contains(&size) {
++        match storage.read_range(handle, 0, u32::try_from(size).unwrap_or(0)).await {
++            Ok(bytes) if bytes.len() as u64 == size => Some(bytes),
++            Err(e) if lost(&e) => return Err(Fail::Lost),
++            _ => None,
++        }
++    } else {
++        None
++    };
+     let mut got = 0;
+     // Hashed as it arrives, so the copy is not read again for its checksum.
+     let mut hasher = sha2::Sha256::new();
+-    {
++    if let Some(bytes) = small {
++        got = size;
++        hasher.update(&bytes);
++        staged.file()?.write_all(&bytes)?;
++    } else {
++        let mut dl = storage.download(handle, ByteRange::Full).await?;
+         let mut out = std::io::BufWriter::new(staged.file()?);
+         while let Some(chunk) = dl.next_chunk().await {
+             if stopped() {
+@@ -2627,5 +2642,241 @@ mod tests {
+             assert_eq!(load_renamed_counted(root).unwrap().0.len(), 3_000);
+             println!("mtpnames: 150,000 names in 3,000 folders, 3,000 renamed, in {took:?}");
+         }
++
++        // ---- 10x hunt, throwaway ----
++
++        /// What a run asked of the pretend phone, by name.
++        fn asked(ops: &BTreeMap<u16, u64>) -> String {
++            let total: u64 = ops.values().sum();
++            let named: Vec<String> = ops
++                .iter()
++                .map(|(op, n)| {
++                    let name = match op {
++                        0x1001 => "GetDeviceInfo",
++                        0x1002 => "OpenSession",
++                        0x1003 => "CloseSession",
++                        0x1004 => "GetStorageIDs",
++                        0x1005 => "GetStorageInfo",
++                        0x1007 => "GetObjectHandles",
++                        0x1008 => "GetObjectInfo",
++                        0x1009 => "GetObject",
++                        0x100C => "SendObjectInfo",
++                        0x100D => "SendObject",
++                        0x9805 => "GetObjectPropList",
++                        0x95C1 => "GetPartialObject64",
++                        _ => "other",
++                    };
++                    format!("{name} {n}")
++                })
++                .collect();
++            format!("{total} requests ({})", named.join(", "))
++        }
++
++        struct Hunt {
++            _phone: VirtualPhone,
++            storage: PathBuf,
++            dest: tempfile::TempDir,
++        }
++
++        fn hunt(serial: &str, prop_list: bool) -> Hunt {
++            use mtp_rs::virtual_device::{
++                VirtualDeviceConfig, VirtualStorageConfig, register_virtual_device,
++            };
++            let dir = tempfile::tempdir().unwrap();
++            let storage = dir.path().join("storage");
++            fs::create_dir_all(storage.join("DCIM")).unwrap();
++            let config = VirtualDeviceConfig {
++                manufacturer: "Google".into(),
++                model: "Pixel MTP".into(),
++                serial: serial.into(),
++                storages: vec![VirtualStorageConfig {
++                    description: "Internal shared storage".into(),
++                    capacity: 1 << 40,
++                    backing_dir: storage.clone(),
++                    read_only: false,
++                }],
++                dates_include_offset: true,
++                watch_backing_dirs: false,
++                event_poll_interval: std::time::Duration::ZERO,
++                supports_object_prop_list: prop_list,
++                ..Default::default()
++            };
++            let listed = register_virtual_device(&config);
++            let location = listed.location_id;
++            mtp_lists_only(Some(vec![listed]));
++            Hunt {
++                _phone: VirtualPhone { location, _dir: dir },
++                storage,
++                dest: tempfile::tempdir().unwrap(),
++            }
++        }
++
++        /// One backup, with its requests, its time, the pretend phone's own share of it, and when
++        /// each stage began.
++        fn run(h: &Hunt, pick: &Pick, what: &str) -> Result<Summary, String> {
++            let _ = mtp_rs::virtual_device::hunt_take();
++            let stages = std::cell::RefCell::new(Vec::<(String, u128)>::new());
++            let t = Instant::now();
++            let s = mtp_backup(h.dest.path(), pick, &|m| {
++                let stage = match m {
++                    Msg::Status(s) => s.split_whitespace().take(3).collect::<Vec<_>>().join(" "),
++                    Msg::Progress { .. } => "walk".into(),
++                    _ => return,
++                };
++                let mut st = stages.borrow_mut();
++                if st.last().is_none_or(|(l, _)| *l != stage) {
++                    st.push((stage, t.elapsed().as_millis()));
++                }
++            });
++            let took = t.elapsed();
++            let (ops, inside) = mtp_rs::virtual_device::hunt_take();
++            println!(
++                "HUNT {what}: {took:.2?}, of it pretend phone {inside:.2?}, app {:.2?}; {}; stages {:?}; copied {:?}",
++                took.saturating_sub(inside),
++                asked(&ops),
++                stages.borrow(),
++                s.as_ref().map(|s| (s.files, s.copied, s.errors.len())),
++            );
++            s
++        }
++
++        fn files_only() -> Pick {
++            Pick { apps: false, data: false, ..Pick::default() }
++        }
++
++        /// `n` files in `folders` folders on the phone, all in the backup already.
++        fn nothing_new(n: usize, folders: usize, prop_list: bool, serial: &str) {
++            let h = hunt(serial, prop_list);
++            fs::write(h.storage.join("DCIM/first.jpg"), "x").unwrap();
++            let first = mtp_backup(h.dest.path(), &files_only(), &|_| {}).unwrap();
++            for f in 0..folders {
++                let on_phone = h.storage.join(format!("DCIM/{f:04}"));
++                let here = first.root.join(format!("files/DCIM/{f:04}"));
++                fs::create_dir_all(&on_phone).unwrap();
++                fs::create_dir_all(&here).unwrap();
++                for i in 0..n / folders {
++                    let name = format!("IMG_{i:06}.jpg");
++                    fs::write(on_phone.join(&name), "photo").unwrap();
++                    fs::hard_link(on_phone.join(&name), here.join(&name)).unwrap();
++                }
++            }
++            // Its sums are saved by this one.
++            mtp_backup(h.dest.path(), &files_only(), &|_| {}).unwrap();
++            for r in 0..3 {
++                let s = run(&h, &files_only(), &format!("nothing new, {n} files in {folders} folders, prop list {prop_list}, run {r}")).unwrap();
++                assert_eq!((s.copied, s.errors.len()), (0, 0));
++            }
++        }
++
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_nothing_new() {
++            nothing_new(5_000, 1, true, "HUNT1");
++            nothing_new(50_000, 1, true, "HUNT2");
++            nothing_new(5_000, 1, false, "HUNT3");
++            nothing_new(5_000, 500, true, "HUNT4");
++            nothing_new(50_000, 5_000, true, "HUNT5");
++        }
++
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_first_backup() {
++            for (n, serial) in [(300, "HUNTA"), (1_200, "HUNTB")] {
++                let h = hunt(serial, true);
++                for i in 0..n {
++                    fs::write(h.storage.join(format!("DCIM/IMG_{i:06}.jpg")), vec![7u8; 4096]).unwrap();
++                }
++                run(&h, &files_only(), &format!("first backup, {n} files of 4 KB")).unwrap();
++                let check = Pick { check_contents: true, ..files_only() };
++                run(&h, &check, &format!("check contents, {n} files of 4 KB")).unwrap();
++                // SAFETY: the timing runs use one test thread.
++                unsafe { std::env::set_var("HUNT_SMALL", "1") };
++                run(&h, &check, &format!("prototype: check contents, {n} files of 4 KB")).unwrap();
++                let fresh = Hunt { dest: tempfile::tempdir().unwrap(), ..h };
++                run(&fresh, &files_only(), &format!("prototype: first backup, {n} files of 4 KB")).unwrap();
++                // SAFETY: as above.
++                unsafe { std::env::remove_var("HUNT_SMALL") };
++            }
++        }
++
++        /// A phone that lists files twice (two handles, one path), in a folder of `n`.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_first_backup_names_listed_twice() {
++            for n in [5_000, 50_000] {
++                let own: Vec<String> = (0..n).map(|i| format!("files/DCIM/IMG_{i:06}.jpg")).collect();
++                let mut names = Names::new(BTreeMap::new(), own.iter().map(String::as_str));
++                let t = Instant::now();
++                for o in &own {
++                    names.claim(&o.replace("files/", "/sdcard/"), o, o);
++                }
++                let once = t.elapsed();
++                let t = Instant::now();
++                for o in &own[..50] {
++                    names.claim(&o.replace("files/", "/sdcard/"), o, o);
++                }
++                println!("HUNT names: {n} once {once:.2?}; 50 of them listed again {:.2?}", t.elapsed());
++            }
++        }
++
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_one_big_file() {
++            for (mb, serial) in [(256u64, "HUNTM"), (1024, "HUNTN")] {
++                let h = hunt(serial, true);
++                let path = h.storage.join("DCIM/video.mp4");
++                let mut out = fs::File::create(&path).unwrap();
++                let block: Vec<u8> = (0..1u32 << 20).map(|i| (i.wrapping_mul(2654435761) >> 13) as u8).collect();
++                for _ in 0..mb {
++                    out.write_all(&block).unwrap();
++                }
++                out.sync_all().unwrap();
++                drop(out);
++                let s = run(&h, &files_only(), &format!("first backup, one {mb} MB video")).unwrap();
++                let check = Pick { check_contents: true, ..files_only() };
++                for _ in 0..3 {
++                    run(&h, &check, &format!("check contents, one {mb} MB video")).unwrap();
++                }
++                let copy = s.root.join("files/DCIM/video.mp4");
++                let t = Instant::now();
++                backup_sum(&copy).unwrap();
++                println!("HUNT hashing the copy here, {mb} MB: {:.2?}", t.elapsed());
++                let beside = s.root.join("files/DCIM/again.mp4");
++                let mut st = Staged::new(&beside).unwrap();
++                for _ in 0..mb {
++                    st.file().unwrap().write_all(&block).unwrap();
++                }
++                let t = Instant::now();
++                st.commit().unwrap();
++                println!("HUNT flush and rename of a written {mb} MB: {:.2?}", t.elapsed());
++            }
++        }
++
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_unplugged_half_way() {
++            for (per, serial) in [(20, "HUNTU"), (100, "HUNTV")] {
++                let h = hunt(serial, true);
++                for f in 0..10 {
++                    fs::create_dir_all(h.storage.join(format!("DCIM/{f}"))).unwrap();
++                    for i in 0..per {
++                        fs::write(h.storage.join(format!("DCIM/{f}/IMG_{i:06}.jpg")), vec![7u8; 4096]).unwrap();
++                    }
++                }
++                let folders = std::cell::Cell::new(0);
++                let _ = mtp_rs::virtual_device::hunt_take();
++                let r = mtp_backup(h.dest.path(), &files_only(), &|m| {
++                    if matches!(m, Msg::Progress { .. }) {
++                        folders.set(folders.get() + 1);
++                        // The root, DCIM, then its folders.
++                        if folders.get() == 8 {
++                            mtp_rs::virtual_device::force_operation_wedge(serial);
++                        }
++                    }
++                });
++                println!("HUNT unplugged at the 6th of 10 folders of {per}: {:?}, {}", r.err(), asked(&mtp_rs::virtual_device::hunt_take().0));
++                run(&h, &files_only(), "the backup after it").unwrap();
++            }
++        }
+     }
+ }

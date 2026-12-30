@@ -1,0 +1,348 @@
+diff --git a/src/app/main.rs b/src/app/main.rs
+index 4a909437..3c86564d 100644
+--- a/src/app/main.rs
++++ b/src/app/main.rs
+@@ -559,6 +559,7 @@ struct App {
+     sizes: Option<(String, Option<Measured>)>,
+     /// The sizes for the current choices, worked out again only when they change.
+     tally: Option<(Pick, Tally)>,
++    fresh: std::cell::RefCell<Option<(Pick, estimate::New)>>,
+     /// The "Choose folders and files" dialog is open.
+     choosing: bool,
+     /// The top folders `backup::read_folders` found on the phone with this serial, for the
+@@ -1084,6 +1085,7 @@ impl App {
+             pick: prefs.pick,
+             sizes: None,
+             tally: None,
++            fresh: Default::default(),
+             choosing: false,
+             adb_folders: None,
+             adb_asked: 0,
+diff --git a/src/app/ui/backup_tab.rs b/src/app/ui/backup_tab.rs
+index 78bd7251..5b760cd9 100644
+--- a/src/app/ui/backup_tab.rs
++++ b/src/app/ui/backup_tab.rs
+@@ -135,6 +135,8 @@ fn drive_says(dest: &Path) -> Option<bool> {
+     disk::free_on(dest).map(|_| false)
+ }
+ 
++pub(crate) static HUNT_CACHE: AtomicBool = AtomicBool::new(false);
++
+ /// The switch that lets the connected phone back itself up when plugged in.
+ const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
+ 
+@@ -1897,7 +1899,21 @@ impl App {
+             }
+             None => (&none, 0),
+         };
+-        let mut new = if files_on {
++        let mut new = if files_on && HUNT_CACHE.load(Ordering::Relaxed) {
++            let mut kept = self.fresh.borrow_mut();
++            match &*kept {
++                Some((p, n)) if *p == self.pick => *n,
++                _ => {
++                    let n = estimate::new_since(
++                        measured.files.as_deref().unwrap_or(&[]),
++                        held,
++                        &self.pick,
++                    );
++                    *kept = Some((self.pick.clone(), n));
++                    n
++                }
++            }
++        } else if files_on {
+             estimate::new_since(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
+         } else {
+             estimate::New::default()
+@@ -5495,4 +5511,71 @@ mod tests {
+         assert!(mtp.mtp_reading);
+         assert!(matches!(&mtp.mtp_folders, Some((n, _, None)) if n == "Jo"));
+     }
++
++    #[test]
++    #[ignore = "timing run"]
++    fn hunt_frames() {
++        let rel = |i: usize| match i % 10 {
++            0..=5 => format!("DCIM/Camera{:03}/PXL_20240817_{i:09}.NIGHT.jpg", i / 500),
++            6 | 7 => format!("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/{:03}/IMG-20240817-WA{i:06}.jpg", i / 500),
++            8 => format!("Movies/{:03}/VID_20240817_{i:09}.mp4", i / 500),
++            _ => format!("Download/{:03}/file_{i:09}.bin", i / 500),
++        };
++        let median = |mut v: Vec<f64>| {
++            v.sort_by(f64::total_cmp);
++            v[v.len() / 2]
++        };
++        for n in [0usize, 5_000, 50_000, 200_000] {
++            let names: Vec<String> = (0..n).map(rel).collect();
++            let list: Vec<(&str, u64)> = names.iter().map(|r| (r.as_str(), 1000)).collect();
++            for (what, only, choosing) in [("page", 0, false), ("page + choose window", 0, true), ("page, half picked singly", n / 2, false)] {
++                for cache in [false, true] {
++                    HUNT_CACHE.store(cache, Ordering::Relaxed);
++                    let mut app = estimating(&list, 5, Some((&list, Some(5))));
++                    app.fixture = Fixture::Pixel;
++                    app.intro = None;
++                    app.choosing = choosing;
++                    app.pick.only = names.iter().take(only).cloned().collect();
++                    let ctx = app.ctx.clone();
++                    crate::ui::test_fonts(&ctx);
++                    let mut at = 0.0;
++                    let mut frame = |app: &mut App| {
++                        at += 1.0 / 60.0;
++                        let input = egui::RawInput {
++                            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(960.0, 700.0))),
++                            time: Some(at),
++                            // The mouse moves over the page.
++                            events: vec![egui::Event::PointerMoved(egui::pos2(300.0 + (at * 60.0) as f32, 300.0))],
++                            ..Default::default()
++                        };
++                        let s = Instant::now();
++                        let mut out = ctx.run_ui(input, |ui| {
++                            eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest())
++                        });
++                        out.textures_delta.clear();
++                        s.elapsed().as_secs_f64() * 1000.0
++                    };
++                    for _ in 0..5 {
++                        frame(&mut app);
++                    }
++                    let still = median((0..15).map(|_| frame(&mut app)).collect());
++                    // A type unticked and ticked again: the frame that shows the new size.
++                    let click = median((0..5).map(|k| {
++                        app.pick.kinds[0] = k % 2 == 1;
++                        frame(&mut app)
++                    }).collect());
++                    let est = app.estimate(true, true).unwrap().0;
++                    println!("hunt {n} files, {what}, {}: frame {still:.2} ms, frame after a tick {click:.2} ms ({est})", if cache { "kept" } else { "today" });
++                }
++            }
++            // The settings saved every 30 seconds with single files picked.
++            let mut app = r58m_app();
++            app.pick.only = names.iter().take(n / 2).cloned().collect();
++            let kv = median((0..3).map(|_| { let s = Instant::now(); std::hint::black_box(app.prefs().to_kv()); s.elapsed().as_secs_f64() * 1000.0 }).collect());
++            println!("hunt {n}: settings to text with half picked singly {kv:.2} ms");
++        }
++        HUNT_CACHE.store(false, Ordering::Relaxed);
++        let app_new = median((0..5).map(|_| { let s = Instant::now(); std::hint::black_box(&r58m_app().tab_at); s.elapsed().as_secs_f64() * 1000.0 }).collect());
++        println!("hunt App::with {app_new:.2} ms");
++    }
+ }
+diff --git a/src/backup/adb.rs b/src/backup/adb.rs
+index 159ec003..b71a274f 100644
+--- a/src/backup/adb.rs
++++ b/src/backup/adb.rs
+@@ -3831,6 +3831,138 @@ mod tests {
+             format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000)
+         }
+ 
++        /// Path `i` of a made-up phone, 500 files a folder, with the kinds a phone holds.
++        fn hunt_rel(i: usize) -> String {
++            match i % 10 {
++                0..=5 => format!("DCIM/Camera{:03}/PXL_20240817_{i:09}.NIGHT.jpg", i / 500),
++                6 | 7 => format!("Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Images/{:03}/IMG-20240817-WA{i:06}.jpg", i / 500),
++                8 => format!("Movies/{:03}/VID_20240817_{i:09}.mp4", i / 500),
++                _ => format!("Download/{:03}/file_{i:09}.bin", i / 500),
++            }
++        }
++
++        fn hunt_median(times: usize, mut job: impl FnMut()) -> f64 {
++            let mut took: Vec<f64> = (0..times)
++                .map(|_| {
++                    let s = Instant::now();
++                    job();
++                    s.elapsed().as_secs_f64() * 1000.0
++                })
++                .collect();
++            took.sort_by(f64::total_cmp);
++            took[times / 2]
++        }
++
++        /// A phone that lists `files` files and answers at once.
++        struct Many {
++            list: String,
++        }
++        impl Many {
++            fn of(n: usize) -> Many {
++                let mut out = String::new();
++                for i in 0..n {
++                    out += &format!("1 1700000000 /sdcard/{}\n", hunt_rel(i));
++                }
++                out += "__pb_end=0\n";
++                Many { list: crate::backup::listing::printed(&out, "") }
++            }
++        }
++        impl Device for Many {
++            fn serial(&self) -> &str { "R58M1" }
++            fn id(&self) -> String { "R58M1".into() }
++            fn shell(&self, line: &str) -> Result<String, String> {
++                Ok(if line == STORAGES {
++                    "emulated\nself\n__pb_end=0\n".into()
++                } else if line == APPS {
++                    "__pb_end=0\n".into()
++                } else if line == tag::READ {
++                    "__pb_tag=0\n".into()
++                } else if line.contains("android_id") {
++                    "abcdef0123\n".into()
++                } else {
++                    self.list.clone()
++                })
++            }
++            fn shell_to_end(&self, line: &str) -> Result<String, String> { self.shell(line) }
++            fn pull(&self, _: &[&str], _: &Path) {}
++            fn push(&self, _: &[PathBuf], _: &str) -> Result<(), String> { Err("no".into()) }
++            fn install(&self, _: &[PathBuf]) -> Result<(), String> { Err("no".into()) }
++            fn connected(&self) -> bool { true }
++        }
++
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_plug_in() {
++            use crate::estimate::{Held, held_files, new_since};
++            for n in [5_000usize, 50_000, 200_000] {
++                let list: Vec<(String, u64)> = (0..n).map(|i| (hunt_rel(i), 1)).collect();
++                let mut held = Held::new();
++                for (r, s) in &list {
++                    held.entry(r.clone()).or_default().insert(*s);
++                }
++                let pick = Pick::default();
++                let new = hunt_median(5, || assert_eq!(new_since(&list, &held, &pick).files, 0));
++                let tal = hunt_median(5, || assert_eq!(crate::backup::tally(&list, &pick).count, n));
++                let phone = Many::of(n);
++                let read = hunt_median(3, || assert_eq!(read_sizes(&phone, true).unwrap().0.len(), n));
++                let clone = hunt_median(3, || drop(std::hint::black_box(list.clone())));
++                let s = Instant::now();
++                drop(held);
++                println!("hunt {n}: new_since {new:.2} ms, tally {tal:.2} ms, read_sizes parse {read:.1} ms, list clone+drop {clone:.1} ms, drop held {:.1} ms", s.elapsed().as_secs_f64() * 1000.0);
++            }
++            for n in [5_000usize, 50_000] {
++                let dir = tempfile::tempdir().unwrap();
++                let root = dir.path().join("Pixel_R58M1");
++                fs::create_dir_all(&root).unwrap();
++                fs::write(root.join(PHONE_ID), "abcdef0123\n").unwrap();
++                fs::write(root.join(PHONE_TAG), format!("{}\nPixel\n", "a".repeat(32))).unwrap();
++                let made = Instant::now();
++                let mut dirs = HashSet::new();
++                for i in 0..n {
++                    let p = root.join("files").join(hunt_rel(i));
++                    if dirs.insert(p.parent().unwrap().to_path_buf()) {
++                        fs::create_dir_all(p.parent().unwrap()).unwrap();
++                    }
++                    fs::write(p, "x").unwrap();
++                }
++                let made = made.elapsed();
++                let phone = Many::of(n);
++                let walk = hunt_median(3, || assert_eq!(crate::disk::walk(&root, |_| false).files.len(), n + 2));
++                let one = hunt_median(3, || assert_eq!(held_files(&root).unwrap().len(), n));
++                let two = hunt_median(3, || {
++                    std::thread::scope(|s| {
++                        s.spawn(|| held_files(&root).unwrap());
++                        s.spawn(|| held_files(&root).unwrap());
++                    })
++                });
++                let find = hunt_median(3, || drop(next_folder(&phone, "Pixel", dir.path()).unwrap()));
++                let look = hunt_median(3, || {
++                    let l = crate::auto::look(&phone, "Pixel", &[dir.path().into()], |_| Some(Pick::default()), |f| read_sizes(&phone, f)).unwrap();
++                    assert!(l.is_some());
++                });
++                let size = hunt_median(3, || assert!(crate::disk::folder_size(&root) > n as u64));
++                println!("hunt disk {n}: made {made:?}, walk {walk:.1} ms, held_files {one:.1} ms, two at once {two:.1} ms, next_folder {find:.2} ms, auto look {look:.1} ms, folder_size {size:.1} ms");
++            }
++            // A phone never backed up here, beside 10 backups of other phones with 50 runs each.
++            let dir = tempfile::tempdir().unwrap();
++            for b in 0..10 {
++                let root = dir.path().join(format!("Other{b}_X{b}"));
++                fs::create_dir_all(root.join("files/DCIM")).unwrap();
++                fs::write(root.join("files/DCIM/a.jpg"), "x").unwrap();
++                fs::write(root.join("report.txt"), "x").unwrap();
++                fs::write(root.join(PHONE_ID), format!("other{b}\n")).unwrap();
++                for r in 0..50 {
++                    let run = root.join(format!("history/2026-01-{:02}_{r:06}", r % 28 + 1));
++                    fs::create_dir_all(&run).unwrap();
++                    fs::write(run.join("run.json"), format!("{{\"x\":\"{}\"}}", "y".repeat(100_000))).unwrap();
++                }
++            }
++            let phone = Many::of(1);
++            let first = hunt_median(3, || assert!(next_folder(&phone, "Pixel", dir.path()).unwrap().is_none()));
++            let list = hunt_median(3, || assert_eq!(crate::library::try_saved_backups(dir.path()).unwrap().len(), 10));
++            println!("hunt first backup beside 10 backups, 50 runs: next_folder {first:.1} ms; Restore list {list:.1} ms");
++        }
++
+         /// What a backup reads and writes on this computer around the copy, on a made-up backup
+         /// of 100,000 files and 50 past runs: the walk of its folder, its checksum file, the
+         /// records of its runs (read when the run starts and when it notes what is gone), the
+diff --git a/src/phone/devices.rs b/src/phone/devices.rs
+index 6a149646..f4bfc891 100644
+--- a/src/phone/devices.rs
++++ b/src/phone/devices.rs
+@@ -620,3 +620,72 @@ mod tests {
+         assert_eq!(battery_level(""), None);
+     }
+ }
++
++#[cfg(test)]
++mod hunt_speed {
++    use super::*;
++
++    /// Connects with Windows told not to try again when the port refuses.
++    #[cfg(windows)]
++    fn once(addr: std::net::SocketAddr) -> std::io::Result<std::net::TcpStream> {
++        use std::os::windows::io::FromRawSocket;
++        #[link(name = "ws2_32")]
++        unsafe extern "system" {
++            fn WSASocketW(af: i32, kind: i32, proto: i32, info: *const u8, g: u32, flags: u32) -> usize;
++            fn WSAIoctl(s: usize, code: u32, i: *const u8, il: u32, o: *mut u8, ol: u32, got: *mut u32, ov: *mut u8, f: *mut u8) -> i32;
++            fn connect(s: usize, name: *const u8, len: i32) -> i32;
++        }
++        let std::net::SocketAddr::V4(v4) = addr else { panic!() };
++        let mut name = [0u8; 16];
++        name[0] = 2;
++        name[2..4].copy_from_slice(&v4.port().to_be_bytes());
++        name[4..8].copy_from_slice(&v4.ip().octets());
++        // Rtt unspecified (0xFFFF), MaxSynRetransmissions none (0xFE).
++        let rto = [0xFFu8, 0xFF, 0xFE, 0];
++        unsafe {
++            let s = WSASocketW(2, 1, 6, std::ptr::null(), 0, 0x81);
++            let stream = std::net::TcpStream::from_raw_socket(s as _);
++            let mut got = 0;
++            let set = WSAIoctl(s, 0x9800_0011, rto.as_ptr(), 4, std::ptr::null_mut(), 0, &mut got, std::ptr::null_mut(), std::ptr::null_mut());
++            assert_eq!(set, 0, "{}", std::io::Error::last_os_error());
++            if connect(s, name.as_ptr(), 16) != 0 { return Err(std::io::Error::last_os_error()); }
++            Ok(stream)
++        }
++    }
++
++    fn ms(mut f: impl FnMut()) -> Vec<f64> {
++        (0..4)
++            .map(|_| {
++                let s = Instant::now();
++                f();
++                (s.elapsed().as_secs_f64() * 10_000.0).round() / 10.0
++            })
++            .collect()
++    }
++
++    #[test]
++    #[ignore = "timing run"]
++    fn hunt_looks_at_the_computer() {
++        let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
++        println!("hunt connect to a port nobody listens on (500 ms limit): {:?} ms", ms(|| {
++            let _ = std::net::TcpStream::connect_timeout(&free, std::time::Duration::from_millis(500));
++        }));
++        #[cfg(windows)]
++        println!("hunt connect to the same port, no second tries: {:?} ms", ms(|| assert!(once(free).is_err())));
++        #[cfg(windows)]
++        {
++            let on = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++            let at = on.local_addr().unwrap();
++            println!("hunt connect to a listening port, no second tries: {:?} ms", ms(|| assert!(once(at).is_ok())));
++        }
++        println!("hunt adb_path first then kept: {:?} ms", ms(|| drop(crate::phone::adb_path())));
++        println!("hunt adb_now: {:?} ms", ms(|| drop(crate::phone::adb_now())));
++        println!("hunt adb_state (adb version): {:?} ms found {}", ms(|| drop(crate::phone::adb_state())), crate::phone::adb_path().is_some());
++        println!("hunt mtp list_devices: {:?} ms", ms(|| drop(mtp_rs::mtp::MtpDevice::list_devices())));
++        println!("hunt pnputil: {:?} ms", ms(|| drop(logged_for(windows_tool("pnputil.exe").args(["/enum-devices", "/connected", "/problem"]), QUICK))));
++        println!("hunt slow_cable: {:?} ms", ms(|| drop(crate::phone::slow_cable("nobody"))));
++        println!("hunt space_on temp: {:?} ms", ms(|| drop(crate::disk::space_on(&std::env::temp_dir()))));
++        println!("hunt drive_failing temp: {:?} ms", ms(|| drop(crate::disk::drive_failing(&std::env::temp_dir()))));
++        println!("hunt scrcpy_path: {:?} ms", ms(|| drop(crate::tools::scrcpy_path())));
++    }
++}

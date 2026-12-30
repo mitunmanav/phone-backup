@@ -1,0 +1,112 @@
+diff --git "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\virtual_device.rs" "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\virtual_device.rs"
+index 46bc6a16..498bab0b 100644
+--- "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\virtual_device.rs"
++++ "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\virtual_device.rs"
+@@ -32,4 +32,4 @@ pub use crate::transport::virtual_device::registry::{
+     register_virtual_device, rekey_virtual_object, rescan_virtual_device,
+     unregister_virtual_device, was_path_dropped, WatcherGuard,
+ };
+-pub use crate::transport::virtual_device::{RescanSummary, DROPPED_PATHS_CAP};
++pub use crate::transport::virtual_device::{hunt_take, RescanSummary, DROPPED_PATHS_CAP};
+diff --git "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\handlers.rs" "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\handlers.rs"
+index 3b94a501..61c34b7e 100644
+--- "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\handlers.rs"
++++ "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\handlers.rs"
+@@ -219,7 +219,7 @@ fn handle_get_object_handles(
+     }
+ 
+     let handles_result = if parent == ObjectHandle::ALL {
+-        state.scan_all(storage_id)
++        state.scan_dir(storage_id, ObjectHandle::ROOT) // HUNT: as Android does
+     } else {
+         state.scan_dir(storage_id, parent)
+     };
+diff --git "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\mod.rs" "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\mod.rs"
+index bde8dd06..f1051849 100644
+--- "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\mod.rs"
++++ "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\mod.rs"
+@@ -120,6 +120,28 @@ impl Drop for VirtualTransport {
+     }
+ }
+ 
++/// HUNT: requests by operation code, and time spent inside the pretend phone.
++#[doc(hidden)]
++pub static HUNT_OPS: Mutex<std::collections::BTreeMap<u16, u64>> =
++    Mutex::new(std::collections::BTreeMap::new());
++#[doc(hidden)]
++pub static HUNT_NANOS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
++struct HuntTimer(std::time::Instant);
++impl Drop for HuntTimer {
++    fn drop(&mut self) {
++        HUNT_NANOS.fetch_add(self.0.elapsed().as_nanos() as u64, Ordering::Relaxed);
++    }
++}
++/// HUNT: takes the numbers and zeroes them.
++#[doc(hidden)]
++#[must_use]
++pub fn hunt_take() -> (std::collections::BTreeMap<u16, u64>, Duration) {
++    (
++        std::mem::take(&mut *HUNT_OPS.lock().unwrap()),
++        Duration::from_nanos(HUNT_NANOS.swap(0, Ordering::Relaxed)),
++    )
++}
++
+ /// Container type constants.
+ const CONTAINER_TYPE_COMMAND: u16 = 1;
+ const CONTAINER_TYPE_DATA: u16 = 2;
+@@ -127,6 +149,7 @@ const CONTAINER_TYPE_DATA: u16 = 2;
+ #[async_trait]
+ impl Transport for VirtualTransport {
+     async fn send_bulk(&self, data: &[u8]) -> Result<(), crate::PtpError> {
++        let _hunt = HuntTimer(std::time::Instant::now());
+         let mut state = self.state.lock().unwrap();
+ 
+         // While a data phase is open, Android's `MtpServer` reads the bulk OUT pipe as data, so
+@@ -152,6 +175,7 @@ impl Transport for VirtualTransport {
+ 
+         match container_type {
+             CONTAINER_TYPE_COMMAND => {
++                *HUNT_OPS.lock().unwrap().entry(code).or_default() += 1;
+                 // Model a device wedged mid-session (#18): when armed via
+                 // `force_operation_wedge`, the operation reports `DeviceReset`
+                 // (one-shot) before it does anything. Only command containers
+@@ -219,6 +243,7 @@ impl Transport for VirtualTransport {
+     }
+ 
+     async fn receive_bulk(&self, max_size: usize) -> Result<Vec<u8>, crate::PtpError> {
++        let _hunt = HuntTimer(std::time::Instant::now());
+         let mut state = self.state.lock().unwrap();
+         match state.response_queue.pop_front() {
+             Some(data) if max_size > 0 && data.len() > max_size => {
+diff --git "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\state.rs" "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\state.rs"
+index 8a6ce921..9f03acfb 100644
+--- "a/<HOME>\\.cargo\\registry\\src\\index.crates.io-1949cf8c6b5b557f\\mtp-rs-0.38.1\\src\\transport\\virtual_device\\state.rs"
++++ "b/<REPO>\\.claude\\worktrees\\10wh-hunt-mtp\\.hunt-mtp-rs\\src\\transport\\virtual_device\\state.rs"
+@@ -258,6 +258,12 @@ impl VirtualDeviceState {
+         }
+ 
+         let mut handles = Vec::new();
++        let known: HashMap<PathBuf, u32> = self
++            .objects
++            .iter()
++            .filter(|(_, obj)| obj.storage_id == storage_id && obj.parent == parent)
++            .map(|(&h, obj)| (obj.rel_path.clone(), h))
++            .collect();
+         let entries = std::fs::read_dir(&dir_path)?;
+ 
+         for entry in entries {
+@@ -271,12 +277,9 @@ impl VirtualDeviceState {
+             };
+ 
+             // Check if we already have a handle for this path in this storage
+-            let existing = self
+-                .objects
+-                .iter()
+-                .find(|(_, obj)| obj.storage_id == storage_id && obj.rel_path == rel);
++            let existing = known.get(&rel);
+ 
+-            let handle = if let Some((&h, _)) = existing {
++            let handle = if let Some(&h) = existing {
+                 ObjectHandle(h)
+             } else {
+                 let h = self.alloc_handle();

@@ -1,0 +1,757 @@
+diff --git a/src/backup/adb.rs b/src/backup/adb.rs
+index 159ec003..3ce46083 100644
+--- a/src/backup/adb.rs
++++ b/src/backup/adb.rs
+@@ -31,7 +31,7 @@ use crate::job::{
+ use crate::library::{Recorder, gone_from};
+ use crate::password::crypt;
+ use crate::phone::{
+-    Device, Helper, LINE, STORAGES, adb, batches, helper, is_wifi, logged_for, sh_quote,
++    Device, Helper, STORAGES, adb, batches, helper, is_wifi, logged_for, sh_quote,
+     storage_names,
+ };
+ use crate::restore::PERSONAL;
+@@ -1774,7 +1774,7 @@ fn with_senders(
+     let cmd = ended(&senders_line(&[]));
+     for batch in left
+         .chunks(SENDERS_AT_ONCE)
+-        .flat_map(|c| batches(&cmd, c, LINE))
++        .flat_map(|c| batches(&cmd, c, crate::phone::line_max()))
+     {
+         if let Some(why) = hold_phone(phone) {
+             return Err(why);
+diff --git a/src/backup/data.rs b/src/backup/data.rs
+index 58055a30..da5b4dfc 100644
+--- a/src/backup/data.rs
++++ b/src/backup/data.rs
+@@ -813,6 +813,60 @@ mod tests {
+         (root, dir, rec)
+     }
+ 
++    /// Phone programs a first backup of N picture message attachments starts, and what each costs
++    /// here, through the real way to a phone.
++    #[test]
++    #[ignore = "timing run"]
++    fn hunt_attachments() {
++        use crate::phone::AdbDevice;
++        use crate::phone::link::{Link, tests::{exe_for, far}};
++        use crate::phone::wire::{Server, fake::{FakeServer, Phone, SERIAL}};
++        use std::sync::atomic::Ordering;
++        for n in [100usize, 1000, 3000] {
++            for rtt in [0u64, 4] {
++                let mut took = vec![];
++                let mut said = String::new();
++                for _ in 0..3 {
++                    let fake = FakeServer::serve(Phone {
++                        files: Default::default(),
++                        v2: true,
++                        shell: Box::new(move |line, _| {
++                            if line.contains("content read") {
++                                let mut b = vec![7u8; 100_000];
++                                b.extend_from_slice(READ_END);
++                                return b;
++                            }
++                            let mut s = String::new();
++                            for i in 1..=n {
++                                s += &format!("Row: {i} _id={i}, mid={i}, ct=image/jpeg, cl=a.jpg\n");
++                            }
++                            (s + "\n__pb_end=0\n").into_bytes()
++                        }),
++                    });
++                    let addr = match rtt {
++                        0 => fake.addr,
++                        _ => far(fake.addr, std::time::Duration::from_micros(rtt * 500)),
++                    };
++                    let phone = AdbDevice::through(SERIAL, Link::faked(Server::at(addr), exe_for(&fake)));
++                    let (_root, dir, rec) = backup();
++                    let started = std::time::Instant::now();
++                    let got = mms_attachments(&phone, &dir, &rec, MMS, &|_, _| {});
++                    took.push(started.elapsed().as_secs_f64() * 1e3);
++                    assert_eq!(got.written.len(), n + 1);
++                    let lines = fake.lines.lock().unwrap();
++                    said = format!(
++                        "{} phone programs ({} content read), {} connections",
++                        lines.len(),
++                        lines.iter().filter(|l| l.contains("content read")).count(),
++                        fake.connections.load(Ordering::Relaxed)
++                    );
++                }
++                took.sort_by(f64::total_cmp);
++                println!("HUNT attachments n={n} rtt={rtt}: {said}, {:.0} ms", took[1]);
++            }
++        }
++    }
++
+     /// Part 1 saved earlier as `1_a.jpg`, holding `bytes`, as an attachment of `message` sent at `date`.
+     fn saved_before(dir: &Path, bytes: &str, message: &str, date: &str) {
+         fs::write(dir.join("1_a.jpg"), bytes).unwrap();
+diff --git a/src/backup/pull.rs b/src/backup/pull.rs
+index a87a2c4e..26061321 100644
+--- a/src/backup/pull.rs
++++ b/src/backup/pull.rs
+@@ -1983,6 +1983,63 @@ pub(crate) mod tests {
+         use crate::phone::wire::fake::{FakeServer, SERIAL};
+         use std::time::Instant;
+ 
++        /// The same 2,000 files in few big folders and in many small ones.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_folders() {
++            use std::sync::atomic::Ordering;
++            for total in [500usize, 2000] {
++                for per in [200usize, 8, 3, 1] {
++                    let files: Vec<(String, Vec<u8>)> = (0..total)
++                        .map(|i| (format!("/sdcard/D{}/{i}.jpg", i / per), vec![7u8; 4096]))
++                        .collect();
++                    let on_phone: Vec<(&str, &[u8])> =
++                        files.iter().map(|(p, b)| (p.as_str(), b.as_slice())).collect();
++                    let mut said = String::new();
++                    for rtt in [0u64, 4] {
++                        let fake = FakeServer::start(&on_phone, true);
++                        let addr = match rtt {
++                            0 => fake.addr,
++                            _ => crate::phone::link::tests::far(
++                                fake.addr,
++                                std::time::Duration::from_micros(rtt * 500),
++                            ),
++                        };
++                        let phone = AdbDevice::through(
++                            SERIAL,
++                            Link::faked(crate::phone::wire::Server::at(addr), exe_for(&fake)),
++                        );
++                        let mut took = vec![];
++                        for _ in 0..3 {
++                            fake.lines.lock().unwrap().clear();
++                            fake.recvs.store(0, Ordering::Relaxed);
++                            let dir = tempfile::tempdir().unwrap();
++                            let root = dir.path();
++                            let jobs = files
++                                .iter()
++                                .enumerate()
++                                .map(|(i, (p, b))| job(root, p, &format!("D{}/{i}.jpg", i / per), b.len()))
++                                .collect();
++                            let started = Instant::now();
++                            let got = pull(&phone, jobs, root, None, &|_| {}, &|_, _| true, &|_| {}, &|_| {});
++                            took.push(started.elapsed().as_secs_f64() * 1e3);
++                            assert_eq!(got.arrived.len(), total);
++                        }
++                        took.sort_by(f64::total_cmp);
++                        let lines = fake.lines.lock().unwrap();
++                        said += &format!(
++                            " | rtt {rtt}: {:.0} ms, {} phone programs ({} tar), {} file requests",
++                            took[1],
++                            lines.len(),
++                            lines.iter().filter(|l| l.starts_with("tar")).count(),
++                            fake.recvs.load(Ordering::Relaxed)
++                        );
++                    }
++                    println!("HUNT folders {total} files, {per} a folder{said}");
++                }
++            }
++        }
++
+         /// What one shell line costs the direct way, against a fake adb server on this
+         /// computer (a real phone adds its own time on the cable), and a 20,000-file pull
+         /// through it into a backup folder: written, hashed, flushed and placed.
+diff --git a/src/job.rs b/src/job.rs
+index fadb5c12..b07f1ef9 100644
+--- a/src/job.rs
++++ b/src/job.rs
+@@ -1519,6 +1519,22 @@ mod tests {
+         use super::*;
+         use std::time::Instant;
+ 
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_par_map_tail() {
++            for ms in [1u64, 5, 20, 40, 70, 200, 1000] {
++                let mut late: Vec<f64> = (0..9)
++                    .map(|_| {
++                        let started = Instant::now();
++                        par_map_on(4, &[ms; 4], |ms| std::thread::sleep(Duration::from_millis(*ms)), &mut |_| {});
++                        started.elapsed().as_secs_f64() * 1e3 - ms as f64
++                    })
++                    .collect();
++                late.sort_by(f64::total_cmp);
++                println!("HUNT par_map of {ms} ms of work ends {:.1} ms late", late[4]);
++            }
++        }
++
+         /// A pass over an empty list, as the duplicates and free-space tools make when a
+         /// group has nothing in it.
+         #[test]
+diff --git a/src/phone/adb.rs b/src/phone/adb.rs
+index fe6fea7e..488625f5 100644
+--- a/src/phone/adb.rs
++++ b/src/phone/adb.rs
+@@ -1080,6 +1080,16 @@ pub fn sh_quote(s: &str) -> String {
+ /// Longest shell line sent to the phone at once: Android 6 and older refuse lines over 4 KB.
+ pub const LINE: usize = 3000;
+ 
++/// PROTOTYPE: the longest line and the most paths a line for a phone that takes long ones.
++#[doc(hidden)]
++pub static HUNT_LINE: AtomicUsize = AtomicUsize::new(LINE);
++#[doc(hidden)]
++pub static HUNT_PATHS: AtomicUsize = AtomicUsize::new(BATCH_PATHS);
++#[doc(hidden)]
++pub fn line_max() -> usize {
++    HUNT_LINE.load(Ordering::Relaxed)
++}
++
+ /// Shell steps joined with `; ` into as few lines as fit in [`LINE`] bytes, each line ending
+ /// with `echo <end>` so that an answer cut short shows. Each line comes with the numbers of
+ /// the steps in it. A step longer than a line goes alone.
+@@ -1089,7 +1099,7 @@ pub fn step_lines(steps: &[String], end: &str) -> Vec<(std::ops::Range<usize>, S
+     let mut first = 0;
+     let mut line = String::new();
+     for (i, step) in steps.iter().enumerate() {
+-        if !line.is_empty() && line.len() + step.len() + tail.len() + 4 > LINE {
++        if !line.is_empty() && line.len() + step.len() + tail.len() + 4 > line_max() {
+             lines.push((first..i, std::mem::take(&mut line) + &tail));
+             first = i;
+         }
+@@ -1113,7 +1123,7 @@ pub fn batches<'p, 'a>(cmd: &str, paths: &'p [&'a str], max: usize) -> Vec<&'p [
+     let (mut first, mut len) = (0, cmd.len());
+     for (i, path) in paths.iter().enumerate() {
+         let add = sh_quote(path).len() + 1;
+-        if i > first && (i - first == BATCH_PATHS || len + add > max) {
++        if i > first && (i - first == HUNT_PATHS.load(Ordering::Relaxed) || len + add > max) {
+             out.push(&paths[first..i]);
+             (first, len) = (i, cmd.len());
+         }
+@@ -1131,7 +1141,7 @@ fn command_lines(cmd: &str, paths: &[&str]) -> Vec<String> {
+     let mut line = String::new();
+     for path in paths {
+         let word = sh_quote(path);
+-        if !line.is_empty() && line.len() + word.len() + 1 > LINE {
++        if !line.is_empty() && line.len() + word.len() + 1 > line_max() {
+             lines.push(std::mem::take(&mut line));
+         }
+         if line.is_empty() {
+diff --git a/src/phone/device.rs b/src/phone/device.rs
+index c7bc1674..8b8a37c5 100644
+--- a/src/phone/device.rs
++++ b/src/phone/device.rs
+@@ -4,7 +4,7 @@
+ use crate::backup::tag;
+ use crate::job::{JobError, stopped};
+ use crate::phone::adb::{
+-    COPY, LINE, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
++    COPY, MAX_QUICK_OUTPUT, NO_ADB, TEXT, THROUGH, adb, batches, id_in, printed_text, run,
+     run_said, said_success, sh_quote, stalled,
+ };
+ use crate::phone::helper::{self, Helper, Notice, Put};
+@@ -250,7 +250,7 @@ const EACH_END: &str = "phone-backup-done";
+ fn each_by(cmd: &str, paths: &[&str], run: impl Fn(&str) -> Result<String, String>) -> Each {
+     let mut each = Each::default();
+     let end = format!("; echo {EACH_END}");
+-    for batch in batches(&format!("{cmd}{end}"), paths, LINE) {
++    for batch in batches(&format!("{cmd}{end}"), paths, crate::phone::adb::line_max()) {
+         let line = std::iter::once(cmd.to_string())
+             .chain(batch.iter().map(|p| sh_quote(p)))
+             .collect::<Vec<_>>()
+diff --git a/src/phone/helper.rs b/src/phone/helper.rs
+index 487dff5f..5abbf634 100644
+--- a/src/phone/helper.rs
++++ b/src/phone/helper.rs
+@@ -2449,6 +2449,70 @@ mod tests {
+                 .collect()
+         }
+ 
++        /// The messages through a real socket, and how long after the helper listens it is found.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_list_and_hello() {
++            let all = messages();
++            for n in [1_000usize, 10_000, 100_000] {
++                let mut took: Vec<f64> = (0..3)
++                    .map(|_| {
++                        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++                        let port = listener.local_addr().unwrap().port();
++                        let mine: Vec<Value> = all[..n].to_vec();
++                        std::thread::spawn(move || {
++                            let (s, _) = listener.accept().unwrap();
++                            let mut r = BufReader::new(s.try_clone().unwrap());
++                            let mut line = String::new();
++                            r.read_line(&mut line).unwrap();
++                            let mut w = std::io::BufWriter::new(s);
++                            writeln!(w, r#"{{"id":1,"ok":true,"proto":{PROTO},"proof":"p"}}"#).unwrap();
++                            w.flush().unwrap();
++                            line.clear();
++                            r.read_line(&mut line).unwrap();
++                            let id = serde_json::from_str::<Value>(&line).unwrap()["id"].clone();
++                            let mut out = String::new();
++                            for item in &mine {
++                                out += &format!("{{\"id\":{id},\"item\":{item}}}\n");
++                            }
++                            out += &format!("{{\"id\":{id},\"end\":true,\"count\":{n}}}\n");
++                            w.write_all(out.as_bytes()).unwrap();
++                            w.flush().unwrap();
++                            let _ = r.read_line(&mut line);
++                        });
++                        let helper = Helper::connect(port, "t", "p").unwrap();
++                        let started = Instant::now();
++                        assert_eq!(helper.items("sms").unwrap().len(), n);
++                        started.elapsed().as_secs_f64() * 1e3
++                    })
++                    .collect();
++                took.sort_by(f64::total_cmp);
++                println!("HUNT list n={n}: {:.0} ms", took[1]);
++            }
++            let mut late = vec![];
++            for ready in [130u64, 250, 370, 490, 610] {
++                let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
++                let port = listener.local_addr().unwrap().port();
++                let from = Instant::now() + Duration::from_millis(ready);
++                std::thread::spawn(move || {
++                    for s in listener.incoming().flatten() {
++                        // adb takes the connection and closes it until the helper listens.
++                        if Instant::now() < from {
++                            continue;
++                        }
++                        let mut s = s;
++                        let mut line = String::new();
++                        BufReader::new(s.try_clone().unwrap()).read_line(&mut line).unwrap();
++                        writeln!(s, r#"{{"id":1,"ok":true,"proto":{PROTO},"proof":"p"}}"#).unwrap();
++                        std::thread::sleep(Duration::from_millis(50));
++                    }
++                });
++                let _h = Helper::connect(port, "t", "p").unwrap();
++                late.push(from.elapsed().as_millis());
++            }
++            println!("HUNT hello found {late:?} ms after the helper listened");
++        }
++
+         /// A backup's text and JSON of the messages, as all came from the helper and as 1 %
+         /// were hidden from it; and a restore's requests that add them back.
+         #[test]
+diff --git a/src/phone/link.rs b/src/phone/link.rs
+index d772a4bb..8c603c7f 100644
+--- a/src/phone/link.rs
++++ b/src/phone/link.rs
+@@ -13,7 +13,7 @@
+ use crate::disk::{BackupRel, BackupRoot};
+ use crate::job::stopped;
+ use crate::phone::adb::{
+-    COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged_counted,
++    COPY, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged_counted,
+     sh_quote, stall,
+ };
+ use crate::phone::tar;
+@@ -994,7 +994,7 @@ fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'
+             .and_then(|f| f.remote.rsplit_once('/'))
+             .map_or("", |(_, n)| n);
+         let add = sh_quote(name).len().saturating_add(1);
+-        if at > first && len.saturating_add(add) > LINE {
++        if at > first && len.saturating_add(add) > crate::phone::adb::line_max() {
+             parts.extend(all.get(first..at));
+             (first, len) = (at, head);
+         }
+@@ -1151,6 +1151,212 @@ pub(crate) mod tests {
+         })
+     }
+ 
++    /// A server that passes everything on to `to`, each way `one_way` later: a cable or Wi-Fi.
++    pub(crate) fn far(to: std::net::SocketAddr, one_way: Duration) -> std::net::SocketAddr {
++        use std::io::Write;
++        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
++        let addr = listener.local_addr().unwrap();
++        fn pump(mut from: TcpStream, mut to: TcpStream, d: Duration) {
++            let (tx, rx) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
++            std::thread::spawn(move || {
++                let mut buf = vec![0; 256 * 1024];
++                while let Ok(n @ 1..) = from.read(&mut buf) {
++                    if tx.send((Instant::now() + d, buf[..n].to_vec())).is_err() {
++                        break;
++                    }
++                }
++            });
++            std::thread::spawn(move || {
++                for (at, bytes) in rx {
++                    std::thread::sleep(at.saturating_duration_since(Instant::now()));
++                    if to.write_all(&bytes).is_err() {
++                        return;
++                    }
++                }
++                let _ = to.shutdown(std::net::Shutdown::Write);
++            });
++        }
++        std::thread::spawn(move || {
++            for a in listener.incoming().flatten() {
++                let b = TcpStream::connect(to).unwrap();
++                a.set_nodelay(true).unwrap();
++                b.set_nodelay(true).unwrap();
++                pump(a.try_clone().unwrap(), b.try_clone().unwrap(), one_way);
++                pump(b, a, one_way);
++            }
++        });
++        addr
++    }
++
++    mod hunt {
++        use super::*;
++        use crate::job::{Cancel, watch_phone};
++        use crate::phone::{AdbDevice, Device, Outgoing, Sent, stay_awake};
++        use std::sync::atomic::Ordering;
++
++        fn mid(mut v: Vec<f64>) -> f64 {
++            v.sort_by(f64::total_cmp);
++            v[v.len() / 2]
++        }
++
++        /// Restoring small files: the real `Device::send` in batches of 100, as a restore calls
++        /// it, against the same files with no wait for each answer.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_send_round_trips() {
++            for rtt in [0u64, 2, 5, 10] {
++                for n in [300usize, 1200] {
++                    if rtt == 10 && n > 300 {
++                        continue;
++                    }
++                    let body = vec![7u8; 60_000];
++                    let (mut now, mut then) = (vec![], vec![]);
++                    for _ in 0..3 {
++                        let fake = FakeServer::start(&[], true);
++                        let addr = match rtt {
++                            0 => fake.addr,
++                            _ => far(fake.addr, Duration::from_micros(rtt * 500)),
++                        };
++                        let phone =
++                            AdbDevice::through(SERIAL, Link::faked(Server::at(addr), exe_for(&fake)));
++                        let names: Vec<String> = (0..n).map(|i| format!("{i}.jpg")).collect();
++                        let started = Instant::now();
++                        for part in names.chunks(100) {
++                            let mut files: Vec<Outgoing> = part
++                                .iter()
++                                .map(|name| Outgoing {
++                                    name,
++                                    mtime: 5,
++                                    open: Box::new(|| Ok(Box::new(io::Cursor::new(body.clone())))),
++                                })
++                                .collect();
++                            let sent = phone.send(&mut files, "/sdcard/t/").unwrap();
++                            assert!(sent.iter().all(|s| *s == Sent::Done));
++                        }
++                        now.push(started.elapsed().as_secs_f64() * 1e3);
++                        assert_eq!(fake.phone.files.lock().unwrap().len(), n);
++
++                        let fake = FakeServer::start(&[], true);
++                        let addr = match rtt {
++                            0 => fake.addr,
++                            _ => far(fake.addr, Duration::from_micros(rtt * 500)),
++                        };
++                        let started = Instant::now();
++                        let mut sync = SyncConn::open(&Server::at(addr), SERIAL).unwrap();
++                        for part in names.chunks(100) {
++                            let mut files: Vec<(String, u32, Box<dyn Read + '_>)> = part
++                                .iter()
++                                .map(|name| {
++                                    (
++                                        format!("/sdcard/t/{name}"),
++                                        5,
++                                        Box::new(io::Cursor::new(body.clone())) as Box<dyn Read>,
++                                    )
++                                })
++                                .collect();
++                            let done = sync.send_many(&mut files, 32, &mut || true);
++                            assert!(done.iter().all(|d| d.is_ok()));
++                        }
++                        then.push(started.elapsed().as_secs_f64() * 1e3);
++                        let all = fake.phone.files.lock().unwrap();
++                        assert_eq!(all.len(), n);
++                        assert!(all.values().all(|(b, t)| *b == body && *t == 5));
++                    }
++                    println!(
++                        "HUNT send rtt={rtt} ms n={n}: now {:.0} ms, 32 at once {:.0} ms",
++                        mid(now),
++                        mid(then)
++                    );
++                }
++            }
++        }
++
++        /// Pulling files too big for a stream (300 KB), one answer after another.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_pull_round_trips() {
++            let body = vec![7u8; 300_000];
++            for n in [100usize, 400] {
++                let names: Vec<String> = (0..n).map(|i| format!("/sdcard/D/{i}.jpg")).collect();
++                let files: Vec<(&str, &[u8])> = names.iter().map(|p| (p.as_str(), &body[..])).collect();
++                let fake = FakeServer::start(&files, true);
++                for rtt in [0u64, 2, 5] {
++                    let took = (0..3)
++                        .map(|_| {
++                            let addr = match rtt {
++                                0 => fake.addr,
++                                _ => far(fake.addr, Duration::from_micros(rtt * 500)),
++                            };
++                            let link = Link::faked(Server::at(addr), exe_for(&fake));
++                            let dir = tempfile::tempdir().unwrap();
++                            let remotes: Vec<&str> = names.iter().map(String::as_str).collect();
++                            let started = Instant::now();
++                            let got = link.pull(SERIAL, &remotes, dir.path());
++                            assert!(got.iter().all(Option::is_some));
++                            started.elapsed().as_secs_f64() * 1e3
++                        })
++                        .collect();
++                    println!("HUNT pull rtt={rtt} ms n={n} of 300 KB: {:.0} ms", mid(took));
++                }
++            }
++        }
++
++        /// Phone questions asked by the parts every job over USB debugging has around it.
++        #[test]
++        #[ignore = "timing run"]
++        fn hunt_lines_around_a_job() {
++            let value = Mutex::new("0".to_string());
++            let mut fake = FakeServer::start(&[], true);
++            fake = FakeServer::serve(crate::phone::wire::fake::Phone {
++                files: Mutex::default(),
++                v2: true,
++                shell: Box::new(move |line, _| {
++                    let mut value = value.lock().unwrap();
++                    if let Some(v) = line.strip_prefix("settings put global stay_on_while_plugged_in ") {
++                        *value = v.into();
++                        return vec![];
++                    }
++                    if line.starts_with("settings delete") {
++                        *value = "null".into();
++                        return vec![];
++                    }
++                    match line {
++                        "settings get global stay_on_while_plugged_in" => format!("{value}\n"),
++                        "settings get secure android_id" => "abc123\n".into(),
++                        "getprop ro.serialno" => "R58M1\n".into(),
++                        l if l.starts_with("if [ -f /sdcard/.phone-backup-id") => "__pb_tag=0\n".into(),
++                        l => panic!("{l}"),
++                    }
++                    .into_bytes()
++                }),
++            });
++            for rtt in [0u64, 5] {
++                fake.lines.lock().unwrap().clear();
++                let addr = far(fake.addr, Duration::from_micros(rtt * 500));
++                let phone = AdbDevice::through(SERIAL, Link::faked(Server::at(addr), exe_for(&fake)));
++                let marks = tempfile::tempdir().unwrap();
++                let connections = fake.connections.load(Ordering::Relaxed);
++                let started = Instant::now();
++                {
++                    let _job = Cancel::new().enter();
++                    let awake = stay_awake(&phone, marks.path());
++                    assert!(awake.is_some());
++                    println!("HUNT awake on: {} lines", fake.lines.lock().unwrap().len());
++                    watch_phone(&phone);
++                    println!("HUNT watch: {} lines", fake.lines.lock().unwrap().len());
++                    drop(awake);
++                }
++                println!(
++                    "HUNT around a job rtt={rtt}: {} lines, {} connections, {:.0} ms\n{:#?}",
++                    fake.lines.lock().unwrap().len(),
++                    fake.connections.load(Ordering::Relaxed) - connections,
++                    started.elapsed().as_secs_f64() * 1e3,
++                    fake.lines.lock().unwrap()
++                );
++            }
++        }
++    }
++
+     fn link(fake: &FakeServer) -> Link {
+         Link::faked(fake.server(), exe_for(fake))
+     }
+@@ -1844,7 +2050,7 @@ pub(crate) mod tests {
+                 "/sdcard/DCIM/Camera",
+                 part.iter().map(|&i| names[i].rsplit_once('/').unwrap().1),
+             );
+-            assert!(line.len() <= LINE, "{}", line.len());
++            assert!(line.len() <= crate::phone::adb::LINE, "{}", line.len());
+         }
+     }
+ 
+diff --git a/src/phone/mod.rs b/src/phone/mod.rs
+index a7ad96da..2648bded 100644
+--- a/src/phone/mod.rs
++++ b/src/phone/mod.rs
+@@ -18,7 +18,7 @@ pub(crate) mod wire;
+ #[cfg(test)]
+ pub(crate) use adb::adb_started;
+ pub use adb::{
+-    AdbState, LINE, STORAGES, adb, adb_installed, adb_now, adb_path, adb_state, batches, connected,
++    AdbState, HUNT_LINE, HUNT_PATHS, LINE, line_max, STORAGES, adb, adb_installed, adb_now, adb_path, adb_state, batches, connected,
+     each, forget_stalled, interrupted, logged, phone_id, run, sh_quote, shell, shell_each,
+     step_lines, stop_server, storage_names,
+ };
+diff --git a/src/phone/wire.rs b/src/phone/wire.rs
+index 73adbe99..ab764288 100644
+--- a/src/phone/wire.rs
++++ b/src/phone/wire.rs
+@@ -585,6 +585,61 @@ impl SyncConn {
+     }
+ }
+ 
++#[cfg(test)]
++impl SyncConn {
++    /// PROTOTYPE: sends every file without waiting for each answer, at most `window` unanswered.
++    pub(crate) fn send_many(
++        &mut self,
++        files: &mut [(String, u32, Box<dyn Read + '_>)],
++        window: usize,
++        go_on: &mut dyn FnMut() -> bool,
++    ) -> Vec<Got<()>> {
++        let mut out: Vec<Got<()>> = Vec::new();
++        let total = files.len();
++        let mut sent = 0;
++        let mut buf: Vec<u8> = Vec::with_capacity(DATA_MAX * 2);
++        while out.len() < total {
++            while sent < total && sent - out.len() < window {
++                let (path, mtime, from) = &mut files[sent];
++                buf.extend(Self::request(b"SEND", format!("{path},33188").as_bytes()).unwrap());
++                loop {
++                    let at = buf.len();
++                    buf.resize(at + 8 + DATA_MAX, 0);
++                    let n = from.read(&mut buf[at + 8..]).unwrap();
++                    if n == 0 {
++                        buf.truncate(at);
++                        break;
++                    }
++                    buf[at..at + 4].copy_from_slice(b"DATA");
++                    buf[at + 4..at + 8].copy_from_slice(&(n as u32).to_le_bytes());
++                    buf.truncate(at + 8 + n);
++                    if buf.len() >= DATA_MAX {
++                        self.socket.write_all(&buf).unwrap();
++                        buf.clear();
++                    }
++                }
++                buf.extend_from_slice(b"DONE");
++                buf.extend_from_slice(&mtime.to_le_bytes());
++                sent += 1;
++            }
++            self.socket.write_all(&buf).unwrap();
++            buf.clear();
++            let got = match self.header(go_on) {
++                Ok((id, _)) if &id == b"OKAY" => Ok(()),
++                Ok((_, len)) => Err(self.fail(len, go_on)),
++                Err(e) => Err(e),
++            };
++            let bad = got.is_err();
++            out.push(got);
++            if bad {
++                // The rest was not acknowledged: each goes again on a new connection.
++                out.resize(total, Err(failed("not acknowledged")));
++            }
++        }
++        out
++    }
++}
++
+ impl Drop for SyncConn {
+     /// Ends sync mode politely, as adb.exe does; the phone also copes with a connection that
+     /// just closes. Not waited on for long: a phone that stopped reading, which ended a send,
+diff --git a/src/restore/files.rs b/src/restore/files.rs
+index abb5ca19..e50d171c 100644
+--- a/src/restore/files.rs
++++ b/src/restore/files.rs
+@@ -13,7 +13,7 @@ use crate::job::{JobError, Msg, hold_phone, stopped};
+ use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
+ use crate::password::{ListCheck, check_list};
+ use crate::phone::{
+-    Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
++    Device, Each, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
+ };
+ use crate::restore::apps::{NO_APPS, restore_apps};
+ use crate::restore::personal::restore_personal;
+@@ -2144,7 +2144,7 @@ const NO_FILES: &str = "This folder has no saved files.";
+ /// full. Asked in lines short enough for any phone.
+ fn missing_dirs(device: &dyn Device, dirs: &[&str]) -> Option<HashSet<String>> {
+     let mut missing = HashSet::new();
+-    for part in batches(&dirs_line(&[]), dirs, LINE) {
++    for part in batches(&dirs_line(&[]), dirs, crate::phone::line_max()) {
+         missing.extend(parse_missing(
+             &device.shell(&dirs_line(part)).unwrap_or_default(),
+         )?);
+@@ -2195,7 +2195,7 @@ struct Present {
+ fn present<'a>(device: &dyn Device, remotes: impl Iterator<Item = &'a str>) -> Option<Present> {
+     let remotes: Vec<&str> = remotes.collect();
+     let mut out = Present::default();
+-    for part in batches(&present_line(&[]), &remotes, LINE) {
++    for part in batches(&present_line(&[]), &remotes, crate::phone::line_max()) {
+         let said = parse_present(&device.shell(&present_line(part)).unwrap_or_default())?;
+         out.there.extend(said.there);
+         out.unknown.extend(said.unknown);
+diff --git a/src/restore/publish.rs b/src/restore/publish.rs
+index 0ffb5e96..63503403 100644
+--- a/src/restore/publish.rs
++++ b/src/restore/publish.rs
+@@ -9,7 +9,7 @@
+ //! possible without root.
+ 
+ use crate::disk::{self, write_whole};
+-use crate::phone::{Device, LINE, sh_quote, step_lines};
++use crate::phone::{Device, sh_quote, step_lines};
+ use std::collections::HashSet;
+ use std::fs;
+ use std::ops::Range;
+@@ -171,7 +171,7 @@ fn publish_lines(steps: &[Step], end: &str) -> Vec<(Range<usize>, String)> {
+                 temp_bytes + add_temp_bytes,
+                 end,
+             );
+-            if candidate > LINE {
++            if candidate > crate::phone::line_max() {
+                 break;
+             }
+             step_bytes += add_steps;
+@@ -350,6 +350,7 @@ impl Temps {
+ mod tests {
+     use super::super::SwapIdentity;
+     use super::*;
++    use crate::phone::LINE;
+     use crate::disk::{Killable, PhonePath, cut_here, odd, walk};
+     use crate::phone::STORAGES;
+     use crate::restore::restore_files;
+diff --git a/tests/it/restore.rs b/tests/it/restore.rs
+index 7dab98a4..25113e8a 100644
+--- a/tests/it/restore.rs
++++ b/tests/it/restore.rs
+@@ -3597,6 +3597,41 @@ mod speed {
+         assert!(restored.as_secs() < 60, "{restored:?}");
+     }
+ 
++    /// Phone lines of a backup and a restore, by files and by how long a line may be.
++    #[test]
++    #[ignore = "timing run"]
++    fn hunt_lines_by_files() {
++        use std::sync::atomic::Ordering;
++        for n in [1_000usize, 10_000] {
++            for (line, paths) in [(3_000usize, 100usize), (30_000, 100), (30_000, 1_000)] {
++                phone_backup::phone::HUNT_LINE.store(line, Ordering::Relaxed);
++                phone_backup::phone::HUNT_PATHS.store(paths, Ordering::Relaxed);
++                let dest = folder();
++                let old = FakePhone::new();
++                for i in 0..n {
++                    old.put(
++                        &format!("/sdcard/DCIM/{:03}ANDRO/IMG_20260814_{i:06}.jpg", i / 1000),
++                        format!("photo {i}"),
++                    );
++                }
++                let root = back_up(&old, dest.path());
++                let new = FakePhone::new();
++                restore_files(&new, &root, None, None, false, &quiet).unwrap();
++                assert_eq!(new.paths().len(), n);
++                let count = |p: &FakePhone| {
++                    let mut by: std::collections::BTreeMap<String, usize> = Default::default();
++                    for l in p.shell_lines() {
++                        *by.entry(l.split(' ').take(2).collect::<Vec<_>>().join(" ")).or_default() += 1;
++                    }
++                    by.retain(|_, k| *k > 2);
++                    (p.shell_lines().len(), by)
++                };
++                let longest = new.shell_lines().iter().map(String::len).max();
++                println!("HUNT lines n={n} line={line} paths={paths}: backup {:?}; restore {:?}; longest {longest:?}", count(&old), count(&new));
++            }
++        }
++    }
++
+     /// A protected backup of 5,000 small files restored through plain copies, as adb.exe needs
+     /// them, then sent from the backup as read, as the direct way sends them.
+     #[test]

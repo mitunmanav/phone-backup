@@ -1,0 +1,63 @@
+warning: phone-backup@2.1.2: Built WITHOUT the phone helper (companion/build/outputs/apk/release/companion-release.apk is missing): contacts, calls, messages and calendar will not work in this copy. Run build-helper.ps1 (or companion\gradlew.bat -p companion assembleRelease) first.
+   Compiling phone-backup v2.1.2 (<REPO>\.claude\worktrees\10wh-hunt-start)
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> src\phone\devices.rs:650:52
+    |
+650 |         println!("hunt slow_cable: {:?} ms", ms(|| drop(crate::phone::slow_cable("nobody"))));
+    |                                                    ^^^^^----------------------------------^
+    |                                                         |
+    |                                                         argument has type `std::option::Option<cable::SlowCable>`
+    |
+    = note: use `let _ = ...` to ignore the expression or result
+    = note: `#[warn(dropping_copy_types)]` on by default
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> src\phone\devices.rs:651:55
+    |
+651 |         println!("hunt space_on temp: {:?} ms", ms(|| drop(crate::disk::space_on(&std::env::temp_dir()))));
+    |                                                       ^^^^^--------------------------------------------^
+    |                                                            |
+    |                                                            argument has type `std::option::Option<(u64, u64)>`
+    |
+    = note: use `let _ = ...` to ignore the expression or result
+
+warning: calls to `std::mem::drop` with a value that implements `Copy` does nothing
+   --> src\phone\devices.rs:652:60
+    |
+652 |         println!("hunt drive_failing temp: {:?} ms", ms(|| drop(crate::disk::drive_failing(&std::env::temp_dir()))));
+    |                                                            ^^^^^-------------------------------------------------^
+    |                                                                 |
+    |                                                                 argument has type `bool`
+    |
+    = note: use `let _ = ...` to ignore the expression or result
+
+warning: `phone-backup` (lib test) generated 3 warnings
+    Finished `timing` profile [optimized] target(s) in 50.53s
+     Running unittests src\lib.rs (<REPO>\.claude\worktrees\10wh-target\timing\build\phone-backup/7b23cd41b33f7689\out\phone_backup-7b23cd41b33f7689.exe)
+
+running 2 tests
+test backup::adb::tests::speed::hunt_plug_in ... hunt 5000: new_since 0.75 ms, tally 1.03 ms, read_sizes parse 2.7 ms, list clone+drop 0.7 ms, drop held 0.7 ms
+hunt 50000: new_since 19.33 ms, tally 11.76 ms, read_sizes parse 19.4 ms, list clone+drop 8.2 ms, drop held 10.2 ms
+hunt 200000: new_since 99.60 ms, tally 60.66 ms, read_sizes parse 83.9 ms, list clone+drop 21.9 ms, drop held 34.3 ms
+hunt disk 5000: made 3.9792994s, walk 15.5 ms, held_files 26.1 ms, two at once 28.1 ms, next_folder 0.27 ms, auto look 34.0 ms, folder_size 7.7 ms
+hunt disk 50000: made 38.2178407s, walk 157.2 ms, held_files 392.8 ms, two at once 354.6 ms, next_folder 0.25 ms, auto look 322.2 ms, folder_size 122.7 ms
+hunt first backup beside 10 backups, 50 runs: next_folder 14.8 ms; Restore list 7.2 ms
+ok
+test phone::devices::hunt_speed::hunt_looks_at_the_computer ... hunt connect to a port nobody listens on (500 ms limit): [507.4, 502.7, 501.4, 513.2] ms
+hunt adb_path first then kept: [66.2, 0.2, 0.2, 0.3] ms
+hunt adb_now: [0.3, 0.3, 0.3, 0.3] ms
+hunt adb_state (adb version): [59.4, 35.0, 54.3, 54.3] ms found true
+hunt mtp list_devices: [1.2, 0.8, 0.8, 0.8] ms
+hunt pnputil: [115.0, 47.5, 70.2, 34.2] ms
+hunt slow_cable: [0.9, 0.6, 0.6, 0.6] ms
+hunt space_on temp: [0.1, 0.1, 0.1, 0.0] ms
+hunt drive_failing temp: [0.9, 0.8, 0.8, 1.1] ms
+hunt scrcpy_path: [1.5, 1.3, 2.4, 1.2] ms
+ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 1620 filtered out; finished in 83.59s
+
+
+real	19m1.107s
+user	0m0.138s
+sys	0m0.105s
