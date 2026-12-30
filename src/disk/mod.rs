@@ -787,19 +787,39 @@ pub fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
     // No device name is longer than 7 letters, and capitals are never fewer letters: most names
     // are told apart here, without a copy in capitals.
-    if stem.chars().count() > 7 {
+    let too_long = if stem.is_ascii() {
+        stem.len() > 7
+    } else {
+        stem.chars().count() > 7
+    };
+    if too_long {
         return false;
     }
-    let stem = stem.to_uppercase();
+    if !stem.is_ascii() {
+        let stem = stem.to_uppercase();
+        let numbered = |prefix: &str| {
+            stem.strip_prefix(prefix).is_some_and(|n| {
+                let mut c = n.chars();
+                matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
+            })
+        };
+        return ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
+            || numbered("COM")
+            || numbered("LPT");
+    }
+    const FIXED: [&str; 6] = ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"];
     let numbered = |prefix: &str| {
-        stem.strip_prefix(prefix).is_some_and(|n| {
-            let mut c = n.chars();
-            matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit() || "¹²³".contains(d))
-        })
+        let Some(n) = stem.get(prefix.len()..) else {
+            return false;
+        };
+        stem.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            && {
+                let mut c = n.chars();
+                matches!((c.next(), c.next()), (Some(d), None) if d.is_ascii_digit())
+            }
     };
-    ["CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"].contains(&stem.as_str())
-        || numbered("COM")
-        || numbered("LPT")
+    FIXED.iter().any(|name| stem.eq_ignore_ascii_case(name)) || numbered("COM") || numbered("LPT")
 }
 
 /// `name` cut to `NAME_MOST` as `count` counts, keeping a short extension.
