@@ -1,0 +1,84 @@
+diff --git a/src/backup/adb.rs b/src/backup/adb.rs
+index 159ec003..9f4f7ae1 100644
+--- a/src/backup/adb.rs
++++ b/src/backup/adb.rs
+@@ -4946,3 +4946,37 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod hunt_apps {
++    //! Throwaway timing run on an emulator.
++    use super::*;
++    use crate::phone::AdbDevice;
++
++    #[test]
++    #[ignore = "timing run on a phone"]
++    fn hunt_two_apps() {
++        let v = std::env::var("HUNT").unwrap_or_default();
++        let phone = AdbDevice::new(std::env::var("PB_E2E_SERIAL").unwrap());
++        for _ in 0..3 {
++            let at = std::time::Instant::now();
++            let said = phone.shell(APPS).unwrap();
++            let took = at.elapsed();
++            let (mut apks, failed) = parse_apps(&said).unwrap();
++            apks.sort();
++            let list = apks
++                .iter()
++                .map(|a| format!("{a:?}\n"))
++                .collect::<String>();
++            let file = std::env::temp_dir().join("hunt-apps");
++            std::fs::write(&file, list).unwrap();
++            println!(
++                "HUNT {v} app list: {:.2} s, {} installers, {} failed, digest {}",
++                took.as_secs_f64(),
++                apks.len(),
++                failed.len(),
++                &crate::backup::sha256(&file).unwrap()[..12]
++            );
++        }
++    }
++}
+diff --git a/src/restore/files.rs b/src/restore/files.rs
+index abb5ca19..c5b607db 100644
+--- a/src/restore/files.rs
++++ b/src/restore/files.rs
+@@ -4409,3 +4409,37 @@ mod tests {
+         }
+     }
+ }
++
++#[cfg(test)]
++mod hunt_folders {
++    //! Throwaway timing run on an emulator.
++    use super::*;
++    use crate::phone::AdbDevice;
++
++    #[test]
++    #[ignore = "timing run on a phone"]
++    fn hunt_two_folders() {
++        let v = std::env::var("HUNT").unwrap_or_default();
++        let phone = AdbDevice::new(std::env::var("PB_E2E_SERIAL").unwrap());
++        for (what, folders, each) in [("300 folders x 1", 300, 1), ("300 folders x 2", 300, 2), ("1 folder x 600", 1, 600)] {
++            let dir = tempfile::tempdir().unwrap();
++            for f in 0..folders {
++                let at = dir.path().join(format!("files/HUNTR/f{f}"));
++                fs::create_dir_all(&at).unwrap();
++                for n in 0..each {
++                    let words = format!("file {n} of {f}, some words to fill it a little ").repeat(80);
++                    fs::write(at.join(format!("note{n}.txt")), words).unwrap();
++                }
++            }
++            for _ in 0..2 {
++                phone.shell("rm -rf /sdcard/HUNTR").unwrap();
++                let at = std::time::Instant::now();
++                let (said, failed) = restore_files(&phone, dir.path(), None, None, false, &|_| {}).unwrap();
++                let took = at.elapsed();
++                let sums = phone.shell("cd /sdcard/HUNTR && cat f*/note* | md5sum; ls f*/note* | wc -l; ls -a f0 | grep phone-backup").unwrap();
++                println!("HUNT {v} restore {what}: {:.2} s, {failed} failed, on phone {:?}, {said}", took.as_secs_f64(), sums.replace('\n', " "));
++            }
++        }
++        phone.shell("rm -rf /sdcard/HUNTR").unwrap();
++    }
++}

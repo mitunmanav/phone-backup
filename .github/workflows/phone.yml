@@ -1,39 +1,18 @@
-name: Phone tests
+name: 10x hunt timing, round two
 
-# The `cargo phone` tests against Android emulators: a new Android (API 34) and the oldest the
-# app supports (API 23, Android 6, where command lines are shorter). On every push to any branch
-# (except Dependabot's) that changes more than docs/ (except the script that fills the phone),
-# the site check's files or README.md, plus once a week and by hand. A docs-only push does not
-# re-run or clear an earlier failure; Release is the final gate and always runs them on the
-# commit it publishes, publishing nothing if one fails.
-# Emulators are slow and now and then flaky: a red run is read before it is believed. USB, MTP
-# and Windows stay on docs/PHONE-CHECKLIST.md, and so does anything that needs a tap on the phone.
+# Throwaway: times a backup of an emulator with the app as it is on dev/2.2.0 and with the hunt's
+# changes. Only on the hunt's own branch.
 on:
   push:
-    branches-ignore: ["dependabot/**"]
-    paths:
-      - "**"
-      - "!docs/**"
-      - "docs/e2e-seed.sh"
-      - "!.github/site/**"
-      - "!README.md"
-  workflow_call:
+    branches: ["claude/10wh-hunt-two"]
   workflow_dispatch:
-  schedule:
-    - cron: "0 4 * * 1"
 
 permissions:
   contents: read
 
-# A newer push makes an older run of the same branch pointless. The workflow's name keeps Release's
-# run apart from the push run on the same commit (a called workflow takes its caller's name).
 concurrency:
-  group: phone-${{ github.workflow }}-${{ github.ref }}
+  group: hunt-${{ github.ref }}
   cancel-in-progress: true
-
-# Phone tests in CI flush every file to the drive, overriding .cargo/config.toml's local setting.
-env:
-  PB_TEST_FLUSH: "yes"
 
 jobs:
   # The phone helper and the tests, built once for the emulators below.
@@ -46,26 +25,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # The phone helper is built again only when something it is made from has changed.
-      - name: Fetch the companion app built before
-        id: helper
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: companion/build/outputs/apk/release/companion-release.apk
-          key: helper-java21-${{ runner.os }}-${{ hashFiles('companion/**') }}
-
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
-        if: steps.helper.outputs.cache-hit != 'true'
         with:
           distribution: temurin
           java-version: 21
           # Keeps Gradle and its downloads on main and dev/* only, matching ci.yml.
           cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
-
-      # The helper tests install it. Signed with the debug key, as in CI.
-      - name: Build companion app
-        if: steps.helper.outputs.cache-hit != 'true'
-        run: companion/gradlew -p companion assembleRelease
 
       - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
         with:
@@ -75,14 +40,21 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
-      # Every phone test is in the library, so the window and its crates, most of the build,
-      # stay out.
-      - name: Build tests
+      - name: Build both
         run: |
           mkdir test-programs
-          cargo test --locked --no-default-features --lib --no-run --message-format=json |
-            jq -r 'select(.profile.test and .executable != null) | .executable' |
-            while read -r program; do cp "$program" test-programs/phone_backup; done
+          one() {
+            companion/gradlew -p companion assembleRelease
+            cargo test --locked --no-default-features --lib --profile timing --no-run --message-format=json |
+              jq -r 'select(.profile.test and .executable != null) | .executable' |
+              while read -r program; do cp "$program" "test-programs/$1"; done
+          }
+          git apply hunt/bench.patch
+          one before
+          git apply hunt/wins.patch
+          one after
+          ls -l test-programs
+          bash hunt/apks.sh; mv apks test-programs/apks
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -92,21 +64,17 @@ jobs:
           retention-days: 1
 
   phone:
-    name: Emulator API ${{ matrix.api-level }} (${{ matrix.part }} of 2)
+    name: Emulator API ${{ matrix.api-level }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         api-level: [34, 23]
-        # Half of the tests each, on an emulator of its own. The 3 slowest tests are
-        # split across the two halves; the rest alternate.
-        part: [1, 2]
         include:
           - api-level: 34
             arch: x86_64
-          # The 64-bit Android 6 image crashes apps on these runners ("Unexpected CPU variant").
           - api-level: 23
             arch: x86
     steps:
@@ -118,37 +86,6 @@ jobs:
         with:
           name: phone-tests-${{ github.sha }}
           path: test-programs
-
-      # Skipped: the MTP test (an emulator has no USB file transfer) and the pending picture
-      # message test, which needs a tap to make the helper the messages app
-      # (docs/PHONE-CHECKLIST.md, step 27), and one that fails on these emulators for a reason
-      # not yet fixed: a name with a line break (step 19).
-      - name: Pick this emulator's half of the tests
-        env:
-          PART: ${{ matrix.part }}
-          SLOW: |
-            backs_up_and_restores_the_seeded_files 1
-            stop_and_unplug_leave_no_half_files_and_a_phone_is_listed_once 2
-            phone_to_phone_moves_only_this_run 2
-        run: |
-          chmod +x test-programs/phone_backup
-          ./test-programs/phone_backup --list --format terse --ignored on_phone:: --skip backup::mtp:: --skip a_message_left_pending_is_removed_before_the_next_restore --skip a_name_with_a_line_break_is_named_and_the_rest_saved | sed -n 's/: test$//p' > all.txt
-          awk -v part="$PART" '
-            BEGIN {
-              n = split(ENVIRON["SLOW"], lines, "\n")
-              for (k = 1; k <= n; k++)
-                if (split(lines[k], kv) == 2) pin[kv[1]] = kv[2] + 0
-            }
-            {
-              n = split($0, p, "::")
-              name = p[n]
-              target = (name in pin) ? pin[name] : (++i % 2 == 1 ? 1 : 2)
-              if (target == part + 0) print $0
-            }
-          ' all.txt > half.txt
-          echo "$(wc -l < half.txt) of $(wc -l < all.txt) tests:"
-          cat half.txt
-          test -s half.txt
 
       - name: Enable KVM
         run: |
@@ -177,13 +114,7 @@ jobs:
           done
           exit 1
 
-      # Each script line runs on its own. Seeds the test files and messages (docs/e2e-seed.sh),
-      # again if the phone's shell was cut off before the seed's last line (it can be, early on),
-      # turns off the Google app, whose downloads changed its files in the middle of a backup,
-      # adds the emulator over TCP too, prints what its shell tools can do (they differ by
-      # Android version), then runs its half of the `cargo phone` tests, with the phone's
-      # warnings when a test fails.
-      - name: Run phone tests
+      - name: Time both
         uses: reactivecircus/android-emulator-runner@a421e43855164a8197daf9d8d40fe71c6996bb0d # v2.38.0
         env:
           PB_E2E_SERIAL: emulator-5554
@@ -191,15 +122,4 @@ jobs:
           api-level: ${{ matrix.api-level }}
           target: google_apis
           arch: ${{ matrix.arch }}
-          # For the tests that restore to an SD card. A restore leaves 200 MB free, so the card
-          # must be bigger than that.
-          sdcard-path-or-size: 512M
-          script: |
-            adb -s emulator-5554 wait-for-device
-            for try in 1 2 3; do adb -s emulator-5554 wait-for-device; adb -s emulator-5554 push docs/e2e-seed.sh /data/local/tmp/e2e-seed.sh; adb -s emulator-5554 shell sh /data/local/tmp/e2e-seed.sh | tee seed.txt; grep -q '^Seeded:' seed.txt && break; echo "Seeding was cut short; trying again."; sleep 20; done; grep -q '^Seeded:' seed.txt
-            adb -s emulator-5554 shell pm disable-user --user 0 com.google.android.googlequicksearchbox
-            adb -s emulator-5554 emu sms send 5550199 "E2E incoming"
-            sleep 15
-            adb connect 127.0.0.1:5555
-            adb -s emulator-5554 shell 'getprop ro.build.version.release; toybox --version; for c in find stat df sha256sum; do ls -l /system/bin/$c; done; stat -f -c "%a %S" /sdcard; grep /storage /proc/mounts; ls /sdcard/E2E/Docs | head -3; find /system/bin/sh -exec echo batch {} +; find /sdcard/E2E/Docs/ -type f -exec stat -c "%s %Y %n" {} +; echo "find ended $?"'
-            ./test-programs/phone_backup --ignored --exact --test-threads=1 $(cat half.txt) || { adb -s emulator-5554 logcat -d -t 300 '*:W'; exit 1; }
+          script: mv test-programs/apks apks; bash hunt/run.sh
