@@ -346,7 +346,19 @@ static SAVING: Mutex<()> = Mutex::new(());
 
 /// Password files already read, by backup folder, with the size and time they had. Reading a
 /// thousand sealed files then reads `encryption.json` once, not a thousand times.
-type Cache = HashMap<PathBuf, (u64, SystemTime, Lock)>;
+#[derive(Default)]
+struct Cache {
+    /// By canonical path, so every spelling of a folder shares one entry.
+    entries: HashMap<PathBuf, Cached>,
+    /// The spelling each folder was last read through, to skip canonicalizing it again.
+    raw: HashMap<PathBuf, PathBuf>,
+}
+
+struct Cached {
+    len: u64,
+    time: SystemTime,
+    lock: Lock,
+}
 static READ: Mutex<Option<Cache>> = Mutex::new(None);
 
 fn read_cache() -> std::sync::MutexGuard<'static, Option<Cache>> {
@@ -371,7 +383,9 @@ fn just_saved(time: std::time::SystemTime) -> bool {
 fn forget_read(root: &Path) {
     let key = cache_key(root);
     if let Some(cache) = read_cache().as_mut() {
-        cache.remove(&key);
+        cache.entries.remove(&key);
+        cache.raw.remove(root);
+        cache.raw.retain(|_, cached| cached != &key);
     }
 }
 
@@ -403,22 +417,47 @@ pub(super) fn read_through(root: &Path, cached: bool) -> Result<Option<Lock>, St
     let stamp = fs::metadata(&main)
         .ok()
         .and_then(|m| Some((m.len(), m.modified().ok()?)));
+    // The same spelling as last time: skip the canonicalizing system call.
+    if cached
+        && let Some((len, time)) = stamp
+        && let Some(lock) = read_cache().as_ref().and_then(|cache| {
+            let key = cache.raw.get(root)?;
+            let entry = cache.entries.get(key)?;
+            ((entry.len, entry.time) == (len, time) && !just_saved(time))
+                .then(|| entry.lock.clone())
+        })
+    {
+        return Ok(Some(lock));
+    }
     let key = stamp.map(|_| cache_key(root));
     if cached
         && let Some((len, time)) = stamp
         && let Some(key) = &key
-        && let Some((l, t, lock)) = read_cache().as_ref().and_then(|c| c.get(key))
-        && (*l, *t) == (len, time)
-        && !just_saved(time)
+        && let Some(lock) = read_cache().as_ref().and_then(|cache| {
+            let entry = cache.entries.get(key)?;
+            ((entry.len, entry.time) == (len, time) && !just_saved(time))
+                .then(|| entry.lock.clone())
+        })
     {
-        return Ok(Some(lock.clone()));
+        if let Some(cache) = read_cache().as_mut() {
+            cache.raw.insert(root.to_path_buf(), key.clone());
+        }
+        return Ok(Some(lock));
     }
     match read_lock(&main) {
         Ok(Some(lock)) => {
             if let (Some((len, time)), Some(key)) = (stamp, key) {
-                read_cache()
-                    .get_or_insert_default()
-                    .insert(key, (len, time, lock.clone()));
+                let mut guard = read_cache();
+                let cache = guard.get_or_insert_with(Cache::default);
+                cache.raw.insert(root.to_path_buf(), key.clone());
+                cache.entries.insert(
+                    key,
+                    Cached {
+                        len,
+                        time,
+                        lock: lock.clone(),
+                    },
+                );
             }
             Ok(Some(lock))
         }

@@ -50,9 +50,16 @@ fn locked_error() -> io::Error {
 
 /// The backup folder holding `path`: the nearest folder above it with a password file.
 pub fn root_of(path: &Path) -> Option<PathBuf> {
+    // The main lock file first, so a backup with one does not look for its copy in every
+    // folder above each file.
     path.ancestors()
         .skip(1)
-        .find(|a| a.join(LOCK).is_file() || a.join(LOCK_COPY).is_file())
+        .find(|a| a.join(LOCK).is_file())
+        .or_else(|| {
+            path.ancestors()
+                .skip(1)
+                .find(|a| a.join(LOCK_COPY).is_file())
+        })
         .map(Path::to_path_buf)
 }
 
@@ -1703,5 +1710,42 @@ mod tests {
             Some(hex(&plain_sum))
         );
         assert_eq!(own_sum_until(&sealed, Some(&listed), &|| true), None);
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use crate::password::{key, lock_of};
+        use std::time::Instant;
+
+        /// The backup lookups made for each file of a sealed backup, 5,000 times.
+        #[test]
+        #[ignore = "timing run"]
+        fn looking_up_a_backup_for_5_000_sealed_files() {
+            let root = Protected::new(Scope::All);
+            let dir = root.path().join("files/DCIM/00");
+            fs::create_dir_all(&dir).unwrap();
+            let file = dir.join("IMG_00000.jpg.pbenc");
+            fs::write(&file, "sealed").unwrap();
+
+            let started = Instant::now();
+            for _ in 0..5_000 {
+                assert!(root_of(&file).is_some());
+            }
+            let root_of_took = started.elapsed();
+            let started = Instant::now();
+            for _ in 0..5_000 {
+                assert!(lock_of(root.path()).unwrap().is_some());
+            }
+            let lock_of_took = started.elapsed();
+            let started = Instant::now();
+            for _ in 0..5_000 {
+                assert!(key(root.path()).is_some());
+            }
+            let key_took = started.elapsed();
+            println!(
+                "sealed lookups 5,000: root_of {root_of_took:?}, lock_of {lock_of_took:?}, key {key_took:?}"
+            );
+        }
     }
 }
