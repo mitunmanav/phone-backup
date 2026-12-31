@@ -32,7 +32,7 @@ pub const FORBIDDEN: &str = r#"<>:"/\|?*"#;
 
 /// True for a character Windows refuses in a name: a control character or one of [`FORBIDDEN`].
 pub fn refused(c: char) -> bool {
-    c < ' ' || FORBIDDEN.contains(c)
+    c < ' ' || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
 }
 
 /// True for one part of a path that Windows keeps as it is: not empty, not `.` or `..`, no
@@ -42,7 +42,13 @@ pub fn fit_part(part: &str) -> bool {
     !part.is_empty()
         && part != "."
         && part != ".."
-        && !part.chars().any(refused)
+        && !part.bytes().any(|b| {
+            b < b' '
+                || matches!(
+                    b,
+                    b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+                )
+        })
         && !part.ends_with(['.', ' '])
         && !super::is_device_name(part)
 }
@@ -51,7 +57,11 @@ pub fn fit_part(part: &str) -> bool {
 /// Letter by letter, as Windows does: `str::to_lowercase` gives a capital sigma another small
 /// letter at the end of a word than inside one.
 pub fn fold_case(name: &str) -> String {
-    name.chars().flat_map(char::to_lowercase).collect()
+    if name.is_ascii() {
+        name.to_ascii_lowercase()
+    } else {
+        name.chars().flat_map(char::to_lowercase).collect()
+    }
 }
 
 /// True when Windows takes `a` and `b` for the same name: the same letters by Windows' own table
@@ -216,17 +226,15 @@ impl PhonePath {
         let relative = remote.strip_prefix(root).and_then(|p| p.strip_prefix('/'));
         let valid = !own
             && relative.is_some_and(|p| {
+                let mut parts = p.split('/');
+                let first = parts.next().unwrap_or_default();
+                let second = parts.next().unwrap_or_default();
+                let app_folder = first.eq_ignore_ascii_case("android")
+                    && (second.eq_ignore_ascii_case("data") || second.eq_ignore_ascii_case("obb"));
                 !p.contains('\\')
                     && !p.chars().any(char::is_control)
                     && p.split('/').all(|part| !matches!(part, "" | "." | ".."))
-                    && !matches!(
-                        p.to_ascii_lowercase()
-                            .split('/')
-                            .take(2)
-                            .collect::<Vec<_>>()
-                            .as_slice(),
-                        ["android", "data" | "obb"]
-                    )
+                    && !app_folder
             });
         if valid {
             Ok(Self(remote.to_string()))
@@ -456,5 +464,39 @@ mod tests {
             assert!(PhonePath::new("/sdcard", bad).is_err(), "{bad:?}");
         }
         assert!(PhonePath::new("/storage/emulated", "/storage/emulated/0/a").is_err());
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        /// The path checks done for every file, a million times each.
+        #[test]
+        #[ignore = "timing run"]
+        fn paths_checked_a_million_times() {
+            let path = "files/DCIM/000/IMG_000000.jpg";
+            let started = Instant::now();
+            for _ in 0..1_000_000 {
+                black_box(BackupRel::new(black_box(path)));
+            }
+            println!("BackupRel::new x 1,000,000: {:?}", started.elapsed());
+            let started = Instant::now();
+            for _ in 0..1_000_000 {
+                black_box(fold_case(black_box(path)));
+            }
+            println!("fold_case x 1,000,000: {:?}", started.elapsed());
+            let started = Instant::now();
+            for _ in 0..1_000_000 {
+                let _ = black_box(PhonePath::new("/sdcard", "/sdcard/DCIM/000/IMG_000000.jpg"));
+            }
+            println!("PhonePath::new x 1,000,000: {:?}", started.elapsed());
+            let started = Instant::now();
+            for _ in 0..1_000_000 {
+                black_box(fit_part(black_box("IMG_000000.jpg")));
+            }
+            println!("fit_part x 1,000,000: {:?}", started.elapsed());
+        }
     }
 }
