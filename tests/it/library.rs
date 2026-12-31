@@ -1,6 +1,6 @@
 //! Saved backups as a whole: passwords, archives and merging working together on real folders.
 
-use crate::common::{FakePhone, TIME, back_up, files_only, folder, put};
+use crate::common::{FOLDER, FakePhone, TIME, back_up, files_only, folder, put};
 use phone_backup::backup::adb_backup;
 use phone_backup::backup::{update_sums, verify};
 use phone_backup::job::JobError;
@@ -455,12 +455,13 @@ fn named_files(dir: &Path, name: &str) -> Vec<PathBuf> {
 fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
     let dest = folder();
     let phone = FakePhone::new();
-    for dir in ["A", "B", "C"] {
-        phone.put(&format!("/sdcard/{dir}/f.txt"), "first");
+    let dirs = ["/sdcard/A", "/sdcard/B", "/sdcard/C"];
+    for dir in dirs {
+        phone.put_folder(dir, "f.txt", "first", TIME);
     }
     let root = back_up(&phone, dest.path());
-    for dir in ["A", "B", "C"] {
-        phone.put_at(&format!("/sdcard/{dir}/f.txt"), "second", TIME + 60);
+    for dir in dirs {
+        phone.put_folder(dir, "f.txt", "second", TIME + 60);
     }
     phone.unplug_after_pulls(1);
 
@@ -470,7 +471,7 @@ fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
     let after_cut = runs(&root);
     assert_eq!(after_cut.len(), 2);
     assert!(!after_cut[1].finished);
-    assert_eq!(after_cut[1].replaced.len(), 1, "{:?}", after_cut[1]);
+    assert_eq!(after_cut[1].replaced.len(), FOLDER, "{:?}", after_cut[1]);
     // Its record is whole on the drive, and its log is gone.
     assert_eq!(named_files(&root.join(HISTORY), "run.json").len(), 2);
     assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
@@ -483,7 +484,7 @@ fn a_backup_cut_short_leaves_its_record_and_the_next_one_follows_it() {
     assert_eq!(all.len(), 3);
     assert_eq!(all[..2], after_cut[..]);
     assert!(all[2].finished && all[2].seq > all[1].seq, "{all:?}");
-    assert_eq!(all[2].replaced.len(), 2, "{:?}", all[2]);
+    assert_eq!(all[2].replaced.len(), 2 * FOLDER, "{:?}", all[2]);
     assert!(named_files(&root.join(HISTORY), "run.log").is_empty());
     assert!(verify(&root, &|_| {}).unwrap().starts_with("All "));
     let first = file_as_of(&root, Some(&all[0].name), "files/B/f.txt")

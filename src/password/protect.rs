@@ -3,7 +3,7 @@
 //! its old file time, and only then is the old one deleted, so a stop or a crash loses nothing:
 //! running it again carries on where it ended.
 
-use crate::backup::{load_sums, rel, sha256, write_sums};
+use crate::backup::{Disk, load_sums, normalize_sums, rel, sha256, write_sums};
 use crate::disk::{BackupRel, BackupRoot, delete, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{Cancel, JobError, Msg, hold_while, par_map, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
@@ -125,6 +125,10 @@ fn convert(
         stale: remove_stale_staging(root),
         ..Converted::default()
     };
+    let mut sums = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
+    if normalize_sums(root, &Disk::read(root), &mut sums) {
+        write_sums(root, &sums).map_err(|e| format!("Cannot write checksums: {e}"))?;
+    }
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
         // Read each time: the run that moved a copy into history lists its sum.
@@ -1363,25 +1367,30 @@ mod tests {
     /// Has `app` do its job on a copy of the backup `made` makes, killed at each of its steps in
     /// turn. After each, the app starts again and the user does one of the two things they can do
     /// then: `finish` the change or `undo` it. Each gets the backup as the killed app left it
-    /// and words for where that was. Returns how many steps the job has.
+    /// and words for where that was. `safe_steps` leading steps are known to be killed by the
+    /// test's own step check. Returns how many steps the job has.
     fn killed_at_every_step(
         app: &Killable,
         made: fn() -> Backup,
         finish: fn(&Path, &str),
         undo: fn(&Path, &str),
+        safe_steps: usize,
     ) -> usize {
         let sweep = |choice: &str, next: fn(&Path, &str)| {
             let base = made();
-            let steps = (0..).find(|&n| {
-                let b = base.copy();
-                let killed = app.run(n, b.path());
-                let at = format!("killed at step {n}, then {choice}");
-                start_again(b.path(), &at);
-                next(b.path(), &at);
-                assert_tidied(b.path(), &at);
-                !killed
-            });
-            steps.unwrap()
+            app.each_step(
+                None,
+                safe_steps,
+                |_| base.copy(),
+                |b| b.path(),
+                |n, b, killed| {
+                    let at = format!("killed at step {n}, then {choice}");
+                    start_again(b.path(), &at);
+                    next(b.path(), &at);
+                    assert_tidied(b.path(), &at);
+                    killed
+                },
+            )
         };
         std::thread::scope(|s| {
             let undone = s.spawn(|| sweep("undone", undo));
@@ -1531,6 +1540,7 @@ mod tests {
                 start_again(root, at);
                 assert_finished(root, false, at);
             },
+            8 * FILES.len() + 1,
         );
 
         assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
@@ -1567,6 +1577,7 @@ mod tests {
                 start_again(root, at);
                 assert_finished(root, true, at);
             },
+            8 * FILES.len() + 1,
         );
 
         assert!(steps > 8 * FILES.len(), "only {steps} steps were tried");
@@ -1594,9 +1605,33 @@ mod tests {
                 unlock_all(root, at);
                 assert_both_copies(root, false, at);
             },
+            11,
         );
 
         assert!(steps > 10, "only {steps} steps were tried");
+    }
+
+    #[test]
+    fn removing_a_password_keeps_damage_shown_when_checksum_folder_capitals_differ() {
+        let b = Backup::new();
+        let root = b.path();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+        run(root, "r1", &[("files/DCIM/a.jpg", "good")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // Write a 2.1.2-style wrong-capitals checksum line whose sum no longer matches the file.
+        fs::write(
+            root.join(crate::backup::CHECKSUMS),
+            format!("{}  files/dcim/a.jpg.pbenc\n", "0".repeat(64)),
+        )
+        .unwrap();
+
+        let _ = unprotect(root, &|_| {}).unwrap();
+
+        let checked = crate::backup::verify(root, &|_| {}).unwrap_err();
+        assert!(checked.contains("changed"), "{checked}");
     }
 
     /// Timing runs: `cargo speed`.

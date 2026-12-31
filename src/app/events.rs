@@ -431,7 +431,7 @@ impl App {
                 self.sizes = Some((
                     serial,
                     Some(Measured {
-                        files: Some(list),
+                        files: Some(list.into()),
                         apps,
                     }),
                 ));
@@ -1570,7 +1570,7 @@ mod tests {
             &dest,
             Ok(Some((
                 dir.path().join("Trip"),
-                Some(Some(estimate::Held::new())),
+                Some(Some(Arc::default())),
                 Some(Some(0)),
             ))),
         );
@@ -2184,7 +2184,7 @@ mod tests {
         app.sizes = Some((
             "serial".into(),
             Some(Measured {
-                files: Some(Vec::new()),
+                files: Some(Arc::default()),
                 apps: 0,
             }),
         ));
@@ -2203,7 +2203,7 @@ mod tests {
         app.tidying = Some((gone.clone(), None));
         app.only = Some((gone.clone(), Arc::new(HashSet::new()), 3));
         app.version = Some((gone.clone(), "2026-01-01_000000".into()));
-        app.free_pick = Some((gone.clone(), HashSet::new()));
+        app.free_pick = Some((gone.clone(), Arc::default()));
         app.on_event(Event::End(1, End::Msg(Msg::Tidied(Ok("Deleted.".into())))));
         assert!(app.only.is_none() && app.free_pick.is_none());
         assert_eq!(app.version_of(&gone), None);

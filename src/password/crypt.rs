@@ -150,6 +150,14 @@ pub fn random<const N: usize>() -> [u8; N] {
 
 /// The key a password gives with this salt and these Argon2id settings.
 pub fn from_password(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Key, String> {
+    #[cfg(any(test, feature = "cheap-test-passwords"))]
+    if m > 8 || t > 1 {
+        return memoized(password, salt, m, t, p);
+    }
+    derive_password(password, salt, m, t, p)
+}
+
+fn derive_password(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Key, String> {
     use argon2::{Algorithm, Argon2, Params, Version};
     let params = Params::new(m, t, p, Some(32)).map_err(|e| format!("Bad key settings: {e}"))?;
     let mut out = Zeroizing::new([0; 32]);
@@ -157,6 +165,39 @@ pub fn from_password(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Res
         .hash_password_into(password.as_bytes(), salt, out.as_mut_slice())
         .map_err(|e| format!("Could not make the key: {e}"))?;
     Ok(Key(out))
+}
+
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+type DerivedKey = (String, Vec<u8>, u32, u32, u32);
+
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+type DerivedCache = std::collections::HashMap<DerivedKey, Key>;
+
+/// Full-cost derivations kept for the test run, so repeated old-backup fixtures derive once.
+/// Cheap test settings skip this: they cost less than the lock.
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+static DERIVED: std::sync::Mutex<Option<DerivedCache>> = std::sync::Mutex::new(None);
+
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+fn memoized(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Key, String> {
+    let want = (password.to_owned(), salt.to_vec(), m, t, p);
+    if let Some(found) = DERIVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|cache| cache.get(&want))
+        .cloned()
+    {
+        return Ok(found);
+    }
+    // The lock is not held while deriving, so parallel tests do not wait on each other.
+    let key = derive_password(password, salt, m, t, p)?;
+    DERIVED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get_or_insert_with(std::collections::HashMap::new)
+        .insert(want, key.clone());
+    Ok(key)
 }
 
 /// Largest Argon2id memory setting read from a password file: 1 GiB, in KiB. A damaged or
@@ -1198,6 +1239,12 @@ mod tests {
         assert_eq!(a.bytes(), b.bytes());
         assert_ne!(a.bytes(), c.bytes());
         assert_ne!(a.bytes(), d.bytes());
+    }
+
+    #[test]
+    fn bad_settings_still_fail_when_memoized() {
+        // t above 1 goes through the memo, and an invalid m must still be refused.
+        assert!(from_password("pw", b"saltsaltsaltsalt", 0, 3, 1).is_err());
     }
 
     #[test]

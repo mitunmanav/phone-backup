@@ -537,6 +537,7 @@
     const close = ([typed, q], w) => q === w ? 1 : typed.length > 1 && w.startsWith(typed) ? 0.75 : w.length > 3 && w.length > q.length * 0.7 && q.startsWith(w) ? 0.6 : 0;
     const typo = ([, q], w) => q.length > 3 && w.length > 3 && Math.abs(q.length - w.length) < 3 && apart(q, w) <= (q.length > 6 ? 2 : 1) ? 0.4 : 0;
     const all = $$("main .qa details").map(d => ({ d, home: d.parentNode, fields: [[5, $("summary", d).textContent], [4, d.dataset.also], [1, [...d.children].slice(1).map(e => e.textContent).join(" ")]].map(([worth, text]) => [worth, [...new Set(split(text).map(stem))]]) }));
+    let shown = [];
     // The best place it is found counts in full; the other places add a little.
     const best = (a, q, test) => { const at = a.fields.map(([worth, words]) => worth * Math.max(0, ...words.map(w => test(q, w)))), most = Math.max(...at); return most + 0.25 * (at.reduce((x, y) => x + y) - most); };
     const mark = (cards, words) => {
@@ -555,8 +556,12 @@
       const typed = field.value.trim(), words = split(typed), main = words.filter(w => !SMALL.has(w)), ask = [...new Set(main.length ? main : words)].map(w => [w, stem(w)]);
       const on = typed.length > 1;
       if (!on && found.hidden) return;
+      const first = found.hidden;
       // A search closes every answer; clearing it opens again those that were open before it.
-      for (const a of all) { if (found.hidden) a.was = a.d.open; a.home.append(a.d); a.d.open = !on && a.was; }
+      if (first || !on) {
+        for (const a of all) { if (first) a.was = a.d.open; a.home.append(a.d); a.d.open = !on && a.was; }
+        if (!on) shown = [];
+      }
       found.hidden = !on;
       for (const r of rest) r.hidden = on;
       globalThis.CSS?.highlights?.delete("found");
@@ -575,10 +580,14 @@
       }
       const order = all.filter(a => score.get(a)).sort((a, b) => score.get(b) - score.get(a)), top = order.length && score.get(order[0]);
       const show = order.filter(a => score.get(a) > top * 0.45).slice(0, 6);
-      const hits = show.length;
-      list.replaceChildren(...show.map(a => a.d));
+      const hits = show.length, firstHit = show[0]?.d;
+      if (hits !== shown.length || show.some((a, i) => a !== shown[i])) {
+        for (const a of all) a.home.append(a.d);
+        list.replaceChildren(...show.map(a => a.d));
+        shown = show;
+      }
+      for (const a of all) { const open = a.d === firstHit; if (a.d.open !== open) a.d.open = open; }
       list.hidden = !hits;
-      if (hits) show[0].d.open = true;
       mark(show.map(a => a.d), used);
       count.textContent = hits ? (hits === 1 ? "1 answer" : `${hits} answers, best first`) : `Nothing about \u201c${typed}\u201d yet.`;
       none.classList.toggle("alone", !hits);

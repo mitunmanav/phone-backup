@@ -165,6 +165,7 @@ impl App {
             .iter()
             .flat_map(|g| g.iter().skip(1).map(|(p, _)| p.clone()))
             .collect();
+        self.ticked_sum = dupes_ticked(&groups, &self.ticked);
         let rows = groups
             .iter()
             .enumerate()
@@ -476,7 +477,6 @@ impl App {
                 _ => {}
             }
         }
-        // Worked out once a frame, for the list and its buttons.
         let mut ticked = DupesTicked::default();
         if k.id == "dupes" {
             ticked = self.dupes_list(ui, t, folder.as_deref(), running);
@@ -655,7 +655,7 @@ impl App {
         let Some((groups, rows, unread)) = &self.dupes else {
             return DupesTicked::default();
         };
-        let mut sum = dupes_ticked(groups, &self.ticked);
+        let mut sum = self.ticked_sum;
         let wrapped = |ui: &mut egui::Ui, text: RichText| {
             ui.add(egui::Label::new(text).wrap());
         };
@@ -739,6 +739,7 @@ impl App {
             });
         if toggled {
             sum = dupes_ticked(groups, &self.ticked);
+            self.ticked_sum = sum;
         }
         // Every copy of a file ticked would delete it from the backup altogether.
         if sum.all_gone {
@@ -1048,7 +1049,7 @@ impl App {
 
 /// What the ticks on the duplicate list come to.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct DupesTicked {
+pub(crate) struct DupesTicked {
     /// Copies ticked, and their bytes.
     n: usize,
     bytes: u64,
@@ -1311,6 +1312,65 @@ mod tests {
         assert!(!every_a.may_delete());
 
         assert!(!dupes_ticked(&groups, &ticked(&[])).may_delete());
+    }
+
+    /// Each text the page draws in one frame given `events`, and where its middle is.
+    fn texts(app: &mut crate::App, events: Vec<egui::Event>) -> Vec<(String, egui::Pos2)> {
+        fn add(shape: &egui::Shape, out: &mut Vec<(String, egui::Pos2)>) {
+            match shape {
+                egui::Shape::Text(t) => out.push((
+                    t.galley.text().to_string(),
+                    t.visual_bounding_rect().center(),
+                )),
+                egui::Shape::Vec(all) => all.iter().for_each(|s| add(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = app.ctx.clone();
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 1400.0))),
+            events,
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| app.tools_page(ui, &tokens(false)));
+        out.textures_delta.clear();
+        let mut all = Vec::new();
+        out.shapes.iter().for_each(|c| add(&c.shape, &mut all));
+        all
+    }
+
+    #[test]
+    fn a_tick_on_the_duplicate_list_is_added_up_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        let mut app = contacts_app(&root, &[&root]);
+        app.tool = TOOLS.iter().position(|k| k.id == "dupes").unwrap();
+        crate::ui::test_fonts(&app.ctx.clone());
+        let copies = ["a1", "a2"].map(|name| (root.join(name), 5_000_000));
+        app.show_dupes(vec![copies.to_vec()], None);
+        let has = |all: &[(String, egui::Pos2)], start: &str| {
+            all.iter().any(|(text, _)| text.starts_with(start))
+        };
+        texts(&mut app, Vec::new());
+        let page = texts(&mut app, Vec::new());
+        assert!(has(&page, "1 ticked to delete"), "{page:?}");
+        assert!(!has(&page, "Leave at least one copy"), "{page:?}");
+
+        // The first copy ticked too: none would stay.
+        let pos = page.iter().find(|(text, _)| text.contains("a1")).unwrap().1;
+        let press = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(pos), press(true), press(false)] {
+            texts(&mut app, vec![event]);
+        }
+
+        let page = texts(&mut app, Vec::new());
+        assert!(has(&page, "2 ticked to delete"), "{page:?}");
+        assert!(has(&page, "Leave at least one copy"), "{page:?}");
     }
 
     #[test]
