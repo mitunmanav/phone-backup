@@ -2224,31 +2224,38 @@ mod tests {
         );
         let root = tempfile::tempdir().unwrap();
         backup(root.path());
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            save_archive(
-                root.path(),
-                &dir.path().join("Pixel.zip"),
-                None,
-                &|_| {},
-                &|| false,
-            )
-            .unwrap();
-
-            if !app.run(n, dir.path()) {
-                assert!(n > 4, "only {n} steps");
-                assert_unpacked_whole(&dir.path().join("Pixel"), "whole run");
-                break;
-            }
-
-            assert!(!dir.path().join("Pixel").exists(), "step {n}");
-            remove_stale_unpacks(dir.path());
-            assert_eq!(
-                left_beside_zip(dir.path()),
-                Vec::<String>::new(),
-                "step {n}"
-            );
-        }
+        app.each_step(
+            None,
+            5, // more than 4 steps, checked below
+            |_| {
+                let dir = tempfile::tempdir().unwrap();
+                save_archive(
+                    root.path(),
+                    &dir.path().join("Pixel.zip"),
+                    None,
+                    &|_| {},
+                    &|| false,
+                )
+                .unwrap();
+                dir
+            },
+            |dir| dir.path(),
+            |n, dir, killed| {
+                if !killed {
+                    assert!(n > 4, "only {n} steps");
+                    assert_unpacked_whole(&dir.path().join("Pixel"), "whole run");
+                    return false;
+                }
+                assert!(!dir.path().join("Pixel").exists(), "step {n}");
+                remove_stale_unpacks(dir.path());
+                assert_eq!(
+                    left_beside_zip(dir.path()),
+                    Vec::<String>::new(),
+                    "step {n}"
+                );
+                true
+            },
+        );
     }
 
     #[test]

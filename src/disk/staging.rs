@@ -546,6 +546,19 @@ pub(crate) fn cut_off<T>(n: usize, after: After, job: impl FnOnce() -> T) -> (T,
     (done, CUT.take().is_some_and(|c| c.made))
 }
 
+/// Runs `job` with every step passing and says how many steps it has. Tests only.
+#[cfg(test)]
+fn count_steps<T>(job: impl FnOnce() -> T) -> (T, usize) {
+    CUT.set(Some(Cut {
+        left: usize::MAX,
+        after: After::Works,
+        made: false,
+    }));
+    let done = job();
+    let left = CUT.take().map_or(usize::MAX, |c| c.left);
+    (done, usize::MAX - left)
+}
+
 /// How a process that [`cut_off`] killed ends, unlike one that did its whole job or panicked.
 #[cfg(test)]
 const KILLED: i32 = 86;
@@ -561,10 +574,18 @@ pub(crate) struct Killable {
 impl Killable {
     const STEP: &str = "PHONE_BACKUP_KILL_AT";
     const DIR: &str = "PHONE_BACKUP_KILL_IN";
+    const COUNT: &str = "PHONE_BACKUP_COUNT_STEPS";
+    const COUNTED: &str = "phone-backup-steps=";
 
     /// The first thing a test does. `test` is that test's full name: the new process runs the
     /// same test, and there this does `job` on the folder given to [`Killable::run`] and ends.
     pub(crate) fn new(test: &'static str, job: impl FnOnce(&Path)) -> Killable {
+        if std::env::var_os(Self::COUNT).is_some() {
+            let dir = std::env::var_os(Self::DIR).unwrap();
+            let (_, steps) = count_steps(|| job(Path::new(&dir)));
+            println!("{}{steps}", Self::COUNTED);
+            std::process::exit(0);
+        }
         if let (Ok(n), Some(dir)) = (std::env::var(Self::STEP), std::env::var_os(Self::DIR)) {
             let n = n.parse().unwrap();
             cut_off(n, After::Killed, || job(Path::new(&dir)));
@@ -573,15 +594,22 @@ impl Killable {
         Killable { test }
     }
 
+    /// The command that runs the same test in a new process, on `dir`.
+    fn child(&self, dir: &Path) -> std::process::Command {
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args([self.test, "--exact", "--nocapture", "--test-threads=1"])
+            .env(Self::DIR, dir)
+            // Its temporary files go with `dir`, as it never deletes them itself.
+            .envs([("TMP", dir), ("TMPDIR", dir)]);
+        cmd
+    }
+
     /// Does the job on `dir`, killed just before its step number `n` (from 0). False when it has
     /// no such step, so ran whole.
     pub(crate) fn run(&self, n: usize, dir: &Path) -> bool {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([self.test, "--exact", "--nocapture", "--test-threads=1"])
+        let out = self
+            .child(dir)
             .env(Self::STEP, n.to_string())
-            .env(Self::DIR, dir)
-            // Its temporary files go with `dir`, as it never deletes them itself.
-            .envs([("TMP", dir), ("TMPDIR", dir)])
             .output()
             .unwrap();
         match out.status.code() {
@@ -589,6 +617,110 @@ impl Killable {
             Some(0) => false,
             _ => panic!("step {n}: {}", String::from_utf8_lossy(&out.stderr)),
         }
+    }
+
+    /// Runs the job whole once in a child on `dir` and returns how many cut steps it has.
+    fn count(&self, dir: &Path) -> usize {
+        let out = self.child(dir).env(Self::COUNT, "1").output().unwrap();
+        let said = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{said}{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        said.lines()
+            .find_map(|line| line.split_once(Self::COUNTED)?.1.trim().parse().ok())
+            .unwrap_or_else(|| panic!("no step count in {said:?}"))
+    }
+
+    /// Runs the job for steps `0..` in parallel batches of a few, then calls `check` for each
+    /// step in order until it returns false: a batch's children run together, but the parent's
+    /// own checks stay sequential and in step order. Each step gets its own folder from `make`;
+    /// `at` says where in it the job runs. `known` is the step that runs whole, when known;
+    /// otherwise a child counts the steps while `safe_steps` leading steps, known to be killed,
+    /// run, so no batch runs past that clean run. Returns the step whose `check` returned false.
+    pub(crate) fn each_step<T>(
+        &self,
+        known: Option<usize>,
+        safe_steps: usize,
+        mut make: impl FnMut(usize) -> T,
+        at: impl Fn(&T) -> &Path,
+        mut check: impl FnMut(usize, &T, bool) -> bool,
+    ) -> usize {
+        let probe = known.is_none().then(|| make(0));
+        let probe_path = probe.as_ref().map(|p| at(p).to_path_buf());
+        std::thread::scope(|s| {
+            let mut counting = probe_path.map(|p| s.spawn(move || self.count(&p)));
+            let mut known = known;
+            let workers = std::thread::available_parallelism()
+                .map_or(1, |n| n.get())
+                .min(8);
+            let mut first = 0;
+            loop {
+                if known.is_some_and(|last| first > last) {
+                    panic!("the job never ran whole");
+                }
+                let end = match known {
+                    Some(last) => (first + workers).min(last + 1),
+                    None => (first + workers).min(safe_steps),
+                };
+                if first == end {
+                    if let Some(handle) = counting.take() {
+                        known = Some(
+                            handle
+                                .join()
+                                .unwrap_or_else(|e| std::panic::resume_unwind(e)),
+                        );
+                        continue;
+                    }
+                    panic!("the job never ran whole");
+                }
+                let batch: Vec<(usize, T)> = (first..end).map(|n| (n, make(n))).collect();
+                let steps: Vec<(usize, &Path)> =
+                    batch.iter().map(|(n, dir)| (*n, at(dir))).collect();
+                let killed = self.run_batch(&steps);
+                for ((n, dir), killed) in batch.into_iter().zip(killed) {
+                    if !check(n, &dir, killed) {
+                        return n;
+                    }
+                }
+                first = end;
+            }
+        })
+    }
+
+    /// Runs each step in `steps` in a child process of its own, a few at a time, and says for
+    /// each, in the same order, whether it was killed.
+    fn run_batch(&self, steps: &[(usize, &Path)]) -> Vec<bool> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(8)
+            .min(steps.len());
+        let next = AtomicUsize::new(0);
+        let done: Vec<std::sync::Mutex<Option<bool>>> =
+            steps.iter().map(|_| std::sync::Mutex::new(None)).collect();
+        std::thread::scope(|s| {
+            for _ in 0..workers {
+                s.spawn(|| {
+                    loop {
+                        let i = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(n, dir)) = steps.get(i) else {
+                            break;
+                        };
+                        let killed = self.run(n, dir);
+                        *done[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(killed);
+                    }
+                });
+            }
+        });
+        done.into_iter()
+            .map(|slot| {
+                slot.into_inner()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .unwrap()
+            })
+            .collect()
     }
 }
 
@@ -1255,21 +1387,28 @@ mod tests {
             |dir| write_whole(&dir.join("mark"), b"the whole new mark").unwrap(),
         );
         let mut left = Vec::new();
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let dest = dir.path().join("mark");
-            fs::write(&dest, "old").unwrap();
-
-            if !app.run(n, dir.path()) {
-                assert_eq!(fs::read(&dest).unwrap(), b"the whole new mark");
-                break;
-            }
-
-            left.push(fs::read_dir(dir.path()).unwrap().count() - 1);
-            assert_eq!(fs::read(&dest).unwrap(), b"old", "step {n}");
-            assert!(remove_stale_staging(dir.path()).is_empty(), "step {n}");
-            assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "step {n}");
-        }
+        app.each_step(
+            Some(4),
+            0,
+            |_| {
+                let dir = tempfile::tempdir().unwrap();
+                fs::write(dir.path().join("mark"), "old").unwrap();
+                dir
+            },
+            |dir| dir.path(),
+            |n, dir, killed| {
+                let dest = dir.path().join("mark");
+                if !killed {
+                    assert_eq!(fs::read(&dest).unwrap(), b"the whole new mark");
+                    return false;
+                }
+                left.push(fs::read_dir(dir.path()).unwrap().count() - 1);
+                assert_eq!(fs::read(&dest).unwrap(), b"old", "step {n}");
+                assert!(remove_stale_staging(dir.path()).is_empty(), "step {n}");
+                assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1, "step {n}");
+                true
+            },
+        );
         // Killed before the copy is made, half way through it, before the sync and the rename.
         assert_eq!(left, [0, 1, 1, 1]);
     }

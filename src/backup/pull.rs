@@ -972,27 +972,32 @@ pub(crate) mod tests {
         let app = crate::disk::Killable::new(test, |root| {
             let _ = operation(root, files);
         });
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            write_old(root, files);
-
-            let killed = app.run(n, root);
-
-            let new = each_old_or_whole_and_new(root, files, &format!("step {n}"));
-            crate::backup::local::remove_stale_pulling(root);
-            let left: Vec<_> = fs::read_dir(root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .filter(|n| n != "files" && n != "kept")
-                .collect();
-            assert!(left.is_empty(), "step {n}: {left:?}");
-            if !killed {
-                assert_eq!(new, files.len());
-                assert_eq!(n, steps);
-                break;
-            }
-        }
+        app.each_step(
+            Some(steps),
+            0,
+            |_| {
+                let dir = tempfile::tempdir().unwrap();
+                write_old(dir.path(), files);
+                dir
+            },
+            |dir| dir.path(),
+            |n, dir, killed| {
+                let root = dir.path();
+                let new = each_old_or_whole_and_new(root, files, &format!("step {n}"));
+                crate::backup::local::remove_stale_pulling(root);
+                let left: Vec<_> = fs::read_dir(root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .filter(|n| n != "files" && n != "kept")
+                    .collect();
+                assert!(left.is_empty(), "step {n}: {left:?}");
+                if !killed {
+                    assert_eq!(new, files.len());
+                    assert_eq!(n, steps);
+                }
+                killed
+            },
+        );
     }
 
     /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
