@@ -20,7 +20,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
-pub(crate) use backup_tab::DriveFailing;
+pub(crate) use backup_tab::{DriveFailing, Fresh};
 pub(crate) use device::NOT_FOUND_YET;
 pub(crate) use picker::*;
 pub(crate) use progress::{Pace, problems};

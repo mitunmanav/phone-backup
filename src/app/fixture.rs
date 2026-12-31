@@ -152,7 +152,7 @@ impl App {
                 self.sizes = Some((
                     "Redmi Note 13 Pro+ 5G-serial".into(),
                     Some(Measured {
-                        files: Some(list),
+                        files: Some(list.into()),
                         apps: 21_400_000_000,
                     }),
                 ));
@@ -220,7 +220,7 @@ impl App {
                 self.sizes = Some((
                     "Pixel 8 Pro-serial".into(),
                     Some(Measured {
-                        files: Some(list),
+                        files: Some(list.into()),
                         apps: 4_300_000_000,
                     }),
                 ));

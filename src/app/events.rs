@@ -431,7 +431,7 @@ impl App {
                 self.sizes = Some((
                     serial,
                     Some(Measured {
-                        files: Some(list),
+                        files: Some(list.into()),
                         apps,
                     }),
                 ));
@@ -1570,7 +1570,7 @@ mod tests {
             &dest,
             Ok(Some((
                 dir.path().join("Trip"),
-                Some(Some(estimate::Held::new())),
+                Some(Some(Arc::default())),
                 Some(Some(0)),
             ))),
         );
@@ -2184,7 +2184,7 @@ mod tests {
         app.sizes = Some((
             "serial".into(),
             Some(Measured {
-                files: Some(Vec::new()),
+                files: Some(Arc::default()),
                 apps: 0,
             }),
         ));
