@@ -44,7 +44,7 @@ pub use helper::{
     Notice, Put, SMS_APP, UNINSTALL as HELPER_UNINSTALL, carried_version as helper_version,
 };
 #[doc(hidden)]
-pub use link::pull_listed_by_streams;
+pub use link::{pull_apart_by_streams, pull_listed_by_streams};
 pub use setup::{check_update, explorer, get_adb, start_alone, windows_tool};
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]

@@ -9,7 +9,7 @@ use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
     Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
-    helper_version, pull_listed_by_streams,
+    helper_version, pull_apart_by_streams, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,10 @@ pub const ID_FILE: &str = "/sdcard/.phone-backup-id";
 
 /// The time `put` gives a file, in Unix seconds.
 pub const TIME: i64 = 1_700_000_000;
+
+/// Files enough in one folder that a backup copies them in a pull of their own, and not with those
+/// of other folders.
+pub const FOLDER: usize = 50;
 
 /// Free space the phone reports, in bytes.
 const FREE: u64 = 64 << 30;
@@ -659,6 +663,15 @@ impl FakePhone {
         s.claimed.remove(path);
         s.files
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
+    }
+
+    /// Fills the phone folder `dir` with [`FOLDER`] files that hold `bytes`, last changed at
+    /// `mtime`: the file `name` and others beside it.
+    pub fn put_folder(&self, dir: &str, name: &str, bytes: &str, mtime: i64) {
+        self.put_at(&format!("{dir}/{name}"), bytes, mtime);
+        for i in 1..FOLDER {
+            self.put_at(&format!("{dir}/more {i}.txt"), bytes, mtime);
+        }
     }
 
     /// Installs an app with its installer files `(name, contents)`.
@@ -1301,24 +1314,13 @@ impl Device for FakePhone {
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        self.copy_out(remotes, to);
+        self.copy_out(remotes, &places(remotes, to));
     }
 
     /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
     /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
     fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        self.copy_out(remotes, to)
-            .into_iter()
-            .map(|whole| {
-                let at = whole?;
-                let sum = sha256(&at).expect("hash a pulled file");
-                let file = fs::File::options()
-                    .write(true)
-                    .open(&at)
-                    .expect("open a pulled file");
-                Some(Landed { file, sum })
-            })
-            .collect()
+        self.landed(remotes, &places(remotes, to))
     }
 
     /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
@@ -1326,33 +1328,23 @@ impl Device for FakePhone {
     /// alone. A phone set up to cut, stop or change a pull copies every file alone, as before.
     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
         let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
-        let streams = {
-            let s = self.state();
-            !s.gone
-                && !s.stopped
-                && s.cut.is_none()
-                && remotes
-                    .iter()
-                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
-        };
-        if !streams {
-            return self.pull_landed(&remotes, to);
+        let to_each = places(&remotes, to);
+        self.streamed(files, &to_each, |open| {
+            pull_listed_by_streams(files, to, open)
+        })
+    }
+
+    /// The same for files of any folders, each to its own path. A pull to be cut is cut between two
+    /// files: each counts as a pull.
+    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        if self.state().cut.is_some() {
+            return files
+                .iter()
+                .zip(to)
+                .flat_map(|(file, at)| self.landed(&[file.remote], std::slice::from_ref(at)))
+                .collect();
         }
-        let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
-            let mut s = self.state();
-            s.streams += 1;
-            let changed = std::mem::take(&mut s.before_stream);
-            s.files.extend(changed);
-            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
-        });
-        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
-        if !rest.is_empty() {
-            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
-            for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
-                landed[i] = copy;
-            }
-        }
-        landed
+        self.streamed(files, to, |open| pull_apart_by_streams(files, to, open))
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
@@ -1464,7 +1456,7 @@ impl FakePhone {
     /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
     /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
     /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
-    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
+    fn copy_out(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<PathBuf>> {
         let mut s = self.state();
         if s.gone || s.stopped {
             return remotes.iter().map(|_| None).collect();
@@ -1472,7 +1464,7 @@ impl FakePhone {
         s.pulls += 1;
         let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
         let mut whole = Vec::with_capacity(remotes.len());
-        for remote in remotes {
+        for (remote, at) in remotes.iter().zip(to) {
             let Some((bytes, mtime)) = s.files.get(*remote) else {
                 whole.push(None);
                 continue;
@@ -1482,13 +1474,9 @@ impl FakePhone {
                 true => &bytes[..bytes.len() / 2],
                 false => &bytes[..],
             };
-            let at = match remotes {
-                [_] if !to.is_dir() => to.to_path_buf(),
-                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
-            };
-            fs::write(&at, bytes).expect("write a pulled file");
-            set_time(&at, *mtime);
-            whole.push((!half).then_some(at));
+            fs::write(at, bytes).expect("write a pulled file");
+            set_time(at, *mtime);
+            whole.push((!half).then(|| at.clone()));
         }
         for remote in remotes {
             if let Some(file) = s.during_pull.remove(*remote) {
@@ -1501,6 +1489,76 @@ impl FakePhone {
             None => {}
         }
         whole
+    }
+
+    /// Copies `remotes` to the paths `to`: each whole copy with the SHA-256 of its bytes.
+    fn landed(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        self.copy_out(remotes, to)
+            .into_iter()
+            .map(|whole| {
+                let at = whole?;
+                let sum = sha256(&at).expect("hash a pulled file");
+                let file = fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .expect("open a pulled file");
+                Some(Landed { file, sum })
+            })
+            .collect()
+    }
+
+    /// Copies `files` to the paths `to` by the `streams` made for them, given the phone's `tar`,
+    /// and the rest alone. A phone set up to cut, stop or change a pull has no streams.
+    fn streamed(
+        &self,
+        files: &[Listed<'_>],
+        to: &[PathBuf],
+        streams: impl FnOnce(&mut Tar<'_>) -> Vec<Option<Landed>>,
+    ) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        let as_usual = {
+            let s = self.state();
+            !s.gone
+                && !s.stopped
+                && s.cut.is_none()
+                && remotes
+                    .iter()
+                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
+        };
+        if !as_usual {
+            return self.landed(&remotes, to);
+        }
+        let mut landed = streams(&mut |dir, names| {
+            let mut s = self.state();
+            s.streams += 1;
+            let changed = std::mem::take(&mut s.before_stream);
+            s.files.extend(changed);
+            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
+        });
+        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
+        if !rest.is_empty() {
+            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+            let places: Vec<PathBuf> = rest.iter().map(|&i| to[i].clone()).collect();
+            for (i, copy) in rest.into_iter().zip(self.landed(&alone, &places)) {
+                landed[i] = copy;
+            }
+        }
+        landed
+    }
+}
+
+/// What the phone's `tar` sends for some names below a folder.
+type Tar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn std::io::Read>> + 'a;
+
+/// Where adb puts each of `remotes`: one file at `to` when that is no folder, else each in the
+/// folder `to` under its own name.
+fn places(remotes: &[&str], to: &Path) -> Vec<PathBuf> {
+    match remotes {
+        [_] if !to.is_dir() => vec![to.to_path_buf()],
+        _ => remotes
+            .iter()
+            .map(|r| to.join(r.rsplit('/').next().unwrap_or(r)))
+            .collect(),
     }
 }
 
