@@ -757,11 +757,6 @@ fn existing(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     }
 }
 
-/// Records one run while it happens. Each copy kept and each file added goes into the run's
-/// log on the drive as it happens, and `run.json` is saved once, when the run ends, so a
-/// stopped, failed, crashed or powered-off run still lists the copies it moved aside and the
-/// files it added. Only when the log cannot be written is `run.json` saved while the run goes
-/// on: soon after the change the log missed, then at most every [`SAVE_EVERY`].
 /// Changes a run announced ahead in its log, so it logs each only once.
 #[derive(Default)]
 struct Logged {
@@ -769,6 +764,11 @@ struct Logged {
     replaced: HashSet<BackupRel>,
 }
 
+/// Records one run while it happens. Each copy kept and each file added goes into the run's
+/// log on the drive as it happens, and `run.json` is saved once, when the run ends, so a
+/// stopped, failed, crashed or powered-off run still lists the copies it moved aside and the
+/// files it added. Only when the log cannot be written is `run.json` saved while the run goes
+/// on: soon after the change the log missed, then at most every [`SAVE_EVERY`].
 pub struct Recorder {
     root: PathBuf,
     dir: PathBuf,
@@ -1071,16 +1071,8 @@ impl Recorder {
                 new_keys.push(key);
             }
             let plain = plain_path(path);
-            let olds = [*path, plain.as_path()];
-            // A new plain file is not there yet, so only a plain copy beside a new sealed name
-            // can be an old file to keep. Existing files check both names, as before.
-            let old_paths: &[&Path] = match (*new, plain != *path) {
-                (true, false) => &olds[..0],
-                (true, true) => &olds[1..2],
-                (false, false) => &olds[..1],
-                (false, true) => &olds[..2],
-            };
-            for old in old_paths {
+            let olds = std::iter::once(*path).chain((plain != *path).then_some(plain.as_path()));
+            for old in olds {
                 let Ok(meta) = fs::metadata(old) else {
                     continue;
                 };
@@ -2032,6 +2024,20 @@ mod tests {
         let mut escaped = String::new();
         push_json_string(&mut escaped, "a\"b\\c\nd");
         assert_eq!(escaped, r#""a\"b\\c\nd""#);
+    }
+
+    #[test]
+    fn expect_logs_replacement_for_a_file_that_appeared_even_when_marked_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let appeared = root.join("files/a.txt");
+        let rec = Recorder::named(root, "r2", 2);
+
+        rec.expect(&[(&appeared, 3, true)]);
+
+        let log = fs::read_to_string(root.join("history/r2/run.log")).unwrap();
+        assert!(log.contains(r#""replaced":{"path":"files/a.txt""#), "{log}");
     }
 
     #[test]
