@@ -50,6 +50,21 @@ fn backed_up(dest: &std::path::Path) -> (FakePhone, std::path::PathBuf) {
     (phone, root)
 }
 
+/// A phone that was backed up into `dest`, and the backup folder: as many photos as one batch of
+/// a restore takes, and a document, which goes in the next one.
+fn two_batches(dest: &std::path::Path) -> (FakePhone, std::path::PathBuf) {
+    let phone = FakePhone::new();
+    for i in 0..100 {
+        phone.put(
+            &format!("/sdcard/DCIM/Camera/{i:03}.jpg"),
+            format!("photo {i}"),
+        );
+    }
+    phone.put("/sdcard/Documents/notes.txt", "notes");
+    let root = back_up(&phone, dest);
+    (phone, root)
+}
+
 /// Backs up two files in each of four folders from `old`. Returns the destination and backup
 /// folder.
 fn eight_file_backup(old: &FakePhone) -> (tempfile::TempDir, std::path::PathBuf) {
@@ -1969,7 +1984,7 @@ fn a_broken_copy_is_removed_without_touching_a_file_another_app_made() {
 #[test]
 fn each_batchs_temp_folder_goes_before_the_next_batch_is_published() {
     let dest = folder();
-    let (_, root) = backed_up(dest.path());
+    let (_, root) = two_batches(dest.path());
     let new = FakePhone::new();
     // Broken copies caught by their size, in the publish line.
     new.break_pushes();
@@ -1980,7 +1995,7 @@ fn each_batchs_temp_folder_goes_before_the_next_batch_is_published() {
     let lines = new.shell_lines();
     let at = |f: &dyn Fn(&String) -> bool| lines.iter().position(f);
     let first_gone = at(&|l| l.contains("rm -rf ") && l.contains("-0.part"));
-    let second_published = at(&|l| l.contains("echo HAD:") && l.contains("-1.part"));
+    let second_published = at(&|l| l.contains("HAD:") && l.contains("-1.part"));
     assert!(
         first_gone.is_some() && first_gone < second_published,
         "{said}\n{lines:#?}"
@@ -3421,10 +3436,11 @@ fn a_protected_message_restore_deletes_each_batchs_opened_pictures_before_the_ne
 
 #[test]
 fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
-    let old = FakePhone::new();
-    let (_dest, root) = eight_file_backup(&old);
+    let dest = folder();
+    let (old, root) = two_batches(dest.path());
     let new = FakePhone::new();
-    new.unplug_after_pushes(2);
+    // The first batch is in place, and the second one's file arrives cut short.
+    new.unplug_after_pushes(100);
 
     let cut = restore_files(&new, &root, None, None, false, &quiet);
     assert!(cut.is_err(), "{cut:?}");
@@ -3433,16 +3449,13 @@ fn a_restore_cut_by_an_unplug_finishes_next_time_without_doubles() {
         .iter()
         .filter(|p| old.paths().contains(p))
         .count();
-    assert!((1..8).contains(&first), "{:?}", new.paths());
+    assert_eq!(first, 100, "{:?}", new.paths());
 
     new.plug_in();
     let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
 
     assert_eq!(failed, 0, "{said}");
-    assert!(
-        said.starts_with(&format!("Copied {} files back", 8 - first)),
-        "{said}"
-    );
+    assert!(said.starts_with("Copied 1 file back"), "{said}");
     assert_eq!(new.paths(), old.paths());
     for path in old.paths() {
         assert_eq!(new.file(&path), old.file(&path), "{path}");
@@ -3509,12 +3522,276 @@ fn unplugged_at_every_push(ways: fn(&FakePhone)) {
     assert!(pushes >= 4, "only {pushes} pushes were cut");
 }
 
+/// A backup of `count` files, one in each of as many folders of the phone, made from `old`.
+fn many_folders(old: &FakePhone, count: usize) -> (tempfile::TempDir, std::path::PathBuf) {
+    for i in 0..count {
+        // Every tenth name is one Windows cannot hold, so its file has another one in the backup.
+        let name = if i % 10 == 0 { "0:1.mp3" } else { "01.mp3" };
+        old.put(
+            &format!("/sdcard/Music/Artist {i:03}/{name}"),
+            format!("song {i}"),
+        );
+    }
+    let dest = folder();
+    let root = back_up(old, dest.path());
+    (dest, root)
+}
+
+#[test]
+fn a_restore_of_many_small_folders_asks_the_phone_about_many_at_once() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 300);
+    let new = FakePhone::new();
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 300 files back"), "{said}");
+    assert_eq!(new.paths(), old.paths());
+    for path in old.paths() {
+        assert_eq!(new.file(&path), old.file(&path), "{path}");
+        assert_eq!(new.time(&path), old.time(&path), "{path}");
+    }
+    assert!(new.folders().iter().all(|f| !f.contains(".phone-backup-")));
+    // A line of its own for each of three questions a folder would be 900.
+    let lines = new.shell_lines();
+    assert!(lines.len() < 100, "{} lines", lines.len());
+    assert!(lines.iter().all(|l| l.len() <= LINE));
+}
+
+#[test]
+fn files_of_one_name_in_many_folders_go_back_by_push_alone() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 30);
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    for ways in [FakePhone::push_only, FakePhone::fail_direct_sends] {
+        let new = FakePhone::new();
+        ways(&new);
+
+        let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+        assert_eq!(failed, 0, "{said}");
+        assert_eq!(new.files_pushed_from_disk(), 30);
+        // No plain copy waits on this computer for the next push.
+        assert_eq!(new.earlier_pushes_left(), [0; 30]);
+        assert_eq!(new.paths(), old.paths());
+        for path in old.paths() {
+            assert_eq!(new.file(&path), old.file(&path), "{path}");
+            assert_eq!(new.time(&path), old.time(&path), "{path}");
+        }
+    }
+    forget(&root);
+}
+
+#[test]
+fn the_phone_and_its_card_never_share_a_line_or_a_temporary_folder() {
+    let dest = folder();
+    let old = FakePhone::new();
+    for (i, dir) in ["/sdcard/Music", "/storage/1234-AB/Music", "/sdcard/Music 2"]
+        .iter()
+        .enumerate()
+    {
+        // The second folder differs from the first only by the storage. None differs only by a
+        // capital: a phone's storage takes two such names for one folder.
+        old.put(&format!("{dir}/{i}.mp3"), format!("song {i}"));
+    }
+    let root = back_up(&old, dest.path());
+    let new = FakePhone::new();
+    new.put("/storage/1234-AB/Music/2.mp3", "already there");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 0, "{said}");
+    assert!(said.starts_with("Copied 3 files back"), "{said}");
+    for path in old.paths() {
+        assert_eq!(new.file(&path), old.file(&path), "{path}");
+    }
+    let lines = new.shell_lines();
+    let moves: Vec<&String> = lines.iter().filter(|l| l.contains("mv ")).collect();
+    assert_eq!(moves.len(), 2, "{moves:#?}");
+    assert!(
+        moves
+            .iter()
+            .all(|l| l.contains("'/sdcard/") != l.contains("'/storage/")),
+        "{moves:#?}"
+    );
+    let mut folders: Vec<String> = new
+        .pushed()
+        .iter()
+        .map(|p| p.rsplit('/').nth(1).unwrap().to_string())
+        .collect();
+    folders.dedup();
+    assert_eq!(folders.len(), 3, "{folders:?}");
+}
+
+#[test]
+fn a_folder_the_phone_cannot_make_keeps_no_other_from_going_back() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+    let new = FakePhone::new();
+    new.read_only("/sdcard/Music/Artist 007");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 1, "{said}");
+    assert!(said.starts_with("Copied 19 files back"), "{said}");
+    assert!(
+        said.contains("the phone could not make the folder /sdcard/Music/Artist 007"),
+        "{said}"
+    );
+    assert!(new.pushed().iter().all(|p| !p.contains("Artist 007")));
+}
+
+#[test]
+fn files_whose_move_got_no_whole_answer_are_unchecked_not_restored() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+    let new = FakePhone::new();
+    new.cut_answers_to("mv ");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 20, "{said}");
+    assert!(said.starts_with("Copied 0 files back"), "{said}");
+    assert!(
+        said.contains("20 files could not be checked on the phone"),
+        "{said}"
+    );
+}
+
+#[test]
+fn copies_the_phone_gave_no_whole_checksum_for_never_reach_their_place() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+    let new = FakePhone::new();
+    new.cut_answers_to("sha256sum \"$@\"");
+
+    let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+
+    assert_eq!(failed, 20, "{said}");
+    assert!(said.contains("20 files could not be copied"), "{said}");
+    assert!(new.paths().is_empty(), "{:?}", new.paths());
+}
+
+/// Restores twenty folders to a phone where `upset` goes wrong at shell line `n`, then again once
+/// it is over. At no time is a file half there, and a file another app saved stays as it is.
+/// Returns whether the first restore still had a line `n`.
+fn many_folders_upset(old: &FakePhone, root: &std::path::Path, n: usize, unplug: bool) -> bool {
+    const THEIRS: &str = "/sdcard/Music/Artist 013/01.mp3";
+    let new = FakePhone::new();
+    match unplug {
+        true => new.unplug_after_lines(n),
+        false => new.save_after_lines(n, THEIRS, "another app's"),
+    }
+
+    let first = restore_files(&new, root, None, None, false, &quiet);
+    let reached = new.shell_lines().len() > n || !new.connected();
+    let as_it_should = |now: &str| {
+        for path in new.paths() {
+            if path.contains(".phone-backup-") {
+                continue;
+            }
+            let held = new.file(&path);
+            let theirs = path == THEIRS && held.as_deref() == Some(b"another app's");
+            assert!(theirs || held == old.file(&path), "{now} line {n}: {path}");
+        }
+    };
+    as_it_should("after");
+    if !unplug && reached {
+        // Saved before its own move, it is never replaced; after, it is the other app's to do.
+        assert_eq!(new.file(THEIRS).unwrap(), b"another app's", "line {n}");
+    }
+    assert_eq!(first.is_err(), unplug && reached, "line {n}: {first:?}");
+
+    new.plug_in();
+    let (said, _) = restore_files(&new, root, None, None, false, &quiet).unwrap();
+
+    as_it_should("in the end,");
+    assert_eq!(new.paths(), old.paths(), "line {n}: {said}");
+    assert!(new.folders().iter().all(|f| !f.contains(".phone-backup-")));
+    reached
+}
+
+#[test]
+fn many_folders_go_back_whole_whatever_line_the_cable_is_pulled_at() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+
+    let lines = (0..).find(|&n| !many_folders_upset(&old, &root, n, true));
+
+    assert!(lines.unwrap() > 10, "{lines:?}");
+}
+
+#[test]
+fn a_file_another_app_saves_at_any_line_of_a_restore_of_many_folders_stays() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+
+    let lines = (0..).find(|&n| !many_folders_upset(&old, &root, n, false));
+
+    assert!(lines.unwrap() > 10, "{lines:?}");
+}
+
+#[test]
+fn stop_at_any_step_of_a_restore_of_many_folders_leaves_whole_files_only() {
+    let old = FakePhone::new();
+    let (_dest, root) = many_folders(&old, 20);
+    let steps = [
+        "mkdir -p",
+        "for f in ",
+        "sha256sum \"$@\"",
+        "mv ",
+        "rm -rf ",
+    ];
+    for step in steps {
+        for push_only in [false, true] {
+            let new = FakePhone::new();
+            if push_only {
+                new.push_only();
+            }
+            let cancel = Cancel::new();
+            new.stop_after_line(step, &cancel);
+
+            let stopped = {
+                let _job = cancel.enter();
+                restore_files(&new, &root, None, None, false, &quiet).unwrap_err()
+            };
+
+            assert!(
+                stopped.starts_with("You stopped the restore. "),
+                "{step}: {stopped}"
+            );
+            let there = new.paths();
+            assert!(
+                stopped.contains(&format!(" {} ", there.len())),
+                "{step}: {stopped}, not {}",
+                there.len()
+            );
+            for path in &there {
+                assert_eq!(new.file(path), old.file(path), "{step}: {path}");
+            }
+            assert!(
+                new.folders().iter().all(|f| !f.contains(".phone-backup-")),
+                "{step}"
+            );
+
+            let (said, failed) = restore_files(&new, &root, None, None, false, &quiet).unwrap();
+            assert_eq!(failed, 0, "{step}: {said}");
+            assert_eq!(new.paths(), old.paths(), "{step}");
+        }
+    }
+}
+
 #[test]
 fn an_unplugged_phone_stops_the_restore_at_the_next_batch() {
     let dest = folder();
     let old = FakePhone::new();
+    // Each folder fills a batch.
     for dir in ["DCIM/Camera", "Documents", "Download", "Music"] {
-        old.put(&format!("/sdcard/{dir}/a.bin"), dir);
+        for i in 0..100 {
+            old.put(&format!("/sdcard/{dir}/{i:03}.bin"), dir);
+        }
     }
     let root = back_up(&old, dest.path());
     let new = FakePhone::new();
@@ -4295,7 +4572,7 @@ fn a_phone_that_does_not_answer_at_resume_counts_as_disconnected() {
 #[test]
 fn a_restore_goes_on_after_two_pauses_until_another_phone_is_swapped_in() {
     let dest = folder();
-    let (_, root) = backed_up(dest.path());
+    let (_, root) = two_batches(dest.path());
     let phone = FakePhone::new();
     let other = FakePhone::new();
     other.set_android_id("a1b2c3d4e5f60002");
