@@ -506,6 +506,82 @@ pub fn holds(seal: Option<&crypt::Key>, at: &Path, stored: &[u8], plain: &[u8]) 
     }
 }
 
+/// True when the file at `at`, kept sealed with `seal` when given, holds exactly `plain`.
+/// A file whose size cannot hold `plain` is refused without reading it; a matching one is
+/// read a chunk at a time, so a huge data file is never held whole in memory.
+pub(crate) fn holds_file(seal: Option<&crypt::Key>, at: &Path, plain: &[u8]) -> bool {
+    let Ok(meta) = fs::metadata(at) else {
+        return false;
+    };
+    match seal {
+        None => {
+            if meta.len() != plain.len() as u64 {
+                return false;
+            }
+            fs::File::open(at).is_ok_and(|file| same_bytes(file, plain))
+        }
+        Some(key) => {
+            if crypt::plain_len(meta.len()) != Some(plain.len() as u64) {
+                return false;
+            }
+            let Ok(place) = place_of(at) else {
+                return false;
+            };
+            let Ok(file) = fs::File::open(at) else {
+                return false;
+            };
+            crypt::opener(&LEAVE, key, &place, file).is_ok_and(|opener| same_bytes(opener, plain))
+        }
+    }
+}
+
+/// True when `r` gives exactly the bytes of `plain`, read a chunk at a time. The chunk buffer
+/// is wiped on drop because `r` may yield decrypted personal data.
+fn same_bytes(mut r: impl Read, plain: &[u8]) -> bool {
+    let mut buf = Zeroizing::new(vec![0u8; 64 << 10]);
+    let mut at = 0usize;
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => return at == plain.len(),
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => return false,
+        };
+        if plain.get(at..at.saturating_add(n)) != buf.get(..n) {
+            return false;
+        }
+        at = at.saturating_add(n);
+    }
+}
+
+/// Writes `plain` into a new staging file beside `target`, sealed with `seal` when given,
+/// without holding the sealed copy in memory. Returns the staged file and the stored length.
+pub(crate) fn stage_bytes(
+    target: &Path,
+    seal: Option<&crypt::Key>,
+    plain: &[u8],
+) -> io::Result<(Staged, u64)> {
+    let place = match seal {
+        Some(_) => Some(place_of(target)?),
+        None => None,
+    };
+    let mut staged = Staged::new(target)?;
+    match (seal, place) {
+        (Some(key), Some(place)) => {
+            {
+                let mut w = BufWriter::with_capacity(1 << 18, staged.file()?);
+                crypt::seal(&LEAVE, key, &place, &mut &plain[..], &mut w)?;
+                w.flush()?;
+            }
+            Ok((staged, crypt::sealed_len(plain.len() as u64)))
+        }
+        _ => {
+            staged.file()?.write_all(plain)?;
+            Ok((staged, plain.len() as u64))
+        }
+    }
+}
+
 /// `plain` sealed with `key` for `place`, for tests that need sealed bytes outside a backup.
 #[cfg(test)]
 pub(crate) fn seal_for_test(key: &crypt::Key, place: &str, plain: &[u8]) -> Vec<u8> {
@@ -1623,6 +1699,34 @@ mod tests {
         assert_eq!(stored_bytes(None, &calls, b"calls").unwrap(), b"calls");
         assert!(holds(None, &calls, b"calls", b"calls"));
         assert!(!holds(None, &at, &sealed, b"messages"));
+    }
+
+    #[test]
+    fn bytes_are_compared_and_staged_from_disk_in_chunks() {
+        let root = Protected::new(Scope::Data);
+        let k = key(root.path()).unwrap();
+        let plain = vec![7u8; 300_000];
+        fs::create_dir_all(root.path().join("data")).unwrap();
+        let at = root.path().join("data/sms.txt.pbenc");
+        fs::write(&at, stored_bytes(Some(&k), &at, &plain).unwrap()).unwrap();
+
+        assert!(holds_file(Some(&k), &at, &plain));
+        assert!(!holds_file(Some(&k), &at, &plain[..plain.len() - 1]));
+        assert!(!holds_file(Some(&Key::random()), &at, &plain));
+
+        let plain_at = root.path().join("data/calls.txt");
+        let (staged, len) = stage_bytes(&plain_at, None, b"calls").unwrap();
+        assert_eq!(len, 5);
+        staged.commit().unwrap();
+        assert_eq!(fs::read(&plain_at).unwrap(), b"calls");
+        assert!(holds_file(None, &plain_at, b"calls"));
+        assert!(!holds_file(None, &plain_at, b"call"));
+
+        let sealed_at = root.path().join("data/calendar.txt.pbenc");
+        let (staged, len) = stage_bytes(&sealed_at, Some(&k), &plain).unwrap();
+        assert_eq!(len, crypt::sealed_len(plain.len() as u64));
+        staged.commit().unwrap();
+        assert!(holds_file(Some(&k), &sealed_at, &plain));
     }
 
     #[test]

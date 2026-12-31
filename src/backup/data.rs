@@ -2,7 +2,7 @@
 
 use crate::backup::adb::{complete, ended, listed};
 use crate::backup::names::file_name;
-use crate::disk::{BackupRel, BackupRoot, Inside, Staged, safe_name};
+use crate::disk::{BackupRel, BackupRoot, Inside, safe_name};
 use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
@@ -12,7 +12,6 @@ use crate::store::{self, plain_size, read_text_inside};
 use crate::tools::folded;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Saves one of the personal data files, sealed when the backup's password protects it.
@@ -33,22 +32,20 @@ fn keep_bytes(rec: &Recorder, path: &Path, plain: &[u8]) -> std::io::Result<(Pat
     };
     // A copy there that cannot be read is still replaced, not added.
     let existed = target.exists();
-    let old = fs::read(&target).ok();
-    if old.is_some_and(|old| store::holds(key, &target, &old, plain)) {
+    if existed && store::holds_file(key, &target, plain) {
         return Ok((target, false));
     }
-    let bytes = store::stored_bytes(key, &target, plain)?;
     if let Some(dir) = target.parent() {
         fs::create_dir_all(dir)?;
     }
-    // Dropped on any error below, which removes it and leaves the older copy in place.
-    let mut staged = Staged::new(&target)?;
-    staged.file()?.write_all(&bytes)?;
+    // Sealed and written straight to the staging file: a huge data file is never held whole
+    // twice in memory. Dropped on any error below, which removes it and leaves the old copy.
+    let (staged, stored_len) = store::stage_bytes(&target, key, plain)?;
     // A plain copy left from before the password moves aside too, so only one copy is latest.
     let aside = key.is_some().then_some(path);
     rec.replace(&target, aside, || staged.commit())?;
     if !existed {
-        rec.added(&target, bytes.len() as u64);
+        rec.added(&target, stored_len);
     }
     Ok((target, true))
 }
