@@ -535,9 +535,10 @@ pub(crate) fn holds_file(seal: Option<&crypt::Key>, at: &Path, plain: &[u8]) -> 
     }
 }
 
-/// True when `r` gives exactly the bytes of `plain`, read a chunk at a time.
+/// True when `r` gives exactly the bytes of `plain`, read a chunk at a time. The chunk buffer
+/// is wiped on drop because `r` may yield decrypted personal data.
 fn same_bytes(mut r: impl Read, plain: &[u8]) -> bool {
-    let mut buf = vec![0u8; 64 << 10];
+    let mut buf = Zeroizing::new(vec![0u8; 64 << 10]);
     let mut at = 0usize;
     loop {
         let n = match r.read(&mut buf) {
