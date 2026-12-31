@@ -271,7 +271,7 @@ mod tests {
     #[test]
     fn a_reading_beside_a_job_is_dropped_without_a_word() {
         let sizes = Measured {
-            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)].into()),
             apps: 5,
         };
         assert_eq!(sizes_reading(false, Ok(sizes)), Err(None));
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn a_finished_reading_is_kept_even_when_the_phone_is_empty() {
         let empty = Measured {
-            files: Some(Vec::new()),
+            files: Some(Arc::default()),
             apps: 0,
         };
         assert_eq!(sizes_reading(true, Ok(empty.clone())), Ok(empty));

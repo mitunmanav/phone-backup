@@ -81,3 +81,61 @@ internal fun withGroupTitle(row: JSONObject, groups: Map<String, String>): JSONO
     if (row.optString("mimetype") == GROUP_MIMETYPE) groups[row.optString("data1")]?.let { row.put(GROUP_TITLE, it) }
     return row
 }
+
+/** About how many texts one query asks for. Few enough for one of Android's 2 MB cursor windows. */
+internal const val PAGE_ROWS = 4000
+
+/**
+ * A stretch of dates, asked for in one query: from `from` on (from the oldest, and those with no
+ * date, when null) and before `before` (up to the newest when null).
+ */
+internal class DatePage(private val from: Long? = null, private val before: Long? = null) {
+    val where: String? = when {
+        from != null && before != null -> "date>=? AND date<?"
+        from != null -> "date>=?"
+        before != null -> "(date<? OR date IS NULL)"
+        else -> null
+    }
+
+    val args: Array<String>? = listOfNotNull(from, before).map { it.toString() }.toTypedArray().ifEmpty { null }
+
+    /**
+     * True for a row of this stretch: a provider that does not heed [where] must not have its
+     * rows listed once for every stretch.
+     */
+    fun holds(row: JSONObject): Boolean {
+        val date = row.optString("date").toLongOrNull() ?: return from == null
+        return (from == null || date >= from) && (before == null || date < before)
+    }
+}
+
+/**
+ * The stretches of dates that together hold every row there can be, newest first, each once, with
+ * about `size` rows each: from the `date` of every row in `dates`, newest first as Android gives
+ * them. A long list read in one query is sorted from the start again each time Android's cursor
+ * window is full, so twice the texts take four times as long; each of these fits one window. One
+ * stretch with every date when there are few rows, when they do not come newest first, or when a
+ * date is not a whole number.
+ */
+internal fun datePages(dates: Cursor, size: Int = PAGE_ROWS): List<DatePage> {
+    val pages = ArrayList<DatePage>()
+    var before: Long? = null
+    var last = Long.MAX_VALUE
+    var rows = 0
+    // Those with no date come last, and are all in the last stretch.
+    while (dates.moveToNext() && !dates.isNull(0)) {
+        if (dates.getType(0) != Cursor.FIELD_TYPE_INTEGER) return listOf(DatePage())
+        val date = dates.getLong(0)
+        if (date > last) return listOf(DatePage())
+        // Rows of one moment stay together, so a stretch can end only where the date changes.
+        if (rows >= size && date != last) {
+            pages += DatePage(last, before)
+            before = last
+            rows = 0
+        }
+        rows++
+        last = date
+    }
+    pages += DatePage(null, before)
+    return pages
+}

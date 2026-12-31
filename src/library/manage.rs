@@ -1,9 +1,9 @@
 //! Renaming, deleting and merging saved backups.
 
 use crate::backup::{
-    CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, PHONE_ID, PHONE_TAG, RENAMED,
-    RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed, load_sum_file,
-    load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
+    CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, DAMAGED_SUMS, Folded, FoldedMap, PHONE_ID,
+    PHONE_TAG, RENAMED, RENAMED_JOURNAL, REPORT, RESTORE_REPORT, load_names_counted, load_renamed,
+    load_sum_file, load_sums, rel, save_names, sha256, sums_lost, unhashed, update_sums_with,
 };
 use crate::disk::{BackupRel, BackupRoot, Found, fold_case, safe_name, walk};
 use crate::job::{JobError, Msg, stopped};
@@ -477,6 +477,8 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
     );
     let cards = |b: &Path| load_names_counted(b, CARD_NAMES).map(|(m, _)| m);
     let (from_cards, mut card_map) = (cards(from).map_err(read)?, cards(into).map_err(read)?);
+    let from_names_map = FoldedMap::folders_only(from, &from_names);
+    let from_cards_map = FoldedMap::folders_only(from, &from_cards);
     let by_fold = |m: &BTreeMap<BackupRel, String>| -> HashMap<String, String> {
         m.iter()
             .map(|(local, remote)| (fold_case(local.as_str()), remote.clone()))
@@ -568,14 +570,33 @@ pub fn merge_backups(from: &Path, into: &Path, report: &dyn Fn(Msg)) -> Result<S
         };
         let is_card = plain_rel.starts_with("storage_");
         let source_s = if is_card {
-            Some(
-                from_cards
-                    .get(plain_rel.as_str())
-                    .cloned()
-                    .unwrap_or_else(|| plain_rel.clone()),
-            )
+            match from_cards_map.get_file(from, &rel) {
+                Folded::Found(remote) => Some(remote.clone()),
+                Folded::Ambiguous => {
+                    let saved = end(&targets, made, &map, &card_map);
+                    return Err(format!(
+                        "{} is listed under more than one name in the list of SD card names, so the copying stopped there. {} copied so far stay in the backup.{}",
+                        plain_rel,
+                        files(copied + renamed_n),
+                        save_notes(saved.0, saved.1)
+                    ));
+                }
+                Folded::Missing => Some(plain_rel.clone()),
+            }
         } else {
-            phone_path(&plain_rel, &from_names)
+            match from_names_map.get_file(from, &rel) {
+                Folded::Found(remote) => Some(remote.clone()),
+                Folded::Ambiguous => {
+                    let saved = end(&targets, made, &map, &card_map);
+                    return Err(format!(
+                        "{} is listed under more than one name in the list of renamed files, so the copying stopped there. {} copied so far stay in the backup.{}",
+                        plain_rel,
+                        files(copied + renamed_n),
+                        save_notes(saved.0, saved.1)
+                    ));
+                }
+                Folded::Missing => super::default_phone_path(&plain_rel),
+            }
         };
         let first = into.at(&rel);
         let mut target = first.clone();
@@ -955,6 +976,30 @@ mod tests {
         );
         assert!(again.starts_with("Copied 0 files. 3 files were"), "{again}");
         assert!(merge_backups(&a, root.path(), &|_| {}).is_err());
+    }
+
+    #[test]
+    fn a_merge_keeps_a_21_2_wrong_case_renamed_entry() {
+        let root = tempfile::tempdir().unwrap();
+        let (a, b) = (root.path().join("Old_A"), root.path().join("New_B"));
+        put(&a, &[("files/DCIM/a_b.jpg", "renamed")]);
+        put(&b, &[("files/keep.txt", "keep")]);
+        if !crate::disk::ignores_case(&b) {
+            return;
+        }
+        fs::write(
+            a.join(RENAMED),
+            "files/dcim/a_b.jpg\t/sdcard/DCIM/a:b.jpg\n",
+        )
+        .unwrap();
+
+        merge_backups(&a, &b, &|_| {}).unwrap();
+
+        let renamed = load_renamed(&b).unwrap();
+        assert_eq!(
+            renamed.get(&BackupRel::new("files/DCIM/a_b.jpg").unwrap()),
+            Some(&"/sdcard/DCIM/a:b.jpg".to_string())
+        );
     }
 
     #[test]

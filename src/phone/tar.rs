@@ -50,7 +50,7 @@
 //!
 //! So the app never goes by the Android version. Once per job it asks the phone's own `tar` for a
 //! small test archive ([`probe_line`]): a file it can read, one it may not read, a name that is
-//! not ASCII and one longer than 100 bytes, in the form a backup asks for them. Only a `tar`
+//! not ASCII, one longer than 100 bytes and one in a folder, in the form a backup asks for them. Only a `tar`
 //! whose archive is right, and that leaves out the file it cannot read (or reads it, on a phone
 //! where adb runs as root), is used. Even then each file whose data begins with a header or a
 //! block of zeros is copied again alone ([`Reader::read_data`]), and every file is checked
@@ -371,7 +371,7 @@ fn probe_dir() -> String {
 
 /// The test archive's files, as (name, the word it holds on a line), and the one the shell
 /// may not read.
-const PROBE_FILES: [(&str, &str); 4] = [
+const PROBE_FILES: [(&str, &str); 5] = [
     ("a", "ok"),
     ("b", "no"),
     ("é", "é"),
@@ -379,11 +379,14 @@ const PROBE_FILES: [(&str, &str); 4] = [
         "pb-long-name-0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789",
         "long",
     ),
+    ("folder/f", "deep"),
 ];
+/// The folder one of them is in.
+const PROBE_FOLDER: &str = "folder";
 const PROBE_UNREADABLE: &str = "b";
 
 /// The shell line that makes the test archive and sends it, as a backup's `tar` line does: with
-/// `-C` and plain names. Its folder is made new and removed again only when it was made, even
+/// `-C` and names below that folder. Its folder is made new and removed again only when it was made, even
 /// when the shell is cut off. The line's own error output goes to `/dev/null`, as the archive
 /// comes on the same stream.
 pub(crate) fn probe_line() -> String {
@@ -395,7 +398,7 @@ pub(crate) fn probe_line() -> String {
     let names: Vec<String> = PROBE_FILES.iter().map(|(n, _)| quote(n)).collect();
     let dir = probe_dir();
     format!(
-        "exec 2>/dev/null; d={dir}; if mkdir $d; then trap 'rm -rf $d' EXIT; trap 'exit 1' HUP INT TERM PIPE; ( cd $d && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {} ); fi",
+        "exec 2>/dev/null; d={dir}; if mkdir $d; then trap 'rm -rf $d' EXIT; trap 'exit 1' HUP INT TERM PIPE; ( cd $d && mkdir {PROBE_FOLDER} && {} && chmod 0 {PROBE_UNREADABLE} && tar -cf - -C $d {} ); fi",
         made.join(" && "),
         names.join(" "),
     )

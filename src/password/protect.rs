@@ -3,7 +3,7 @@
 //! its old file time, and only then is the old one deleted, so a stop or a crash loses nothing:
 //! running it again carries on where it ended.
 
-use crate::backup::{load_sums, rel, sha256, write_sums};
+use crate::backup::{Disk, load_sums, normalize_sums, rel, sha256, write_sums};
 use crate::disk::{BackupRel, BackupRoot, delete, remove_stale_staging, stale_staging_note, walk};
 use crate::job::{Cancel, JobError, Msg, hold_while, par_map, stopped};
 use crate::library::{HISTORY, Recorder, rename_in_runs, runs};
@@ -125,6 +125,10 @@ fn convert(
         stale: remove_stale_staging(root),
         ..Converted::default()
     };
+    let mut sums = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
+    if normalize_sums(root, &Disk::read(root), &mut sums) {
+        write_sums(root, &sums).map_err(|e| format!("Cannot write checksums: {e}"))?;
+    }
     // An older copy moved into history may itself need converting, so look once more.
     for _ in 0..2 {
         // Read each time: the run that moved a copy into history lists its sum.
@@ -1597,6 +1601,29 @@ mod tests {
         );
 
         assert!(steps > 10, "only {steps} steps were tried");
+    }
+
+    #[test]
+    fn removing_a_password_keeps_damage_shown_when_checksum_folder_capitals_differ() {
+        let b = Backup::new();
+        let root = b.path();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+        run(root, "r1", &[("files/DCIM/a.jpg", "good")]);
+        set_password(root, "pw", Scope::All).unwrap();
+        protect(root, &|_| {}).unwrap();
+        // Write a 2.1.2-style wrong-capitals checksum line whose sum no longer matches the file.
+        fs::write(
+            root.join(crate::backup::CHECKSUMS),
+            format!("{}  files/dcim/a.jpg.pbenc\n", "0".repeat(64)),
+        )
+        .unwrap();
+
+        let _ = unprotect(root, &|_| {}).unwrap();
+
+        let checked = crate::backup::verify(root, &|_| {}).unwrap_err();
+        assert!(checked.contains("changed"), "{checked}");
     }
 
     /// Timing runs: `cargo speed`.
