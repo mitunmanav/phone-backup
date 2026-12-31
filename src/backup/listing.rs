@@ -70,14 +70,23 @@ pub(super) fn printed(listed: &str, names: &str) -> String {
 ///   not found leaves the exit code's line empty, and the listing is taken as cut short.
 /// - Empty storage. `stat` runs through `sh`, so that a storage with no files runs nothing: an
 ///   older `xargs` runs its command once even on empty input.
-/// - Older phones. A phone whose `find` and `xargs` do not pass a test file through this way
-///   (`-print0`, `-0` and `-s`, with nothing said on the error stream) runs `stat` once per file
-///   instead, with `find -exec stat {} ';'`. There `find` waits for each `stat`, so its errors
-///   and `stat`'s lines never overlap and share the output.
+/// - Three ways to list, newest first. First, when its probes pass, `xargs -0 -s` runs `stat`
+///   in batches of `BATCH` bytes. Android 6's Toybox `xargs -0 -s` passes `-print0`, `-0` and
+///   `-s` through a single-file probe but drops the entry that crosses a batch limit, and its
+///   `find -path` cannot match a path across `/`; so a second probe sends a long batch through
+///   `xargs` too, and when either probe fails the next way runs. Second, when `read -r -d ''`
+///   reads NUL-delimited names (Android 6's `mksh` and `bash`), one `find -print0` pipes into a
+///   `sh` loop that batches names at 16,384 bytes and runs `stat` on each batch. This way
+///   handles newline names and folders at any depth and never drops a traversal error; it uses
+///   neither `-path` nor `-prune`. Third, when `read -d ''` or `find -print0` is missing (such
+///   as `dash`), each file is `stat`ed by `find -exec sh -c 'stat ...' {} ';'`, with errors on
+///   fd 3 and a line there when `stat` fails without a word. The names with a line break are
+///   found by `find -path` when its probe shows `-path` crosses `/`, or by the NUL-safe
+///   `read -r -d ''` loop when it does not (Android 6).
 pub(super) fn listing_command(root: &str) -> String {
     let root = sh_quote(root);
     format!(
-        r#"nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ]; then {{ s=$( {{ {{ find {root}/ -type f -print0 2>&3; echo __f=$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&3; echo __x=$? >&3; }} 3>&1 ); }} 4>&1; printf '%s\n' "$s" | while IFS= read -r l; do case $l in __f=*|__x=*) ;; *) printf '%s\n' "$l" ;; esac; done; t=$nl$s; f=${{t##*"$nl"__f=}}; f=${{f%%[!0-9]*}}; e=${{t##*"$nl"__x=}}; e=${{e%%[!0-9]*}}; [ "$e" = 0 ] && e=$f; else find {root}/ -type f -exec stat -c '%s %Y %n' {{}} ';' 2>&1; e=$?; fi; echo {END}$e; echo {NAMES}; find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; echo {NAMES_END}"#
+        r#"nl=$(printf '\nx'); nl=${{nl%x}}; cr=$(printf '\r'); {{ s=$( {{ if [ "$(find /system/bin/sh -print0 2>/dev/null | xargs -0 -s {BATCH} echo 2>&1)" = /system/bin/sh ] && [ "$(w=aaaaaaaaaa; w=$w$w$w$w$w$w$w$w$w$w; w=$w$w$w$w$w$w$w$w$w$w; w=$w$w; for i in 1 2 3 4 5 6 7 8; do printf '%s\0%s\0%s\0%s\0%s\0' "$w" "$w" "$w" "$w" "$w"; done 2>/dev/null | xargs -0 -s {BATCH} sh -c 'for a; do printf x; done' sh 2>&1)" = xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx ]; then {{ find {root}/ -type f -print0 2>&3; echo __f=$? >&3; }} | xargs -0 -s {BATCH} sh -c '[ $# = 0 ] || exec stat -c "%s %Y %n" "$@"' sh >&4 2>&3; echo __x=$? >&3; elif [ "$(find /system/bin/sh -print0 2>/dev/null | {{ IFS= read -r -d '' x && printf '%s' "$x"; }} 2>/dev/null)" = /system/bin/sh ] && [ "$(printf 'a\0b\0' 2>/dev/null | {{ IFS= read -r -d '' x && IFS= read -r -d '' y && printf '%s:%s' "$x" "$y"; }} 2>/dev/null)" = a:b ]; then {{ find {root}/ -type f -print0 2>&3; echo __f=$? >&3; }} | {{ set --; n=0; x=0; while IFS= read -r -d '' f; do if [ $# -gt 0 ] && [ $((n+${{#f}}+1)) -gt 16384 ]; then stat -c '%s %Y %n' "$@" >&4 2>&3 || x=2; set --; n=0; fi; set -- "$@" "$f"; n=$((n+${{#f}}+1)); done; [ $# = 0 ] || stat -c '%s %Y %n' "$@" >&4 2>&3 || x=2; echo __x=$x >&3; }}; else find {root}/ -type f -exec sh -c 'stat -c "%s %Y %n" "$1" || echo "stat: $1: could not be read" >&3' sh {{}} ';' >&4 2>&3; echo __f=$? >&3; echo __x=0 >&3; fi; }} 3>&1 ); }} 4>&1; printf '%s\n' "$s" | while IFS= read -r l; do case $l in __f=*|__x=*) ;; *) printf '%s\n' "$l" ;; esac; done; t=$nl$s; f=${{t##*"$nl"__f=}}; f=${{f%%[!0-9]*}}; e=${{t##*"$nl"__x=}}; e=${{e%%[!0-9]*}}; [ "$e" = 0 ] && e=$f; echo {END}$e; echo {NAMES}; if [ "$(find /system/bin/sh -path '/sys*sh' 2>/dev/null)" = /system/bin/sh ]; then find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; elif [ "$(printf 'a\0b\0' 2>/dev/null | {{ IFS= read -r -d '' x && IFS= read -r -d '' y && printf '%s:%s' "$x" "$y"; }} 2>/dev/null)" = a:b ]; then find {root}/ -type f -print0 2>/dev/null | while IFS= read -r -d '' f; do case "$f" in *"$nl"*|*"$cr"*) printf '%s\0' "$f" ;; esac; done; else find {root}/ -type f \( -path "*$nl*" -o -path "*$cr*" \) -print0 2>/dev/null; fi; echo {NAMES_END}"#
     )
 }
 
@@ -254,6 +263,11 @@ mod tests {
     use std::fs;
 
     #[test]
+    fn the_listing_command_fits_an_android_6_shell_line() {
+        assert!(listing_command("/sdcard").len() < crate::phone::LINE);
+    }
+
+    #[test]
     fn parses_stat_lines() {
         assert_eq!(
             parse_stat("1234 1700000000 /sdcard/DCIM/a b.jpg"),
@@ -311,50 +325,88 @@ mod tests {
         assert_eq!(one_by_one, want);
     }
 
-    /// Runs the listing on this computer's shell for a folder whose name has a line break: the
-    /// files inside it are named as not backed up, and no part of their name becomes a file.
+    /// Runs the listing on this computer's shell for a folder and a file whose names have a line
+    /// break, nested too: the files inside are named as not backed up, and no part of their name
+    /// becomes a file.
     #[cfg(unix)]
     #[test]
     fn a_file_in_a_folder_with_a_line_break_is_named_as_not_backed_up() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("sdcard");
-        fs::create_dir_all(root.join("odd\nfolder")).unwrap();
-        fs::write(root.join("odd\nfolder/x.jpg"), "four").unwrap();
+        fs::create_dir_all(root.join("odd\nfolder/sub")).unwrap();
+        fs::write(root.join("odd\nfolder/sub/x.jpg"), "four").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/bad\nname.jpg"), "four").unwrap();
+        fs::write(root.join("sub/ok.jpg"), "four").unwrap();
         fs::write(root.join("a.jpg"), "four").unwrap();
         let root = root.to_str().unwrap();
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(listing_command(root))
-            .output()
-            .unwrap();
+        for probe in [format!("{root}/a.jpg"), "/no/such/file".to_string()] {
+            let out = std::process::Command::new("sh")
+                .arg("-c")
+                .arg(listing_command(root).replace("/system/bin/sh", &probe))
+                .output()
+                .unwrap();
 
-        let list = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
+            let list = parse_listing(&String::from_utf8_lossy(&out.stdout)).unwrap();
 
-        assert_eq!(list.broken_names, [format!("{root}/odd\nfolder/x.jpg")]);
-        assert_eq!(
-            list.rows.into_iter().map(|r| r.2).collect::<Vec<_>>(),
-            [format!("{root}/a.jpg")]
-        );
+            let mut names = list.broken_names.clone();
+            names.sort();
+            let mut want_names = vec![
+                format!("{root}/odd\nfolder/sub/x.jpg"),
+                format!("{root}/sub/bad\nname.jpg"),
+            ];
+            want_names.sort();
+            assert_eq!(names, want_names);
+            let mut rows: Vec<String> = list.rows.into_iter().map(|r| r.2).collect();
+            rows.sort();
+            let mut want_rows = vec![format!("{root}/a.jpg"), format!("{root}/sub/ok.jpg")];
+            want_rows.sort();
+            assert_eq!(rows, want_rows);
+            assert!(list.complete);
+        }
     }
 
     /// Runs the listing on this computer's shell, its `stat` swapped for one that refuses more
     /// than `limit` bytes of arguments, as a phone's kernel refuses a command line over its
     /// limit, and exits with `exit` after a run it did not refuse. The phone's test file is
-    /// `a.jpg` in `root`, so its tools are taken to run commands in batches.
+    /// `a.jpg` in `root`, so its tools are taken to run commands in batches; with `batched`
+    /// false they fail the test and the listing takes its other way.
     #[cfg(unix)]
-    fn listed_with_a_strict_stat(root: &std::path::Path, limit: usize, exit: i32) -> Listing {
-        parse_listing(&printed_with_a_strict_stat(root, limit, exit, "")).unwrap()
+    fn listed_with_a_strict_stat(
+        root: &std::path::Path,
+        limit: usize,
+        exit: i32,
+        batched: bool,
+    ) -> Listing {
+        parse_listing(&printed_with_tools(root, limit, exit, "", batched, None)).unwrap()
     }
 
     /// What the listing printed with `listed_with_a_strict_stat`'s `stat`, which also writes
     /// `say` as an error when it is not empty, and complains when its errors would go into the
-    /// stream of its lines.
+    /// stream of its lines, with the listing taking its batched way or its other way, and with
+    /// `xargs` replaced by the script `xargs` when given.
     #[cfg(unix)]
-    fn printed_with_a_strict_stat(
+    fn printed_with_tools(
         root: &std::path::Path,
         limit: usize,
         exit: i32,
         say: &str,
+        batched: bool,
+        xargs: Option<&str>,
+    ) -> String {
+        printed_with_shell(root, limit, exit, say, batched, xargs, "sh")
+    }
+
+    /// [`printed_with_tools`], run by the shell `shell` (`sh` or `bash`).
+    #[cfg(unix)]
+    fn printed_with_shell(
+        root: &std::path::Path,
+        limit: usize,
+        exit: i32,
+        say: &str,
+        batched: bool,
+        xargs: Option<&str>,
+        shell: &str,
     ) -> String {
         use std::os::unix::fs::PermissionsExt;
         let bin = tempfile::tempdir().unwrap();
@@ -369,10 +421,19 @@ mod tests {
         )
         .unwrap();
         fs::set_permissions(&stat, fs::Permissions::from_mode(0o755)).unwrap();
+        if let Some(script) = xargs {
+            let xargs = bin.path().join("xargs");
+            fs::write(&xargs, script).unwrap();
+            fs::set_permissions(&xargs, fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let path = std::env::var("PATH").unwrap();
         let root = root.to_str().unwrap();
-        let line = listing_command(root).replace("/system/bin/sh", &format!("{root}/a.jpg"));
-        let out = std::process::Command::new("sh")
+        let probe = match batched {
+            true => format!("{root}/a.jpg"),
+            false => "/no/such/file".to_string(),
+        };
+        let line = listing_command(root).replace("/system/bin/sh", &probe);
+        let out = std::process::Command::new(shell)
             .arg("-c")
             .arg(line)
             .env("PATH", format!("{}:{path}", bin.path().display()))
@@ -385,6 +446,35 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// Toybox 0.6's `xargs -0 -s` (Android 6): passes a single-file probe but drops the entry
+    /// that crosses each batch limit.
+    #[cfg(unix)]
+    const TOYBOX_XARGS: &str = r#"#!/bin/sh
+[ "$1" = -0 ] && [ "$2" = -s ] || exit 1
+limit=$3
+shift 3
+cmd=
+for a in "$@"; do
+  case $a in *\'*) exit 1;; esac
+  cmd="$cmd '$a'"
+done
+tr '\0' '\n' | {
+  n=0; batch=
+  while IFS= read -r item; do
+    case $item in *\'*) exit 1;; esac
+    len=$(( ${#item} + 1 ))
+    if [ "$n" -gt 0 ] && [ $((n + len)) -gt "$limit" ]; then
+      eval "$cmd $batch"
+      n=0; batch=
+      continue
+    fi
+    batch="$batch '$item'"
+    n=$((n + len))
+  done
+  if [ "$n" -gt 0 ]; then eval "$cmd $batch"; fi
+}
+"#;
+
     /// `find` and `stat` run at once, and `stat` prints in chunks that may end inside a line:
     /// their errors never go into the stream of its lines, where one could split a file's line.
     #[cfg(unix)]
@@ -395,10 +485,12 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.jpg"), "x").unwrap();
 
-        let out = printed_with_a_strict_stat(&root, 100_000, 0, "");
+        for batched in [true, false] {
+            let out = printed_with_tools(&root, 100_000, 0, "", batched, None);
 
-        assert!(!out.contains("errors share the listing"), "{out}");
-        assert!(parse_listing(&out).unwrap().complete, "{out}");
+            assert!(!out.contains("errors share the listing"), "{out}");
+            assert!(parse_listing(&out).unwrap().complete, "{out}");
+        }
     }
 
     /// Errors of `find` and of `stat` still reach the listing whole, each on its own line, and
@@ -417,26 +509,28 @@ mod tests {
         let readable = fs::read_dir(&app).is_ok();
         let said = "stat: '/sdcard/x': I/O error";
 
-        let quiet = printed_with_a_strict_stat(&root, 100_000, 0, "");
-        let failed = printed_with_a_strict_stat(&root, 100_000, 0, said);
+        for batched in [true, false] {
+            let quiet = printed_with_tools(&root, 100_000, 0, "", batched, None);
+            let failed = printed_with_tools(&root, 100_000, 0, said, batched, None);
 
-        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
-        // GNU find may quote the path with curly quotes.
-        let denied = |l: &str| {
-            l.starts_with("find: ")
-                && (l.ends_with("Android/data/com.x': Permission denied")
-                    || l.ends_with("Android/data/com.x\u{2019}: Permission denied"))
-        };
-        assert!(failed.lines().any(|l| l == said), "{failed}");
-        assert!(!parse_listing(&failed).unwrap().complete, "{failed}");
-        if !readable {
-            for out in [&quiet, &failed] {
-                assert!(out.lines().any(denied), "{out}");
+            // GNU find may quote the path with curly quotes.
+            let denied = |l: &str| {
+                l.starts_with("find: ")
+                    && (l.ends_with("Android/data/com.x': Permission denied")
+                        || l.ends_with("Android/data/com.x\u{2019}: Permission denied"))
+            };
+            assert!(failed.lines().any(|l| l == said), "{failed}");
+            assert!(!parse_listing(&failed).unwrap().complete, "{failed}");
+            if !readable {
+                for out in [&quiet, &failed] {
+                    assert!(out.lines().any(denied), "{out}");
+                }
+                let list = parse_listing(&quiet).unwrap();
+                assert_eq!(list.rows.len(), 1);
+                assert!(list.complete, "{quiet}");
             }
-            let list = parse_listing(&quiet).unwrap();
-            assert_eq!(list.rows.len(), 1);
-            assert!(list.complete, "{quiet}");
         }
+        fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     /// A phone's `find -exec stat {} +` once made a batch longer than its kernel allows, and
@@ -457,9 +551,108 @@ mod tests {
             .unwrap();
         }
 
-        let list = listed_with_a_strict_stat(&root, 100_000, 0);
+        let batched =
+            parse_listing(&printed_with_tools(&root, 100_000, 0, "", true, None)).unwrap();
+        let queued = parse_listing(&printed_with_shell(
+            &root,
+            100_000,
+            0,
+            "",
+            true,
+            Some(TOYBOX_XARGS),
+            "bash",
+        ))
+        .unwrap();
+        for list in [batched, queued] {
+            assert_eq!(list.rows.len(), 3001);
+            assert!(list.complete);
+        }
+    }
 
-        assert_eq!(list.rows.len(), 3001);
+    /// Toybox 0.6's `xargs -0 -s` (Android 6) drops the entry that crosses each batch limit.
+    /// The listing notices that and lists every file without it by reading NUL-delimited names
+    /// with `read -r -d ''`, including folders and files whose names hold a line break.
+    #[cfg(unix)]
+    #[test]
+    fn a_listing_on_a_phone_whose_xargs_drops_a_batch_boundary_entry_lists_every_file() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("odd\nfolder/sub")).unwrap();
+        fs::write(root.join("odd\nfolder/sub/x.jpg"), "four").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/bad\nname.jpg"), "four").unwrap();
+        fs::write(root.join("a.jpg"), "x").unwrap();
+        for i in 0..3000 {
+            fs::write(
+                root.join(format!("IMG_20261219_{i:06}_long_enough_name.jpg")),
+                "x",
+            )
+            .unwrap();
+        }
+        let locked = root.join("Private");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("hidden.jpg"), "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Run as root, every folder can be read: then the locked folder is listed too.
+        let readable = fs::read_dir(&locked).is_ok();
+
+        let out = printed_with_shell(&root, 100_000, 0, "", true, Some(TOYBOX_XARGS), "bash");
+        let list = parse_listing(&out).unwrap();
+        let mut names = list.broken_names.clone();
+        names.sort();
+        let mut want_names = vec![
+            format!("{}/odd\nfolder/sub/x.jpg", root.to_str().unwrap()),
+            format!("{}/sub/bad\nname.jpg", root.to_str().unwrap()),
+        ];
+        want_names.sort();
+        assert_eq!(names, want_names);
+        assert_eq!(list.rows.len(), if readable { 3002 } else { 3001 });
+        assert_eq!(list.complete, readable);
+        assert!(
+            list.rows
+                .iter()
+                .all(|r| !r.2.contains('\n') && !r.2.contains('\r'))
+        );
+        let _ = fs::set_permissions(&locked, fs::Permissions::from_mode(0o755));
+
+        // A stat that failed without a word still makes the listing incomplete.
+        let out = printed_with_shell(&root, 100_000, 1, "", true, Some(TOYBOX_XARGS), "bash");
+        let list = parse_listing(&out).unwrap();
+        assert_eq!(list.rows.len(), 3002);
+        assert!(!list.complete);
+    }
+
+    /// A shell without `read -r -d ''` (such as Linux's `dash`) still lists every file and names
+    /// the ones with a line break, through the `find -exec` fallback.
+    #[cfg(unix)]
+    #[test]
+    fn a_shell_without_nul_read_lists_through_the_find_exec_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("sdcard");
+        fs::create_dir_all(root.join("odd\nfolder/sub")).unwrap();
+        fs::write(root.join("odd\nfolder/sub/x.jpg"), "four").unwrap();
+        fs::create_dir_all(root.join("sub")).unwrap();
+        fs::write(root.join("sub/bad\nname.jpg"), "four").unwrap();
+        fs::write(root.join("sub/ok.jpg"), "four").unwrap();
+        fs::write(root.join("a.jpg"), "four").unwrap();
+
+        let out = printed_with_shell(&root, 100_000, 0, "", true, Some(TOYBOX_XARGS), "sh");
+        let list = parse_listing(&out).unwrap();
+        let root_s = root.to_str().unwrap();
+        let mut rows: Vec<String> = list.rows.into_iter().map(|r| r.2).collect();
+        rows.sort();
+        let mut want_rows = vec![format!("{root_s}/a.jpg"), format!("{root_s}/sub/ok.jpg")];
+        want_rows.sort();
+        assert_eq!(rows, want_rows);
+        let mut names = list.broken_names;
+        names.sort();
+        let mut want_names = vec![
+            format!("{root_s}/odd\nfolder/sub/x.jpg"),
+            format!("{root_s}/sub/bad\nname.jpg"),
+        ];
+        want_names.sort();
+        assert_eq!(names, want_names);
         assert!(list.complete);
     }
 
@@ -472,10 +665,12 @@ mod tests {
         fs::create_dir_all(&root).unwrap();
         fs::write(root.join("a.jpg"), "x").unwrap();
 
-        let list = listed_with_a_strict_stat(&root, 100_000, 1);
+        for batched in [true, false] {
+            let list = listed_with_a_strict_stat(&root, 100_000, 1, batched);
 
-        assert_eq!(list.rows.len(), 1);
-        assert!(!list.complete);
+            assert_eq!(list.rows.len(), 1);
+            assert!(!list.complete);
+        }
     }
 
     /// `find` that could not read a folder makes the listing incomplete, though its files go
@@ -494,12 +689,15 @@ mod tests {
         // Run as root, every folder can be read: nothing to show.
         let readable = fs::read_dir(&locked).is_ok();
 
-        let list = listed_with_a_strict_stat(&root, 100_000, 0);
+        let lists =
+            [true, false].map(|batched| listed_with_a_strict_stat(&root, 100_000, 0, batched));
 
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
-            assert_eq!(list.rows.len(), 1);
-            assert!(!list.complete);
+            for list in lists {
+                assert_eq!(list.rows.len(), 1);
+                assert!(!list.complete);
+            }
         }
     }
 
@@ -519,14 +717,20 @@ mod tests {
         // Run as root, every folder can be read: nothing to show.
         let readable = fs::read_dir(&app).is_ok();
 
-        let stat_ok = listed_with_a_strict_stat(&root, 100_000, 0);
-        let stat_failed = listed_with_a_strict_stat(&root, 100_000, 1);
+        let ways = [true, false].map(|batched| {
+            (
+                listed_with_a_strict_stat(&root, 100_000, 0, batched),
+                listed_with_a_strict_stat(&root, 100_000, 1, batched),
+            )
+        });
 
         fs::set_permissions(&app, fs::Permissions::from_mode(0o755)).unwrap();
         if !readable {
-            assert!(stat_ok.complete);
-            assert_eq!(stat_failed.rows.len(), 1);
-            assert!(!stat_failed.complete);
+            for (stat_ok, stat_failed) in ways {
+                assert!(stat_ok.complete);
+                assert_eq!(stat_failed.rows.len(), 1);
+                assert!(!stat_failed.complete);
+            }
         }
     }
 

@@ -104,6 +104,8 @@ pub(crate) fn app_too_big_for_fat32(name: &str) -> String {
 #[derive(Default)]
 pub(crate) struct Disk {
     pub(crate) files: HashMap<PathBuf, Stamp>,
+    /// Folders in the backup, history and staging folders aside.
+    pub(crate) dirs: Vec<PathBuf>,
     /// False when a folder could not be read: a file missing from `files` may still be there.
     pub(crate) complete: bool,
     /// True when the backup's drive is FAT or exFAT (see `times_differ`).
@@ -170,6 +172,7 @@ impl Disk {
         };
         let mut disk = Disk {
             files: HashMap::new(),
+            dirs: Vec::new(),
             complete: true,
             fat: is_fat(root),
             fat32: is_fat32(root),
@@ -204,10 +207,13 @@ impl Disk {
                     Ok(t) if t.is_dir() => {
                         let path = entry.path();
                         let in_history = old || path == history;
-                        if !is_staging(&entry.file_name().to_string_lossy())
-                            && (!in_history || clean.is_some())
-                        {
-                            todo.push((path, in_history));
+                        if !is_staging(&entry.file_name().to_string_lossy()) {
+                            if !in_history {
+                                disk.dirs.push(path.clone());
+                            }
+                            if !in_history || clean.is_some() {
+                                todo.push((path, in_history));
+                            }
                         }
                     }
                     Ok(t) if t.is_file() => {
@@ -242,6 +248,14 @@ impl Disk {
         self.files
             .keys()
             .map(|p| crate::backup::rel(root, &plain_path(p)))
+            .collect()
+    }
+
+    /// Each folder's path inside `root` with `/`, without history or staging folders.
+    pub(crate) fn dir_rels(&self, root: &Path) -> Vec<String> {
+        self.dirs
+            .iter()
+            .map(|p| crate::backup::rel(root, p))
             .collect()
     }
 

@@ -640,6 +640,8 @@ Numbers 154 to 216 belong to branches of later versions.
      failing, the Backup page says so.
 223. [manual] Linux: steps 217 to 221 again, with the package installed. For step 220, the way by hand
      names the folder in the home folder where platform-tools goes.
+224. [auto: `a_folder_of_two_thousand_files_is_listed_whole`] Back up a folder of 2,000 files on
+     Android 6 and Android 14. Look for: all 2,000 are listed and copied.
 
 ## Linux
 

@@ -5,8 +5,8 @@
 //! files that are already compressed are stored as they are; text is compressed.
 
 use crate::backup::{
-    CARD_NAMES, CHECKSUMS, PHONE_TAG, RENAMED, load_names_counted, load_renamed, load_sums, rel,
-    save_names, write_sums,
+    CARD_NAMES, CHECKSUMS, FoldedMap, PHONE_TAG, RENAMED, load_names_counted, load_renamed,
+    load_sums, rel, save_names, write_sums,
 };
 use crate::disk::{
     self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
@@ -218,6 +218,7 @@ pub fn save_archive(
     // change on the next backup, and must not read as damage then.
     // Checksums that cannot be read would make an archive that lists nothing to check.
     let listed = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
+    let listed_map = FoldedMap::new(root, &listed);
     let mut staged = Staged::new(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let file = staged
         .file()
@@ -257,7 +258,10 @@ pub fn save_archive(
         let listed_sum = added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
         contents.insert(name.to_string(), sum.clone());
-        if let Some(old) = listed.get(rel(root, f).as_str()) {
+        let listed_key = rel(root, f);
+        if let Some(old) =
+            BackupRel::new(&listed_key).and_then(|key| listed_map.get_unique_file(root, &key))
+        {
             // A plain file that rotted since its backup keeps its old sum, so the damage
             // still shows. A sealed file that opened is whole since it was sealed (its seal
             // is checked), and is listed by its sealed bytes; it is listed by any other sum
@@ -1475,6 +1479,38 @@ mod tests {
         let zip = out.path().join("Pixel.zip");
 
         let said = save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+
+        assert!(
+            said.contains("1 file had changed since it was backed up; the archive keeps its old checksum, so Verify will list it."),
+            "{said}"
+        );
+        let mut text = String::new();
+        open_zip(&zip)
+            .unwrap()
+            .by_name(CHECKSUMS)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(text.contains(&format!("{old}  files/DCIM/a.jpg")), "{text}");
+    }
+
+    #[test]
+    fn a_wrong_case_checksum_line_still_keeps_a_damaged_files_old_sum_in_the_archive() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = root.path();
+        let out = out.path();
+        backup(root);
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let mut sums = load_sums(root).unwrap();
+        let old = sums.remove("files/DCIM/a.jpg").unwrap();
+        sums.insert(BackupRel::new("files/dcim/a.jpg").unwrap(), old.clone());
+        write_sums(root, &sums).unwrap();
+        fs::write(root.join("files/DCIM/a.jpg"), "phot0").unwrap();
+        let zip = out.join("Pixel.zip");
+
+        let said = save_archive(root, &zip, None, &|_| {}, &|| false).unwrap();
 
         assert!(
             said.contains("1 file had changed since it was backed up; the archive keeps its old checksum, so Verify will list it."),
