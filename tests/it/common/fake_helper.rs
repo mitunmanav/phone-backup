@@ -10,6 +10,8 @@
 
 use phone_backup::phone::SMS_APP;
 use serde_json::{Map, Value, json};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -99,6 +101,12 @@ pub struct Personal {
     /// Picture messages (numbered from 1) the phone hides from the helper, as Android can hide
     /// rows from an app; `content query` still lists them.
     pub hidden_mms: Vec<usize>,
+    /// The files of picture message parts, by part id, where a transcript gives them.
+    part_files: BTreeMap<usize, Vec<u8>>,
+    /// The helper is an older one, from before it could read picture message parts.
+    pub knows_no_parts: bool,
+    /// The helper sends this picture message part with a byte changed on the way.
+    pub damages_part: Option<usize>,
     pub role: Role,
 }
 
@@ -256,6 +264,12 @@ impl Personal {
             mms,
             about: Some(json!({"app": phone["app"], "sdk": phone["sdk"], "perms": phone["perms"]})),
             zone: phone["zone"].as_str().map(str::to_string),
+            part_files: phone["part_files"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .map(|(id, file)| (id.parse().unwrap(), from_base64(file.as_str().unwrap())))
+                .collect(),
             role: Role {
                 holder,
                 answer: s(phone, "sms_role_request"),
@@ -408,9 +422,11 @@ impl Personal {
 
     /// The bytes of picture message part `id`, as `content read` prints them.
     pub fn part_bytes(&self, id: usize) -> Option<Vec<u8>> {
-        self.parts()
-            .find(|(n, ..)| *n == id)
-            .map(|(.., p)| p.bytes.clone())
+        let there = self.parts().find(|(n, ..)| *n == id);
+        there
+            .map(|(.., p)| &p.bytes)
+            .or_else(|| self.part_files.get(&id))
+            .cloned()
     }
 
     /// Every part as (part id, message id, part), numbered from 1 in order.
@@ -530,6 +546,46 @@ fn field(item: &Value, key: &str) -> String {
         .filter(|v| !v.is_null())
         .map(text)
         .unwrap_or_default()
+}
+
+const BASE64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// `bytes` as Base64 text, as the helper writes them.
+fn to_base64(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for three in bytes.chunks(3) {
+        let bits = (0..3).fold(0u32, |all, i| {
+            all << 8 | u32::from(three.get(i).copied().unwrap_or(0))
+        });
+        for i in 0..4 {
+            out.push(match i <= three.len() {
+                true => BASE64[(bits >> (18 - 6 * i) & 63) as usize] as char,
+                false => '=',
+            });
+        }
+    }
+    out
+}
+
+/// The bytes of the Base64 `text` of a transcript.
+fn from_base64(text: &str) -> Vec<u8> {
+    let mut out = Vec::new();
+    let (mut bits, mut held) = (0u32, 0);
+    for letter in text.bytes().filter(|b| *b != b'=') {
+        let value = BASE64.iter().position(|b| *b == letter).expect("Base64");
+        bits = bits << 6 | value as u32;
+        held += 6;
+        if held >= 8 {
+            held -= 8;
+            out.push((bits >> held) as u8);
+        }
+    }
+    out
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let sum = Sha256::digest(bytes);
+    sum.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The `keys` of `item` that it has, as text.
@@ -854,6 +910,27 @@ fn answers(
             }
             None => error("unknown_kind"),
         },
+        "read_part" if !personal.knows_no_parts => {
+            let part = request["part"].as_u64().map(|n| n as usize);
+            let Some(mut bytes) = part.and_then(|part| personal.part_bytes(part)) else {
+                return error("query_failed");
+            };
+            let (size, sum) = (bytes.len(), sha256_hex(&bytes));
+            if personal.damages_part == part
+                && let Some(byte) = bytes.first_mut()
+            {
+                *byte ^= 1;
+            }
+            let mut lines: Vec<Value> = bytes
+                .chunks(48 * 1024)
+                .map(|chunk| with_id(id, json!({"data": to_base64(chunk)})))
+                .collect();
+            lines.push(with_id(
+                id,
+                json!({"end": true, "size": size, "sha256": sum}),
+            ));
+            lines
+        }
         "insert" => {
             let kind = request["kind"].as_str().unwrap_or("");
             // Android drops messages from any app but the messages app while saying they were added.

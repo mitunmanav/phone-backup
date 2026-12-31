@@ -550,11 +550,77 @@ pub(super) fn record_key(kind: &str, item: &Value) -> String {
     }
 }
 
+/// Same-name groups at least this large are indexed by each number, email and other detail.
+const INDEX_FROM: usize = 16;
+
+/// The phone contacts of one name, indexed by each detail once the group is large.
+#[derive(Default)]
+pub(super) struct Group {
+    contacts: Vec<Contact>,
+    index: Option<Box<Index>>,
+}
+
+#[derive(Default)]
+struct Index {
+    numbers: HashMap<String, Vec<usize>>,
+    emails: HashMap<String, Vec<usize>>,
+    others: HashMap<String, Vec<usize>>,
+}
+
+impl Group {
+    fn candidates<'a>(
+        &'a self,
+        c: &Contact,
+        with_details: bool,
+    ) -> impl Iterator<Item = &'a Contact> + 'a {
+        let positions = self.index.as_ref().and_then(|index| {
+            let empty: &'a [usize] = &[];
+            let with_others = with_details || (c.numbers.is_empty() && c.emails.is_empty());
+            c.numbers
+                .iter()
+                .map(|n| index.numbers.get(n))
+                .chain(c.emails.iter().map(|e| index.emails.get(e)))
+                .chain(
+                    c.others
+                        .iter()
+                        .filter(|_| with_others)
+                        .map(|o| index.others.get(o)),
+                )
+                .map(|list| list.map_or(empty, Vec::as_slice))
+                .min_by_key(|list| list.len())
+        });
+        let full = positions.is_none().then_some(self.contacts.as_slice());
+        let indexed = positions
+            .into_iter()
+            .flatten()
+            .filter_map(move |&i| self.contacts.get(i));
+        full.into_iter().flatten().chain(indexed)
+    }
+}
+
 /// The phone's contacts, normalized and grouped by name, for matching saved contacts against.
-pub(super) fn contacts_by_name(on_phone: &[Value]) -> HashMap<String, Vec<Contact>> {
-    let mut by_name: HashMap<String, Vec<Contact>> = HashMap::new();
+pub(super) fn contacts_by_name(on_phone: &[Value]) -> HashMap<String, Group> {
+    let mut by_name: HashMap<String, Group> = HashMap::new();
     for c in on_phone.iter().map(Contact::of) {
-        by_name.entry(c.name.clone()).or_default().push(c);
+        by_name.entry(c.name.clone()).or_default().contacts.push(c);
+    }
+    for group in by_name
+        .values_mut()
+        .filter(|g| g.contacts.len() >= INDEX_FROM)
+    {
+        let mut index = Index::default();
+        for (i, c) in group.contacts.iter().enumerate() {
+            for n in &c.numbers {
+                index.numbers.entry(n.clone()).or_default().push(i);
+            }
+            for e in &c.emails {
+                index.emails.entry(e.clone()).or_default().push(i);
+            }
+            for o in &c.others {
+                index.others.entry(o.clone()).or_default().push(i);
+            }
+        }
+        group.index = Some(Box::new(index));
     }
     by_name
 }
@@ -568,23 +634,23 @@ pub(super) fn more_details(saved: &[Value], on_phone: &[Value]) -> usize {
 }
 
 /// `more_details`, matching against the phone contacts already normalized in `by_name`.
-pub(super) fn more_details_in(saved: &[Value], by_name: &HashMap<String, Vec<Contact>>) -> usize {
+pub(super) fn more_details_in(saved: &[Value], by_name: &HashMap<String, Group>) -> usize {
     let mut seen = HashSet::new();
     saved
         .iter()
         .map(Contact::of)
         .filter(|c| seen.insert(c.clone()))
         .filter(|c| {
-            let mut covered = false;
-            for p in by_name.get(&c.name).into_iter().flatten() {
-                if p.covers(c) {
-                    if p.others.is_superset(&c.others) {
-                        return false;
-                    }
-                    covered = true;
-                }
+            if c.others.is_empty() {
+                return false;
             }
-            covered
+            let Some(group) = by_name.get(&c.name) else {
+                return false;
+            };
+            let full = group
+                .candidates(c, true)
+                .any(|p| p.covers(c) && p.others.is_superset(&c.others));
+            !full && group.candidates(c, false).any(|p| p.covers(c))
         })
         .count()
 }
@@ -592,7 +658,7 @@ pub(super) fn more_details_in(saved: &[Value], by_name: &HashMap<String, Vec<Con
 /// `missing` for contacts, matching against the phone contacts already normalized in `by_name`.
 pub(super) fn missing_contacts<'a>(
     saved: &'a [Value],
-    by_name: &HashMap<String, Vec<Contact>>,
+    by_name: &HashMap<String, Group>,
 ) -> (usize, Vec<&'a Value>) {
     let mut seen = HashSet::new();
     let mut new = Vec::new();
@@ -600,7 +666,7 @@ pub(super) fn missing_contacts<'a>(
         let c = Contact::of(item);
         let present = by_name
             .get(&c.name)
-            .is_some_and(|list| list.iter().any(|p| p.covers(&c)));
+            .is_some_and(|group| group.candidates(&c, false).any(|p| p.covers(&c)));
         if seen.insert(record_key("contacts", item)) && !present {
             new.push(item);
         }
@@ -1555,12 +1621,177 @@ mod tests {
 
         assert_eq!(items[0]["lost"], true);
     }
+
+    fn contact_item(name: &str, numbers: &[&str], emails: &[&str], others: &[&str]) -> Value {
+        let mut rows = Vec::new();
+        if !name.is_empty() {
+            rows.push(json!({"mimetype": NAME, "data1": name}));
+        }
+        for n in numbers {
+            rows.push(json!({"mimetype": PHONE, "data1": n}));
+        }
+        for e in emails {
+            rows.push(json!({"mimetype": EMAIL, "data1": e}));
+        }
+        for (i, o) in others.iter().enumerate() {
+            let mimetype = if i % 2 == 0 { POSTAL } else { NOTE };
+            rows.push(json!({"mimetype": mimetype, "data1": o}));
+        }
+        json!({"name": name, "rows": rows})
+    }
+
+    #[test]
+    fn indexed_contact_matching_matches_scanning_every_phone_contact() {
+        let mut phone = Vec::new();
+        let mut saved = Vec::new();
+        for i in 0..20 {
+            let stored = format!("+1 555 {i:07}");
+            let second = format!("5552{:06}", i % 3);
+            let email = format!("same{i}@Example.org");
+            let other = format!("{} Main St", i % 5);
+            match i % 4 {
+                0 => phone.push(contact_item("Same  Name", &[stored.as_str()], &[], &[])),
+                1 => phone.push(contact_item(
+                    "same name",
+                    &[stored.as_str(), second.as_str()],
+                    &[],
+                    &[other.as_str()],
+                )),
+                2 => phone.push(contact_item(
+                    "Same Name",
+                    &[stored.as_str()],
+                    &[email.as_str()],
+                    &[other.as_str()],
+                )),
+                _ => phone.push(contact_item("Same Name", &[], &[], &[other.as_str()])),
+            }
+        }
+        for i in 0..20 {
+            let number = format!("555{i:07}");
+            let other = format!("{} main st", i % 5);
+            let email = format!("SAME{i}@example.org ");
+            let unmatched = format!("5559{i:07}");
+            match i % 5 {
+                0 => saved.push(contact_item("Same Name", &[number.as_str()], &[], &[])),
+                1 => saved.push(contact_item(
+                    "Same Name",
+                    &[number.as_str()],
+                    &[],
+                    &[other.as_str()],
+                )),
+                2 => saved.push(contact_item("Same Name", &[], &[email.as_str()], &[])),
+                3 => saved.push(contact_item("Same Name", &[], &[], &[other.as_str()])),
+                _ => saved.push(contact_item("Same Name", &[unmatched.as_str()], &[], &[])),
+            }
+        }
+        saved.push(saved[0].clone());
+        saved.push(contact_item(
+            "Same Name",
+            &["5550000001"],
+            &["same1@example.org"],
+            &[],
+        ));
+        saved.push(contact_item("Same Name", &["5552000001"], &[], &[]));
+        phone.push(contact_item(
+            "Extra",
+            &["555 1", "555 2"],
+            &["e@x.org"],
+            &["Road"],
+        ));
+        saved.push(contact_item("Extra", &["5552"], &[], &[]));
+        saved.push(contact_item(
+            "Extra",
+            &["5551"],
+            &["e@x.org"],
+            &["other road"],
+        ));
+        phone.push(contact_item(
+            "Bo",
+            &["+91 98765 43210"],
+            &["bo@x.org"],
+            &["1 High St"],
+        ));
+        saved.push(contact_item("Bo", &["098765 43210"], &["BO@x.org"], &[]));
+
+        let mut by_name = contacts_by_name(&phone);
+        assert!(
+            by_name
+                .get("same name")
+                .is_some_and(|group| group.index.is_some())
+        );
+        assert!(
+            by_name
+                .get("extra")
+                .is_some_and(|group| group.index.is_none())
+        );
+        let fewer = more_details_in(&saved, &by_name);
+        let (count, new) = missing_contacts(&saved, &by_name);
+        assert!(fewer > 0);
+        assert!(!new.is_empty());
+        for group in by_name.values_mut() {
+            group.index = None;
+        }
+        assert_eq!(fewer, more_details_in(&saved, &by_name));
+        let (scan_count, scan_new) = missing_contacts(&saved, &by_name);
+        assert_eq!(count, scan_count);
+        assert_eq!(new, scan_new);
+    }
+
+    #[test]
+    fn candidates_use_the_shortest_required_detail_list() {
+        let mut phone = Vec::new();
+        for i in 0..17 {
+            let number = format!("5551{i:06}");
+            let email = format!("u{i}@x.org");
+            let other = format!("Code {i}");
+            phone.push(contact_item(
+                "Office",
+                &["5550000000", number.as_str()],
+                &[email.as_str()],
+                &[other.as_str()],
+            ));
+        }
+        let by_name = contacts_by_name(&phone);
+        let group = by_name.get("office").unwrap();
+        let by_number = Contact::of(&contact_item(
+            "Office",
+            &["5550000000", "5551000005"],
+            &[],
+            &[],
+        ));
+        let found: Vec<_> = group.candidates(&by_number, false).collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].numbers.contains("5551000005"));
+        let by_email = Contact::of(&contact_item("Office", &["5550000000"], &["U7@X.ORG"], &[]));
+        let found: Vec<_> = group.candidates(&by_email, false).collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].emails.contains("u7@x.org"));
+        let by_other = Contact::of(&contact_item("Office", &[], &[], &["code 9"]));
+        let found: Vec<_> = group.candidates(&by_other, false).collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].others.contains("postal-address_v2:code 9"));
+        let address = contact_item("Office", &["5550000000"], &[], &["Code 5"]);
+        let by_address = Contact::of(&address);
+        assert_eq!(group.candidates(&by_address, true).count(), 1);
+        assert_eq!(group.candidates(&by_address, false).count(), 17);
+        assert_eq!(more_details_in(&[address], &by_name), 0);
+        let missing = Contact::of(&contact_item("Office", &["5559999999"], &[], &[]));
+        assert_eq!(group.candidates(&missing, false).count(), 0);
+        let more = contact_item("Office", &["5550000000", "5551000003"], &[], &["9 Low Rd"]);
+        let saved = Contact::of(&more);
+        let found: Vec<_> = group.candidates(&saved, false).collect();
+        assert_eq!(found.len(), 1);
+        assert!(found[0].covers(&saved));
+        assert_eq!(more_details_in(&[more], &by_name), 1);
+    }
 }
 
 /// Timing runs: `cargo speed`.
 #[cfg(test)]
 mod speed {
     use super::*;
+
+    const PHONE: &str = "vnd.android.cursor.item/phone_v2";
 
     #[test]
     #[ignore = "timing run"]
@@ -1610,5 +1841,36 @@ mod speed {
         let took = started.elapsed();
         assert!(bytes > 0);
         println!("unsendable: 100,000 messages in {took:?}");
+    }
+
+    #[test]
+    #[ignore = "timing run"]
+    fn fifty_thousand_number_only_contacts_match_fast() {
+        let n = 50_000usize;
+        let saved: Vec<Value> = (0..n)
+            .map(|i| {
+                let number = format!("555{i:07}");
+                json!({"name": number.clone(), "rows": [{"mimetype": PHONE, "data1": number}]})
+            })
+            .collect();
+        let on_phone: Vec<Value> = (0..n)
+            .map(|i| {
+                let number = format!("+1 555 {i:07}");
+                json!({"name": number.clone(), "rows": [{"mimetype": PHONE, "data1": number}]})
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let by_name = contacts_by_name(&on_phone);
+        let build = started.elapsed();
+        let started = std::time::Instant::now();
+        let fewer = more_details_in(&saved, &by_name);
+        let first = started.elapsed();
+        let started = std::time::Instant::now();
+        let (count, new) = missing_contacts(&saved, &by_name);
+        let second = started.elapsed();
+        assert_eq!(fewer, 0);
+        assert_eq!(count, n);
+        assert!(new.is_empty());
+        println!("build {build:?}, more_details_in {first:?}, missing_contacts {second:?}");
     }
 }

@@ -1,5 +1,5 @@
-//! Putting restored files in their place on the phone without ever replacing one. Each batch is
-//! pushed into a folder of the restore's own beside its files and checked there; then each file
+//! Putting restored files in their place on the phone without ever replacing one. Each file of a
+//! batch is pushed into a folder of the restore's own beside its place and checked there; then it
 //! is moved to its place only if no file has its name by then, so a file another app saved there
 //! during the restore is never replaced. Clean-up removes only those folders, never a file at
 //! its real name: a copy that broke off never reaches its place.
@@ -9,7 +9,7 @@
 //! possible without root.
 
 use crate::disk::{self, write_whole};
-use crate::phone::{Device, LINE, sh_quote, step_lines};
+use crate::phone::{Device, Each, LINE, answered, sh_quote};
 use std::collections::HashSet;
 use std::fs;
 use std::ops::Range;
@@ -33,7 +33,8 @@ const PENDING: &str = ".phone-backup-restoring.part";
 /// The last line of every publish or clean-up line: without it the answer was cut short.
 const DONE: &str = "phone-backup-done";
 
-/// A folder of this restore's own for each batch, beside the files of `dirs` (one per batch).
+/// A folder of this restore's own in each of `dirs`, the folders of its batches in order: one
+/// that is in two batches gets two.
 pub(super) fn temp_folders(dirs: &[&str]) -> Vec<String> {
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -46,55 +47,149 @@ pub(super) fn temp_folders(dirs: &[&str]) -> Vec<String> {
         .collect()
 }
 
-/// One step of a publish line: the copy at `temp` goes to its place when the line's one
-/// `stat` found it whole, or a command with no copy of its own, such as removing the temp
-/// folder.
-pub(super) struct Step {
-    temp: String,
-    shell: String,
+/// A copy pushed to the phone, on its way to its place there.
+pub(super) struct Copy {
+    /// Where it was pushed: in a folder of the restore's own beside its place, under the name
+    /// it keeps. So its place is this path without that folder, and a move never leaves a
+    /// folder's own part of the storage, where Android would copy the file instead.
+    pub(super) at: String,
+    /// The size it must have there.
+    pub(super) size: u64,
 }
 
-impl From<String> for Step {
-    fn from(shell: String) -> Step {
-        Step {
-            temp: String::new(),
-            shell,
+/// The parts of a copy's path: the folder of its place, the restore's own folder there, and the
+/// file's name.
+fn parts(at: &str) -> (&str, &str, &str) {
+    let (folder, name) = at.rsplit_once('/').unwrap_or(("", at));
+    let (place, own) = folder.rsplit_once('/').unwrap_or(("", folder));
+    (place, own, name)
+}
+
+/// What all of `names` start with.
+fn shared_start<'a>(names: impl Iterator<Item = &'a str>) -> &'a str {
+    names
+        .reduce(|a, b| {
+            let same = a.chars().zip(b.chars()).take_while(|(a, b)| a == b);
+            &a[..same.map(|(c, _)| c.len_utf8()).sum()]
+        })
+        .unwrap_or_default()
+}
+
+/// The start of a shell line that puts the paths of the restore's own folders `folders`, in
+/// order, in the shell's own list (`$@`). Their names, long and alike, would fill most of the
+/// line: `$p` holds what they all start with, and each word is `<place>/<rest of the name>`.
+fn folders_head(folders: &[String]) -> String {
+    let split = |f| str::rsplit_once(f, '/').unwrap_or(("", f));
+    let start = shared_start(folders.iter().map(|f| split(f).1));
+    let words: Vec<String> = folders
+        .iter()
+        .map(|f| {
+            let (place, own) = split(f);
+            sh_quote(&format!("{place}/{}", &own[start.len()..]))
+        })
+        .collect();
+    format!(
+        r#"p={}; set --; for z in {}; do set -- "$@" "${{z%/*}}/$p${{z##*/}}"; done; "#,
+        sh_quote(start),
+        words.join(" ")
+    )
+}
+
+/// The start of a shell line that puts the paths of the copies at `at` in `$@`, as
+/// [`folders_head`] does for folders, spelling each folder and each file name once: a restore of
+/// many small files would else need many times the lines. A word with a `/` is a folder, and one
+/// without is a file in it, as no name holds a `/`.
+fn copies_head(at: &[&str]) -> String {
+    let start = shared_start(at.iter().map(|a| parts(a).1));
+    let mut words = String::new();
+    let mut last = None;
+    for copy in at {
+        let (place, own, name) = parts(copy);
+        if last != Some((place, own)) {
+            words += &sh_quote(&format!("{place}/{}", &own[start.len()..]));
+            words.push(' ');
+            last = Some((place, own));
+        }
+        words += &sh_quote(name);
+        words.push(' ');
+    }
+    format!(
+        r#"p={}; set --; for z in {}; do case "$z" in */*) d="${{z%/*}}/$p${{z##*/}}" ;; *) set -- "$@" "$d/$z" ;; esac; done; "#,
+        sh_quote(start),
+        words.trim_end()
+    )
+}
+
+/// `count` items in as few shell lines of at most [`LINE`] bytes as `line`, which makes the one
+/// for a range of them, needs. An item too long for any line goes alone.
+fn fitting(count: usize, line: impl Fn(Range<usize>) -> String) -> Vec<(Range<usize>, String)> {
+    let mut lines = Vec::new();
+    let mut first = 0;
+    while first < count {
+        let mut fits = (first..first + 1, line(first..first + 1));
+        for end in first + 2..=count {
+            let more = line(first..end);
+            if more.len() > LINE {
+                break;
+            }
+            fits = (first..end, more);
+        }
+        first = fits.0.end;
+        lines.push(fits);
+    }
+    lines
+}
+
+/// `sha256sum` of the copies at `at`, as [`Device::hash_each`] gives it, in fewer lines. Stop
+/// ends it; the copies of a line cut short are unanswered.
+pub(super) fn hash_copies(device: &dyn Device, at: &[&str]) -> Each {
+    let mut each = Each::default();
+    for (range, line) in fitting(at.len(), |range| {
+        format!("{}sha256sum \"$@\"; echo {DONE}", copies_head(&at[range]))
+    }) {
+        match device.shell(&line).ok().as_deref().and_then(answered) {
+            Some(out) => each.out += out,
+            None => each
+                .unanswered
+                .extend(at[range].iter().map(|a| a.to_string())),
         }
     }
+    each
 }
 
-/// The shell step that moves the copy pushed to `temp` to its place `to`, when the line's one
-/// `stat` (`s`, with `nl` holding a line break) found it with `size` bytes: it prints `OK:<i>`
-/// when moved, and `HAD:<i>` when a file was at `to` by then, which is left as it is; a link
-/// there counts, even one that leads nowhere. The copy and its size are quoted, so a name
-/// holding spaces, quotes or glob or case characters still matches itself and nothing else. A
-/// copy of the wrong size, or one the `stat` did not list, matches nothing, prints nothing and
-/// stays in the temp folder. The match is exact only because no copy's name holds a line break:
-/// the temp name is the destination's last part, and `PhonePath::new` in src/disk/path.rs
-/// refuses control characters, so that check must stay.
-pub(super) fn publish_step(i: usize, temp: &str, to: &str, size: u64) -> Step {
-    let (t, f) = (sh_quote(temp), sh_quote(to));
-    Step {
-        temp: temp.to_string(),
-        shell: format!(
-            "case \"$nl$s$nl\" in *\"$nl\"{t}\"|\"'{size}'\"$nl\"*) {{ [ -e {f} ] || [ -L {f} ] && echo HAD:{i} || {{ mv {t} {f} && echo OK:{i}; }}; }} ;; esac"
-        ),
-    }
+/// The shell line that moves the copies `copies`, the first one numbered `first`, to their
+/// places, one after the other. One `stat` says which copies are there and how big (`$s`, a
+/// `<path>|<size>` line each); then for each copy (`$1`, with its size `$z`), only when that
+/// `stat` found it with its size: `HAD:<i>` when a file is at its place `$f` by then, which is
+/// left as it is (a link there counts, even one that leads nowhere), else the move, and `OK:<i>`
+/// when it worked. In the `case` pattern the copy's path stands in quotes, so a name holding
+/// spaces or glob characters matches itself and nothing else. A copy of the wrong size, or one
+/// the `stat` did not list, prints nothing and stays where it is. The match is exact only
+/// because no copy's name holds a line break: the name is the destination's last part, and
+/// `PhonePath::new` in src/disk/path.rs refuses control characters, so that check must stay.
+fn publish_line(copies: &[Copy], first: usize) -> String {
+    let at: Vec<&str> = copies.iter().map(|c| c.at.as_str()).collect();
+    let sizes: Vec<String> = copies.iter().map(|c| c.size.to_string()).collect();
+    format!(
+        r#"{}nl=$(printf '\nx'); nl=${{nl%x}}; s=$nl$(stat -c '%n|%s' "$@" 2>/dev/null)$nl; i={first}; for z in {}; do f="${{1%/*/*}}/${{1##*/}}"; case "$s" in *"$nl$1|$z$nl"*) if [ -e "$f" ] || [ -L "$f" ]; then echo "HAD:$i"; else mv "$1" "$f" && echo "OK:$i"; fi ;; esac; shift; i=$((i+1)); done; echo {DONE}"#,
+        copies_head(&at),
+        sizes.join(" ")
+    )
 }
 
-/// What the phone said about the publish steps.
+/// What the phone said about the copies it was to move.
 #[derive(Debug, Default, PartialEq)]
 pub(super) struct Published {
-    /// Steps whose file is now in its place.
+    /// Copies that are now in their place.
     pub(super) moved: HashSet<usize>,
-    /// Steps whose place already held a file: nothing was moved.
+    /// Copies whose place already held a file: nothing was moved.
     pub(super) had: HashSet<usize>,
-    /// Steps of lines whose answer was cut short: the file may or may not be in its place.
+    /// Copies of lines whose answer was cut short: the file may or may not be in its place.
     pub(super) unanswered: HashSet<usize>,
 }
 
-/// Reads the answer `out` to the publish line holding steps `steps`.
-pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Published) {
+/// Reads the answer `out` to the publish line of the copies numbered `steps`.
+pub(super) fn published(out: &str, steps: Range<usize>, into: &mut Published) {
     let mut lines = out.lines().map(|l| l.trim_end_matches('\r'));
     if lines.next_back() != Some(DONE) {
         into.unanswered.extend(steps);
@@ -110,121 +205,61 @@ pub(super) fn published(out: &str, steps: std::ops::Range<usize>, into: &mut Pub
     }
 }
 
-/// What opens a publish line that moves copies: the one `stat` of every copy on it.
-const STAT_HEAD: &str = "nl=$(printf '\\nx'); nl=${nl%x}; s=$(stat -c '%n|%s' ";
-/// What closes that `stat`'s list of copies, before the steps.
-const STAT_TAIL: &str = " 2>/dev/null); ";
-
-/// One shell line of the publish steps: when it moves any copy, it opens with the one `stat`
-/// of every copy on it, and each step's `case` matches its own copy and size in that answer, so
-/// a line starts one `stat` beside its moves, not one per file.
-fn publish_line(steps: &[Step], quoted: &[Option<String>], end: &str) -> String {
-    let temps: Vec<&str> = quoted.iter().filter_map(Option::as_deref).collect();
-    let mut line = String::new();
-    if !temps.is_empty() {
-        line.push_str(STAT_HEAD);
-        line.push_str(&temps.join(" "));
-        line.push_str(STAT_TAIL);
-    }
-    for step in steps {
-        line.push_str(&step.shell);
-        line.push_str("; ");
-    }
-    line.push_str("echo ");
-    line.push_str(end);
-    line
-}
-
-/// The byte length of a publish line with `step_bytes` of step shells and separators, and
-/// `temps` quoted copies taking `temp_bytes` bytes together.
-fn publish_line_len(step_bytes: usize, temps: usize, temp_bytes: usize, end: &str) -> usize {
-    let stat = if temps == 0 {
-        0
-    } else {
-        STAT_HEAD.len() + temp_bytes + temps - 1 + STAT_TAIL.len()
-    };
-    stat + step_bytes + "echo ".len() + end.len()
-}
-
-/// The publish steps as shell lines of at most [`LINE`] bytes, each ending with `echo <end>` so
-/// that an answer cut short shows, with the numbers of the steps on each. A step too long for
-/// a line with its `stat` goes alone, as in [`step_lines`].
-fn publish_lines(steps: &[Step], end: &str) -> Vec<(Range<usize>, String)> {
-    let quoted: Vec<Option<String>> = steps
-        .iter()
-        .map(|s| (!s.temp.is_empty()).then(|| sh_quote(&s.temp)))
-        .collect();
-    let mut lines = Vec::new();
-    let mut first = 0;
-    while first < steps.len() {
-        let mut last = first + 1;
-        let mut step_bytes = steps[first].shell.len() + 2;
-        let mut temps = usize::from(quoted[first].is_some());
-        let mut temp_bytes = quoted[first].as_ref().map_or(0, String::len);
-        while last < steps.len() {
-            let add_steps = steps[last].shell.len() + 2;
-            let add_temps = usize::from(quoted[last].is_some());
-            let add_temp_bytes = quoted[last].as_ref().map_or(0, String::len);
-            let candidate = publish_line_len(
-                step_bytes + add_steps,
-                temps + add_temps,
-                temp_bytes + add_temp_bytes,
-                end,
-            );
-            if candidate > LINE {
-                break;
-            }
-            step_bytes += add_steps;
-            temps += add_temps;
-            temp_bytes += add_temp_bytes;
-            last += 1;
-        }
-        lines.push((
-            first..last,
-            publish_line(&steps[first..last], &quoted[first..last], end),
-        ));
-        first = last;
-    }
-    lines
-}
-
-/// Runs the publish steps on the phone, to the end even after Stop, and reads what each did.
-pub(super) fn publish(device: &dyn Device, steps: &[Step]) -> Published {
+/// Moves the copies `copies` to their places on the phone, to the end even after Stop, and reads
+/// what became of each, by its number in `copies`.
+pub(super) fn publish(device: &dyn Device, copies: &[Copy]) -> Published {
     let mut out = Published::default();
-    for (range, line) in publish_lines(steps, DONE) {
+    for (range, line) in fitting(copies.len(), |r| publish_line(&copies[r.clone()], r.start)) {
         let said = device.shell_to_end(&line).unwrap_or_default();
         published(&said, range, &mut out);
     }
     out
 }
 
-/// The shell lines that remove the phone folders `folders` and print each one still there.
-fn clean_up_lines(folders: &[String]) -> Vec<(std::ops::Range<usize>, String)> {
-    let steps: Vec<String> = folders
-        .iter()
-        .map(|d| {
-            let d = sh_quote(d);
-            format!("rm -rf {d}; [ -e {d} ] && echo {d}")
-        })
-        .collect();
-    step_lines(&steps, DONE)
+/// Does `what` on the phone to the folders of the restore's own `folders` (`$@` in the shell),
+/// each line sent with `run`. Returns those it printed, and those of lines whose answer was cut
+/// short.
+fn on_folders(
+    folders: &[String],
+    what: &str,
+    run: impl Fn(&str) -> String,
+) -> (Vec<String>, Vec<String>) {
+    let (mut named, mut unanswered) = (Vec::new(), Vec::new());
+    let line = |range| format!("{}{what}; echo {DONE}", folders_head(&folders[range]));
+    for (range, line) in fitting(folders.len(), line) {
+        let said = run(&line);
+        let lines: Vec<&str> = said.lines().map(|l| l.trim_end_matches('\r')).collect();
+        let answered = lines.last() == Some(&DONE);
+        for folder in &folders[range] {
+            if !answered {
+                unanswered.push(folder.clone());
+            } else if lines.contains(&folder.as_str()) {
+                named.push(folder.clone());
+            }
+        }
+    }
+    (named, unanswered)
+}
+
+/// Makes each folder of `$@`, with the folders it is in, and prints each one not there then.
+const MAKE: &str = r#"mkdir -p "$@"; for d; do [ -d "$d" ] || echo "$d"; done"#;
+
+/// Removes each folder of `$@` and prints each one still there.
+const REMOVE: &str = r#"rm -rf "$@"; for d; do [ -e "$d" ] && echo "$d"; done"#;
+
+/// Makes the phone folders `folders`, each in the folder its files go back to, which is made
+/// too. Returns those the phone would not make; one it did not say about is not among them.
+pub(super) fn make_folders(device: &dyn Device, folders: &[String]) -> HashSet<String> {
+    let run = |line: &str| device.shell_to_end(line).unwrap_or_default();
+    on_folders(folders, MAKE, run).0.into_iter().collect()
 }
 
 /// Removes the phone folders `folders`. Returns those still there, counting every folder of a
 /// line whose answer was cut short.
-fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
-    let mut left = Vec::new();
-    for (range, line) in clean_up_lines(folders) {
-        let said = device.shell_to_end(&line).unwrap_or_default();
-        let lines: Vec<&str> = said.lines().map(|l| l.trim_end_matches('\r')).collect();
-        let answered = lines.last() == Some(&DONE);
-        left.extend(
-            folders[range]
-                .iter()
-                .filter(|d| !answered || lines.contains(&d.as_str()))
-                .cloned(),
-        );
-    }
+pub(super) fn remove_folders(device: &dyn Device, folders: &[String]) -> Vec<String> {
+    let run = |line: &str| device.shell_to_end(line).unwrap_or_default();
+    let (mut left, unanswered) = on_folders(folders, REMOVE, run);
+    left.extend(unanswered);
     left
 }
 
@@ -512,14 +547,8 @@ mod tests {
         cancel.stop();
         let folder = "/sdcard/.phone-backup-restore-test.part".to_string();
         let _pending = Temps::start(&phone, dir.path(), vec![folder]);
-        assert!(
-            phone
-                .removed
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|line| line.contains(&earlier))
-        );
+        let line = format!("{}{REMOVE}; echo {DONE}", folders_head(&[earlier]));
+        assert_eq!(*phone.removed.lock().unwrap(), [line]);
     }
 
     /// The folders of one restore, each beside a file it may write: on the phone or its SD card.
@@ -694,7 +723,7 @@ mod tests {
         /// The folders restores made on the phone that are still there.
         fn temps(&self) -> Vec<String> {
             let mut found = Vec::new();
-            let mut todo = vec!["/sdcard".to_string()];
+            let mut todo = vec!["/sdcard".to_string(), format!("/storage/{CARD}")];
             while let Some(dir) = todo.pop() {
                 for e in fs::read_dir(self.at(&dir)).unwrap().map(Result::unwrap) {
                     let name = e.file_name().to_string_lossy().into_owned();
@@ -710,76 +739,90 @@ mod tests {
         }
 
         /// Does a publish line as the phone's shell does: one `stat` of the line's copies, then
-        /// a `case` step per copy that moves it when that `stat` found it whole, then the
-        /// removal of the batch's temp folder. Returns what it prints.
-        fn publish_line(&self, line: &str) -> String {
+        /// for each copy that `stat` found whole, its move to its place when no file is there.
+        /// Returns what it prints. None for a line with other shell text than the app's.
+        fn publish_line(&self, line: &str) -> Option<String> {
             let quoted = |text: &str| -> Vec<String> {
-                text.split('\'')
-                    .skip(1)
-                    .step_by(2)
-                    .map(str::to_string)
-                    .collect()
+                let parts = text.split('\'').skip(1).step_by(2);
+                parts.map(str::to_string).collect()
             };
-            // What the line's one `stat` prints, a line break on each side, as the `case`s see it.
-            let args = line
-                .split("s=$(stat -c '%n|%s' ")
-                .nth(1)
-                .unwrap_or("")
-                .split(" 2>/dev/null);")
-                .next()
-                .unwrap_or("");
-            let mut seen = String::from("\n");
-            for temp in quoted(args) {
-                if let Ok(m) = fs::metadata(self.at(&temp)) {
-                    seen += &format!("{temp}|{}\n", m.len());
+            let (own, rest) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+            let (words, rest) = rest.split_once(
+                r#"; do case "$z" in */*) d="${z%/*}/$p${z##*/}" ;; *) set -- "$@" "$d/$z" ;; esac; done; nl=$(printf '\nx'); nl=${nl%x}; s=$nl$(stat -c '%n|%s' "$@" 2>/dev/null)$nl; i="#,
+            )?;
+            let (first, rest) = rest.split_once("; for z in ")?;
+            let sizes = rest.strip_suffix(
+                r#"; do f="${1%/*/*}/${1##*/}"; case "$s" in *"$nl$1|$z$nl"*) if [ -e "$f" ] || [ -L "$f" ]; then echo "HAD:$i"; else mv "$1" "$f" && echo "OK:$i"; fi ;; esac; shift; i=$((i+1)); done; echo phone-backup-done"#,
+            )?;
+            let own = &quoted(own)[0];
+            let (mut folder, mut copies) = ((String::new(), String::new()), Vec::new());
+            for word in quoted(words) {
+                match word.rsplit_once('/') {
+                    Some((place, end)) => folder = (place.into(), format!("{place}/{own}{end}")),
+                    None => copies.push((
+                        self.at(&format!("{}/{word}", folder.1)),
+                        self.at(&format!("{}/{word}", folder.0)),
+                    )),
                 }
             }
-            seen += "\n";
+            let seen: Vec<Option<u64>> = copies
+                .iter()
+                .map(|(copy, _)| fs::metadata(copy).ok().map(|m| m.len()))
+                .collect();
             let mut out = String::new();
-            for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
-                // The pattern holds the copy and the size it must have; the body names its place.
-                let q = quoted(step);
-                let (temp, size, to) = (q[0].as_str(), q[1].as_str(), q[2].as_str());
-                let i = step
-                    .split("echo HAD:")
-                    .nth(1)
-                    .and_then(|n| n.split_whitespace().next())
-                    .unwrap();
-                if !seen.contains(&format!("\n{temp}|{size}\n")) {
+            for (n, ((copy, to), size)) in copies.iter().zip(sizes.split(' ')).enumerate() {
+                let i = first.parse::<usize>().unwrap() + n;
+                if seen[n].map(|n| n.to_string()).as_deref() != Some(size) {
                     continue;
                 }
-                if self.at(to).symlink_metadata().is_ok() {
+                if to.symlink_metadata().is_ok() {
                     out += &format!("HAD:{i}\n");
                 } else {
                     cut_here();
-                    fs::rename(self.at(temp), self.at(to)).unwrap();
+                    fs::rename(copy, to).unwrap();
                     out += &format!("OK:{i}\n");
                 }
             }
-            for step in line.split("; rm -rf ").skip(1) {
-                cut_here();
-                let _ = fs::remove_dir_all(self.at(&quoted(step)[0]));
-            }
-            out + DONE + "\n"
+            Some(out + DONE + "\n")
         }
 
-        /// Does one step of a clean-up line and returns what it prints.
-        fn step(&self, step: &str) -> String {
-            let quoted: Vec<&str> = step.split('\'').skip(1).step_by(2).collect();
-            if step.starts_with("rm -rf ") {
-                cut_here();
-                let _ = fs::remove_dir_all(self.at(quoted[0]));
-                String::new()
-            } else if step.starts_with("[ -e ") {
-                let there = self.at(quoted[0]).exists();
-                if there {
-                    format!("{}\n", quoted[0])
-                } else {
-                    String::new()
+        /// Does a line about the restore's own folders as the phone's shell does: makes them and
+        /// prints each one not there then, or removes them and prints each one still there. None
+        /// for any other line.
+        fn folders_line(&self, line: &str) -> Option<String> {
+            let quoted = |text: &str| -> Vec<String> {
+                let parts = text.split('\'').skip(1).step_by(2);
+                parts.map(str::to_string).collect()
+            };
+            let (own, rest) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+            let (words, what) =
+                rest.split_once(r#"; do set -- "$@" "${z%/*}/$p${z##*/}"; done; "#)?;
+            let own = &quoted(own)[0];
+            let folders = quoted(words).into_iter().map(|word| {
+                let (place, end) = word.rsplit_once('/').unwrap();
+                format!("{place}/{own}{end}")
+            });
+            let folders: Vec<String> = folders.collect();
+            let named: Vec<&String> = match what.strip_suffix("; echo phone-backup-done")? {
+                r#"mkdir -p "$@"; for d; do [ -d "$d" ] || echo "$d"; done"# => {
+                    self.put(LATE.0, LATE.1);
+                    for folder in &folders {
+                        cut_here();
+                        fs::create_dir_all(self.at(folder)).unwrap();
+                    }
+                    folders.iter().filter(|d| !self.at(d).is_dir()).collect()
                 }
-            } else {
-                format!("{}\n", step.strip_prefix("echo ").unwrap())
-            }
+                r#"rm -rf "$@"; for d; do [ -e "$d" ] && echo "$d"; done"# => {
+                    for folder in &folders {
+                        cut_here();
+                        let _ = fs::remove_dir_all(self.at(folder));
+                    }
+                    folders.iter().filter(|d| self.at(d).exists()).collect()
+                }
+                _ => return None,
+            };
+            let named: String = named.into_iter().map(|d| format!("{d}\n")).collect();
+            Some(named + DONE + "\n")
         }
     }
 
@@ -805,24 +848,15 @@ mod tests {
             let quoted = || line.split('\'').skip(1).step_by(2);
             let lines = |of: Vec<String>, end: &str| of.concat() + end + "\n";
             Ok(if line == STORAGES {
-                "emulated\n__pb_end=0\n".into()
-            } else if line.starts_with("nl=$(printf ") {
-                self.publish_line(line)
+                format!("emulated\n{CARD}\n__pb_end=0\n")
+            } else if line.starts_with("p=") {
+                let folders = self.folders_line(line);
+                folders.or_else(|| self.publish_line(line)).expect(line)
             } else if line.starts_with("find ") {
                 let files = self.files().into_iter().map(|(path, _)| path + "\n");
                 lines(files.collect(), "__pb_end=0")
             } else if line.starts_with("stat -f ") {
                 "1000000 4096\n".into()
-            } else if line.starts_with("mkdir -p ") {
-                self.put(LATE.0, LATE.1);
-                for dir in quoted() {
-                    cut_here();
-                    fs::create_dir_all(self.at(dir)).unwrap();
-                }
-                lines(Vec::new(), DONE)
-            } else if line.starts_with("for d in ") {
-                let missing = quoted().filter(|d| !self.at(d).is_dir());
-                lines(missing.map(|d| format!("{d}\n")).collect(), CHECKED)
             } else if line.starts_with("for f in ") {
                 let there = quoted().filter(|f| self.at(f).exists());
                 lines(there.map(|f| format!("Y {f}\n")).collect(), CHECKED)
@@ -830,9 +864,7 @@ mod tests {
                 // No Android version and no sizes: both only change the words at the end.
                 lines(Vec::new(), DONE)
             } else {
-                assert!(line.starts_with("[ ") || line.starts_with("rm "), "{line}");
-                let steps = line.replace("; }; }", "");
-                steps.split("; ").map(|step| self.step(step)).collect()
+                panic!("a line this phone does not know: {line}")
             })
         }
 
@@ -864,12 +896,21 @@ mod tests {
     /// The last line of the answers to the restore's checks of files and folders.
     const CHECKED: &str = "phone-backup-checked";
 
-    /// The files of the backup the kill test restores, in three folders: so in three batches.
-    const SAVED: [(&str, &str); 4] = [
-        ("DCIM/a.jpg", "photo a"),
-        ("DCIM/b.jpg", "photo b"),
-        ("Music/c.mp3", "song c"),
-        ("Notes/d.txt", "note d"),
+    /// The phone's SD card.
+    const CARD: &str = "1A2B-3C4D";
+
+    /// The files of the backup the kill test restores, as their path in the backup, on the phone
+    /// and their text: those of two folders of the phone in one batch, and the SD card's in
+    /// another.
+    const SAVED: [(&str, &str, &str); 4] = [
+        ("files/DCIM/a.jpg", "/sdcard/DCIM/a.jpg", "photo a"),
+        ("files/DCIM/b.jpg", "/sdcard/DCIM/b.jpg", "photo b"),
+        ("files/Music/c.mp3", "/sdcard/Music/c.mp3", "song c"),
+        (
+            "sdcard_1A2B-3C4D/Notes/d.txt",
+            "/storage/1A2B-3C4D/Notes/d.txt",
+            "note d",
+        ),
     ];
 
     /// A file the phone has under the name of one in the backup. No restore may replace it.
@@ -877,21 +918,22 @@ mod tests {
 
     /// Such a file too, but saved by another app once the restore has listed the phone's files: its
     /// batch is never sent, so the folder made for it stays until the restore ends.
-    const LATE: (&str, &str) = ("/sdcard/Notes/d.txt", "another note");
+    const LATE: (&str, &str) = ("/storage/1A2B-3C4D/Notes/d.txt", "another note");
 
     /// Phones MINE and OTHER and a backup to restore, all in one folder. An earlier restore to
     /// MINE was cut short, and with `other_waits` one to OTHER too: the backup lists their folders.
     fn phones_and_backup(other_waits: bool) -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let backup = dir.path().join("backup");
-        for (path, text) in SAVED {
-            let at = backup.join("files").join(path);
+        for (path, _, text) in SAVED {
+            let at = backup.join(path);
             fs::create_dir_all(at.parent().unwrap()).unwrap();
             fs::write(at, text).unwrap();
         }
         for (id, waits) in [("MINE", true), ("OTHER", other_waits)] {
             let phone = DiskPhone::new(dir.path(), id);
             phone.put(ON_PHONE.0, ON_PHONE.1);
+            fs::create_dir_all(phone.at(&format!("/storage/{CARD}"))).unwrap();
             if waits {
                 let left = temp_folders(&["/sdcard/DCIM"]);
                 phone.put(&format!("{}/a.jpg", left[0]), "pho");
@@ -925,8 +967,8 @@ mod tests {
                 "{at}"
             );
             for (path, text) in files {
-                let saved = SAVED.map(|(p, text)| (format!("/sdcard/{p}"), text));
-                let theirs = [ON_PHONE, LATE].map(|(p, text)| (p.to_string(), text));
+                let saved = SAVED.map(|(_, p, text)| (p, text));
+                let theirs = [ON_PHONE, LATE];
                 let want = theirs.into_iter().chain(saved).find(|(p, _)| *p == path);
                 assert_eq!(want.map(|w| w.1), Some(text.as_str()), "{at}: {path}");
             }
@@ -938,7 +980,7 @@ mod tests {
         let phone = DiskPhone::new(dir, id);
         assert_eq!(phone.temps(), Vec::<String>::new(), "{at}: {id}");
         let paths: Vec<String> = phone.files().into_iter().map(|(path, _)| path).collect();
-        assert_eq!(paths, SAVED.map(|(p, _)| format!("/sdcard/{p}")), "{at}");
+        assert_eq!(paths, SAVED.map(|(_, p, _)| p), "{at}");
         let listed = pending_lines(&dir.join("backup")).unwrap();
         assert!(listed.iter().all(|(of, _)| of != id), "{at}: {listed:?}");
     }
@@ -953,24 +995,28 @@ mod tests {
             |dir| assert_eq!(restore_to("MINE", dir).unwrap().1, 0),
         );
         let sweep = |other_waits: bool, next: &[&'static str]| {
-            let steps = (0..).find(|&n| {
-                let dir = phones_and_backup(other_waits);
-                let dir = dir.path();
-                let killed = app.run(n, dir);
-                let at = format!("killed at step {n}, other_waits {other_waits}, then {next:?}");
-                assert_nothing_lost(dir, &at);
-                for id in next {
-                    restore_to(id, dir).unwrap_or_else(|e| panic!("{at}: {e}"));
+            app.each_step(
+                None,
+                16, // more than 15 steps, checked below
+                |_| phones_and_backup(other_waits),
+                |dir| dir.path(),
+                |n, dir, killed| {
+                    let dir = dir.path();
+                    let at =
+                        format!("killed at step {n}, other_waits {other_waits}, then {next:?}");
                     assert_nothing_lost(dir, &at);
-                    assert_restored(dir, id, &at);
-                }
-                let left = pending_lines(&dir.join("backup")).unwrap();
-                let waits = other_waits && !next.contains(&"OTHER");
-                assert_eq!(left.len(), usize::from(waits), "{at}: {left:?}");
-                assert_eq!(pending_list(&dir.join("backup")).exists(), waits, "{at}");
-                !killed
-            });
-            steps.unwrap()
+                    for id in next {
+                        restore_to(id, dir).unwrap_or_else(|e| panic!("{at}: {e}"));
+                        assert_nothing_lost(dir, &at);
+                        assert_restored(dir, id, &at);
+                    }
+                    let left = pending_lines(&dir.join("backup")).unwrap();
+                    let waits = other_waits && !next.contains(&"OTHER");
+                    assert_eq!(left.len(), usize::from(waits), "{at}: {left:?}");
+                    assert_eq!(pending_list(&dir.join("backup")).exists(), waits, "{at}");
+                    killed
+                },
+            )
         };
         let cases = [false, true].into_iter().flat_map(|waits| {
             [["MINE"].as_slice(), &["OTHER", "MINE"]].map(move |next| (waits, next))
@@ -1000,107 +1046,64 @@ mod tests {
         assert!(disk::is_staging(PENDING));
     }
 
-    /// The one shell line `publish` sends for `steps`.
-    fn line_of(steps: &[Step]) -> String {
-        let mut lines = publish_lines(steps, DONE);
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        lines.remove(0).1
+    /// A copy at `at` of `size` bytes, as the restore pushes one.
+    fn copy(at: impl Into<String>, size: u64) -> Copy {
+        Copy {
+            at: at.into(),
+            size,
+        }
     }
 
     /// A temp path of the shape the restore pushes into: a temp folder beside the files, the
     /// file's own name inside.
-    fn temp_of(name: &str) -> String {
-        format!("/sdcard/DCIM/.phone-backup-restore-1-2-0.part/{name}")
+    fn temp_of(n: usize, name: &str) -> String {
+        format!("/sdcard/DCIM/{n}/.phone-backup-restore-1-2-{n}.part/{name}")
     }
 
     #[test]
-    fn one_stat_a_line_names_every_copy_on_it() {
-        // Long names, like the 150 a real phone's checklist restores, so the steps need many
+    fn a_publish_line_spells_each_folder_and_each_file_once() {
+        // Long names, like the 150 a real phone's checklist restores, so the copies need many
         // lines: each still starts one stat of the copies on it, and ends with the done marker.
-        let steps: Vec<Step> = (0..100)
+        let long = "a fairly long name ".repeat(5);
+        let copies: Vec<Copy> = (0..100)
             .map(|i| {
-                let name = format!("{i:03} {}.txt", "a fairly long name ".repeat(5).trim_end());
-                publish_step(
-                    i,
-                    &temp_of(&name),
-                    &format!("/sdcard/DCIM/{name}"),
+                copy(
+                    temp_of(i / 7, &format!("{i:03} {long}.txt")),
                     100 + i as u64,
                 )
             })
             .collect();
 
-        let lines = publish_lines(&steps, DONE);
+        let lines = fitting(copies.len(), |r| publish_line(&copies[r.clone()], r.start));
 
         assert!(lines.len() > 1, "the test needs several lines");
-        let mut named = HashSet::new();
+        let mut next = 0;
         for (range, line) in &lines {
+            assert_eq!(range.start, next);
+            next = range.end;
             assert!(line.len() <= LINE, "{} bytes: {line}", line.len());
             assert!(line.ends_with(&format!("; echo {DONE}")), "{line}");
             assert_eq!(line.matches("stat -c ").count(), 1, "{line}");
-            assert_eq!(line.matches("case \"$nl$s$nl\" in ").count(), range.len());
-            let temps: Vec<String> = range
-                .clone()
-                .map(|i| {
-                    let name = format!("{i:03} {}.txt", "a fairly long name ".repeat(5).trim_end());
-                    sh_quote(&temp_of(&name))
-                })
-                .collect();
-            let (_, after) = line.split_once("s=$(stat -c '%n|%s' ").unwrap();
-            let (args, _) = after.split_once(" 2>/dev/null); ").unwrap();
-            assert_eq!(args, temps.join(" "), "{line}");
-            named.extend(range.clone());
+            assert_eq!(line.matches(TEMP).count(), 1, "{line}");
+            assert!(line.contains(&format!("; i={}; ", range.start)), "{line}");
+            for i in range.clone() {
+                assert_eq!(line.matches(&format!("'{i:03} ")).count(), 1, "{line}");
+            }
+            let folders = (range.start / 7..=(range.end - 1) / 7).count();
+            assert_eq!(line.matches("'/sdcard/DCIM/").count(), folders, "{line}");
         }
-        assert_eq!(named, (0..steps.len()).collect());
+        assert_eq!(next, copies.len());
     }
 
     #[test]
-    fn a_line_of_only_a_removal_asks_for_no_size() {
-        let line = line_of(&[Step::from("rm -rf '/sdcard/DCIM/x.part'".to_string())]);
+    fn a_copy_too_long_for_a_line_goes_alone() {
+        let long = "a".repeat(LINE);
+        let copies = ["a", &long, "b", "c"].map(|name| copy(temp_of(0, name), 1));
 
-        assert_eq!(line, "rm -rf '/sdcard/DCIM/x.part'; echo phone-backup-done");
-        let lines = publish_lines(
-            &[
-                publish_step(0, &temp_of("a.jpg"), "/sdcard/DCIM/a.jpg", 8),
-                Step::from("rm -rf '/sdcard/DCIM/x.part'".to_string()),
-            ],
-            DONE,
-        );
-        // Both fit on one line: the removal is not a copy, so the one stat names only a.jpg.
-        assert_eq!(lines.len(), 1, "{lines:?}");
-        let (_, after) = lines[0].1.split_once("s=$(stat -c '%n|%s' ").unwrap();
-        let (args, _) = after.split_once(" 2>/dev/null); ").unwrap();
-        assert_eq!(args, sh_quote(&temp_of("a.jpg")));
-        assert!(
-            lines[0]
-                .1
-                .ends_with(&format!("rm -rf '/sdcard/DCIM/x.part'; echo {DONE}"))
-        );
-    }
+        let lines = fitting(copies.len(), |r| publish_line(&copies[r.clone()], r.start));
 
-    #[test]
-    fn a_copy_name_with_shell_characters_is_matched_exactly() {
-        let name = "a'b c*d?e[f]|g$h\"i; j";
-        let temp = temp_of(name);
-        let step = publish_step(7, &temp, &format!("/sdcard/DCIM/{name}"), 42);
-
-        let line = line_of(&[step]);
-
-        // The copy and its size are single-quoted in the pattern and the case's `|` is quoted
-        // too, so no glob, quote or `|` in a name is the shell's own.
-        let pattern = format!("*\"$nl\"{}\"|\"'42'\"$nl\"*", sh_quote(&temp));
-        assert!(
-            line.contains(&format!("case \"$nl$s$nl\" in {pattern}) ")),
-            "{line}"
-        );
-        assert!(
-            line.contains(&format!(
-                "mv {} {}",
-                sh_quote(&temp),
-                sh_quote(&format!("/sdcard/DCIM/{name}"))
-            )),
-            "{line}"
-        );
-        assert!(line.ends_with(&format!("; echo {DONE}")), "{line}");
+        let ranges: Vec<Range<usize>> = lines.into_iter().map(|(range, _)| range).collect();
+        assert_eq!(ranges, [0..1, 1..2, 2..4]);
     }
 
     #[cfg(unix)]
@@ -1114,6 +1117,39 @@ mod tests {
         String::from_utf8_lossy(&out.stdout).into_owned()
     }
 
+    /// Whatever the names hold, the shell reads back the very paths the line was made for.
+    #[cfg(unix)]
+    #[test]
+    fn the_shell_reads_back_every_copys_path() {
+        let names = [
+            "a'b c*d?e[f]|g$h\"i; j",
+            "-n",
+            "`id`",
+            "$(id)",
+            "*",
+            " a  b ",
+            "~",
+            "#x",
+            ".hid",
+            "..two",
+            "%s|1",
+            "3:4 é日本.jpg",
+        ];
+        let folders = ["Music", "music", "it's $HOME", "-n", "a b/*", "é"];
+        let dirs: Vec<String> = folders.iter().map(|f| format!("/sdcard/{f}")).collect();
+        let temps = temp_folders(&dirs.iter().map(String::as_str).collect::<Vec<_>>());
+        let at: Vec<String> = temps
+            .iter()
+            .flat_map(|temp| names.iter().map(move |name| format!("{temp}/{name}")))
+            .collect();
+        let at: Vec<&str> = at.iter().map(String::as_str).collect();
+
+        for some in [&at[..], &at[5..6], &at[11..13], &at[..1]] {
+            let line = format!(r#"{}for c; do printf '%s\n' "$c"; done"#, copies_head(some));
+            assert_eq!(run(&line, Path::new("/")), some.join("\n") + "\n");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn publish_step_never_moves_over_a_link_that_leads_nowhere() {
@@ -1124,43 +1160,11 @@ mod tests {
         std::os::unix::fs::symlink(at("gone.jpg"), at("a.jpg")).unwrap();
         let temp = format!("{}/t/a.jpg", dir.path().display());
 
-        let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
-            dir.path(),
-        );
+        let said = run(&publish_line(&[copy(temp, 8)], 0), dir.path());
 
         assert_eq!(said, "HAD:0\nphone-backup-done\n");
         assert!(fs::symlink_metadata(at("a.jpg")).unwrap().is_symlink());
         assert!(at("t/a.jpg").exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn publish_step_moves_a_whole_copy_into_a_free_place() {
-        let dir = tempfile::tempdir().unwrap();
-        let at = |name: &str| dir.path().join(name);
-        fs::create_dir(at("t")).unwrap();
-        fs::write(at("t/a.jpg"), "restored").unwrap();
-        let temp = format!("{}/t/a.jpg", dir.path().display());
-
-        let said = run(
-            &line_of(&[publish_step(
-                3,
-                &temp,
-                &at("a.jpg").display().to_string(),
-                8,
-            )]),
-            dir.path(),
-        );
-
-        assert_eq!(said, "OK:3\nphone-backup-done\n");
-        assert_eq!(fs::read_to_string(at("a.jpg")).unwrap(), "restored");
-        assert!(!at("t/a.jpg").exists());
     }
 
     /// One line checks every copy against its own size and its own place: a wrong size and a
@@ -1178,21 +1182,16 @@ mod tests {
         fs::write(at("t/later"), "restored").unwrap();
         fs::write(at("taken"), "made by another app").unwrap();
         let temp = |name: &str| format!("{}/t/{name}", dir.path().display());
-        let to = |name: &str| at(name).display().to_string();
 
+        let copies = ["whole", "short", "taken", "missing", "later"];
         let said = run(
-            &line_of(&[
-                publish_step(0, &temp("whole"), &to("whole"), 8),
-                publish_step(1, &temp("short"), &to("short"), 8),
-                publish_step(2, &temp("taken"), &to("taken"), 8),
-                publish_step(3, &temp("missing"), &to("missing"), 8),
-                publish_step(4, &temp("later"), &to("later"), 8),
-            ]),
+            &publish_line(&copies.map(|name| copy(temp(name), 8)), 3),
             dir.path(),
         );
 
-        assert_eq!(said, "OK:0\nHAD:2\nOK:4\nphone-backup-done\n");
+        assert_eq!(said, "OK:3\nHAD:5\nOK:7\nphone-backup-done\n");
         assert_eq!(fs::read_to_string(at("whole")).unwrap(), "restored");
+        assert!(!at("t/whole").exists());
         assert!(!at("short").exists());
         assert!(at("t/short").exists());
         assert_eq!(
@@ -1202,6 +1201,41 @@ mod tests {
         assert!(at("t/taken").exists());
         assert!(!at("missing").exists());
         assert_eq!(fs::read_to_string(at("later")).unwrap(), "restored");
+    }
+
+    /// Files of one name in several folders, with names the shell could take for its own, each
+    /// reach their own place.
+    #[cfg(unix)]
+    #[test]
+    fn one_line_moves_each_folders_copies_to_that_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let names = ["a.jpg", "a'b c$d[e]; (f)&g", "-n", "$(id)", "`id`", "..two"];
+        let folders = ["Music", "it's $HOME", "[a-z]", "-n"];
+        let mut copies = Vec::new();
+        for folder in folders {
+            let temp = dir.path().join(folder).join("t");
+            fs::create_dir_all(&temp).unwrap();
+            for name in names {
+                let text = format!("{folder} {name}");
+                fs::write(temp.join(name), &text).unwrap();
+                copies.push(copy(
+                    format!("{}/{name}", temp.display()),
+                    text.len() as u64,
+                ));
+            }
+        }
+
+        let said = run(&publish_line(&copies, 0), dir.path());
+        let mut got = Published::default();
+        published(&said, 0..copies.len(), &mut got);
+
+        assert_eq!(got.moved, (0..copies.len()).collect(), "{said}");
+        for folder in folders {
+            for name in names {
+                let at = dir.path().join(folder).join(name);
+                assert_eq!(fs::read_to_string(at).unwrap(), format!("{folder} {name}"));
+            }
+        }
     }
 
     /// A copy name holding a glob character matches only itself: a copy the line did not name
@@ -1215,19 +1249,52 @@ mod tests {
         fs::write(at("t/xZy.jpg"), "restored").unwrap();
         let temp = |name: &str| format!("{}/t/{name}", dir.path().display());
 
-        let said = run(
-            &line_of(&[publish_step(
-                0,
-                &temp("x*y.jpg"),
-                &at("xZy.jpg").display().to_string(),
-                8,
-            )]),
-            dir.path(),
-        );
+        let said = run(&publish_line(&[copy(temp("x*y.jpg"), 8)], 0), dir.path());
 
         assert_eq!(said, "phone-backup-done\n");
         assert!(at("t/xZy.jpg").exists());
-        assert!(!at("xZy.jpg").exists());
+        assert!(!at("xZy.jpg").exists() && !at("x*y.jpg").exists());
+    }
+
+    /// Each folder is made with the folders it is in, one that cannot be is named, and removing
+    /// them names each one still there.
+    #[cfg(unix)]
+    #[test]
+    fn folders_are_made_and_removed_in_one_line_that_names_what_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("file"), "").unwrap();
+        let place = |name: &str| format!("{}/{name}", dir.path().display());
+        let places = ["a b/c", "it's $HOME", "file", "last"].map(place);
+        let mut folders = temp_folders(&places.each_ref().map(String::as_str));
+        let shell = |line: &str| run(line, dir.path());
+
+        let (not_made, unanswered) = on_folders(&folders, MAKE, shell);
+
+        assert_eq!(not_made, [folders[2].clone()]);
+        assert!(unanswered.is_empty());
+        for folder in [&folders[0], &folders[1], &folders[3]] {
+            assert!(Path::new(folder).is_dir(), "{folder}");
+            fs::write(Path::new(folder).join("half"), "a").unwrap();
+        }
+        // `rm` refuses to remove a folder under this name.
+        folders[1] += "/.";
+        let (left, unanswered) = on_folders(&folders, REMOVE, shell);
+        assert_eq!(left, [folders[1].clone()]);
+        assert!(unanswered.is_empty());
+        assert!(!Path::new(&folders[0]).exists() && !Path::new(&folders[3]).exists());
+        assert!(dir.path().join("a b/c").is_dir());
+    }
+
+    #[test]
+    fn a_folder_check_names_the_missing_folders_unless_cut_off() {
+        let folders = temp_folders(&["/storage/1234-AB/Music", "/sdcard/Music"]);
+        let said = format!("{}\r\n{DONE}\r\n", folders[0]);
+
+        let whole = on_folders(&folders, MAKE, |_| said.clone());
+        let cut = on_folders(&folders, MAKE, |_| format!("{}\n", folders[0]));
+
+        assert_eq!(whole, (vec![folders[0].clone()], Vec::new()));
+        assert_eq!(cut, (Vec::new(), folders));
     }
 
     #[test]
@@ -1255,19 +1322,27 @@ mod tests {
     fn clean_up_names_only_the_restores_own_folder() {
         let folders = temp_folders(&["/sdcard/DCIM", "/sdcard/Music"]);
 
-        let lines = clean_up_lines(&folders);
+        let line = std::cell::RefCell::new(String::new());
+        on_folders(&folders, REMOVE, |l| {
+            assert!(line.replace(l.to_string()).is_empty(), "one line: {l}");
+            String::new()
+        });
 
-        let named: Vec<String> = lines
-            .iter()
-            .flat_map(|(_, l)| l.split("rm -rf ").skip(1))
-            .map(|s| s.split(';').next().unwrap().trim_matches('\'').to_string())
+        // One `rm`, for the folders in the shell's own list; every word of the list has the start
+        // of a restore's own folder put before its last part.
+        let line = line.into_inner();
+        assert_eq!(line.matches("rm ").count(), 1, "{line}");
+        assert!(line.contains("; rm -rf \"$@\"; "), "{line}");
+        let (start, rest) = line.split_once("; set --; for z in ").unwrap();
+        let start = start.strip_prefix("p='").unwrap().trim_end_matches('\'');
+        assert!(start.starts_with(TEMP), "{line}");
+        let (words, _) = rest.split_once("; do ").unwrap();
+        let named: Vec<String> = words
+            .split(' ')
+            .map(|w| w.trim_matches('\'').rsplit_once('/').unwrap())
+            .map(|(place, end)| format!("{place}/{start}{end}"))
             .collect();
         assert_eq!(named, folders);
-        assert!(
-            named
-                .iter()
-                .all(|d| d.rsplit('/').next().unwrap().starts_with(TEMP))
-        );
     }
 
     #[test]

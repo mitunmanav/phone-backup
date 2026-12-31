@@ -39,7 +39,9 @@ fi
 
 # Fails here rather than build an app without its helper.
 export PB_REQUIRE_HELPER=1
-if ! (cd "$root" && cargo build --release); then
+# Local build only: skip whole-program optimization so a rebuild takes seconds, not minutes.
+# Release packaging builds separately with Cargo.toml's full LTO.
+if ! (cd "$root" && CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 cargo build --release); then
   echo 'Phone Backup did not build.' >&2
   exit 1
 fi

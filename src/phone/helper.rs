@@ -24,6 +24,7 @@ use crate::phone::adb::{
 };
 use crate::phone::conn::{Conn, Failure, LOOK, MAX_ITEMS, PROTO, Wire};
 use serde_json::Value;
+use sha2::Digest;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs;
@@ -937,6 +938,19 @@ impl Helper {
         list_all(&mut conn, kind)
     }
 
+    /// The bytes of picture message part `part`: all of them and as the helper read them, by their
+    /// number and SHA-256, or why they are not. A helper that did not answer is not asked for anything
+    /// again, so a backup does not wait for it at every part.
+    pub(crate) fn part(&self, part: u64) -> Result<Vec<u8>, Failure> {
+        let mut conn = self.conn.borrow_mut();
+        conn.timeout(60);
+        let got = read_part(&mut conn, part);
+        if got == Err(Failure::Lost) {
+            conn.broken = true;
+        }
+        got
+    }
+
     /// Adds one batch of items of `kind` (see `batches`) to the phone. Returns how many were
     /// added and how many failed, as the helper counts them.
     pub fn insert(&self, kind: &str, items: &[&Value]) -> Result<(usize, usize), Failure> {
@@ -1245,6 +1259,86 @@ fn list_all<W: Write, R: Wire>(conn: &mut Conn<W, R>, kind: &str) -> Result<Vec<
             Some(item) => items.push(item.take()),
             None => return Err(Failure::Lost),
         }
+    }
+}
+
+/// The most bytes taken of one picture message part: many times what a phone company lets
+/// through, and still a bound on memory if the helper never sends the end line.
+const MAX_PART: usize = 256 << 20;
+/// Why a part that came to its end is not kept: it is not what the helper read.
+const DAMAGED: &str = "damaged";
+
+fn read_part<W: Write, R: Wire>(conn: &mut Conn<W, R>, part: u64) -> Result<Vec<u8>, Failure> {
+    let id = next_id("part");
+    if (conn.stopped)() {
+        return Err(Failure::Stopped);
+    }
+    conn.send(&format!(
+        r#"{{"id":"{id}","op":"read_part","part":{part}}}"#
+    ))?;
+    let mut bytes = Vec::new();
+    let mut until = deadline(conn.wait);
+    loop {
+        let answer = conn.next(until, true)?;
+        if field(&answer, "id") != id.as_str() {
+            continue;
+        }
+        until = deadline(conn.wait);
+        if field(&answer, "ok") == false {
+            return Err(Failure::from_code(
+                field(&answer, "error").as_str().unwrap_or(""),
+            ));
+        }
+        if field(&answer, "end") == true {
+            let whole = field(&answer, "size") == bytes.len()
+                && field(&answer, "sha256") == hex(&sha2::Sha256::digest(&bytes)).as_str();
+            return match whole {
+                true => Ok(bytes),
+                false => Err(Failure::Failed(DAMAGED.into())),
+            };
+        }
+        let data = field(&answer, "data").as_str().ok_or(Failure::Lost)?;
+        add_base64(data, &mut bytes).ok_or(Failure::Lost)?;
+        if bytes.len() > MAX_PART {
+            return Err(Failure::Lost);
+        }
+    }
+}
+
+/// Adds the bytes of Base64 `text`, padded as the helper writes it, to `out`; None when it is not
+/// such text.
+fn add_base64(text: &str, out: &mut Vec<u8>) -> Option<()> {
+    let text = text.as_bytes();
+    if !text.len().is_multiple_of(4) {
+        return None;
+    }
+    let full = text.strip_suffix(b"=").unwrap_or(text);
+    let full = full.strip_suffix(b"=").unwrap_or(full);
+    out.reserve(full.len());
+    for four in full.chunks(4) {
+        let mut bits = 0u32;
+        for &letter in four {
+            bits = bits << 6 | u32::from(base64_value(letter)?);
+        }
+        // Four letters are three bytes, three are two and two are one.
+        let given = u32::try_from(four.len()).ok()?;
+        let [_, bytes @ ..] = bits
+            .checked_shl(6u32.checked_mul(4u32.checked_sub(given)?)?)?
+            .to_be_bytes();
+        out.extend(bytes.get(..four.len().checked_sub(1).filter(|n| *n > 0)?)?);
+    }
+    Some(())
+}
+
+/// The six bits a Base64 letter stands for.
+fn base64_value(letter: u8) -> Option<u8> {
+    match letter {
+        b'A'..=b'Z' => letter.checked_sub(b'A'),
+        b'a'..=b'z' => letter.checked_sub(b'a')?.checked_add(26),
+        b'0'..=b'9' => letter.checked_sub(b'0')?.checked_add(52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
     }
 }
 
@@ -1575,6 +1669,91 @@ mod tests {
         let mut said = String::new();
         BufReader::new(phone).read_line(&mut said).unwrap();
         assert!(said.contains(r#""op":"bye""#), "{said}");
+    }
+
+    fn part_from(sent: &str) -> Result<Vec<u8>, Failure> {
+        read_part(&mut fake(&[sent]), 7)
+    }
+
+    /// The first bytes of a picture, as the helper sends them: in two lines, with no end line.
+    const PICTURE: [u8; 5] = [0xff, 0xd8, 0xff, 0xe0, 0];
+    const PICTURE_LINES: &str =
+        "{\"id\":\"@ID\",\"data\":\"/9j/\"}\n{\"id\":\"@ID\",\"data\":\"4AA=\"}\n";
+
+    fn picture_end(size: usize, of: &[u8]) -> String {
+        let sum = hex(&sha2::Sha256::digest(of));
+        format!("{{\"id\":\"@ID\",\"end\":true,\"size\":{size},\"sha256\":\"{sum}\"}}\n")
+    }
+
+    #[test]
+    fn a_picture_arrives_byte_for_byte() {
+        let whole = format!("{PICTURE_LINES}{}", picture_end(5, &PICTURE));
+        assert_eq!(part_from(&whole), Ok(PICTURE.to_vec()));
+        assert_eq!(part_from(&picture_end(0, &[])), Ok(Vec::new()));
+    }
+
+    #[test]
+    fn a_picture_that_is_not_what_the_helper_read_is_refused() {
+        for end in [picture_end(6, &PICTURE), picture_end(5, b"other")] {
+            assert_eq!(
+                part_from(&format!("{PICTURE_LINES}{end}")),
+                Err(Failure::Failed(DAMAGED.into())),
+                "{end}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_picture_with_no_end_or_other_than_base64_is_lost() {
+        for sent in [
+            PICTURE_LINES.to_string(),
+            "{\"id\":\"@ID\",\"data\":\"/9j\"}\n".to_string(),
+            "{\"id\":\"@ID\",\"data\":\"/9j=4AA=\"}\n".to_string(),
+            "{\"id\":\"@ID\",\"ok\":true}\n".to_string(),
+        ] {
+            assert_eq!(part_from(&sent), Err(Failure::Lost), "{sent}");
+        }
+    }
+
+    #[test]
+    fn a_helper_that_does_not_answer_for_a_picture_is_not_asked_again() {
+        // An answer that is none stands in for a silent helper, which the test would wait for.
+        let wrong = "{\"id\":\"@ID\",\"ok\":true}\n".to_string();
+        let whole = format!("{PICTURE_LINES}{}", picture_end(5, &PICTURE));
+        let port = fake_port(vec![wrong, whole]);
+        let conn = Conn::new(TcpStream::connect(("127.0.0.1", port)).unwrap()).unwrap();
+        let helper = helper_on(conn);
+
+        assert_eq!(helper.part(7), Err(Failure::Lost));
+        assert_eq!(helper.part(8), Err(Failure::Lost));
+    }
+
+    #[test]
+    fn a_picture_that_fails_part_way_says_why() {
+        let failed =
+            format!("{PICTURE_LINES}{{\"id\":\"@ID\",\"ok\":false,\"error\":\"query_failed\"}}\n");
+        assert_eq!(
+            part_from(&failed),
+            Err(Failure::Failed("query_failed".into()))
+        );
+    }
+
+    #[test]
+    fn base64_of_every_length_is_read() {
+        for (text, bytes) in [
+            ("", &b""[..]),
+            ("/w==", b"\xff"),
+            ("+/8=", b"\xfb\xff"),
+            ("cGhv", b"pho"),
+            ("cGhvbmU=", b"phone"),
+        ] {
+            let mut out = Vec::new();
+            assert_eq!(add_base64(text, &mut out), Some(()), "{text}");
+            assert_eq!(out, bytes);
+        }
+        for bad in ["c", "cG", "cGh", "c===", "====", "cG hv", "cG-v"] {
+            assert_eq!(add_base64(bad, &mut Vec::new()), None, "{bad}");
+        }
     }
 
     #[test]

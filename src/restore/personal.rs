@@ -649,7 +649,8 @@ impl Attachments {
             let Some(local) = self.by_name.get(*name) else {
                 continue;
             };
-            match Scratch::pushable(local, name, 0, into.as_deref(), false) {
+            // Pictures in messages are small: each is copied to its end, also after Stop.
+            match Scratch::pushable(local, name, 0, into.as_deref(), false, &|| false) {
                 Ok((file, _)) => sending.push((name, file)),
                 Err(_) => self.unsent += 1,
             }

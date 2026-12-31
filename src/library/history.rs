@@ -4,9 +4,9 @@
 //! state is the latest folder with later runs' replaced copies swapped back in.
 
 use super::record::{Record, RecordOut, Want, parse_record, read_log_line};
-use crate::backup::{backup_rel, load_sums, rel, sha256};
+use crate::backup::{Disk, backup_rel, load_sums, normalize_sums, rel, sha256};
 use crate::disk::{
-    BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
+    self, BackupRel, BackupRoot, Staged, append_synced, copy_whole, delete, fold_case, link,
     no_link_below, rename_patiently, walk, write_whole,
 };
 use crate::password::{
@@ -288,13 +288,36 @@ pub(crate) fn run_dir(root: &Path, name: &str) -> Option<PathBuf> {
 /// crash or a power cut so still links each copy it kept to its version.
 fn read_run(name: String, dir: &Path) -> Run {
     let mut run = read_record(name, dir);
+    let any_case = disk::ignores_case(dir);
     let listed: HashSet<String> = run
         .replaced
         .iter()
         .map(|r| plain_rel(&r.path).to_string())
         .collect();
+    let mut listed_folded: HashMap<String, Vec<BackupRel>> = HashMap::new();
+    if any_case {
+        for r in &run.replaced {
+            if let Some(plain) = BackupRel::new(plain_rel(&r.path)) {
+                listed_folded
+                    .entry(fold_case(plain.as_str()))
+                    .or_default()
+                    .push(plain);
+            }
+        }
+    }
     for (path, size) in kept_in(dir) {
-        if !listed.contains(plain_rel(&path)) {
+        let plain = plain_rel(&path);
+        if listed.contains(plain) {
+            continue;
+        }
+        let already = any_case
+            && listed_folded.get(&fold_case(plain)).is_some_and(|list| {
+                BackupRel::new(plain).is_some_and(|a| {
+                    list.iter()
+                        .any(|b| crate::backup::same_file_or_gone(dir, &a, b))
+                })
+            });
+        if !already {
             run.replaced.push(Replaced {
                 path,
                 size,
@@ -466,6 +489,23 @@ pub struct AsOf {
     /// The SHA-256 the run recorded for each copy in `swap` that has one, by the copy's path in
     /// history without `.pbenc`.
     pub sums: HashMap<PathBuf, String>,
+    /// `skip` by folded name, only built on a drive that ignores letter case.
+    skip_folded: HashMap<String, Option<String>>,
+    /// `swap` by folded name, only built on a drive that ignores letter case.
+    swap_folded: HashMap<String, Option<(String, PathBuf)>>,
+}
+
+/// True when `path` and the recorded `name` are the same file on disk, or neither is on disk
+/// (a history-only path or a file since removed). A different real file at another case never
+/// matches.
+fn same_or_gone(root: &Path, path: &str, name: &str) -> bool {
+    let (Some(a), Some(b)) = (
+        BackupRel::new(plain_rel(path)),
+        BackupRel::new(plain_rel(name)),
+    ) else {
+        return false;
+    };
+    crate::backup::same_file_or_gone(root, &a, &b)
 }
 
 impl AsOf {
@@ -488,10 +528,23 @@ impl AsOf {
         if self.skip.contains(plain) {
             return None;
         }
-        match self.swap.get(plain) {
-            Some(old) => Some(stored(old).unwrap_or_else(|| old.clone())),
-            None => Some(root.at(&BackupRel::new(path)?)),
+        if let Some(old) = self.swap.get(plain) {
+            return Some(stored(old).unwrap_or_else(|| old.clone()));
         }
+        if disk::ignores_case(root) {
+            let folded = fold_case(plain);
+            if let Some(Some(recorded)) = self.skip_folded.get(&folded)
+                && same_or_gone(root, path, recorded)
+            {
+                return None;
+            }
+            if let Some(Some((recorded, old))) = self.swap_folded.get(&folded)
+                && same_or_gone(root, path, recorded)
+            {
+                return Some(stored(old).unwrap_or_else(|| old.clone()));
+            }
+        }
+        Some(root.at(&BackupRel::new(path)?))
     }
 }
 
@@ -505,31 +558,82 @@ pub fn as_of(root: &Path, name: &str) -> Result<AsOf, String> {
 fn as_of_in(root: &Path, runs: &[Run], name: &str) -> Option<AsOf> {
     let mut v = AsOf::default();
     let at = runs.iter().position(|r| r.name == name)?;
+    let fold = disk::ignores_case(root);
     // The first later run to touch a file decides: it replaced the copy this version had, or
-    // added a file this version did not have.
-    let mut decided: HashSet<&str> = HashSet::new();
+    // added a file this version did not have. On case-ignoring drives, a different-case entry is
+    // deduplicated only when the disk confirms it is an alias of the earlier entry (safe on
+    // case-sensitive FUSE).
+    let mut decided: HashSet<String> = HashSet::new();
+    let mut decided_folded: HashMap<String, Vec<String>> = HashMap::new();
+    let mut skipped: HashMap<String, Option<String>> = HashMap::new();
+    let mut swapped: HashMap<String, Option<(String, PathBuf)>> = HashMap::new();
+    let mut claim_decided = |plain: &str| -> bool {
+        if !decided.insert(plain.to_string()) {
+            return false;
+        }
+        if fold {
+            let folded = fold_case(plain);
+            let group = decided_folded.entry(folded).or_default();
+            if group.iter().any(|prev| same_or_gone(root, plain, prev)) {
+                return false;
+            }
+            group.push(plain.to_string());
+        }
+        true
+    };
     for later in &runs[at + 1..] {
         let Some(dir) = run_dir(root, &later.name) else {
             continue;
         };
         for r in &later.replaced {
             let plain = plain_rel(&r.path);
-            if decided.insert(plain) {
+            if claim_decided(plain) {
                 let copy = plain_path(&dir.at(&r.path));
                 if let Some(sum) = &r.sum {
                     v.sums.insert(copy.clone(), sum.clone());
                 }
-                v.swap.insert(plain.to_string(), copy);
+                v.swap.insert(plain.to_string(), copy.clone());
+                if fold {
+                    insert_folded(&mut swapped, fold_case(plain), plain.to_string(), copy);
+                }
             }
         }
         for (path, _) in &later.added {
             let plain = plain_rel(path);
-            if decided.insert(plain) {
+            if claim_decided(plain) {
                 v.skip.insert(plain.to_string());
+                if fold {
+                    insert_folded_skip(&mut skipped, fold_case(plain), plain.to_string());
+                }
             }
         }
     }
+    v.skip_folded = skipped;
+    v.swap_folded = swapped;
     Some(v)
+}
+
+fn insert_folded_skip(map: &mut HashMap<String, Option<String>>, folded: String, key: String) {
+    match map.get_mut(&folded) {
+        Some(slot) => *slot = None,
+        None => {
+            map.insert(folded, Some(key));
+        }
+    }
+}
+
+fn insert_folded(
+    map: &mut HashMap<String, Option<(String, PathBuf)>>,
+    folded: String,
+    key: String,
+    copy: PathBuf,
+) {
+    match map.get_mut(&folded) {
+        Some(slot) => *slot = None,
+        None => {
+            map.insert(folded, Some((key, copy)));
+        }
+    }
 }
 
 /// True when the record of run `name` was changed since this app signed it (see
@@ -790,27 +894,55 @@ pub struct Recorder {
     removed: RefCell<HashSet<BackupRel>>,
 }
 
+/// The folder name and start time of a new run: its local start time, with _2, _3… when that
+/// folder is already taken.
+fn new_run_name(root: &Path) -> (String, i64) {
+    let when = std::time::SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    let base = stamp_now();
+    let history = root.at(&BackupRel::fixed(HISTORY));
+    let mut name = base.clone();
+    let mut n = 1;
+    while BackupRel::new(&name).is_some_and(|n| history.at(&n).exists()) {
+        n += 1;
+        name = format!("{base}_{n}");
+    }
+    (name, when)
+}
+
 impl Recorder {
     /// Starts recording a run. Err when the backup's checksums cannot be read: the copies the
     /// run moves aside would be kept without their sums, and could never be checked. Err too
     /// when its older versions cannot be listed: the run would be numbered 1 again and sort
     /// before the runs it follows.
     pub(crate) fn start(root: &Path, how: &str) -> std::io::Result<Recorder> {
-        let when = std::time::SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map_or(0, |d| d.as_secs() as i64);
-        let base = stamp_now();
-        let history = root.at(&BackupRel::fixed(HISTORY));
-        let mut name = base.clone();
-        let mut n = 1;
-        while BackupRel::new(&name).is_some_and(|n| history.at(&n).exists()) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
+        let (name, when) = new_run_name(root);
         Recorder::with_name(root, how, name, when)
     }
 
+    /// [`Recorder::start`] with the backup's checksums already read, so they are not read and
+    /// parsed again.
+    pub(crate) fn start_with_sums(
+        root: &Path,
+        how: &str,
+        sums: BTreeMap<BackupRel, String>,
+    ) -> std::io::Result<Recorder> {
+        let (name, when) = new_run_name(root);
+        Recorder::with_name_sums(root, how, name, when, Some(sums))
+    }
+
     fn with_name(root: &Path, how: &str, name: String, when: i64) -> std::io::Result<Recorder> {
+        Recorder::with_name_sums(root, how, name, when, None)
+    }
+
+    fn with_name_sums(
+        root: &Path,
+        how: &str,
+        name: String,
+        when: i64,
+        sums: Option<BTreeMap<BackupRel, String>>,
+    ) -> std::io::Result<Recorder> {
         // A damaged record can hold the largest number there is: one more would not fit.
         let seq = read_runs_by(root, read_seq)?
             .iter()
@@ -834,7 +966,10 @@ impl Recorder {
                     format!("{name} cannot be the name of a version's folder"),
                 )
             })?,
-            sums: load_sums(root)?,
+            sums: match sums {
+                Some(sums) => sums,
+                None => load_sums(root)?,
+            },
             seal: lock.and_then(|l| Some((key_of(&l)?, l.scope))),
             run: RefCell::new(Run {
                 name,
@@ -858,6 +993,12 @@ impl Recorder {
     #[cfg(test)]
     pub(crate) fn named(root: &Path, name: &str, when: i64) -> Recorder {
         Recorder::with_name(root, "test", name.to_string(), when).unwrap()
+    }
+
+    /// Normalizes the sums it loaded before the backup folder was walked, so copies moved into
+    /// history record their sums under the spelling on disk.
+    pub(crate) fn normalize_sums(&mut self, root: &Path, disk: &Disk) {
+        normalize_sums(root, disk, &mut self.sums);
     }
 
     /// Keeps the copy at `path` in history before a new one is renamed over it. The copy stays
@@ -1649,6 +1790,25 @@ mod tests {
     }
 
     #[test]
+    fn a_recorder_started_with_sums_keeps_their_sums_for_replaced_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("files")).unwrap();
+        let a = root.join("files/a.txt");
+        fs::write(&a, "one").unwrap();
+        let sums = BTreeMap::from([(BackupRel::fixed("files/a.txt"), "abc".to_string())]);
+
+        // No checksum file is there: the recorder uses the sums it was given.
+        let rec = Recorder::start_with_sums(root, "USB or Wi-Fi", sums).unwrap();
+        rec.keep_old(&a).unwrap();
+        rec.finish();
+
+        let run = runs(root);
+        assert_eq!(run.len(), 1);
+        assert_eq!(run[0].replaced[0].sum.as_deref(), Some("abc"));
+    }
+
+    #[test]
     fn reads_any_version() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
@@ -1666,6 +1826,39 @@ mod tests {
         // c.txt came in run 3.
         assert_eq!(text(Some("r2"), "files/c.txt"), None);
         assert_eq!(text(Some("r3"), "files/c.txt").as_deref(), Some("sea"));
+    }
+
+    #[test]
+    fn an_older_version_finds_skipped_and_swapped_files_recorded_in_other_case() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        backup(root, "r1", 1, &[("files/DCIM/Camera/a.jpg", "old")]);
+        let rec = Recorder::named(root, "r2", 2);
+        let a = root.join("files/DCIM/Camera/a.jpg");
+        rec.keep_old(&a).unwrap();
+        replace(&a, "new");
+        let b = root.join("files/DCIM/Camera/b.jpg");
+        fs::write(&b, "new").unwrap();
+        rec.added(&b, 3);
+        rec.finish();
+        // A run record from 2.1.2 names the folder in other capitals than the disk.
+        let record = root.join(HISTORY).join("r2").join(RUN);
+        let text = fs::read_to_string(&record).unwrap();
+        assert!(text.contains("files/DCIM/Camera"), "{text}");
+        fs::write(&record, text.replace("DCIM/Camera", "dcim/camera")).unwrap();
+
+        let old = file_as_of(root, Some("r1"), "files/DCIM/Camera/a.jpg")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(fs::read_to_string(old).unwrap(), "old");
+        assert_eq!(
+            file_as_of(root, Some("r1"), "files/DCIM/Camera/b.jpg"),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -3431,6 +3624,38 @@ mod tests {
             println!(
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
                 peak_memory()
+            );
+        }
+
+        /// Starting a run in a backup of 200,000 checksums, with the sums the backup already
+        /// read, and with the recorder reading them again as before.
+        #[test]
+        #[ignore = "timing run"]
+        fn a_recorder_starts_from_the_sums_already_read() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let sums: BTreeMap<BackupRel, String> = (0..200_000)
+                .map(|i| {
+                    (
+                        BackupRel::new(&format!("files/DCIM/{:03}/IMG_{i:06}.jpg", i / 1000))
+                            .unwrap(),
+                        format!("{i:064x}"),
+                    )
+                })
+                .collect();
+            crate::backup::write_sums(root, &sums).unwrap();
+            put_run(root, "r01", 1, added(0, 100));
+
+            let started = Instant::now();
+            let known = Recorder::start_with_sums(root, "USB or Wi-Fi", sums.clone()).unwrap();
+            let given = started.elapsed();
+            let started = Instant::now();
+            let reread = Recorder::start(root, "USB or Wi-Fi").unwrap();
+            let reading = started.elapsed();
+            let _ = known.finish();
+            let _ = reread.finish();
+            println!(
+                "recstart: 200,000 sums: given {given:?} (clone included), read again {reading:?}"
             );
         }
 

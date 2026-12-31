@@ -37,6 +37,7 @@
     )
 )]
 
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -367,7 +368,14 @@ pub(crate) struct SyncConn {
     socket: TcpStream,
     /// Bytes the phone has sent on this connection.
     heard: u64,
+    /// The files asked for whose answers were not read yet, in order.
+    asked: VecDeque<String>,
 }
+
+/// The most files the phone is asked for before the first of them came, and about the most bytes
+/// their requests take: few enough to wait in the connection while the phone sends a file.
+pub(crate) const AHEAD: usize = 32;
+const AHEAD_BYTES: usize = 8 * 1024;
 
 /// How often a copy waiting for the phone looks at Stop and whether the phone is still there.
 pub(crate) const LOOK: Duration = Duration::from_millis(250);
@@ -376,7 +384,11 @@ impl SyncConn {
     pub(crate) fn open(server: &Server, serial: &str) -> Got<SyncConn> {
         let socket = server.open(serial, "sync:")?;
         socket.set_read_timeout(Some(LOOK))?;
-        Ok(SyncConn { socket, heard: 0 })
+        Ok(SyncConn {
+            socket,
+            heard: 0,
+            asked: VecDeque::new(),
+        })
     }
 
     /// How many bytes the phone has sent on this connection: a request that failed with none
@@ -478,6 +490,33 @@ impl SyncConn {
         self.stat_answer(go_on)
     }
 
+    /// Asks the phone for each of `paths`, [`AHEAD`] at most, it was not asked for yet, so it
+    /// can send the next file as soon as it has sent one: a wait for a request of its own would cost
+    /// a small file more time than its bytes do. They are the files the next calls of
+    /// [`SyncConn::recv`] copy, in their order, those asked for before among them.
+    pub(crate) fn ask<'a>(&mut self, paths: impl Iterator<Item = &'a str>) -> Got<()> {
+        if self.asked.len() > AHEAD / 2 {
+            return Ok(());
+        }
+        let mut requests = Vec::new();
+        for path in paths.skip(self.asked.len()) {
+            // A path no request can hold fails when its own turn comes, not the file before it.
+            if path.len() > PATH_MAX && !self.asked.is_empty() {
+                break;
+            }
+            requests.extend(Self::request(b"STAT", path.as_bytes())?);
+            requests.extend(Self::request(b"RECV", path.as_bytes())?);
+            self.asked.push_back(path.to_string());
+            if requests.len() > AHEAD_BYTES {
+                break;
+            }
+        }
+        if !requests.is_empty() {
+            self.socket.write_all(&requests)?;
+        }
+        Ok(())
+    }
+
     /// Copies the phone file `path` into `out` and gives what `STAT` said of it. Both requests go
     /// at once, so the phone answers them in one round trip. `go_on` is asked while the phone
     /// is silent and after each chunk: false halts. Err when the copy did not end with the phone's `DONE`: what
@@ -488,9 +527,13 @@ impl SyncConn {
         out: &mut dyn Write,
         go_on: &mut dyn FnMut() -> bool,
     ) -> Got<Stat> {
-        let mut both = Self::request(b"STAT", path.as_bytes())?;
-        both.extend(Self::request(b"RECV", path.as_bytes())?);
-        self.socket.write_all(&both)?;
+        if self.asked.is_empty() {
+            self.ask(std::iter::once(path))?;
+        }
+        // The phone answers in the order it was asked: any other file's bytes are not this one's.
+        if self.asked.pop_front().as_deref() != Some(path) {
+            return Err(failed("another file was asked for first"));
+        }
         let stat = self.stat_answer(go_on)?;
         // A link or a folder is left to adb.exe, which knows what to do with each, and so is a
         // file an old phone cannot describe (mode 0 for one of 4 GB or more): its bytes are not
@@ -635,6 +678,8 @@ pub(crate) mod fake {
         FollowEnds,
         /// `STAT` gives mode 0 for a file it has, as an old phone does for one of 4 GB or more.
         NoMode,
+        /// Sends a file only once it was asked for the next one too, except one named `last`.
+        WaitsForNext,
     }
 
     /// What the fake phone's `tar` does.
@@ -1114,6 +1159,9 @@ pub(crate) mod fake {
                 }
                 b"RECV" => {
                     recvs.fetch_add(1, Ordering::Relaxed);
+                    if fault == Fault::WaitsForNext && !text.ends_with("/last") {
+                        socket.peek(&mut [0])?;
+                    }
                     let file = phone.files.lock().unwrap().get(&text).cloned();
                     let Some((mut bytes, _)) = file.filter(|_| fault != Fault::SyncFail) else {
                         // adbd ends sync mode after a failure.
@@ -1465,7 +1513,12 @@ mod tests {
         });
         let socket = TcpStream::connect(addr).unwrap();
         socket.set_read_timeout(Some(LOOK)).unwrap();
-        (SyncConn { socket, heard: 0 }, kept)
+        let sync = SyncConn {
+            socket,
+            heard: 0,
+            asked: VecDeque::new(),
+        };
+        (sync, kept)
     }
 
     /// A file that comes in reads of the sizes given; `None` is a read that was interrupted.

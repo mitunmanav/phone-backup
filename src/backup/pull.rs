@@ -36,6 +36,10 @@ pub(crate) type Arrived = (Job, Option<String>);
 const BATCH: usize = 200;
 /// Most characters of phone paths in one `adb pull`, well under Windows' 32,767 per command line.
 const BATCH_CHARS: usize = 20_000;
+/// A folder with fewer files than this shares its pulls with other such folders. A pull costs the
+/// phone a program or two, however few files it brings, so a pull a folder is most of the time a
+/// phone with thousands of small folders takes; past this many files it is little.
+const FEW: usize = 50;
 
 /// Why a file that arrived whole is still not kept.
 pub(crate) const CHANGED: &str = "changed on the phone while copying; it will be copied next time";
@@ -60,12 +64,11 @@ pub(crate) enum Keep {
     PutBack,
 }
 
-/// Copies `jobs` with one `adb pull` per batch of files from one folder (one per file is far
-/// slower). A file whose name in the backup differs from the phone's is pulled alone. The pieces
-/// of one app (a folder under `apps`) go together: they take their place only when every one
-/// arrived, so an app is never left with old and new pieces mixed. After each pull the phone is
-/// asked again for each file's size and time, and a file that changed while it was copied is
-/// not kept.
+/// Copies `jobs` with one pull per batch of files from one folder (one per file is far slower), or
+/// from many folders when each has only a few. The pieces of one app (a folder under `apps`) go
+/// together: they take their place only when every one arrived, so an app is never left with old
+/// and new pieces mixed. After each pull the phone is asked again for each file's size and time,
+/// and a file that changed while it was copied is not kept.
 /// `ahead` hears of each batch's files that arrived whole before any of them takes its place,
 /// so their record can be on the drive before the backup changes. `keep(old, how)` keeps
 /// an older copy in history, or puts it back, as [`Keep`] says. False leaves the old one and
@@ -289,42 +292,47 @@ struct Unit {
     now: String,
 }
 
-/// `jobs` in the steps they are pulled in: the files of one folder in batches, a file renamed for
-/// Windows alone, and the pieces of each app all in one step.
+/// `jobs` in the steps they are pulled in: the files of one folder in batches, those of folders
+/// with only a few and files renamed for Windows together in batches, and the pieces of each app
+/// all in one step.
 fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let shown = |dir: &Path| dir.strip_prefix(root).unwrap_or(dir).display().to_string();
     let mut apps: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
     let mut batches: BTreeMap<PathBuf, Vec<Job>> = BTreeMap::new();
-    let mut single = Vec::new();
+    let mut renamed = Vec::new();
     for job in jobs {
         match job.local.parent() {
             Some(dir) if dir.parent() == Some(apps_dir.as_path()) => {
                 apps.entry(dir.to_path_buf()).or_default().push(job)
             }
             Some(dir) if same_name(&job) => batches.entry(dir.to_path_buf()).or_default().push(job),
-            _ => single.push(job),
+            _ => renamed.push(job),
         }
     }
     let mut units = Vec::new();
-    for (dir, jobs) in batches {
-        // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
+    // The jobs are moved into their batches, not copied: a big backup's are tens of MB.
+    let mut few = Vec::new();
+    let mut whole = Vec::new();
+    for jobs in batches.into_values() {
+        match jobs.len() < FEW {
+            true => few.extend(jobs),
+            false => whole.push(jobs),
+        }
+    }
+    few.extend(renamed);
+    whole.push(few);
+    for jobs in whole {
         let sizes: Vec<usize> = split(&jobs).iter().map(|b| b.len()).collect();
         let mut jobs = jobs.into_iter();
         for size in sizes {
+            let jobs: Vec<Job> = jobs.by_ref().take(size).collect();
             units.push(Unit {
-                jobs: jobs.by_ref().take(size).collect(),
+                now: shown(&shared_folder(&jobs)),
+                jobs,
                 together: false,
-                now: shown(&dir),
             });
         }
-    }
-    for job in single {
-        units.push(Unit {
-            now: job.remote.clone(),
-            jobs: vec![job],
-            together: false,
-        });
     }
     for (dir, jobs) in apps {
         units.push(Unit {
@@ -334,6 +342,18 @@ fn group(jobs: Vec<Job>, root: &Path) -> Vec<Unit> {
         });
     }
     units
+}
+
+/// The folder in the backup that all of `jobs` go to, or the one every folder of theirs is below.
+fn shared_folder(jobs: &[Job]) -> PathBuf {
+    let mut dirs = jobs.iter().filter_map(|j| j.local.parent());
+    let mut shared = dirs.next().unwrap_or(Path::new(""));
+    for dir in dirs {
+        while !dir.starts_with(shared) {
+            shared = shared.parent().unwrap_or(Path::new(""));
+        }
+    }
+    shared.to_path_buf()
 }
 
 /// `jobs` cut into batches of at most `BATCH` files and `BATCH_CHARS` characters of paths. A
@@ -391,14 +411,33 @@ fn bring(phone: &dyn Device, jobs: &[Job], stage: &Path) -> Brought {
     Ok((pulled, second_look(phone, jobs)))
 }
 
+/// What the phone is asked for `job`: its file, with the size and time the listing gave.
+fn listed(job: &Job) -> Listed<'_> {
+    Listed {
+        remote: &job.remote,
+        size: job.size,
+        mtime: job.mtime,
+    }
+}
+
 /// Pulls `jobs` into the empty staging folder `tmp` and returns where each one landed (if it
-/// came), with its open copy and sum when this app wrote it itself: files adb names right in
-/// one pull, each other file alone.
+/// came), with its open copy and sum when this app wrote it itself. Files of one folder: those adb
+/// names right in one pull, each other file alone. Files of many: all in one, each under its number
+/// in `jobs`, so two of the same name never meet.
 fn fetch(
     phone: &dyn Device,
     jobs: &[Job],
     tmp: &Path,
 ) -> io::Result<Vec<(PathBuf, Option<Landed>)>> {
+    let one = |i: usize| tmp.at(&BackupRel::fixed("one").numbered('-', i));
+    let folder = |j: &Job| j.local.parent().map(Path::to_path_buf);
+    let first = jobs.first().and_then(folder);
+    if jobs.iter().any(|j| folder(j) != first) {
+        let listed: Vec<Listed> = jobs.iter().map(listed).collect();
+        let to: Vec<PathBuf> = (0..jobs.len()).map(one).collect();
+        let came = phone.pull_apart(&listed, &to);
+        return Ok(to.into_iter().zip(came).collect());
+    }
     let together: Vec<&Job> = jobs.iter().filter(|j| same_name(j)).collect();
     let batch = tmp.at(&BackupRel::fixed("batch"));
     let in_batch = together.len() > 1;
@@ -410,14 +449,7 @@ fn fetch(
         for part in split(&together) {
             // With the size and time the listing gave, so a phone that sends small files in
             // one stream can check each against them.
-            let listed: Vec<Listed> = part
-                .iter()
-                .map(|j| Listed {
-                    remote: j.remote.as_str(),
-                    size: j.size,
-                    mtime: j.mtime,
-                })
-                .collect();
+            let listed: Vec<Listed> = part.iter().map(|j| listed(j)).collect();
             let came = phone.pull_listed(&listed, &batch);
             landed.extend(
                 listed
@@ -437,7 +469,7 @@ fn fetch(
         if let Some(name) = in_this {
             at.push((batch.at(&name), landed.remove(job.remote.as_str())));
         } else {
-            let one = tmp.at(&BackupRel::fixed("one").numbered('-', i));
+            let one = one(i);
             let came = phone.pull_landed(&[job.remote.as_str()], &one);
             at.push((one, came.into_iter().next().flatten()));
         }
@@ -777,9 +809,17 @@ pub(crate) mod tests {
         assert!(!pulling(root).exists());
     }
 
-    /// Files of one folder, two with an older copy in the backup and two new, and the phone's
-    /// newer copies of them: (phone path, path in the backup, older bytes, newer bytes).
-    const FOUR: [(&str, &str, Option<&str>, &str); 4] = [
+    /// A file for a pull: (phone path, path in the backup, older bytes there if any, newer bytes on
+    /// the phone).
+    type Newer = (
+        &'static str,
+        &'static str,
+        Option<&'static str>,
+        &'static str,
+    );
+
+    /// Files of one folder, two with an older copy in the backup and two new.
+    const FOUR: [Newer; 4] = [
         (
             "/sdcard/D/a.jpg",
             "files/D/a.jpg",
@@ -796,56 +836,74 @@ pub(crate) mod tests {
         ("/sdcard/D/d.jpg", "files/D/d.jpg", None, "new d"),
     ];
 
-    /// The backup `root` with the older copies of [`FOUR`].
-    fn four_old(root: &Path) {
-        fs::create_dir_all(root.join("files/D")).unwrap();
-        for (_, local, old, _) in FOUR {
+    /// Files of folders with few of them, two of the same name, which come in one pull.
+    const SPREAD: [Newer; 4] = [
+        (
+            "/sdcard/M/One/cover.jpg",
+            "files/M/One/cover.jpg",
+            Some("old one"),
+            "new one, longer",
+        ),
+        (
+            "/sdcard/M/Two/cover.jpg",
+            "files/M/Two/cover.jpg",
+            None,
+            "new two",
+        ),
+        (
+            "/sdcard/M/Two/song.mp3",
+            "files/M/Two/song.mp3",
+            Some("old song"),
+            "new song, longer",
+        ),
+        ("/sdcard/N/n.txt", "files/N/n.txt", None, "new n"),
+    ];
+
+    /// The backup `root` with the older copies of `files`.
+    fn write_old(root: &Path, files: &[Newer]) {
+        for (_, local, old, _) in files {
             if let Some(old) = old {
-                fs::write(root.join(local), old).unwrap();
+                let at = root.join(local);
+                fs::create_dir_all(at.parent().unwrap()).unwrap();
+                fs::write(at, old).unwrap();
             }
         }
     }
 
-    /// Pulls [`FOUR`] into `root` with a history in `root/kept`, as the app keeps one.
-    fn pull_four(root: &Path) -> Pulled {
-        let phone = FakePhone::new(&FOUR.map(|(remote, _, _, new)| (remote, new)));
-        pull_four_from(&phone, root)
+    /// Pulls `files` into `root` with a history in `root/kept`, as the app keeps one.
+    fn pull_newer(root: &Path, files: &[Newer]) -> Pulled {
+        let on_phone: Vec<_> = files.iter().map(|f| (f.0, f.3)).collect();
+        pull_newer_from(&FakePhone::new(&on_phone), root, files)
     }
 
-    /// Pulls [`FOUR`] as [`pull_four`] does, from a phone that sends them in one `tar` stream
+    /// Pulls `files` as [`pull_newer`] does, from a phone that sends them in one `tar` stream
     /// through the adb server.
-    fn pull_four_streamed(root: &Path) -> Pulled {
+    fn pull_newer_streamed(root: &Path, files: &[Newer]) -> Pulled {
         use crate::phone::AdbDevice;
         use crate::phone::link::{Link, tests::exe_for};
         use crate::phone::wire::fake::{FakeServer, SERIAL};
-        let fake = FakeServer::start(
-            &FOUR.map(|(remote, _, _, new)| (remote, new.as_bytes())),
-            true,
-        );
+        let on_phone: Vec<_> = files.iter().map(|f| (f.0, f.3.as_bytes())).collect();
+        let fake = FakeServer::start(&on_phone, true);
         let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
-        let got = pull_four_from(&phone, root);
-        let streamed = fake
-            .lines
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|l| l.starts_with("tar -cf -"));
-        assert!(streamed, "the four files were not sent in a stream");
+        let got = pull_newer_from(&phone, root, files);
+        let lines = fake.lines.lock().unwrap();
+        let streams = lines.iter().filter(|l| l.starts_with("tar -cf -")).count();
+        assert_eq!(streams, 1, "the files were not sent in one stream");
         got
     }
 
-    /// Pulls [`FOUR`] from `phone` into `root`, as [`pull_four`] says.
-    fn pull_four_from(phone: &dyn Device, root: &Path) -> Pulled {
-        let jobs = FOUR
+    /// Pulls `files` from `phone` into `root`, as [`pull_newer`] says.
+    fn pull_newer_from(phone: &dyn Device, root: &Path, files: &[Newer]) -> Pulled {
+        let jobs = files
             .iter()
             .map(|(remote, local, _, new)| job(root, remote, local, new.len()))
             .collect();
         let kept = root.join("kept");
         let keep = |p: &Path, how: Keep| {
-            let at = kept.join(p.file_name().unwrap());
+            let at = kept.join(p.strip_prefix(root).unwrap());
             match how {
                 Keep::Replaced => {
-                    fs::create_dir_all(&kept).unwrap();
+                    fs::create_dir_all(at.parent().unwrap()).unwrap();
                     !p.exists() || fs::copy(p, &at).is_ok()
                 }
                 Keep::Removed => true,
@@ -855,11 +913,11 @@ pub(crate) mod tests {
         pull(phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {})
     }
 
-    /// Each file of [`FOUR`] in `root` is its older copy (or not there, when it had none), or
+    /// Each file of `files` in `root` is its older copy (or not there, when it had none), or
     /// the whole new one. Returns how many are new.
-    fn each_old_or_whole_and_new(root: &Path, at: &str) -> usize {
+    fn each_old_or_whole_and_new(root: &Path, files: &[Newer], at: &str) -> usize {
         let mut new = 0;
-        for (_, local, old, whole) in FOUR {
+        for &(_, local, old, whole) in files {
             match (fs::read_to_string(root.join(local)).ok(), old) {
                 (Some(now), _) if now == whole => new += 1,
                 (Some(now), Some(old)) => assert_eq!(now, old, "{local}, {at}"),
@@ -874,7 +932,8 @@ pub(crate) mod tests {
     /// new one, only a file the operation says arrived is new, and a clean run stops after
     /// `steps` steps with every file new. `check` sees each cut-off run.
     fn cut_off_every_step(
-        operation: impl Fn(&Path) -> Pulled,
+        files: &[Newer],
+        operation: impl Fn(&Path, &[Newer]) -> Pulled,
         steps: usize,
         mut check: impl FnMut(crate::disk::After, usize, &str),
     ) {
@@ -883,16 +942,16 @@ pub(crate) mod tests {
             for n in 0.. {
                 let dir = tempfile::tempdir().unwrap();
                 let root = dir.path();
-                four_old(root);
+                write_old(root, files);
                 let at = format!("step {n}, {after:?}");
 
-                let (got, cut) = cut_off(n, after, || operation(root));
+                let (got, cut) = cut_off(n, after, || operation(root, files));
 
-                let new = each_old_or_whole_and_new(root, &at);
+                let new = each_old_or_whole_and_new(root, files, &at);
                 assert_eq!(new, got.arrived.len(), "{at}");
                 assert!(!pulling(root).exists(), "{at}");
                 if !cut {
-                    assert_eq!(new, FOUR.len());
+                    assert_eq!(new, files.len());
                     assert_eq!(n, steps, "{at}");
                     break;
                 }
@@ -904,31 +963,41 @@ pub(crate) mod tests {
     /// Kills `operation` in a process of its own at every step, as a crash would end it: each
     /// file is its older copy or the whole new one, and the next backup removes the staging
     /// folder it left. A clean run stops after `steps` steps with every file new.
-    fn killed_at_every_step(operation: impl Fn(&Path) -> Pulled, steps: usize, test: &'static str) {
+    fn killed_at_every_step(
+        files: &[Newer],
+        operation: impl Fn(&Path, &[Newer]) -> Pulled,
+        steps: usize,
+        test: &'static str,
+    ) {
         let app = crate::disk::Killable::new(test, |root| {
-            let _ = operation(root);
+            let _ = operation(root, files);
         });
-        for n in 0.. {
-            let dir = tempfile::tempdir().unwrap();
-            let root = dir.path();
-            four_old(root);
-
-            let killed = app.run(n, root);
-
-            let new = each_old_or_whole_and_new(root, &format!("step {n}"));
-            crate::backup::local::remove_stale_pulling(root);
-            let left: Vec<_> = fs::read_dir(root)
-                .unwrap()
-                .map(|e| e.unwrap().file_name())
-                .filter(|n| n != "files" && n != "kept")
-                .collect();
-            assert!(left.is_empty(), "step {n}: {left:?}");
-            if !killed {
-                assert_eq!(new, FOUR.len());
-                assert_eq!(n, steps);
-                break;
-            }
-        }
+        app.each_step(
+            Some(steps),
+            0,
+            |_| {
+                let dir = tempfile::tempdir().unwrap();
+                write_old(dir.path(), files);
+                dir
+            },
+            |dir| dir.path(),
+            |n, dir, killed| {
+                let root = dir.path();
+                let new = each_old_or_whole_and_new(root, files, &format!("step {n}"));
+                crate::backup::local::remove_stale_pulling(root);
+                let left: Vec<_> = fs::read_dir(root)
+                    .unwrap()
+                    .map(|e| e.unwrap().file_name())
+                    .filter(|n| n != "files" && n != "kept")
+                    .collect();
+                assert!(left.is_empty(), "step {n}: {left:?}");
+                if !killed {
+                    assert_eq!(new, files.len());
+                    assert_eq!(n, steps);
+                }
+                killed
+            },
+        );
     }
 
     /// Each step of a pull fails in turn, alone or with every step after it, as a full drive
@@ -936,7 +1005,7 @@ pub(crate) mod tests {
     /// the whole new one, and only a file the pull says arrived is new.
     #[test]
     fn a_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        cut_off_every_step(pull_four, 2 * FOUR.len(), |after, new, at| {
+        cut_off_every_step(&FOUR, pull_newer, 2 * FOUR.len(), |after, new, at| {
             if after == crate::disk::After::Works {
                 assert_eq!(new, FOUR.len() - 1, "{at}");
             }
@@ -948,7 +1017,8 @@ pub(crate) mod tests {
     #[test]
     fn a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
         killed_at_every_step(
-            pull_four,
+            &FOUR,
+            pull_newer,
             2 * FOUR.len(),
             "backup::pull::tests::a_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
         );
@@ -960,16 +1030,35 @@ pub(crate) mod tests {
     /// arrived is new. A copy that a failed step spoiled is made again alone.
     #[test]
     fn a_streamed_pull_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
-        cut_off_every_step(pull_four_streamed, 3 * FOUR.len(), |_, _, _| {});
+        cut_off_every_step(&FOUR, pull_newer_streamed, 3 * FOUR.len(), |_, _, _| {});
     }
 
     /// The same, killed at any step as a crash would end it.
     #[test]
     fn a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
         killed_at_every_step(
-            pull_four_streamed,
+            &FOUR,
+            pull_newer_streamed,
             3 * FOUR.len(),
             "backup::pull::tests::a_streamed_pull_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
+        );
+    }
+
+    /// The same for files of several folders that come in one stream, two of them with the same
+    /// name: each is its own older copy or its own whole new one, never another's.
+    #[test]
+    fn a_pull_of_small_folders_cut_off_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        cut_off_every_step(&SPREAD, pull_newer_streamed, 3 * SPREAD.len(), |_, _, _| {});
+    }
+
+    /// The same, killed at any step as a crash would end it.
+    #[test]
+    fn a_pull_of_small_folders_killed_at_any_step_leaves_each_file_old_or_whole_and_new() {
+        killed_at_every_step(
+            &SPREAD,
+            pull_newer_streamed,
+            3 * SPREAD.len(),
+            "backup::pull::tests::a_pull_of_small_folders_killed_at_any_step_leaves_each_file_old_or_whole_and_new",
         );
     }
 
@@ -1010,19 +1099,23 @@ pub(crate) mod tests {
         }
     }
 
-    /// Files in three folders, so three pulls, and the jobs for them in `root`.
+    /// [`FEW`] files in each of three folders, so three pulls, and the jobs for them in `root`.
     fn three_folders(root: &Path) -> (FakePhone, Vec<Job>) {
-        let files = [
-            ("/sdcard/A/a.jpg", "a"),
-            ("/sdcard/B/b.jpg", "b"),
-            ("/sdcard/C/c.jpg", "c"),
-        ];
-        let jobs = files
+        let paths: Vec<String> = ["A/a", "B/b", "C/c"]
             .iter()
-            .map(|(remote, bytes)| {
-                let local = format!("files{}", remote.trim_start_matches("/sdcard"));
-                job(root, remote, &local, bytes.len())
+            .flat_map(|first| {
+                (0..FEW).map(move |i| match i {
+                    0 => format!("{first}.jpg"),
+                    i => format!("{first}{i}.jpg"),
+                })
             })
+            .collect();
+        let remotes: Vec<String> = paths.iter().map(|p| format!("/sdcard/{p}")).collect();
+        let files: Vec<(&str, &str)> = remotes.iter().map(|r| (r.as_str(), "x")).collect();
+        let jobs = paths
+            .iter()
+            .zip(&remotes)
+            .map(|(path, remote)| job(root, remote, &format!("files/{path}"), 1))
             .collect();
         (FakePhone::new(&files), jobs)
     }
@@ -1049,7 +1142,7 @@ pub(crate) mod tests {
         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
 
         assert!(waited.get());
-        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        assert_eq!(got.arrived.len(), 3 * FEW, "{:?}", got.errors);
         assert!(!pulling(root).exists() && !pulling_next(root).exists());
     }
 
@@ -1085,7 +1178,7 @@ pub(crate) mod tests {
             &|_| {},
         );
 
-        assert_eq!(got.arrived.len(), 3, "{:?}", got.errors);
+        assert_eq!(got.arrived.len(), 3 * FEW, "{:?}", got.errors);
         let named = named.into_inner();
         let folders: Vec<&str> = named.iter().map(|(now, _)| now.as_str()).collect();
         assert_eq!(folders, ["files/A", "files/B", "files/C"]);
@@ -1113,7 +1206,7 @@ pub(crate) mod tests {
         let got = pull(&phone, jobs, root, None, &|_| {}, &keep, &quiet, &|_| {});
 
         assert_eq!(got.stop, Some(JobError::Stopped));
-        assert_eq!(got.arrived.len(), 1);
+        assert_eq!(got.arrived.len(), FEW);
         assert!(root.join("files/A/a.jpg").exists());
         assert!(!root.join("files/B/b.jpg").exists());
         assert!(phone.pulls.load(Ordering::Relaxed) <= 2);
@@ -1855,6 +1948,95 @@ pub(crate) mod tests {
         let asked_again = lines.iter().filter(|l| l.starts_with("stat ")).count();
         assert_eq!(asked_again, 10);
         assert_eq!(lines.len(), 1 + streams + asked_again);
+    }
+
+    /// Counting test: five hundred folders of two small files, a name the same in each, share their
+    /// pulls, where each folder cost the phone a program of its own. Each file arrives whole in its
+    /// own folder, on a phone with a `tar` to trust and on an older one, which copies them one by
+    /// one on one connection.
+    #[test]
+    fn many_small_folders_share_their_pulls() {
+        use crate::phone::AdbDevice;
+        use crate::phone::link::{Link, tests::exe_for};
+        use crate::phone::wire::fake::{FakeServer, SERIAL, Tar};
+        const FOLDERS: usize = 500;
+        for (tar, copied_alone) in [(Tar::Good, 0), (Tar::Old, 2 * FOLDERS)] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            let files: Vec<(String, Vec<u8>)> = (0..FOLDERS)
+                .flat_map(|i| {
+                    ["cover.jpg", "song.mp3"].map(|name| {
+                        let bytes = format!("{name} of {i}").into_bytes();
+                        (format!("/sdcard/Music/{i}/{name}"), bytes)
+                    })
+                })
+                .collect();
+            let on_phone: Vec<(&str, &[u8])> = files
+                .iter()
+                .map(|(p, b)| (p.as_str(), b.as_slice()))
+                .collect();
+            let fake = FakeServer::start(&on_phone, true);
+            fake.tar_is(tar);
+            let phone = AdbDevice::through(SERIAL, Link::faked(fake.server(), exe_for(&fake)));
+            let local = |remote: &str| remote.replacen("/sdcard", "files", 1);
+            let jobs = files
+                .iter()
+                .map(|(p, b)| job(root, p, &local(p), b.len()))
+                .collect();
+
+            let got = pull(
+                &phone,
+                jobs,
+                root,
+                None,
+                &|_| {},
+                &|_, _| true,
+                &quiet,
+                &|_| {},
+            );
+
+            assert!(got.errors.is_empty(), "{tar:?}: {:?}", &got.errors[..3]);
+            for (remote, bytes) in &files {
+                assert_eq!(&fs::read(root.join(local(remote))).unwrap(), bytes);
+            }
+            assert_eq!(phone.link().took_over(), 0);
+            assert_eq!(fake.recvs.load(Ordering::Relaxed), copied_alone, "{tar:?}");
+            assert!(fake.syncs.load(Ordering::Relaxed) <= 1, "{tar:?}");
+            let lines = fake.lines.lock().unwrap().len();
+            assert!(lines <= FOLDERS / 10, "{tar:?}: {lines} programs");
+        }
+    }
+
+    #[test]
+    fn small_folders_and_renamed_files_go_together_under_the_folder_they_share() {
+        let root = Path::new("backup");
+        let mut jobs: Vec<Job> = (0..FEW)
+            .map(|i| {
+                job(
+                    root,
+                    &format!("/sdcard/DCIM/{i:02}"),
+                    &format!("files/DCIM/{i:02}"),
+                    1,
+                )
+            })
+            .collect();
+        jobs.insert(0, job(root, "/sdcard/P/A/a", "files/P/A/a", 1));
+        jobs.insert(9, job(root, "/sdcard/P/B/b", "files/P/B/b", 1));
+        jobs.push(job(root, "/sdcard/P/c:c", "files/P/c_c", 1));
+
+        let units = group(jobs, root);
+
+        let got: Vec<(usize, PathBuf)> = units
+            .iter()
+            .map(|u| (u.jobs.len(), PathBuf::from(&u.now)))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                (FEW, Path::new("files").join("DCIM")),
+                (3, Path::new("files").join("P"))
+            ]
+        );
     }
 
     /// However the adb server fails mid-copy, with no adb.exe to take over, no file takes its
