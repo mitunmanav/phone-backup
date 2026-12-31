@@ -749,3 +749,10 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 161. [manual] Plug in a phone that backs itself up while its battery is under 15% and not
      charging, and once while a Verify runs. Look for: no backup starts, and the Backup page
      says why and that Back up now still works.
+162. [manual] App list from the apps' folders: on a phone with apps from the Play Store, some of
+     them in several pieces, and an app moved to an SD card and one only in a work profile if
+     it has them, run `the_app_list_names_the_installers_pm_path_names`, as in
+     [TESTING.md](../TESTING.md) (the emulators run it with the helper alone). Look for: it
+     passes, and with `--nocapture` it says that most installers were read from their folders.
+     Then back up with Apps ticked: "Reading the list of installed apps…" is gone after a few
+     seconds, also on Android 6 to 8 with 100 apps or more.
