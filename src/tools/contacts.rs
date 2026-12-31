@@ -152,18 +152,34 @@ fn merge_vcards(text: &str) -> (String, usize, usize) {
                 0 => !k.starts_with("FN:") && h.len() == 2,
                 _ => !k.starts_with("FN:") && h.len() > 2,
             };
-            // Each card tries every card before it: one whose name differs refuses, and the
-            // cards after it may still agree with each other.
             if wanted {
                 let mut held_by: HashSet<&String> = HashSet::new();
                 for &i in h {
                     let r = root(&mut parent, i);
                     held_by.extend(names[r].iter());
                 }
-                let shared_by_many = held_by.len() > 1;
-                for (n, &j) in h.iter().enumerate().skip(1) {
-                    for &i in &h[..n] {
-                        join(&mut parent, &mut names, shared_by_many, i, j);
+                if held_by.len() <= 1 {
+                    // At most one name: every card of this key belongs together.
+                    for &j in &h[1..] {
+                        join(&mut parent, &mut names, false, h[0], j);
+                    }
+                } else {
+                    // Several names share this key: only copies of one name join, each to the
+                    // first holder of that name. Blank and multi-name cards join no one.
+                    let mut first: HashMap<String, usize> = HashMap::new();
+                    for &j in h {
+                        let r = root(&mut parent, j);
+                        if names[r].len() != 1 {
+                            continue;
+                        }
+                        let Some(name) = names[r].iter().next() else {
+                            continue;
+                        };
+                        if let Some(&i) = first.get(name) {
+                            join(&mut parent, &mut names, true, i, j);
+                        } else {
+                            first.insert(name.clone(), j);
+                        }
                     }
                 }
             }
@@ -646,6 +662,88 @@ mod tests {
     }
 
     #[test]
+    fn an_ambiguous_key_joins_only_copies_of_one_name() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000"),
+            card("FN:ann|TEL:020 7946 0000"),
+            card("TEL:020 7946 0000"),
+            card("FN:Ann|FN:Alice|TEL:020 7946 0000"),
+            card("FN:Bob|TEL:020 7946 0000"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (6, 4), "{out}");
+        let groups: Vec<&str> = out
+            .split("END:VCARD\r\n")
+            .filter(|g| !g.is_empty())
+            .collect();
+        assert_eq!(groups.len(), 4, "{out}");
+        assert!(groups[0].contains("FN:Ann") && !groups[0].contains("NICKNAME"));
+        assert!(groups[1].contains("FN:Bob") && !groups[1].contains("NICKNAME"));
+        assert!(groups[2].contains("TEL:020 7946 0000") && !groups[2].contains("FN:"));
+        assert!(groups[3].contains("FN:Ann") && groups[3].contains("NICKNAME:Alice"));
+    }
+
+    #[test]
+    fn a_blank_card_joins_a_key_only_one_name_uses() {
+        let vcf = [
+            card("FN:Ann|TEL:020 7946 0000"),
+            card("TEL:020 7946 0000"),
+            card("FN:ann|TEL:020 7946 0000"),
+            card("TEL:020 7946 0001"),
+            card("FN:Bob|TEL:020 7946 0001"),
+            card("FN:Cat|TEL:020 7946 0001"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+
+        assert_eq!((before, after), (6, 4), "{out}");
+        let groups: Vec<&str> = out
+            .split("END:VCARD\r\n")
+            .filter(|g| !g.is_empty())
+            .collect();
+        assert!(groups[0].contains("FN:Ann") && groups[0].contains("TEL:020 7946 0000"));
+        assert!(groups[1].contains("TEL:020 7946 0001") && !groups[1].contains("FN:"));
+        assert!(groups[2].contains("FN:Bob"));
+        assert!(groups[3].contains("FN:Cat"));
+    }
+
+    #[test]
+    fn chained_matches_keep_prior_joins_and_the_lowest_root() {
+        let vcf = [
+            card("FN:Ann|EMAIL:chain@x.com"),
+            card("FN:Ann|TEL:1111111"),
+            card("FN:Ann|TEL:1111111|EMAIL:chain@x.com"),
+            card("FN:ann|TEL:1111111"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+        assert_eq!((before, after), (4, 1), "{out}");
+
+        let vcf = [
+            card("FN:Ann|EMAIL:a@x.com"),
+            card("FN:Ann|EMAIL:a@x.com|TEL:2222222"),
+            card("FN:Bob|TEL:2222222"),
+            card("FN:ann|TEL:2222222"),
+        ]
+        .concat();
+
+        let (out, before, after) = merge_vcards(&vcf);
+        assert_eq!((before, after), (4, 2), "{out}");
+        let groups: Vec<&str> = out
+            .split("END:VCARD\r\n")
+            .filter(|g| !g.is_empty())
+            .collect();
+        assert!(groups[0].contains("FN:Ann") && groups[0].contains("EMAIL:a@x.com"));
+        assert!(groups[1].contains("FN:Bob"));
+    }
+
+    #[test]
     fn long_lines_are_folded_at_75_bytes_without_splitting_a_letter() {
         let note = format!("NOTE:{}", "é".repeat(60));
         let vcf = card(&format!("FN:Ann|{note}"));
@@ -682,5 +780,42 @@ mod tests {
         );
         let (out, ..) = merge_vcards(&vcf);
         assert!(!out.contains("stray") && !out.contains("\r\n\r\n"), "{out}");
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::time::Instant;
+
+        /// 50,000 cards: ten office numbers shared by 5,000 cards each, with 250 names per
+        /// office, and a control where every card has its own name and number.
+        #[test]
+        #[ignore = "timing run"]
+        fn merge_vcards_of_50_000_cards() {
+            let mut shared = String::new();
+            let mut unique = String::new();
+            for office in 0..10 {
+                let number = format!("TEL:+1 555 010 {:04}", 100 + office);
+                for n in 0..5_000 {
+                    shared += &card(&format!("FN:Office {office} Person {}|{number}", n % 250));
+                    unique += &card(&format!(
+                        "FN:Unique {office} {n}|TEL:+1 555 020 {:05}",
+                        office * 5_000 + n
+                    ));
+                }
+            }
+
+            let started = Instant::now();
+            let (_, before, after) = merge_vcards(&shared);
+            let shared_took = started.elapsed();
+            assert_eq!((before, after), (50_000, 2_500));
+
+            let started = Instant::now();
+            let (_, before, after) = merge_vcards(&unique);
+            let unique_took = started.elapsed();
+            assert_eq!((before, after), (50_000, 50_000));
+
+            println!("vcards: 50,000 shared in {shared_took:?}, 50,000 unique in {unique_took:?}");
+        }
     }
 }
