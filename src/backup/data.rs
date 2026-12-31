@@ -7,7 +7,7 @@ use crate::export::mms_tables;
 use crate::job::JobError;
 use crate::library::{AsOf, Recorder, file_in};
 use crate::password::crypt;
-use crate::phone::Device;
+use crate::phone::{Device, Helper};
 use crate::store::{self, plain_size, read_text_inside};
 use crate::tools::folded;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -68,9 +68,12 @@ pub(crate) struct Attachments {
 
 /// Saves the pictures, videos and other files sent in picture messages as `<part id>_<name>`
 /// in `dir`, with [`PARTS`] saying which message each belongs to. `mms` is the mms.txt just
-/// read, which gives each message's date.
+/// read, which gives each message's date. The helper reads them in its own process and sends them
+/// over the connection it has; what it does not give, all of them when it did not start, is read on
+/// the phone by [`read_part`], which starts a program there for each.
 pub(crate) fn mms_attachments(
     phone: &dyn Device,
+    helper: Option<&Helper>,
     dir: &Path,
     rec: &Recorder,
     mms: &str,
@@ -82,7 +85,8 @@ pub(crate) fn mms_attachments(
         ))
         .unwrap_or_default();
     let read = |id: u64| {
-        let bytes = phone.exec_out(&read_part(id));
+        let given = helper.and_then(|h| h.part(id).ok());
+        let bytes = given.or_else(|| whole_part(phone.exec_out(&read_part(id))));
         // Stop or an unplug cuts the read short; a short file would be kept for good.
         match phone.interrupted() {
             Some(why) => Err(why),
@@ -240,15 +244,25 @@ const READ_FAILED: [&[u8]; 3] = [
     b"Exception in thread",
 ];
 
+/// The attachment's own bytes from all that [`read_part`] printed; None unless they are whole.
+fn whole_part(mut said: Vec<u8>) -> Option<Vec<u8>> {
+    let whole = split_trailer(&said)
+        .filter(|b| !READ_FAILED.iter().any(|e| b.starts_with(e)))?
+        .len();
+    said.truncate(whole);
+    Some(said)
+}
+
 /// [`mms_attachments`] for a `content query` listing of parts made by [`ended`], with `read`
-/// getting a part's bytes from the phone, or why the job must end. A listing that did not end
-/// well, or a row in it that does not read as a part, keeps `all_saved` false.
+/// getting a part's bytes from the phone (None unless it gave them whole), or why the job must
+/// end. A listing that did not end well, or a row in it that does not read as a part, keeps
+/// `all_saved` false.
 fn save_attachments(
     parts: &str,
     mms: &str,
     dir: &Path,
     rec: &Recorder,
-    read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
+    read: &dyn Fn(u64) -> Result<Option<Vec<u8>>, JobError>,
     saving: &dyn Fn(usize, usize),
 ) -> Attachments {
     let mut out = Attachments {
@@ -346,22 +360,20 @@ fn save_attachments(
             }
             continue;
         }
-        let said = match read(id) {
-            Ok(said) => said,
+        let bytes = match read(id) {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
+                out.all_saved = false;
+                continue;
+            }
             Err(why) => {
                 out.stop = Some(why);
                 break;
             }
         };
-        let Some(bytes) =
-            split_trailer(&said).filter(|b| !READ_FAILED.iter().any(|e| b.starts_with(e)))
-        else {
-            out.all_saved = false;
-            continue;
-        };
         // An empty part is saved too: picture messages can hold an empty file. An older copy
         // goes into the run's history first.
-        let Ok((at, written)) = keep_bytes(rec, &plain, bytes) else {
+        let Ok((at, written)) = keep_bytes(rec, &plain, &bytes) else {
             out.all_saved = false;
             continue;
         };
@@ -798,6 +810,18 @@ mod tests {
 
     /// Message 4's two attachments, as the phone lists them.
     const LISTING: &str = "Row: 0 _id=1, mid=4, ct=image/jpeg, cl=a.jpg\nRow: 1 _id=2, mid=4, ct=image/png, cl=b.png\n\n__pb_end=0\n";
+
+    /// [`super::save_attachments`] with `read` giving what the phone printed for a part.
+    fn save_attachments(
+        parts: &str,
+        mms: &str,
+        dir: &Path,
+        rec: &Recorder,
+        read: &dyn Fn(u64) -> Result<Vec<u8>, JobError>,
+        saving: &dyn Fn(usize, usize),
+    ) -> Attachments {
+        super::save_attachments(parts, mms, dir, rec, &|id| read(id).map(whole_part), saving)
+    }
 
     /// What the phone prints for an attachment `bytes` read to the end with no error.
     fn whole(bytes: &[u8]) -> Vec<u8> {
@@ -1400,7 +1424,7 @@ mod tests {
     /// only reads.
     mod on_phone {
         use super::*;
-        use crate::phone::{AdbDevice, adb, run};
+        use crate::phone::{AdbDevice, Put, adb, run};
 
         #[test]
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
@@ -1410,7 +1434,8 @@ mod tests {
             let rec = Recorder::start(root.path(), "test").unwrap();
 
             let phone = AdbDevice::new(serial.as_str());
-            let got = mms_attachments(&phone, &root.path().join("data/mms"), &rec, "", &|_, _| {});
+            let mms = root.path().join("data/mms");
+            let got = mms_attachments(&phone, None, &mms, &rec, "", &|_, _| {});
 
             assert!(got.all_saved && got.stop.is_none(), "{got:?}");
             // Android 6 does not let the shell add messages, so the seed may have none.
@@ -1438,7 +1463,11 @@ mod tests {
                 "exec-out",
                 &format!("content read --uri content://mms/part/{id}"),
             ]);
-            assert_eq!(fs::read(seed).unwrap(), run(c));
+            let bytes = run(c);
+            assert_eq!(fs::read(seed).unwrap(), bytes);
+            // The helper gives the same bytes over its own connection.
+            let helper = phone.helper(Put::Fresh, &|_| {}).unwrap();
+            assert_eq!(helper.part(id.parse().unwrap()), Ok(bytes));
         }
     }
 }
