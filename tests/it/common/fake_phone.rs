@@ -9,7 +9,7 @@ use phone_backup::backup::sha256;
 use phone_backup::job::{Cancel, JobError};
 use phone_backup::phone::{
     Device, HELPER_DUMPSYS, HELPER_UNINSTALL, Helper, Landed, Listed, Notice, Outgoing, Put, Sent,
-    helper_version, pull_listed_by_streams,
+    helper_version, pull_apart_by_streams, pull_listed_by_streams,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -26,6 +26,10 @@ pub const ID_FILE: &str = "/sdcard/.phone-backup-id";
 
 /// The time `put` gives a file, in Unix seconds.
 pub const TIME: i64 = 1_700_000_000;
+
+/// Files enough in one folder that a backup copies them in a pull of their own, and not with those
+/// of other folders.
+pub const FOLDER: usize = 50;
 
 /// Free space the phone reports, in bytes.
 const FREE: u64 = 64 << 30;
@@ -83,6 +87,8 @@ struct State {
     claimed: BTreeMap<String, u64>,
     /// `content` programs started on the phone to read picture messages.
     mms_programs: usize,
+    /// Picture message parts read by a program on the phone (`content read`).
+    part_programs: usize,
     /// Times the helper app was started.
     helpers: usize,
     /// The helper app left on the phone: its versionCode, and whether it still has its
@@ -110,6 +116,8 @@ struct State {
     on_move: BTreeMap<String, Vec<u8>>,
     /// Starts of shell lines whose answer loses its last line, as if cut short.
     cut_answers: Vec<String>,
+    /// Texts of shell lines whose answer loses its last line too.
+    cut_answers_to: Vec<String>,
     /// Folders `mkdir` made, empty or not.
     dirs: BTreeSet<String>,
     /// Folders where nothing can be made or saved.
@@ -659,6 +667,15 @@ impl FakePhone {
             .insert(path.into(), (bytes.as_ref().to_vec(), mtime));
     }
 
+    /// Fills the phone folder `dir` with [`FOLDER`] files that hold `bytes`, last changed at
+    /// `mtime`: the file `name` and others beside it.
+    pub fn put_folder(&self, dir: &str, name: &str, bytes: &str, mtime: i64) {
+        self.put_at(&format!("{dir}/{name}"), bytes, mtime);
+        for i in 1..FOLDER {
+            self.put_at(&format!("{dir}/more {i}.txt"), bytes, mtime);
+        }
+    }
+
     /// Installs an app with its installer files `(name, contents)`.
     pub fn add_app(&self, package: &str, apks: &[(&str, &str)]) {
         let mut s = self.state();
@@ -890,6 +907,21 @@ impl FakePhone {
         self.state().mms_programs
     }
 
+    /// The helper is an older one, which cannot read picture message parts.
+    pub fn helper_knows_no_parts(&self) {
+        self.personal().knows_no_parts = true;
+    }
+
+    /// The helper sends picture message part `id` with a byte changed on the way.
+    pub fn helper_damages_part(&self, id: usize) {
+        self.personal().damages_part = Some(id);
+    }
+
+    /// Picture message parts read by a program on the phone (`content read`), not the helper.
+    pub fn part_programs(&self) -> usize {
+        self.state().part_programs
+    }
+
     /// Files reach the phone only by push, as through adb.exe alone: there is no direct way.
     pub fn push_only(&self) {
         self.state().push_only = true;
@@ -997,6 +1029,11 @@ impl FakePhone {
     /// as when the phone's answer is cut short.
     pub fn cut_answers(&self, start: &str) {
         self.state().cut_answers.push(start.into());
+    }
+
+    /// [`FakePhone::cut_answers`] for each shell line that holds `text`.
+    pub fn cut_answers_to(&self, text: &str) {
+        self.state().cut_answers_to.push(text.into());
     }
 
     /// From now on, the phone says it has only `bytes` free, as a nearly full phone does.
@@ -1194,7 +1231,9 @@ impl FakePhone {
             return Err("the phone is gone".into());
         }
         Ok(
-            match s.cut_answers.iter().any(|c| line.starts_with(c.as_str())) {
+            match s.cut_answers.iter().any(|c| line.starts_with(c.as_str()))
+                || s.cut_answers_to.iter().any(|c| line.contains(c.as_str()))
+            {
                 true => without_last_line(&said),
                 false => said,
             },
@@ -1226,6 +1265,7 @@ impl Device for FakePhone {
         if self.state().gone {
             return Vec::new();
         }
+        self.state().part_programs += 1;
         let id = line
             .split("content://mms/part/")
             .nth(1)
@@ -1283,24 +1323,13 @@ impl Device for FakePhone {
     }
 
     fn pull(&self, remotes: &[&str], to: &Path) {
-        self.copy_out(remotes, to);
+        self.copy_out(remotes, &places(remotes, to));
     }
 
     /// As a phone that adb's own protocol reaches: each whole copy comes with the SHA-256 of
     /// its bytes. A copy cut short comes as adb.exe would leave it, with none.
     fn pull_landed(&self, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        self.copy_out(remotes, to)
-            .into_iter()
-            .map(|whole| {
-                let at = whole?;
-                let sum = sha256(&at).expect("hash a pulled file");
-                let file = fs::File::options()
-                    .write(true)
-                    .open(&at)
-                    .expect("open a pulled file");
-                Some(Landed { file, sum })
-            })
-            .collect()
+        self.landed(remotes, &places(remotes, to))
     }
 
     /// As a phone whose `tar` passed its test: the app's own streams of small files, from a
@@ -1308,33 +1337,23 @@ impl Device for FakePhone {
     /// alone. A phone set up to cut, stop or change a pull copies every file alone, as before.
     fn pull_listed(&self, files: &[Listed<'_>], to: &Path) -> Vec<Option<Landed>> {
         let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
-        let streams = {
-            let s = self.state();
-            !s.gone
-                && !s.stopped
-                && s.cut.is_none()
-                && remotes
-                    .iter()
-                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
-        };
-        if !streams {
-            return self.pull_landed(&remotes, to);
+        let to_each = places(&remotes, to);
+        self.streamed(files, &to_each, |open| {
+            pull_listed_by_streams(files, to, open)
+        })
+    }
+
+    /// The same for files of any folders, each to its own path. A pull to be cut is cut between two
+    /// files: each counts as a pull.
+    fn pull_apart(&self, files: &[Listed<'_>], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        if self.state().cut.is_some() {
+            return files
+                .iter()
+                .zip(to)
+                .flat_map(|(file, at)| self.landed(&[file.remote], std::slice::from_ref(at)))
+                .collect();
         }
-        let mut landed = pull_listed_by_streams(files, to, &mut |dir, names| {
-            let mut s = self.state();
-            s.streams += 1;
-            let changed = std::mem::take(&mut s.before_stream);
-            s.files.extend(changed);
-            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
-        });
-        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
-        if !rest.is_empty() {
-            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
-            for (i, copy) in rest.into_iter().zip(self.pull_landed(&alone, to)) {
-                landed[i] = copy;
-            }
-        }
-        landed
+        self.streamed(files, to, |open| pull_apart_by_streams(files, to, open))
     }
 
     fn push(&self, locals: &[PathBuf], to: &str) -> Result<(), String> {
@@ -1359,8 +1378,8 @@ impl Device for FakePhone {
         self.arrive(locals, files)
     }
 
-    /// Takes the files the way a push takes them, one batch a call; a file it could not read
-    /// goes by push. A phone gone, or unplugged during the batch, halts every file of it.
+    /// Takes each file as one push takes it; a file it could not read goes by push. A phone gone,
+    /// or unplugged during a file, halts that one and every file after it.
     fn send(&self, files: &mut [Outgoing<'_>], dir: &str) -> Option<Vec<Sent>> {
         self.sending_starts();
         {
@@ -1372,19 +1391,25 @@ impl Device for FakePhone {
                 return Some(vec![Sent::Push; files.len()]);
             }
         }
-        let (mut how, mut arriving) = (Vec::new(), Vec::new());
+        let mut how = Vec::new();
         for file in files.iter_mut() {
-            let mut bytes = Vec::new();
-            match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
-                Ok(_) => {
-                    arriving.push((format!("{dir}{}", file.name), bytes, file.mtime));
-                    how.push(Sent::Done);
-                }
-                Err(_) => how.push(Sent::Push),
+            if how.last() == Some(&Sent::Halted) {
+                how.push(Sent::Halted);
+                continue;
             }
-        }
-        if !arriving.is_empty() && self.arrive(&[], arriving).is_err() {
-            how = vec![Sent::Halted; how.len()];
+            let mut bytes = Vec::new();
+            how.push(
+                match (file.open)().and_then(|mut r| r.read_to_end(&mut bytes)) {
+                    Err(_) => Sent::Push,
+                    Ok(_) => {
+                        let to = format!("{dir}{}", file.name);
+                        match self.arrive(&[], vec![(to, bytes, file.mtime)]) {
+                            Ok(()) => Sent::Done,
+                            Err(_) => Sent::Halted,
+                        }
+                    }
+                },
+            );
         }
         Some(how)
     }
@@ -1446,7 +1471,7 @@ impl FakePhone {
     /// Copies the phone files `remotes` with their times: one file to the path `to`, unless `to`
     /// is a folder, or several into the folder `to`, as a phone's pull does. Gives where each
     /// whole copy landed; None for one missing, or cut short by a set-up cut or broken pull.
-    fn copy_out(&self, remotes: &[&str], to: &Path) -> Vec<Option<PathBuf>> {
+    fn copy_out(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<PathBuf>> {
         let mut s = self.state();
         if s.gone || s.stopped {
             return remotes.iter().map(|_| None).collect();
@@ -1454,7 +1479,7 @@ impl FakePhone {
         s.pulls += 1;
         let cut = s.cut.filter(|(n, _)| s.pulls > *n).map(|(_, how)| how);
         let mut whole = Vec::with_capacity(remotes.len());
-        for remote in remotes {
+        for (remote, at) in remotes.iter().zip(to) {
             let Some((bytes, mtime)) = s.files.get(*remote) else {
                 whole.push(None);
                 continue;
@@ -1464,13 +1489,9 @@ impl FakePhone {
                 true => &bytes[..bytes.len() / 2],
                 false => &bytes[..],
             };
-            let at = match remotes {
-                [_] if !to.is_dir() => to.to_path_buf(),
-                _ => to.join(remote.rsplit('/').next().unwrap_or(remote)),
-            };
-            fs::write(&at, bytes).expect("write a pulled file");
-            set_time(&at, *mtime);
-            whole.push((!half).then_some(at));
+            fs::write(at, bytes).expect("write a pulled file");
+            set_time(at, *mtime);
+            whole.push((!half).then(|| at.clone()));
         }
         for remote in remotes {
             if let Some(file) = s.during_pull.remove(*remote) {
@@ -1483,6 +1504,76 @@ impl FakePhone {
             None => {}
         }
         whole
+    }
+
+    /// Copies `remotes` to the paths `to`: each whole copy with the SHA-256 of its bytes.
+    fn landed(&self, remotes: &[&str], to: &[PathBuf]) -> Vec<Option<Landed>> {
+        self.copy_out(remotes, to)
+            .into_iter()
+            .map(|whole| {
+                let at = whole?;
+                let sum = sha256(&at).expect("hash a pulled file");
+                let file = fs::File::options()
+                    .write(true)
+                    .open(&at)
+                    .expect("open a pulled file");
+                Some(Landed { file, sum })
+            })
+            .collect()
+    }
+
+    /// Copies `files` to the paths `to` by the `streams` made for them, given the phone's `tar`,
+    /// and the rest alone. A phone set up to cut, stop or change a pull has no streams.
+    fn streamed(
+        &self,
+        files: &[Listed<'_>],
+        to: &[PathBuf],
+        streams: impl FnOnce(&mut Tar<'_>) -> Vec<Option<Landed>>,
+    ) -> Vec<Option<Landed>> {
+        let remotes: Vec<&str> = files.iter().map(|f| f.remote).collect();
+        let as_usual = {
+            let s = self.state();
+            !s.gone
+                && !s.stopped
+                && s.cut.is_none()
+                && remotes
+                    .iter()
+                    .all(|r| !s.half_pulls.contains(*r) && !s.during_pull.contains_key(*r))
+        };
+        if !as_usual {
+            return self.landed(&remotes, to);
+        }
+        let mut landed = streams(&mut |dir, names| {
+            let mut s = self.state();
+            s.streams += 1;
+            let changed = std::mem::take(&mut s.before_stream);
+            s.files.extend(changed);
+            Some(Box::new(std::io::Cursor::new(tar_of(&s.files, dir, names))))
+        });
+        let rest: Vec<usize> = (0..landed.len()).filter(|&i| landed[i].is_none()).collect();
+        if !rest.is_empty() {
+            let alone: Vec<&str> = rest.iter().map(|&i| remotes[i]).collect();
+            let places: Vec<PathBuf> = rest.iter().map(|&i| to[i].clone()).collect();
+            for (i, copy) in rest.into_iter().zip(self.landed(&alone, &places)) {
+                landed[i] = copy;
+            }
+        }
+        landed
+    }
+}
+
+/// What the phone's `tar` sends for some names below a folder.
+type Tar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn std::io::Read>> + 'a;
+
+/// Where adb puts each of `remotes`: one file at `to` when that is no folder, else each in the
+/// folder `to` under its own name.
+fn places(remotes: &[&str], to: &Path) -> Vec<PathBuf> {
+    match remotes {
+        [_] if !to.is_dir() => vec![to.to_path_buf()],
+        _ => remotes
+            .iter()
+            .map(|r| to.join(r.rsplit('/').next().unwrap_or(r)))
+            .collect(),
     }
 }
 
@@ -1648,18 +1739,6 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out + "__pb_end=0\n";
     }
-    if let Some(rest) = line.strip_prefix("for d in ") {
-        let list = rest.split_once("; do").map_or("", |(l, _)| l);
-        let mut out: String = words(list)
-            .into_iter()
-            .filter(|d| !s.dirs.contains(d) && !exists(s, d))
-            .map(|d| format!("{d}\n"))
-            .collect();
-        if let Some((_, end)) = line.rsplit_once("echo ") {
-            out += &format!("{}\n", end.trim());
-        }
-        return out;
-    }
     if line.starts_with("for f in ") {
         let list = line
             .strip_prefix("for f in ")
@@ -1675,11 +1754,14 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
         }
         return out;
     }
-    if line.starts_with("rm -rf ") && line.contains("[ -e ") {
-        return clean_up(s, line);
+    if let Some((folders, rest)) = folders_named(line) {
+        return about_folders(s, &folders, rest);
     }
-    if line.contains("echo HAD:") {
-        return publish(s, line);
+    if let Some((at, rest)) = copies_named(line) {
+        if rest == "sha256sum \"$@\"" {
+            return hashes(s, &at);
+        }
+        return publish(s, &at, rest);
     }
     if line.contains("echo DEL:") {
         let mut out: String = line
@@ -1746,20 +1828,12 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
                 })
             })
             .collect(),
-        ("sha256sum", _) if s.no_sha256sum => String::new(),
-        ("sha256sum", "/dev/null") => format!("{}  /dev/null\n", sha256_hex(b"")),
-        ("sha256sum", _) => w[1..]
-            .iter()
-            .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
-            .collect(),
+        ("sha256sum", "/dev/null") if !s.no_sha256sum => {
+            format!("{}  /dev/null\n", sha256_hex(b""))
+        }
+        ("sha256sum", _) => hashes(s, &w[1..]),
         ("mkdir", "-p") => {
-            for dir in w[2..].iter().filter(|d| !held(&s.read_only, d)) {
-                let mut at = dir.trim_end_matches('/');
-                while !at.is_empty() {
-                    s.dirs.insert(at.to_string());
-                    at = at.rsplit_once('/').map_or("", |(up, _)| up);
-                }
-            }
+            make(s, &w[2..]);
             String::new()
         }
         ("rm", _) => {
@@ -1806,79 +1880,116 @@ fn exists(s: &State, path: &str) -> bool {
     s.files.contains_key(path) || s.files.keys().any(|f| f.starts_with(&inside))
 }
 
-/// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`.
-fn clean_up(s: &mut State, line: &str) -> String {
-    let mut out = String::new();
-    for step in line.split("rm -rf ").skip(1) {
-        let Some(dir) = words(step).into_iter().next() else {
-            continue;
-        };
-        let dir = dir.trim_end_matches(';').to_string();
-        remove(s, &dir);
-        if exists(s, &dir) {
-            out += &format!("{dir}\n");
-        }
-    }
-    out
+/// What `sha256sum` prints for the files `paths`: nothing for one not there, or on a phone
+/// without it.
+fn hashes(s: &State, paths: &[String]) -> String {
+    paths
+        .iter()
+        .filter(|_| !s.no_sha256sum)
+        .filter_map(|p| Some(format!("{}  {p}\n", sha256_hex(&s.files.get(p)?.0))))
+        .collect()
 }
 
-/// A restore's publish line: one `stat` of the line's copies, then a `case` step per copy
-/// that moves `T` to `F` when the `stat` found `T` with the given size and no file is at `F`,
-/// printing `OK:i`, or `HAD:i` when one is.
-fn publish(s: &mut State, line: &str) -> String {
-    // What the line's one `stat` prints for the copies it finds: `path|size`, a line each,
-    // with a line break on each side as the `case`s see it.
-    let mut seen = String::from("\n");
-    if let Some((_, rest)) = line.split_once("s=$(stat -c '%n|%s' ")
-        && let Some((args, _)) = rest.split_once(" 2>/dev/null);")
-    {
-        for temp in words(args) {
-            if let Some((bytes, _)) = s.files.get(&temp) {
-                let size = s.size(&temp, bytes);
-                seen += &format!("{temp}|{size}\n");
-            }
+/// Makes the folders `dirs` with the folders they are in, but none where nothing can be made.
+fn make(s: &mut State, dirs: &[String]) {
+    for dir in dirs.iter().filter(|d| !held(&s.read_only, d)) {
+        let mut at = dir.trim_end_matches('/');
+        while !at.is_empty() {
+            s.dirs.insert(at.to_string());
+            at = at.rsplit_once('/').map_or("", |(up, _)| up);
         }
     }
-    seen += "\n";
+}
+
+/// A restore's line about folders of its own: makes them and prints each one not there then, or
+/// removes them and prints each one still there.
+fn about_folders(s: &mut State, folders: &[String], rest: &str) -> String {
+    let named: Vec<&String> = match rest {
+        r#"mkdir -p "$@"; for d; do [ -d "$d" ] || echo "$d"; done"# => {
+            make(s, folders);
+            let there = |d: &String| s.dirs.contains(d) || exists(s, d);
+            folders.iter().filter(|d| !there(d)).collect()
+        }
+        r#"rm -rf "$@"; for d; do [ -e "$d" ] && echo "$d"; done"# => {
+            folders.iter().for_each(|d| remove(s, d));
+            folders.iter().filter(|d| exists(s, d)).collect()
+        }
+        _ => Vec::new(),
+    };
+    named.into_iter().map(|d| format!("{d}\n")).collect()
+}
+
+/// The folders the start of a restore's line puts in the shell's list `$@`, and the rest of the
+/// line: each word's last part goes behind `$p`. None for any other line, or one that differs in
+/// a character.
+fn folders_named(line: &str) -> Option<(Vec<String>, &str)> {
+    const EACH: &str = r#"; do set -- "$@" "${z%/*}/$p${z##*/}"; done; "#;
+    let (p, list) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+    let (list, rest) = list.split_once(EACH)?;
+    let p = words(p).concat();
+    let folder = |word: String| {
+        let (place, own) = word.rsplit_once('/')?;
+        Some(format!("{place}/{p}{own}"))
+    };
+    Some((words(list).into_iter().filter_map(folder).collect(), rest))
+}
+
+/// The copies the start of a restore's line puts in the shell's list `$@`, and the rest of the
+/// line. Each word with a `/` is a folder, its last part put behind `$p`; each other one is a
+/// file in the folder before it. None for any other line, or one that differs in a character.
+fn copies_named(line: &str) -> Option<(Vec<String>, &str)> {
+    const EACH: &str = r#"; do case "$z" in */*) d="${z%/*}/$p${z##*/}" ;; *) set -- "$@" "$d/$z" ;; esac; done; "#;
+    let (p, list) = line.strip_prefix("p=")?.split_once("; set --; for z in ")?;
+    let (list, rest) = list.split_once(EACH)?;
+    let p = words(p).concat();
+    let (mut folder, mut at) = (String::new(), Vec::new());
+    for word in words(list) {
+        match word.rsplit_once('/') {
+            Some((place, own)) => folder = format!("{place}/{p}{own}"),
+            None => at.push(format!("{folder}/{word}")),
+        }
+    }
+    Some((at, rest))
+}
+
+/// The rest of a restore's publish line for the copies `at`: one `stat` of them all, then for
+/// each, when the `stat` found it with the size given, a move to its place (its path without
+/// the folder it is in) if no file is there, printing `OK:i`, or `HAD:i` when one is.
+fn publish(s: &mut State, at: &[String], rest: &str) -> String {
+    const STAT: &str =
+        r#"nl=$(printf '\nx'); nl=${nl%x}; s=$nl$(stat -c '%n|%s' "$@" 2>/dev/null)$nl; i="#;
+    const EACH: &str = r#"; do f="${1%/*/*}/${1##*/}"; case "$s" in *"$nl$1|$z$nl"*) if [ -e "$f" ] || [ -L "$f" ]; then echo "HAD:$i"; else mv "$1" "$f" && echo "OK:$i"; fi ;; esac; shift; i=$((i+1)); done"#;
+    let Some((first, sizes)) = rest
+        .strip_prefix(STAT)
+        .and_then(|r| r.strip_suffix(EACH))
+        .and_then(|r| r.split_once("; for z in "))
+    else {
+        return String::new();
+    };
+    let seen: Vec<Option<u64>> = at
+        .iter()
+        .map(|p| Some(s.size(p, &s.files.get(p)?.0)))
+        .collect();
     let mut out = String::new();
-    for step in line.split("; case \"$nl$s$nl\" in ").skip(1) {
-        // The pattern holds the copy and its size, quoted; the body names its place and step.
-        let Some((pattern, body)) = step.split_once("\"$nl\"*) ") else {
-            continue;
-        };
-        let Some((pattern, size)) = pattern
-            .strip_prefix("*\"$nl\"")
-            .and_then(|p| p.rsplit_once("\"|\""))
-        else {
-            continue;
-        };
-        let temp = words(pattern).into_iter().next().unwrap_or_default();
-        let size = words(size).into_iter().next().unwrap_or_default();
-        let w = words(body);
-        let after = |key: &str| {
-            let at = w.iter().position(|x| x == key)?;
-            w.get(at + 1).cloned()
-        };
-        let (Some(to), Some(n)) = (after("-e"), after("echo")) else {
-            continue;
-        };
-        let Some(i) = n.strip_prefix("HAD:") else {
-            continue;
-        };
-        if !seen.contains(&format!("\n{temp}|{size}\n")) {
+    let first: usize = first.parse().expect("the first copy's number");
+    for (n, (copy, size)) in at.iter().zip(sizes.split(' ')).enumerate() {
+        if seen[n].map(|n| n.to_string()).as_deref() != Some(size) {
             continue;
         }
+        let i = first + n;
+        let (folder, name) = copy.rsplit_once('/').expect("a copy in a folder");
+        let place = folder
+            .rsplit_once('/')
+            .expect("a folder beside its place")
+            .0;
+        let to = format!("{place}/{name}");
         if exists(s, &to) {
             out += &format!("HAD:{i}\n");
-        } else if let Some(file) = s.files.remove(&temp) {
+        } else if !held(&s.read_only, &to)
+            && let Some(file) = s.files.remove(copy)
+        {
             s.files.insert(to, file);
             out += &format!("OK:{i}\n");
-        }
-    }
-    // The batch's temp folder goes at the end of the line.
-    for step in line.split("; ").filter(|step| step.starts_with("rm -rf ")) {
-        if let Some(dir) = words(step).get(2) {
-            remove(s, dir);
         }
     }
     out

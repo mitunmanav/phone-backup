@@ -606,6 +606,10 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
      file. Look for: the whole copies move into place, the short copy is not put in place and
      stays in the temp folder, and the other app's file is left as it was. The test sets this
      up on the phone directly.
+163. [auto: `many_small_folders_go_back_whole`] Restore a backup with over a hundred small folders,
+     some with quotes, spaces or a `$` in their names. Look for: every file is back in its own
+     folder with its own date, no `.phone-backup-restore-` folder is left, and a second restore
+     copies nothing.
 
 ## Release 2.1.3
 
@@ -749,3 +753,10 @@ with `./build-helper.sh` and then `bash packaging/linux/build.sh`.
 161. [manual] Plug in a phone that backs itself up while its battery is under 15% and not
      charging, and once while a Verify runs. Look for: no backup starts, and the Backup page
      says why and that Back up now still works.
+162. [manual] App list from the apps' folders: on a phone with apps from the Play Store, some of
+     them in several pieces, and an app moved to an SD card and one only in a work profile if
+     it has them, run `the_app_list_names_the_installers_pm_path_names`, as in
+     [TESTING.md](../TESTING.md) (the emulators run it with the helper alone). Look for: it
+     passes, and with `--nocapture` it says that most installers were read from their folders.
+     Then back up with Apps ticked: "Reading the list of installed apps…" is gone after a few
+     seconds, also on Android 6 to 8 with 100 apps or more.

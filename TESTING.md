@@ -183,7 +183,7 @@ step going wrong, so no step is left out because nobody thought of it:
 | Job | What goes wrong | In |
 |---|---|---|
 | Backup | the cable is pulled, or Stop is pressed, at each pull | `tests/it/backup.rs` |
-| Restore | the cable is pulled at each push | `tests/it/restore.rs` |
+| Restore | the cable is pulled at each push, or before each shell line, or another app saves a file before each one | `tests/it/restore.rs` |
 | Turning a password on or off, and recording older versions | each write, sync, move or delete on this computer fails, alone or with all after it | `src/password/protect.rs`, `src/library/history.rs` |
 | Free up space | the cable is pulled, or another app saves a photo, before each shell line; the phone switches off after each command of a delete | `tests/it/tools.rs` |
 
@@ -243,6 +243,7 @@ phone.save_during_pull("/sdcard/DCIM/a.jpg", "new", TIME + 60);  // changes whil
 phone.change_before_stream("/sdcard/DCIM/a.jpg", "new");  // changes as a tar stream starts
 phone.cut_answers("ls /storage");  // answers to lines starting so lose their last line
 phone.cut_answers("stat -f"); phone.cut_answers("df -k");  // free space not said
+phone.cut_answers_to("mv ");   // answers to lines holding this lose their last line
 phone.read_only("/storage/1234-AB");  // nothing can be made or saved there
 phone.set_android_id("b2");    // another phone with the same model and serial number
 let root = back_up(&phone, dest.path());                  // common.rs: files only

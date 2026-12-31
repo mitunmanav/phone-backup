@@ -1295,6 +1295,7 @@ mod tests {
     use super::*;
     use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
     use crate::disk::{After, Killable, cut_off};
+    use std::sync::Arc;
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
     /// on 25 October.
@@ -2276,7 +2277,7 @@ mod tests {
         assert!(walks(&pick, "Music."));
         assert!(walks(&pick, "music:"));
 
-        pick.only = ["Download/a.pdf".to_string(), "b.txt".to_string()].into();
+        pick.only = Arc::new(["Download/a.pdf".to_string(), "b.txt".to_string()].into());
         assert!(walks(&pick, "Download"));
         assert!(!walks(&pick, "DCIM"));
     }

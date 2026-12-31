@@ -3,7 +3,7 @@
 use crate::backup::{
     CARD_NAMES, CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied,
     card_names_damage_note, load_names_counted, load_renamed_counted, load_sums, phone_sums, rel,
-    renamed_damage_note, report_lost, save_report, sha256, tag,
+    renamed_damage_note, report_lost, save_report, tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
@@ -11,18 +11,20 @@ use crate::disk::{
 };
 use crate::job::{JobError, Msg, hold_phone, stopped};
 use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
-use crate::password::{ListCheck, check_list};
+use crate::password::{ListCheck, check_list, hex};
 use crate::phone::{
     Device, Each, LINE, Outgoing, STORAGES, Sent, batches, sh_quote, storage_names,
 };
 use crate::restore::apps::{NO_APPS, restore_apps};
 use crate::restore::personal::restore_personal;
 use crate::restore::preview::{self, EXAMPLES, Part, Row};
-use crate::restore::publish::{Temps, publish, publish_step, temp_folders};
+use crate::restore::publish::{
+    Copy, Temps, hash_copies, make_folders, publish, remove_folders, temp_folders,
+};
 use crate::restore::scratch::Scratch;
 use crate::store::{
-    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel, plain_size,
-    same_contents,
+    ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel,
+    plain_sha256_until, plain_size, same_contents,
 };
 use crate::words::{count, files, or_list, size, were};
 use std::cell::RefCell;
@@ -1032,22 +1034,28 @@ fn expected_sums(
         .collect()
 }
 
-/// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read.
-fn matches_sum(path: &Path, sum: &str) -> Option<bool> {
-    sha256(path).ok().map(|h| h.eq_ignore_ascii_case(sum))
+/// True when the file at `path` has the SHA-256 `sum`; None when it cannot be read, or `stop`
+/// ended the reading.
+fn matches_sum(path: &Path, sum: &str, stop: &dyn Fn() -> bool) -> Option<bool> {
+    plain_sha256_until(path, stop)
+        .ok()
+        .map(|h| hex(&h).eq_ignore_ascii_case(sum))
 }
 
 /// `batch` split into the files whose copy on this computer no longer has its SHA-256 in
 /// `want` (changed or damaged since the backup), and the rest. A file with no sum in `want` is
-/// not checked; nor is one that cannot be read, which fails when it is sent.
+/// not checked; nor is one that cannot be read, which fails when it is sent. None once `stop`
+/// says to end: a file not read to its end is neither changed nor checked.
 fn changed_since_backup<'a>(
     batch: Vec<&'a Job>,
     want: &HashMap<PathBuf, String>,
-) -> (Vec<&'a Job>, Vec<&'a Job>) {
-    batch.into_iter().partition(|j| {
+    stop: &dyn Fn() -> bool,
+) -> Option<(Vec<&'a Job>, Vec<&'a Job>)> {
+    let split = batch.into_iter().partition(|j| {
         want.get(&j.local)
-            .is_some_and(|sum| matches_sum(&j.local, sum) == Some(false))
-    })
+            .is_some_and(|sum| !stop() && matches_sum(&j.local, sum, stop) == Some(false))
+    });
+    (!stop()).then_some(split)
 }
 
 /// The numbers of the copies at `at` whose SHA-256 on the phone, from `sha256sum` output, is
@@ -1240,18 +1248,75 @@ fn alone(job: &Job) -> bool {
     plain_path(&job.local).file_name().and_then(|n| n.to_str()) != job.remote.rsplit('/').next()
 }
 
+/// The folder of a phone path.
+fn phone_dir(remote: &str) -> &str {
+    remote.rsplit_once('/').map_or("/sdcard", |d| d.0)
+}
+
 /// The file name at the end of a phone path.
 fn phone_name(remote: &str) -> &str {
     remote.rsplit('/').next().unwrap_or(remote)
 }
 
-/// At most this many files go in one `adb push`: 100 paths of at most 240 characters stay
-/// under Windows' 32,767-character command line.
+/// At most this many files go in one batch, and in one `adb push`: 100 paths of at most 240
+/// characters stay under Windows' 32,767-character command line.
 const BATCH_FILES: usize = 100;
 
 /// At most this many bytes of plain copies (opened sealed files, long paths) are made for one
 /// batch, so a batch of videos does not fill this computer's temp folder.
 const BATCH_COPIES: u64 = 1_000_000_000;
+
+/// Folders share a batch while it holds at most this many bytes. The phone lines of a batch take
+/// long only beside small files, and after an unplug a whole batch is sent again.
+const BATCH_SHARED: u64 = 64_000_000;
+
+/// The files of one phone folder in a batch.
+struct FolderPart<'a> {
+    dir: &'a str,
+    jobs: Vec<&'a Job>,
+}
+
+/// The batches a restore of `jobs` sends, a folder at a time: each file goes with the ones before
+/// it while the limits above allow, never with files of another storage.
+fn plan_batches(jobs: &[Job]) -> Vec<Vec<FolderPart<'_>>> {
+    let mut by_dir: BTreeMap<&str, Vec<&Job>> = BTreeMap::new();
+    for job in jobs {
+        by_dir.entry(phone_dir(&job.remote)).or_default().push(job);
+    }
+    let mut batches: Vec<Vec<FolderPart>> = Vec::new();
+    // What the last batch holds: files, bytes, and bytes of plain copies.
+    let (mut held, mut bytes, mut copies) = (0, 0u64, 0u64);
+    for job in by_dir.into_values().flatten() {
+        let dir = phone_dir(&job.remote);
+        let copy = match super::scratch::needs_copy(&job.local) {
+            true => job.size,
+            false => 0,
+        };
+        let before = batches.last().and_then(|b| b.last()).map(|p| p.dir);
+        let same = before == Some(dir);
+        let shares = before.is_some_and(|b| storage_of(b) == storage_of(dir))
+            && bytes.saturating_add(job.size) <= BATCH_SHARED;
+        let room = held < BATCH_FILES && (copy == 0 || copies.saturating_add(copy) <= BATCH_COPIES);
+        let joins = room && (same || shares);
+        if !joins {
+            batches.push(Vec::new());
+            (held, bytes, copies) = (0, 0, 0);
+        }
+        if let Some(batch) = batches.last_mut() {
+            match batch.last_mut() {
+                Some(part) if same => part.jobs.push(job),
+                _ => batch.push(FolderPart {
+                    dir,
+                    jobs: vec![job],
+                }),
+            }
+        }
+        held += 1;
+        bytes = bytes.saturating_add(job.size);
+        copies = copies.saturating_add(copy);
+    }
+    batches
+}
 
 /// The pushes for the files of one phone folder: batches of files that keep their names, then
 /// each file whose name changed on its own.
@@ -1292,27 +1357,30 @@ struct Direct<'a> {
     left: Vec<&'a Job>,
 }
 
-/// Sends the files of `batch` into the phone folder `temp` the direct way ([`Device::send`]),
-/// each read straight from the backup, opened if sealed: no plain copy is made. With `sums`,
-/// each one's SHA-256 is made as it is read, unless it is plain and was just checked against
-/// its sum in `want`, which is then that of the bytes sent.
+/// Sends the files of `batch`, all on one storage, to the phone paths `at` the direct way
+/// ([`Device::send`]), each read straight from the backup, opened if sealed: no plain copy is
+/// made. With `sums`, each one's SHA-256 is made as it is read, unless it is plain and was just
+/// checked against its sum in `want`, which is then that of the bytes sent.
 fn send_direct<'a>(
     device: &dyn Device,
     inside: &Inside,
     batch: &[&'a Job],
-    temp: &str,
+    at: &[String],
     sums: bool,
     want: &HashMap<PathBuf, String>,
 ) -> Direct<'a> {
+    let storage = batch.first().map(|j| storage_of(&j.remote) + "/");
+    let storage = storage.unwrap_or_default();
     let slots: Vec<RefCell<Option<ReadSum>>> = batch.iter().map(|_| RefCell::new(None)).collect();
     let mut files: Vec<Outgoing> = batch
         .iter()
+        .zip(at)
         .zip(&slots)
-        .map(|(job, slot)| {
+        .map(|((job, at), slot)| {
             let known = !super::scratch::needs_copy(&job.local) && want.contains_key(&job.local);
             let hash = sums && !known;
             Outgoing {
-                name: phone_name(&job.remote),
+                name: at.strip_prefix(&storage).unwrap_or(at),
                 mtime: job.mtime,
                 open: Box::new(move || {
                     let stored = locate(&job.local).ok_or(std::io::ErrorKind::NotFound)?;
@@ -1326,7 +1394,7 @@ fn send_direct<'a>(
             }
         })
         .collect();
-    let Some(how) = device.send(&mut files, &format!("{temp}/")) else {
+    let Some(how) = device.send(&mut files, &storage) else {
         return Direct {
             sent: Vec::new(),
             sums: Vec::new(),
@@ -1603,43 +1671,24 @@ fn restore_files_as(
         ));
     }
 
-    // One `adb push` per folder, like the backup, into a folder of the restore's own beside
-    // the files: a file reaches its real name only once it is whole there.
-    let mut by_dir: BTreeMap<&str, Vec<&Job>> = BTreeMap::new();
-    for job in &jobs {
-        by_dir
-            .entry(job.remote.rsplit_once('/').map_or("/sdcard", |d| d.0))
-            .or_default()
-            .push(job);
-    }
-    let batches: Vec<(&str, Vec<&Job>)> = by_dir
-        .iter()
-        .flat_map(|(dir, group)| plan_pushes(group).into_iter().map(move |b| (*dir, b)))
-        .collect();
-    let dirs: Vec<&str> = batches.iter().map(|(dir, _)| *dir).collect();
+    // Each folder's files go into a folder of the restore's own beside them: a file reaches its
+    // real name only once it is whole there. Small folders share a batch, so a restore of many
+    // does not wait on the phone for each.
+    let batches = plan_batches(&jobs);
+    let dirs: Vec<&str> = batches.iter().flatten().map(|p| p.dir).collect();
     let temps = temp_folders(&dirs);
     // Listed before anything is pushed, so the next restore removes what this one leaves.
     let pending = Temps::start(device, backup_root(folder), temps.clone());
-    let make: Vec<&str> = by_dir
-        .keys()
-        .copied()
-        .chain(temps.iter().map(String::as_str))
-        .collect();
-    // Another phone after a pause: do not make folders on it. Stop still skips the folders.
-    if let Some(why) = hold_phone(device) {
-        if why != JobError::Stopped {
-            return Err(if why == JobError::AnotherPhone {
-                why.into()
-            } else {
-                DISCONNECTED_RESTORE.into()
-            });
-        }
-    } else {
-        device.shell_each("mkdir -p", &make);
-    }
     // A folder the phone would not make (a read-only SD card) is named, and its files are not
     // sent. When the phone does not say, each push is still checked on the phone.
-    let unmade = missing_dirs(device, &make).unwrap_or_default();
+    let unmade = match hold_phone(device) {
+        None => make_folders(device, &temps),
+        // Stop skips the folders.
+        Some(JobError::Stopped) => HashSet::new(),
+        // Another phone after a pause: do not make folders on it.
+        Some(JobError::AnotherPhone) => return Err(JobError::AnotherPhone.into()),
+        Some(_) => return Err(DISCONNECTED_RESTORE.into()),
+    };
     let mut not_made: BTreeMap<&str, usize> = BTreeMap::new();
 
     // Plain copies of sealed files and of files whose path is too long for adb.exe.
@@ -1662,11 +1711,12 @@ fn restore_files_as(
     // sha256sum cannot check the copies, so no sum is made for them.
     let can_hash = (pick.check_after_restore && !batches.is_empty()).then(|| device.can_hash());
     let check_after = can_hash == Some(true);
-    for ((dir, batch), temp) in batches.into_iter().zip(&temps) {
+    let mut temps = temps.iter();
+    for parts in batches {
         report(Msg::Progress {
             done: tried.len(),
             total: to_copy,
-            now: dir.to_string(),
+            now: parts.first().map_or("", |p| p.dir).to_string(),
         });
         if let Some(why) = hold_phone(device) {
             if why != JobError::Stopped {
@@ -1683,10 +1733,29 @@ fn restore_files_as(
             }
             break;
         }
-        if unmade.contains(dir) || unmade.contains(temp) {
-            *not_made.entry(dir).or_default() += batch.len();
+        // Each file with the folder of the restore's own it goes through, by its phone path.
+        let mut through: HashMap<&str, &str> = HashMap::new();
+        let mut batch: Vec<&Job> = Vec::new();
+        let mut made: Vec<String> = Vec::new();
+        for (part, temp) in parts.into_iter().zip(temps.by_ref()) {
+            if unmade.contains(temp) {
+                *not_made.entry(part.dir).or_default() += part.jobs.len();
+                continue;
+            }
+            made.push(temp.clone());
+            through.extend(part.jobs.iter().map(|j| (j.remote.as_str(), temp.as_str())));
+            batch.extend(part.jobs);
+        }
+        if batch.is_empty() {
             continue;
         }
+        let temp_of = |job: &Job| {
+            through
+                .get(job.remote.as_str())
+                .copied()
+                .unwrap_or_default()
+        };
+        let copy_at = |job: &Job| format!("{}/{}", temp_of(job), phone_name(&job.remote));
         // The list read before may have missed a folder the phone would not show; a file
         // there now is never replaced. When the phone cannot say, the batch is not sent.
         let there = present(device, batch.iter().map(|j| j.remote.as_str()));
@@ -1711,7 +1780,9 @@ fn restore_files_as(
             .partition(|j| there.there.contains(&j.remote));
         late.extend(now_there);
         // A file that no longer holds what the backup saved is never sent.
-        let (rotted, batch) = changed_since_backup(batch, &want);
+        let Some((rotted, batch)) = changed_since_backup(batch, &want, &stopped) else {
+            break;
+        };
         tried.extend(&rotted);
         changed.extend(rotted);
         if batch.is_empty() {
@@ -1721,12 +1792,19 @@ fn restore_files_as(
         // The direct way sends each file straight from the backup, opened if sealed and hashed
         // as it goes. What it did not take goes by `adb push`, through a plain copy where
         // adb.exe needs one; a file that cannot be opened is not sent and counts as failed.
-        let direct = send_direct(device, &inside, &batch, temp, check_after, &want);
+        let at: Vec<String> = batch.iter().map(|j| copy_at(j)).collect();
+        let direct = send_direct(device, &inside, &batch, &at, check_after, &want);
         let (mut sending, mut sent_sums) = (direct.sent, direct.sums);
-        if !direct.left.is_empty() {
+        let left = direct.left.chunk_by(|a, b| temp_of(a) == temp_of(b));
+        for (n, push) in left.flat_map(plan_pushes).enumerate() {
+            // Stop or an unplug ends the pushes here, before more plain copies are made.
+            if n > 0 && (stopped() || !device.connected()) {
+                broken.extend(push);
+                continue;
+            }
             let into = scratch.as_mut().and_then(|s| s.batch().ok());
             let (mut sources, mut pushing) = (Vec::new(), Vec::new());
-            for job in direct.left {
+            for job in push {
                 // adb.exe opens what it pushes by path, so the folders on its way are looked
                 // at again just before: one may have become a link since the backup was listed.
                 if !no_link_below(inside.root(), &job.local) {
@@ -1736,14 +1814,21 @@ fn restore_files_as(
                 let name = plain_path(&job.local);
                 let name = name.file_name().unwrap_or_default().to_string_lossy();
                 let local = &job.local;
-                match Scratch::pushable(local, &name, job.mtime, into.as_deref(), check_after) {
+                match Scratch::pushable(
+                    local,
+                    &name,
+                    job.mtime,
+                    into.as_deref(),
+                    check_after,
+                    &stopped,
+                ) {
                     Ok((src, copy_sum)) => {
                         // The SHA-256 of the bytes sent: the plain copy's, the sum the file was
                         // just checked against, or else the file's own.
                         if check_after {
-                            let sum = copy_sum
-                                .or_else(|| want.get(local).cloned())
-                                .or_else(|| sha256(&src).ok());
+                            let sum = copy_sum.or_else(|| want.get(local).cloned()).or_else(|| {
+                                plain_sha256_until(&src, &stopped).ok().map(|h| hex(&h))
+                            });
                             sent_sums.push(sum);
                         }
                         sources.push(src);
@@ -1752,15 +1837,18 @@ fn restore_files_as(
                     Err(_) => broken.push(job),
                 }
             }
+            // Stop may have cut their copies or their sums short: nothing more is pushed.
+            if stopped() {
+                pushing.clear();
+            }
             if let Some(first) = pushing.first() {
-                let to = if alone(first) {
-                    format!("{temp}/{}", phone_name(&first.remote))
-                } else {
-                    format!("{temp}/")
+                let to = match alone(first) {
+                    true => copy_at(first),
+                    false => format!("{}/", temp_of(first)),
                 };
                 let _ = device.push(&sources, &to);
             }
-            // The plain copies are on the phone now. Each batch's go before the next is made,
+            // The plain copies are on the phone now. Each push's go before the next is made,
             // so a big restore never fills the computer's drive.
             if let Some(dir) = into {
                 let _ = fs::remove_dir_all(dir);
@@ -1773,12 +1861,9 @@ fn restore_files_as(
         // The phone hashes what arrived; a copy whose bytes are not those sent stays in the
         // temp folder and goes with it. A phone without sha256sum is left to the size check.
         if check_after {
-            let at: Vec<String> = sending
-                .iter()
-                .map(|j| format!("{temp}/{}", phone_name(&j.remote)))
-                .collect();
+            let at: Vec<String> = sending.iter().map(|j| copy_at(j)).collect();
             let paths: Vec<&str> = at.iter().map(String::as_str).collect();
-            let said = device.hash_each(&paths);
+            let said = hash_copies(device, &paths);
             let bad = differ_on_phone(&said, &paths, &sent_sums);
             let (wrong, right): (Vec<_>, Vec<_>) = sending
                 .into_iter()
@@ -1787,19 +1872,18 @@ fn restore_files_as(
             broken.extend(wrong.into_iter().map(|(_, j)| j));
             sending = right.into_iter().map(|(_, j)| j).collect();
         }
-        // A wrong size means the copy broke off (Stop or a pulled cable): it stays in the
-        // temp folder and goes with it, in the same line, so broken copies never wait on the
-        // phone for the rest of the restore. The folder stays listed until the end, in case.
-        let mut steps: Vec<_> = sending
+        let copies: Vec<Copy> = sending
             .iter()
-            .enumerate()
-            .map(|(i, j)| {
-                let at = format!("{temp}/{}", phone_name(&j.remote));
-                publish_step(i, &at, &j.remote, j.size)
+            .map(|j| Copy {
+                at: copy_at(j),
+                size: j.size,
             })
             .collect();
-        steps.push(format!("rm -rf {}", sh_quote(temp)).into());
-        let done = publish(device, &steps);
+        let done = publish(device, &copies);
+        // A wrong size means the copy broke off (Stop or a pulled cable): it stays in its temp
+        // folder and goes with it, before the next batch, so broken copies never wait on the
+        // phone for the rest of the restore. The folders stay listed until the end, in case.
+        remove_folders(device, &made);
         for (i, job) in sending.into_iter().enumerate() {
             if done.moved.contains(&i) {
                 copied += 1;
@@ -2140,33 +2224,6 @@ fn phone_files(said: &str) -> Option<impl Iterator<Item = &str>> {
 /// The error of `scan` for a folder with no saved files.
 const NO_FILES: &str = "This folder has no saved files.";
 
-/// Which of the phone folders `dirs` are not there, or None when the phone did not answer in
-/// full. Asked in lines short enough for any phone.
-fn missing_dirs(device: &dyn Device, dirs: &[&str]) -> Option<HashSet<String>> {
-    let mut missing = HashSet::new();
-    for part in batches(&dirs_line(&[]), dirs, LINE) {
-        missing.extend(parse_missing(
-            &device.shell(&dirs_line(part)).unwrap_or_default(),
-        )?);
-    }
-    Some(missing)
-}
-
-/// The shell line that prints each of `dirs` that is not a folder, then `END`.
-fn dirs_line(dirs: &[&str]) -> String {
-    let quoted: Vec<String> = dirs.iter().map(|d| sh_quote(d)).collect();
-    format!(
-        r#"for d in {}; do [ -d "$d" ] || echo "$d"; done; echo {END}"#,
-        quoted.join(" ")
-    )
-}
-
-/// Reads what `dirs_line` printed; None when it was cut short.
-fn parse_missing(out: &str) -> Option<Vec<String>> {
-    let mut lines: Vec<&str> = out.lines().map(|l| l.trim_end_matches('\r')).collect();
-    (lines.pop() == Some(END)).then(|| lines.into_iter().map(String::from).collect())
-}
-
 /// The line for files not sent because the phone would not make their folders: each folder
 /// with how many files were meant for it.
 fn not_made_line(folders: &BTreeMap<&str, usize>) -> String {
@@ -2387,6 +2444,7 @@ fn none_saved(what: &str, e: String) -> Result<(String, usize), String> {
 mod tests {
     use super::super::SwapIdentity;
     use super::*;
+    use crate::backup::sha256;
 
     fn listed(said: &str) -> Option<Vec<&str>> {
         phone_files(said).map(Iterator::collect)
@@ -3536,7 +3594,8 @@ mod tests {
         let sums = backup_sums(root).unwrap();
         let want = expected_sums(root, sums.as_ref(), &jobs, None);
 
-        let (changed, sent) = changed_since_backup(jobs.iter().collect(), &want);
+        let (changed, sent) =
+            changed_since_backup(jobs.iter().collect(), &want, &|| false).unwrap();
 
         assert_eq!(
             remotes(&changed.into_iter().cloned().collect::<Vec<_>>()),
@@ -3546,6 +3605,49 @@ mod tests {
             remotes(&sent.into_iter().cloned().collect::<Vec<_>>()),
             ["/sdcard/a.jpg", "/sdcard/c.jpg"]
         );
+    }
+
+    /// Every read of a file asks whether to stop first, so the asks count the reads.
+    #[test]
+    fn stop_while_files_are_checked_ends_without_reading_the_rest() {
+        let dir = backup(&["files/a.mp4", "files/b.mp4", "files/c.mp4"]);
+        let root = dir.path();
+        // a.mp4 is as saved, and the others have changed.
+        for (name, byte) in [("a", 1), ("b", 2), ("c", 2)] {
+            fs::write(
+                root.join(format!("files/{name}.mp4")),
+                vec![byte; 32 * (1 << 18)],
+            )
+            .unwrap();
+        }
+        let saved = sha256(&root.join("files/a.mp4")).unwrap();
+        let (jobs, _) = saved_files(root, None).unwrap();
+        let want: HashMap<_, _> = jobs
+            .iter()
+            .map(|j| (j.local.clone(), saved.clone()))
+            .collect();
+        let asked = std::cell::Cell::new(0);
+        let check = |stop_at: usize| {
+            asked.set(0);
+            changed_since_backup(jobs.iter().collect(), &want, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= stop_at
+            })
+            .map(|(changed, rest)| (changed.len(), rest.len()))
+        };
+
+        assert_eq!(check(usize::MAX), Some((2, 1)));
+        // Before each file, before each of its 32 reads and the one that finds its end, and
+        // once at the end.
+        assert_eq!(asked.get(), 3 * 34 + 1);
+        for in_file in [0, 34] {
+            // In the third read of a.mp4, then of b.mp4: once more before each file left, and
+            // once at the end.
+            assert_eq!(check(in_file + 4), None);
+            assert_eq!(asked.get(), in_file + 4 + (2 - in_file / 34) + 1);
+        }
+        // After the last read: every file was read whole, and still none is sent.
+        assert_eq!(check(3 * 34 + 1), None);
     }
 
     #[test]
@@ -3784,6 +3886,102 @@ mod tests {
         assert_eq!(plan, [1, 1, 1]);
     }
 
+    /// The batches `plan_batches` makes of `jobs`, each as its folders with how many files.
+    fn planned(jobs: &[Job]) -> Vec<Vec<(&str, usize)>> {
+        plan_batches(jobs)
+            .iter()
+            .map(|b| b.iter().map(|p| (p.dir, p.jobs.len())).collect())
+            .collect()
+    }
+
+    #[test]
+    fn small_folders_share_a_batch_of_at_most_a_hundred_files() {
+        let mut jobs: Vec<Job> = (0..60)
+            .flat_map(|dir| {
+                (0..2).map(move |i| {
+                    // The second file of each has another name in the backup.
+                    let (local, name) = [("a.jpg", "a.jpg"), ("b_.jpg", "b:.jpg")][i];
+                    job(
+                        &format!("files/{dir:02}/{local}"),
+                        &format!("/sdcard/{dir:02}/{name}"),
+                        1,
+                    )
+                })
+            })
+            .collect();
+        // Files beside the folders, and a folder that starts with another's name.
+        jobs.insert(0, job("files/00.jpg", "/sdcard/00.jpg", 1));
+        jobs.insert(1, job("files/00 b/a.jpg", "/sdcard/00 b/a.jpg", 1));
+
+        let plan = planned(&jobs);
+
+        assert_eq!(plan.len(), 2, "{plan:?}");
+        assert_eq!(plan[0][..2], [("/sdcard", 1), ("/sdcard/00", 2)]);
+        let sizes = |b: &Vec<(&str, usize)>| b.iter().map(|p| p.1).sum::<usize>();
+        assert_eq!(plan.iter().map(sizes).collect::<Vec<_>>(), [100, 22]);
+    }
+
+    #[test]
+    fn a_batch_holds_files_of_one_storage_only() {
+        let jobs = [
+            job("files/a/1", "/sdcard/a/1", 1),
+            job("sdcard_1-2/1", "/storage/1-2/1", 1),
+            job("sdcard_1-2/a/1", "/storage/1-2/a/1", 1),
+            job("sdcard_1-3/a/1", "/storage/1-3/a/1", 1),
+        ];
+
+        assert_eq!(
+            planned(&jobs),
+            [
+                vec![("/sdcard/a", 1)],
+                vec![("/storage/1-2", 1), ("/storage/1-2/a", 1)],
+                vec![("/storage/1-3/a", 1)],
+            ]
+        );
+    }
+
+    #[test]
+    fn folders_of_big_files_go_in_batches_of_their_own() {
+        let video = |dir: &str, i: usize, end: &str| {
+            job(
+                &format!("files/{dir}/{i}.mp4{end}"),
+                &format!("/sdcard/{dir}/{i}.mp4"),
+                600_000_000,
+            )
+        };
+        let small = |dir: &str| job(&format!("files/{dir}/a"), &format!("/sdcard/{dir}/a"), 1);
+        let plain = [
+            small("a"),
+            video("b", 1, ""),
+            video("b", 2, ""),
+            small("c"),
+            small("d"),
+        ];
+        let sealed = [
+            video("a", 1, ".pbenc"),
+            video("a", 2, ".pbenc"),
+            video("b", 1, ".pbenc"),
+        ];
+
+        assert_eq!(
+            planned(&plain),
+            [
+                vec![("/sdcard/a", 1)],
+                vec![("/sdcard/b", 2)],
+                vec![("/sdcard/c", 1), ("/sdcard/d", 1)],
+            ]
+        );
+        // Each may need a plain copy on this computer, so no two go together.
+        assert_eq!(
+            planned(&sealed),
+            [
+                vec![("/sdcard/a", 1)],
+                vec![("/sdcard/a", 1)],
+                vec![("/sdcard/b", 1)]
+            ]
+        );
+    }
+
     #[test]
     fn a_same_name_different_size_file_is_reported_not_already_there() {
         let jobs = [
@@ -3890,15 +4088,6 @@ mod tests {
             not_made_line(&two),
             "4 files could not be copied because the phone could not make 2 folders for them, for example /storage/1234-AB/DCIM. Check that the phone or its SD card can be written to."
         );
-    }
-
-    #[test]
-    fn a_folder_check_names_the_missing_folders_unless_cut_off() {
-        assert_eq!(
-            parse_missing("/storage/1234-AB/Music\r\nphone-backup-checked\r\n"),
-            Some(vec!["/storage/1234-AB/Music".to_string()])
-        );
-        assert_eq!(parse_missing("/storage/1234-AB/Music\n"), None);
     }
 
     #[test]
@@ -4321,6 +4510,65 @@ mod tests {
             assert_eq!(listed(&device, phone_dir), names);
         }
 
+        /// Checklist step 163: small folders share the lines sent to the phone, whose shell must
+        /// read each name back as it is, whatever it holds, and put each file in its own folder.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn many_small_folders_go_back_whole() {
+            let device = AdbDevice::new(serial());
+            let phone_dir = "/sdcard/E2E-folders";
+            let _gone = Gone(vec![phone_dir.into()]);
+            device.shell(&format!("rm -rf {phone_dir}")).unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let folders = [
+                "it's $HOME",
+                "`id` & (b)",
+                "-n",
+                ".hid",
+                "é 日本",
+                "~",
+                "#[a]",
+            ];
+            let names = ["-e", "a'b; c$d.txt", "[a-z].txt", ".nomedia", "é 日本.txt"];
+            let mut files = Vec::new();
+            for i in 0..130 {
+                let folder = format!("{i:03} {}", folders[i % folders.len()]);
+                files.push((
+                    format!("files/E2E-folders/{folder}/{}", names[i % names.len()]),
+                    format!("{i}\n").into_bytes(),
+                    1_577_836_800 + 60 * i as u64,
+                ));
+            }
+            saved(dir.path(), &files);
+
+            let (said, failed) =
+                restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+            let (again, failed_again) =
+                restore_files(&device, dir.path(), None, None, false, &|_| {}).unwrap();
+
+            assert_eq!(failed, 0, "{said}");
+            assert!(said.starts_with("Copied 130 files back"), "{said}");
+            assert_eq!(failed_again, 0, "{again}");
+            assert!(again.contains("130 files were already there"), "{again}");
+            let on_phone = device
+                .shell(&format!(
+                    "find {phone_dir} -type f -exec stat -c '%Y %n' {{}} \\;"
+                ))
+                .unwrap();
+            let on_phone: BTreeSet<&str> = on_phone.lines().map(str::trim_end).collect();
+            let wanted: Vec<String> = files
+                .iter()
+                .map(|(rel, _, secs)| format!("{secs} {}", rel.replacen("files", "/sdcard", 1)))
+                .collect();
+            assert_eq!(on_phone, wanted.iter().map(String::as_str).collect());
+            for i in [0, 1, 99, 100, 129] {
+                let at = files[i].0.replacen("files", "/sdcard", 1);
+                let held = device.shell(&format!("cat {}", sh_quote(&at))).unwrap();
+                assert_eq!(held.trim_end(), i.to_string(), "{at}");
+            }
+            assert_eq!(left_over(&device, phone_dir).trim(), "");
+        }
+
         /// Checklist step 70: a file whose copy on this computer changed since the backup stays
         /// back, and the result says so; with Check files off it goes back.
         #[test]
@@ -4373,24 +4621,22 @@ mod tests {
         #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
         fn a_publish_line_moves_whole_copies_only_and_replaces_nothing() {
             let device = AdbDevice::new(serial());
-            let (dir, temp) = ("/sdcard/E2E-publish", "/sdcard/E2E-publish-temp");
-            let _gone = Gone(vec![dir.into(), temp.into()]);
-            device.shell(&format!("rm -rf {dir} {temp}")).unwrap();
+            let (dir, temp) = ("/sdcard/E2E-publish", "/sdcard/E2E-publish/temp");
+            let _gone = Gone(vec![dir.into()]);
+            device.shell(&format!("rm -rf {dir}")).unwrap();
             device
                 .shell(&format!(
-                    "mkdir -p {dir} {temp} && printf restored > {temp}/whole && printf rest > {temp}/short && printf restored > {temp}/taken && printf kept > {dir}/taken"
+                    "mkdir -p {temp} && printf restored > {temp}/whole && printf rest > {temp}/short && printf restored > {temp}/taken && printf kept > {dir}/taken"
                 ))
                 .unwrap();
-            let steps = [
-                // First, so the phone proves its one stat still prints the copies after one it
-                // cannot find.
-                publish_step(0, &format!("{temp}/missing"), &format!("{dir}/missing"), 8),
-                publish_step(1, &format!("{temp}/whole"), &format!("{dir}/whole"), 8),
-                publish_step(2, &format!("{temp}/short"), &format!("{dir}/short"), 8),
-                publish_step(3, &format!("{temp}/taken"), &format!("{dir}/taken"), 8),
-            ];
+            // The missing one first, so the phone proves its one stat still prints the copies
+            // after one it cannot find.
+            let copies = ["missing", "whole", "short", "taken"].map(|name| Copy {
+                at: format!("{temp}/{name}"),
+                size: 8,
+            });
 
-            let done = publish(&device, &steps);
+            let done = publish(&device, &copies);
 
             assert_eq!(done.moved, HashSet::from([1]));
             assert_eq!(done.had, HashSet::from([3]));

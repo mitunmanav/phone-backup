@@ -6,6 +6,7 @@ mod courier;
 mod device;
 mod docs;
 mod picker;
+mod previews;
 mod progress;
 mod read_page;
 mod recovery_key;
@@ -20,7 +21,7 @@ mod transfer_tab;
 mod widgets;
 mod wifi;
 
-pub(crate) use backup_tab::DriveFailing;
+pub(crate) use backup_tab::{DriveFailing, Fresh};
 pub(crate) use device::NOT_FOUND_YET;
 pub(crate) use picker::*;
 pub(crate) use progress::{Pace, problems};
@@ -29,6 +30,7 @@ pub(crate) use restore_preview::{lines_kept, narrows};
 pub(crate) use shell::side_page;
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};
+pub(crate) use tools_page::DupesTicked;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use tools_page::TOOL_COUNT;
 pub(crate) use widgets::*;

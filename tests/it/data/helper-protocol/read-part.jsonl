@@ -1,0 +1,14 @@
+{"phone": {"token": "t0k3n", "proof": "pr00f", "app": "0.1", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}, "part_files": {"2": "/9j/4CBhIHNtYWxsIHBpY3R1cmUK", "3": ""}}}
+{"send": {"id": 1, "op": "hello", "token": "t0k3n"}}
+{"get": {"id": 1, "ok": true, "app": "0.1", "proto": 1, "proof": "pr00f", "sdk": 34, "perms": {"contacts": true, "sms": true, "calllog": true, "calendar": true}}}
+{"send": {"id": "part-0", "op": "read_part", "part": 2}}
+{"get": {"id": "part-0", "data": "/9j/4CBhIHNtYWxsIHBpY3R1cmUK"}}
+{"get": {"id": "part-0", "end": true, "size": 21, "sha256": "d7e588515d3c97b47ee22733d62f9afd40309873d463232414575cc7e67a3162"}}
+{"send": {"id": "part-1", "op": "read_part", "part": 3}}
+{"get": {"id": "part-1", "end": true, "size": 0, "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"}}
+{"send": {"id": "part-2", "op": "read_part", "part": 9}}
+{"get": {"id": "part-2", "ok": false, "error": "query_failed"}}
+{"send": {"id": "part-3", "op": "read_part"}}
+{"get": {"id": "part-3", "ok": false, "error": "query_failed"}}
+{"send": {"id": 2, "op": "bye"}}
+{"get": {"id": 2, "ok": true}}
