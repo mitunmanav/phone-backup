@@ -1473,7 +1473,7 @@ impl App {
             }
             // All or none ticked: the backup goes by type, folder and size again.
             if p.phone {
-                self.pick.only = if p.chosen.len() < list.len() {
+                let only: BTreeSet<String> = if p.chosen.len() < list.len() {
                     p.chosen
                         .iter()
                         .filter_map(|f| f.to_str().map(str::to_string))
@@ -1481,10 +1481,21 @@ impl App {
                 } else {
                     BTreeSet::new()
                 };
+                // The same files again stay the same shared set, which each redraw compares.
+                if only != *self.pick.only {
+                    self.pick.only = only.into();
+                }
                 return;
             }
-            self.only = (p.chosen.len() < list.len())
-                .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
+            // The same files again stay the same shared set, which each redraw compares with what
+            // the last check covered.
+            let same = self.only.as_ref().is_some_and(|(folder, files, total)| {
+                *folder == p.folder && *total == list.len() && **files == *p.chosen
+            });
+            if !same {
+                self.only = (p.chosen.len() < list.len())
+                    .then(|| (p.folder, Arc::new(p.chosen.into_set()), list.len()));
+            }
         }
     }
 
@@ -2837,6 +2848,96 @@ mod tests {
                 .iter()
                 .any(|(p, ..)| *p == root.join("files/Docs/What_So/_CON.txt"))
         );
+    }
+
+    /// Draws the open picker, which Esc then closes.
+    fn close_the_picker(app: &mut App) {
+        let ctx = app.ctx.clone();
+        let t = tokens(false);
+        let esc = egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for events in [Vec::new(), vec![esc]] {
+            let input = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut out = ctx.run_ui(input, |ui| app.picker_dialog(ui.ctx(), &t));
+            out.textures_delta.clear();
+        }
+        assert!(app.picker.is_none());
+    }
+
+    #[test]
+    fn picking_the_same_phone_files_again_keeps_the_very_set_picked_before() {
+        let ctx = egui::Context::default();
+        let mut app = App::with(
+            ctx.clone(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        assert!(app.apply_fixture(&ctx, "pixel").is_empty());
+        let [a, b] = ["Documents/a.pdf", "Download/a.zip"];
+        let picked: Arc<BTreeSet<String>> = Arc::new([a.into()].into());
+        app.pick.only = picked.clone();
+
+        app.open_phone_picker();
+        close_the_picker(&mut app);
+        assert!(Arc::ptr_eq(&app.pick.only, &picked));
+
+        app.open_phone_picker();
+        let p = app.picker.as_mut().unwrap();
+        p.chosen.remove(Path::new(a));
+        p.chosen.insert(b.into());
+        close_the_picker(&mut app);
+        assert!(app.pick.only.iter().eq([b]));
+
+        app.open_phone_picker();
+        let p = app.picker.as_mut().unwrap();
+        let every = p.files.iter().flatten().flatten().map(|f| f.0.clone());
+        p.chosen.replace(every.collect());
+        close_the_picker(&mut app);
+        assert!(app.pick.only.is_empty(), "every file: by type and folder");
+    }
+
+    #[test]
+    fn choosing_the_same_files_to_restore_again_keeps_the_very_set_chosen_before() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/a.jpg", "a");
+        write_at(&root, "files/b.jpg", "b");
+        let [a, b, c] = ["a", "b", "c"].map(|n| root.join(format!("files/{n}.jpg")));
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        let chosen = Arc::new(HashSet::from([a.clone()]));
+        app.only = Some((root.clone(), chosen.clone(), 2));
+        let choose = |app: &mut App, tick: Option<&PathBuf>| {
+            let ticked = ticked_once_listed(app, &root, false);
+            let p = app.picker.as_mut().unwrap();
+            p.chosen = ticked.into();
+            p.chosen.extend(tick.cloned());
+            close_the_picker(app);
+            app.only.clone()
+        };
+
+        let (_, files, total) = choose(&mut app, None).unwrap();
+        assert!(Arc::ptr_eq(&files, &chosen));
+        assert_eq!(total, 2);
+
+        // Another file came into the backup: the same choice, now one of three.
+        write_at(&root, "files/c.jpg", "c");
+        let (_, files, total) = choose(&mut app, None).unwrap();
+        assert_eq!((&files, total), (&chosen, 3));
+
+        let (_, files, total) = choose(&mut app, Some(&b)).unwrap();
+        assert_eq!((&*files, total), (&HashSet::from([a, b]), 3));
+
+        assert!(choose(&mut app, Some(&c)).is_none(), "every file");
     }
 
     /// What the picker holds ticked once the backup `root` is listed, opened as `delete` says.

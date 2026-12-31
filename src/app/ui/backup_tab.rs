@@ -2357,7 +2357,7 @@ impl App {
                         open_files = true;
                     }
                     if ui.button("Back up by type and folder").clicked() {
-                        pick.only.clear();
+                        pick.only = Arc::default();
                     }
                 });
             } else if listed && ui.button("Pick single files…").clicked() {
@@ -3176,20 +3176,32 @@ mod tests {
 
         app.pick.files = false;
         app.pick.kinds = [false; 5];
-        app.pick.only.insert("DCIM/a.jpg".into());
+        app.pick.only = Arc::new(["DCIM/a.jpg".into()].into());
         assert_eq!(
             app.sizes_to_read("R58M"),
             Some(true),
             "single files with files off"
         );
 
-        app.pick.only.clear();
+        app.pick.only = Arc::default();
         app.choosing = true;
         assert_eq!(
             app.sizes_to_read("R58M"),
             Some(true),
             "the choose window with everything off"
         );
+    }
+
+    #[test]
+    fn the_sizes_are_kept_with_the_very_set_of_files_picked_by_hand() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB), ("DCIM/b.jpg", GB)], 0, None);
+        app.pick.only = Arc::new(["DCIM/a.jpg".into()].into());
+
+        app.measured().unwrap();
+
+        let (kept, tally) = app.tally.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&kept.only, &app.pick.only));
+        assert_eq!(tally.count, 1);
     }
 
     #[test]
@@ -4046,7 +4058,7 @@ mod tests {
                 p.kinds = kinds;
                 p.apps = false;
                 p.data = false;
-                p.only = ["DCIM/Camera/a.jpg".into()].into();
+                p.only = Arc::new(["DCIM/Camera/a.jpg".into()].into());
             });
 
             assert!(cmd.enabled, "files {files}, kinds {kinds:?}");
@@ -5470,7 +5482,7 @@ mod tests {
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
         app.pick.files = false;
-        app.pick.only.insert("DCIM/Camera/a.jpg".into());
+        app.pick.only = Arc::new(["DCIM/Camera/a.jpg".into()].into());
 
         let text = drawn_choose(&mut app);
 
