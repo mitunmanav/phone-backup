@@ -17,7 +17,7 @@ use crate::phone::adb::{
     sh_quote, stall,
 };
 use crate::phone::tar;
-use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
+use crate::phone::wire::{AHEAD, DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
 use crate::phone::{Landed, Listed, Outgoing, Sent};
 use crate::store::Tee;
 use std::collections::BTreeMap;
@@ -706,7 +706,8 @@ impl Link {
         }
     }
 
-    /// Pulls `all` one after another on one sync connection, as [`Link::pull_some`] says.
+    /// Pulls `all` one after another on one sync connection, as [`Link::pull_some`] says. The next
+    /// files are asked for while one comes, so the phone sends them with no wait between.
     fn pull_lane(
         &self,
         serial: &str,
@@ -716,12 +717,39 @@ impl Link {
         let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
         let mut landed = Vec::with_capacity(all.len());
-        for &(i, remote, ref dest) in all {
+        // Files up to here are asked for one at a time.
+        let mut one_by_one = 0;
+        for (at, &(i, remote, ref dest)) in all.iter().enumerate() {
             let started = Instant::now();
             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
             let got = match dest {
-                Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
+                Some(dest) => {
+                    let mut fetch = |ahead: usize| {
+                        // With the files after it, up to one this connection does not copy.
+                        let asked = all
+                            .iter()
+                            .skip(at)
+                            .take(ahead)
+                            .map_while(|(_, remote, dest)| dest.as_ref().map(|_| *remote));
+                        self.on_sync(&mut conn, serial, |sync| {
+                            sync.ask(asked.clone())?;
+                            fetch_on(sync, remote, dest, &mut go_on)
+                        })
+                    };
+                    match at >= one_by_one && at.saturating_add(1) < all.len() {
+                        true => match fetch(AHEAD) {
+                            // A later file the phone refuses ends the connection, and can take
+                            // this one's bytes with it.
+                            Err(Miss::Failed(_)) => {
+                                one_by_one = at.saturating_add(AHEAD);
+                                fetch(1)
+                            }
+                            got => got,
+                        },
+                        false => fetch(1),
+                    }
+                }
                 None => Err(Miss::Failed(
                     "its name is not one a file here can have".into(),
                 )),
@@ -790,20 +818,6 @@ impl Link {
             *conn = None;
         }
         done
-    }
-
-    /// Copies the phone file `remote` to `dest` on the sync connection `conn` (see
-    /// [`Link::on_sync`]), hashing its bytes as they are written. On any error nothing is left
-    /// at `dest`.
-    fn fetch(
-        &self,
-        conn: &mut Option<SyncConn>,
-        serial: &str,
-        remote: &str,
-        dest: &Path,
-        go_on: &mut dyn FnMut() -> bool,
-    ) -> Got<Landed> {
-        self.on_sync(conn, serial, |sync| fetch_on(sync, remote, dest, go_on))
     }
 
     /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
@@ -1643,6 +1657,95 @@ pub(crate) mod tests {
 
         assert_eq!(fake.syncs.load(std::sync::atomic::Ordering::Relaxed), 1);
         assert_eq!(link.took_over(), 1);
+    }
+
+    /// The phone sends each file only once it was asked for the next, so the test would hang if a
+    /// request waited for the file before it.
+    #[test]
+    fn the_next_files_are_asked_for_while_one_comes() {
+        let files: Vec<(String, Vec<u8>)> = (0..100)
+            .map(|i| format!("{i}.jpg"))
+            .chain(["last".into()])
+            .enumerate()
+            .map(|(i, name)| (format!("/sdcard/D/{name}"), vec![i as u8; 1000 + i]))
+            .collect();
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        fake.fail_with(Fault::WaitsForNext);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            let sum = crate::backup::sha256(&at).unwrap();
+            assert_eq!(copy.as_ref().unwrap().sum, sum, "{remote}");
+        }
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), files.len());
+        assert_eq!(link.took_over(), 0);
+    }
+
+    /// The files asked for ahead are asked for again on a new connection, and none gets the bytes
+    /// of another.
+    #[test]
+    fn files_after_one_the_phone_refuses_still_come_each_with_its_own_bytes() {
+        let files: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|i| (format!("/sdcard/D/{i}.jpg"), vec![i as u8; 10 + i]))
+            .collect();
+        let gone = [0, 7, 8, 39];
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !gone.contains(i))
+            .map(|(_, (p, b))| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            let got = fs::read(dir.path().join(format!("{i}.jpg"))).ok();
+            assert_eq!(got.as_ref(), (!gone.contains(&i)).then_some(bytes), "{i}");
+            assert_eq!(landed[i].is_some(), !gone.contains(&i), "{i}");
+        }
+        // Only the files that are not there went to adb.exe.
+        assert_eq!(link.took_over(), gone.len());
+    }
+
+    #[test]
+    fn stop_while_files_were_asked_for_ahead_keeps_no_half_file() {
+        let big = vec![1u8; 3 * DATA_MAX];
+        let names: Vec<String> = (0..20).map(|i| format!("/sdcard/D/{i}.jpg")).collect();
+        let on_phone: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), big.as_slice())).collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cancel = crate::job::Cancel::new();
+        let job = cancel.enter();
+        cancel.stop();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        assert!(landed.iter().all(Option::is_none));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(link.took_over(), 0);
+        // The connection, with files still to come on it, is not used again.
+        drop(job);
+        link.pull(SERIAL, &remotes[..1], &dir.path().join("one"));
+        assert_eq!(fs::read(dir.path().join("one")).unwrap(), big);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 2);
     }
 
     #[test]
