@@ -39,9 +39,14 @@ const MAX_MARK: u64 = 64 << 10;
 /// one more file for one of these is safe, missing one is not.
 fn is_named(name: &str, names: &[&str]) -> bool {
     let upper = |s: &str| s.chars().flat_map(char::to_uppercase).collect::<String>();
-    names
-        .iter()
-        .any(|n| disk::fold_case(name) == disk::fold_case(n) || upper(name) == upper(n))
+    names.iter().any(|n| {
+        // ASCII needs no allocation; every other pair keeps the full Unicode compare.
+        if name.is_ascii() && n.is_ascii() {
+            name.eq_ignore_ascii_case(n)
+        } else {
+            disk::fold_case(name) == disk::fold_case(n) || upper(name) == upper(n)
+        }
+    })
 }
 
 /// Bytes gathered before a write to the disk, as for every other copy: the zip encoder hands
@@ -2061,6 +2066,55 @@ mod tests {
             "{names:?}"
         );
         assert!(!crate::password::has_password(&opened.folder));
+    }
+
+    #[test]
+    fn is_named_matches_the_full_unicode_compare_in_every_case() {
+        let full_unicode = |name: &str, names: &[&str]| {
+            let upper = |s: &str| s.chars().flat_map(char::to_uppercase).collect::<String>();
+            names
+                .iter()
+                .any(|n| disk::fold_case(name) == disk::fold_case(n) || upper(name) == upper(n))
+        };
+        let reserved: [&[&str]; 3] = [
+            &[LOCK, LOCK_COPY, SIGNED_LISTS],
+            &[MARK],
+            &["encryptıon.json", "encryption.jſon"],
+        ];
+        let names = [
+            "encryption.json",
+            "ENCRYPTION.JSON",
+            "Encryption.Json",
+            "files/DCIM/Encryption.Json",
+            "history/2026-01-01_000000/files/a.jpg",
+            "history/2026-01-01_000000/Encryption.JSON",
+            "encryptıon.json",
+            "files/Encryptıon.json",
+            "encryption.jſon",
+            "ENCRYPTION.JſON.BAK",
+            "phone-backup-archıve.json",
+            "phone-backup-archive.json",
+            "PHONE-BACKUP-ARCHIVE.JSON",
+            "checksums.sig",
+            "Checksums.Sig",
+            "files/İstanbul.jpg",
+            "files/Ångström.jpg",
+            "encryption.json.bak",
+            "encryption.jsonx",
+        ];
+        for name in names {
+            for list in reserved {
+                assert_eq!(
+                    is_named(name, list),
+                    full_unicode(name, list),
+                    "is_named({name:?}, {list:?})"
+                );
+            }
+        }
+        // ASCII input against a non-ASCII reference keeps the full Unicode compare both ways.
+        assert!(is_named("encryption.json", &["encryptıon.json"]));
+        assert!(is_named("encryptıon.json", &[LOCK]));
+        assert!(is_named("encryption.jſon", &[LOCK_COPY, LOCK]));
     }
 
     #[test]
