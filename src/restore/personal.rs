@@ -476,12 +476,14 @@ impl Adding<'_> {
         lacking: usize,
     ) -> (usize, usize, bool, Option<Result<String, String>>) {
         let kind = self.kind;
-        // A restored message is never one a messages app would send again.
-        let sendable: Vec<Value> = new.iter().map(|i| unsendable(kind, i)).collect();
-        let refs: Vec<&Value> = sendable.iter().collect();
+        // A restored message is never one a messages app would send again. Items that need no
+        // change are borrowed, not copied.
+        let sendable: Vec<std::borrow::Cow<'_, Value>> =
+            new.iter().map(|i| unsendable(kind, i)).collect();
+        let refs: Vec<&Value> = sendable.iter().map(std::borrow::Cow::as_ref).collect();
         let (batches, too_big) = helper::batches(kind, &refs);
         let (mut added, mut failed) = (0, too_big);
-        let mut sent: Vec<Value> = Vec::new();
+        let mut sent_any = false;
         let mut end = None;
         // A batch with no answer may have been added in part: no count can then say.
         let mut lost = false;
@@ -532,7 +534,7 @@ impl Adding<'_> {
                 Ok((a, f)) => {
                     added += a;
                     failed += f;
-                    sent.extend(batch.iter().map(|v| (*v).clone()));
+                    sent_any = sent_any || !batch.is_empty();
                 }
                 Err(why) => {
                     lost = matches!(why, Failure::Lost);
@@ -550,10 +552,8 @@ impl Adding<'_> {
         }
         // Android drops some writes without an error, such as messages from an app that is not
         // the messages app: what the phone shows now is what counts.
-        let mut confirmed = sent.is_empty();
-        if !sent.is_empty()
-            && let Ok(after) = self.helper.items(kind)
-        {
+        let mut confirmed = !sent_any;
+        if sent_any && let Ok(after) = self.helper.items(kind) {
             let still = missing(kind, saved, &as_saved(kind, after)).1.len();
             let shown = shown_added(lacking, still, added);
             failed += added - shown;

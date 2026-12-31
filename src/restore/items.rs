@@ -19,6 +19,7 @@ use crate::library::{AsOf, file_in};
 use crate::phone::helper::text_rows;
 use crate::store::{plain_path, read_text_inside, stored};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -408,15 +409,16 @@ fn event_key(item: &Value) -> String {
 
 /// A message box or type that a messages app could send again (outbox 4, queued 6) as failed
 /// (5): a restored message must never go out a second time.
-pub(super) fn unsendable(kind: &str, item: &Value) -> Value {
+pub(super) fn unsendable<'a>(kind: &str, item: &'a Value) -> Cow<'a, Value> {
     let key = if kind == "mms" { "msg_box" } else { "type" };
-    let mut item = item.clone();
-    if kind == "sms" && matches!(str_of(&item, key), "4" | "6")
-        || kind == "mms" && str_of(&item, key) == "4"
-    {
-        put(&mut item, key, "5".into());
+    let change = kind == "sms" && matches!(str_of(item, key), "4" | "6")
+        || kind == "mms" && str_of(item, key) == "4";
+    if !change {
+        return Cow::Borrowed(item);
     }
-    item
+    let mut item = item.clone();
+    put(&mut item, key, "5".into());
+    Cow::Owned(item)
 }
 
 /// Sets `key` in an item; an item that is not a list of fields stays as it is.
@@ -1189,11 +1191,22 @@ mod tests {
     #[test]
     fn a_restored_outbox_text_matches_its_failed_copy() {
         let saved = [json!({"address":"555","date":"5","type":"4","body":"hi"})];
-        let on_phone = [unsendable("sms", &saved[0])];
+        let on_phone = [unsendable("sms", &saved[0]).into_owned()];
 
         let (_, new) = missing("sms", &saved, &on_phone);
 
         assert!(new.is_empty());
+    }
+
+    #[test]
+    fn unsendable_borrows_an_item_it_does_not_change() {
+        let sent = json!({"type": "1", "body": "hi"});
+        assert!(matches!(unsendable("sms", &sent), Cow::Borrowed(_)));
+
+        let outbox = json!({"type": "4", "body": "hi"});
+        let changed = unsendable("sms", &outbox);
+        assert!(matches!(changed, Cow::Owned(_)));
+        assert_eq!(changed["type"], "5");
     }
 
     #[test]
@@ -1437,7 +1450,7 @@ mod tests {
         let sms = |t: &str| json!({"address":"1","type":t});
         let types: Vec<Value> = ["1", "2", "4", "5", "6"]
             .iter()
-            .map(|t| unsendable("sms", &sms(t))["type"].clone())
+            .map(|t| unsendable("sms", &sms(t)).into_owned()["type"].clone())
             .collect();
         assert_eq!(types, ["1", "2", "5", "5", "5"]);
         let mms = json!({"msg_box":"4"});
@@ -1445,7 +1458,7 @@ mod tests {
         // Filed as failed, it is still the message the backup holds.
         assert_eq!(
             record_key("mms", &mms),
-            record_key("mms", &unsendable("mms", &mms))
+            record_key("mms", unsendable("mms", &mms).as_ref())
         );
     }
 
@@ -1803,6 +1816,31 @@ mod speed {
         let items = mms_items(&HashMap::new(), &text);
         assert_eq!(items.len(), n);
         assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+    }
+
+    /// Preparing 100,000 saved text messages to send back, none of which needs changing.
+    #[test]
+    #[ignore = "timing run"]
+    fn unsendable_of_100_000_messages() {
+        let items: Vec<Value> = (0..100_000)
+            .map(|i| {
+                json!({
+                    "address": format!("+1555{i}"),
+                    "date": i.to_string(),
+                    "type": "1",
+                    "body": format!("Message {i}: see you at the station at six")
+                })
+            })
+            .collect();
+        let started = std::time::Instant::now();
+        let mut bytes = 0usize;
+        for item in &items {
+            let one = unsendable("sms", item);
+            bytes += one["body"].as_str().unwrap_or_default().len();
+        }
+        let took = started.elapsed();
+        assert!(bytes > 0);
+        println!("unsendable: 100,000 messages in {took:?}");
     }
 
     #[test]
