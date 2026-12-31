@@ -111,7 +111,7 @@ impl BackupRel {
     }
 
     /// True when `text` may be a place inside a backup, as [`BackupRel::new`] says.
-    fn checks(text: &str) -> bool {
+    pub(crate) fn checks(text: &str) -> bool {
         text.split('/')
             .all(|part| fit_part(part) && !super::is_staging(part))
     }
