@@ -1,8 +1,10 @@
 package org.phonebackup.companion
 
 import java.io.IOException
+import java.io.InputStream
 import java.io.Reader
 import java.security.MessageDigest
+import kotlin.io.encoding.Base64
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -13,6 +15,8 @@ internal const val PROTO = 1
 internal const val MAX_LINE_CHARS = 64 * 1024
 /** How long a new connection has in all to say hello: the PC does at once. */
 internal const val HELLO_MS = 10 * 1000
+/** The most bytes of an attachment one line carries: 64 KB of Base64, with no padding between. */
+internal const val PART_CHUNK = 48 * 1024
 
 /** The fields of a text message the helper lists and adds. */
 internal val SMS_FIELDS = arrayOf("address", "date", "date_sent", "read", "seen", "type", "status", "subject", "body", "locked")
@@ -85,6 +89,9 @@ internal interface Phone {
 
     /** Gives each item of `kind` to `each`; false for a kind the helper does not list. */
     fun list(kind: String, each: (JSONObject) -> Unit): Boolean
+
+    /** The bytes of the picture message part with the id `part`; null when the phone gives none. */
+    fun openPart(part: Long): InputStream?
 
     /** Whether this app is the phone's messages app, the only one Android lets add messages. */
     fun isMessagesApp(): Boolean
@@ -165,6 +172,7 @@ internal class Protocol(
         try {
             when (request.optString("op")) {
                 "list" -> list(id, request.optString("kind"))
+                "read_part" -> readPart(id, request.optLong("part", -1))
                 "insert" -> insert(id, request.optString("kind"), request.optJSONArray("items") ?: JSONArray())
                 "sms_role" -> {
                     val answer = JSONObject().put("id", id).put("ok", true)
@@ -194,6 +202,40 @@ internal class Protocol(
             count++
         }
         send(if (known) JSONObject().put("id", id).put("end", true).put("count", count) else failure(id, "unknown_kind"), true)
+    }
+
+    /**
+     * Sends the bytes of a picture message part as Base64 lines, then a line with their number and
+     * SHA-256, by which the PC knows it has them all and as the phone gave them. A part that cannot
+     * be read to its end is answered with an error, also after some of its lines.
+     */
+    private fun readPart(id: Any?, part: Long) {
+        val sum = MessageDigest.getInstance("SHA-256")
+        var size = 0L
+        // Told apart from a failure of the connection, which is an IOException too.
+        fun <T> reading(read: () -> T): T = try {
+            read()
+        } catch (e: IOException) {
+            throw IllegalStateException(e)
+        }
+        val from = reading { phone.openPart(part) } ?: return send(failure(id, "query_failed"), true)
+        try {
+            val chunk = ByteArray(PART_CHUNK)
+            while (true) {
+                val n = reading { from.fill(chunk) }
+                if (n == 0) break
+                sum.update(chunk, 0, n)
+                size += n
+                send(JSONObject().put("id", id).put("data", Base64.encode(chunk, 0, n)), false)
+            }
+        } finally {
+            try {
+                from.close()
+            } catch (_: IOException) {
+            }
+        }
+        val hex = sum.digest().joinToString("") { "%02x".format(it) }
+        send(JSONObject().put("id", id).put("end", true).put("size", size).put("sha256", hex), true)
     }
 
     /** Adds each item on its own, so one bad item fails alone. The PC sends only what the phone lacks. */
@@ -235,6 +277,17 @@ internal fun Reader.readLimitedLine(late: () -> Boolean = { false }): String? {
         line.append(char.toChar())
     }
     return null
+}
+
+/** Reads until `into` is full or the stream ends; how many bytes came. */
+private fun InputStream.fill(into: ByteArray): Int {
+    var at = 0
+    while (at < into.size) {
+        val n = read(into, at, into.size - at)
+        if (n < 0) break
+        at += n
+    }
+    return at
 }
 
 private fun parse(line: String?): JSONObject? = try {

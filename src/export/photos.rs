@@ -1,9 +1,9 @@
 //! Sorting a backup's photos and videos into year and month folders.
 
 use super::time::local;
-use crate::backup::rel;
+use crate::backup::{FoldedMap, rel};
 use crate::disk::Inside;
-use crate::disk::{Staged, fold_case};
+use crate::disk::{BackupRel, Staged, fold_case};
 use crate::job::Msg;
 use crate::store::StoredFile;
 use crate::words::{count, files};
@@ -85,6 +85,7 @@ pub(crate) fn sort_photos(
     // Each plain photo is checked against its checksum as it is copied, so one damaged since the
     // backup is not exported as if it were whole. Sealed photos are checked by opening them.
     let sums = restore::backup_sums(root)?;
+    let folded_sums = sums.as_ref().map(|s| FoldedMap::new(root, s));
     let mut taken = HashMap::new();
     // Every photo is read never through a link or junction, even one swapped in after the
     // listing.
@@ -111,7 +112,10 @@ pub(crate) fn sort_photos(
         let time = Some(*mtime)
             .filter(|&secs| secs > 0)
             .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs.unsigned_abs())));
-        let listed = sums.as_ref().and_then(|s| s.get(rel(root, path).as_str()));
+        let listed = folded_sums.as_ref().and_then(|s| {
+            let key = BackupRel::new(&rel(root, path))?;
+            s.get_unique_file(root, &key)
+        });
         let want = store::own_listed_sum(path, listed.map(String::as_str));
         // A file that takes the name between the look and the copy, as a sync app can drop one
         // in, is left as it is: the photo goes under the next free name.

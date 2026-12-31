@@ -9,8 +9,7 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap};
 use std::time::UNIX_EPOCH;
 
 const DAY_MS: i64 = 86_400_000;
@@ -165,7 +164,7 @@ pub(crate) fn ics(events: &[Event]) -> String {
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0));
     let stamp = utc_stamp(now).unwrap_or_else(|| "19700101T000000Z".into());
-    let mut uids = HashSet::new();
+    let mut uids = HashMap::new();
     let mut body = String::new();
     // The first year each zone's events start in, for the zone's VTIMEZONE block.
     let mut zones: BTreeMap<&'static str, (Tz, i32)> = BTreeMap::new();
@@ -261,15 +260,25 @@ fn uid(e: &Event) -> String {
     format!("{hex}@phone-backup")
 }
 
-/// `uid`, or "2-uid", "3-uid"... when another event in this file already has it.
-fn unique(seen: &mut HashSet<String>, uid: String) -> String {
-    let mut n: usize = 1;
-    let mut candidate = uid.clone();
-    while !seen.insert(candidate.clone()) {
+/// `uid`, or "2-uid", "3-uid"... when another event in this file already has it. `seen` holds
+/// each id given, with the last number tried for it: every lower one is taken, so events that
+/// repeat an id never try those again.
+fn unique(seen: &mut HashMap<String, usize>, uid: String) -> String {
+    let Some(&last) = seen.get(&uid) else {
+        seen.insert(uid.clone(), 1);
+        return uid;
+    };
+    let mut n = last;
+    let given = loop {
         n = n.saturating_add(1);
-        candidate = format!("{n}-{uid}");
-    }
-    candidate
+        let candidate = format!("{n}-{uid}");
+        if !seen.contains_key(&candidate) {
+            break candidate;
+        }
+    };
+    seen.insert(given.clone(), 1);
+    seen.insert(uid, n);
+    given
 }
 
 /// Android's left-out times ("20260105T090000Z,…", "Europe/Berlin;20260105T090000,…" or
@@ -435,6 +444,8 @@ pub(crate) fn fold(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proptest::prelude::*;
+    use std::collections::HashSet;
 
     /// The events, from the text alone when calendar.json does not fit.
     fn events(text: &str, json: Option<&str>) -> Vec<Event> {
@@ -759,6 +770,47 @@ mod tests {
         ]);
         assert_eq!(again[0], first[0]);
         assert_ne!(again[1], again[0]);
+    }
+
+    /// [`unique`] by its rule alone: the first of `uid`, "2-uid", "3-uid"... not given yet.
+    fn first_free(given: &HashSet<String>, uid: &str) -> String {
+        (1..)
+            .map(|n| match n {
+                1 => uid.to_string(),
+                n => format!("{n}-{uid}"),
+            })
+            .find(|id| !given.contains(id))
+            .unwrap()
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(1_000))]
+        // Few ids, some of them another's with a number, so most events meet a taken one.
+        #[test]
+        fn every_event_gets_the_first_free_number_of_its_id(
+            uids in proptest::collection::vec("([2-4]-){0,2}[ab]", 0..60),
+        ) {
+            let (mut seen, mut given) = (HashMap::new(), HashSet::new());
+            for uid in uids {
+                let id = unique(&mut seen, uid.clone());
+                prop_assert_eq!(&id, &first_free(&given, &uid));
+                prop_assert!(given.insert(id));
+            }
+        }
+    }
+
+    #[test]
+    fn a_calendar_full_of_one_event_numbers_every_copy_in_order() {
+        let copies = vec![event("1767225600000"); 20_000];
+        let ics = ics(&copies);
+        let mut ids = ics.lines().filter_map(|l| l.strip_prefix("UID:"));
+        let first = ids.next().unwrap();
+        let mut n = 1;
+        for id in ids {
+            n += 1;
+            assert_eq!(id, format!("{n}-{first}"));
+        }
+        assert_eq!(n, copies.len());
     }
 
     #[test]

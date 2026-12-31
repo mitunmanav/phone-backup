@@ -1,6 +1,7 @@
 use super::progress::{done_note, finished_with, running_words, sizes_reading, tile_progress};
 use crate::*;
 use egui::{Pos2, pos2};
+use std::sync::Weak;
 
 const ICON_FOLDER: &str = "\u{E8B7}";
 /// Glyph, name and a note, for `KINDS` in order, then Apps, then each kind of personal data in
@@ -133,6 +134,52 @@ fn drive_says(dest: &Path) -> Option<bool> {
         return Some(true);
     }
     disk::free_on(dest).map(|_| false)
+}
+
+/// The picked files on the phone that its backup folder does not hold, and what they were worked
+/// out from: with 200,000 files that takes a tenth of a second, far too long to do again each time
+/// the window is drawn.
+pub(crate) struct Fresh {
+    /// The phone's files and the backup folder's (None before the first backup there). Only
+    /// pointed at, not kept in memory; the place of a list that is gone is not given to another
+    /// meanwhile.
+    on_phone: Weak<Vec<(String, u64)>>,
+    held: Option<Weak<estimate::Held>>,
+    pick: Pick,
+    new: estimate::New,
+}
+
+impl Fresh {
+    fn of(
+        on_phone: &Arc<Vec<(String, u64)>>,
+        held: Option<&Arc<estimate::Held>>,
+        pick: &Pick,
+    ) -> Fresh {
+        let none = estimate::Held::new();
+        Fresh {
+            on_phone: Arc::downgrade(on_phone),
+            held: held.map(Arc::downgrade),
+            pick: pick.clone(),
+            new: estimate::new_since(on_phone, held.map_or(&none, |h| h), pick),
+        }
+    }
+
+    /// True when this was worked out from these very lists and choices.
+    fn is_of(
+        &self,
+        on_phone: &Arc<Vec<(String, u64)>>,
+        held: Option<&Arc<estimate::Held>>,
+        pick: &Pick,
+    ) -> bool {
+        let same_held = match (&self.held, held) {
+            (None, None) => true,
+            (Some(known), Some(held)) => std::ptr::eq(known.as_ptr(), Arc::as_ptr(held)),
+            _ => false,
+        };
+        std::ptr::eq(self.on_phone.as_ptr(), Arc::as_ptr(on_phone))
+            && same_held
+            && self.pick == *pick
+    }
 }
 
 /// The switch that lets the connected phone back itself up when plugged in.
@@ -1452,7 +1499,7 @@ impl App {
             },
             move |app, r| {
                 let answer = r.and_then(|r| r).map(|(list, apps)| Measured {
-                    files: files.then_some(list),
+                    files: files.then(|| list.into()),
                     apps,
                 });
                 app.take_sizes_answer(reading, &serial, started, Some(answer));
@@ -1809,7 +1856,7 @@ impl App {
                 match known {
                     Some((root, kept_files, kept_apps)) => {
                         let files = if read_files {
-                            Some(estimate::held_files(&root).ok())
+                            Some(estimate::held_files(&root).ok().map(Arc::new))
                         } else {
                             kept_files
                         };
@@ -1848,7 +1895,7 @@ impl App {
     /// the backup drive is short of room. None until the phone's sizes and its backup folder are
     /// read, when either could not be read, or with files picked when the backup's files could
     /// not be read, or with apps picked when the backup's apps folder could not be read.
-    fn estimate(&self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
+    fn estimate(&mut self, files_on: bool, apps_on: bool) -> Option<(String, Option<String>)> {
         if !files_on && !apps_on {
             return None;
         }
@@ -1874,16 +1921,15 @@ impl App {
             return None;
         }
         let first = reading.is_none();
-        let none = estimate::Held::new();
         let (held, held_apps) = match reading {
             Some((_, files, apps)) => {
                 let held = if files_on {
                     match files {
-                        Some(Some(held)) => held,
+                        Some(Some(held)) => Some(held),
                         _ => return None,
                     }
                 } else {
-                    &none
+                    None
                 };
                 let held_apps = if apps_on {
                     match apps {
@@ -1895,10 +1941,17 @@ impl App {
                 };
                 (held, held_apps)
             }
-            None => (&none, 0),
+            None => (None, 0),
         };
         let mut new = if files_on {
-            estimate::new_since(measured.files.as_deref().unwrap_or(&[]), held, &self.pick)
+            let on_phone = measured.files.as_ref()?;
+            match &self.fresh {
+                Some(known) if known.is_of(on_phone, held, &self.pick) => known.new,
+                _ => {
+                    let known = Fresh::of(on_phone, held, &self.pick);
+                    self.fresh.insert(known).new
+                }
+            }
         } else {
             estimate::New::default()
         };
@@ -2304,7 +2357,7 @@ impl App {
                         open_files = true;
                     }
                     if ui.button("Back up by type and folder").clicked() {
-                        pick.only.clear();
+                        pick.only = Arc::default();
                     }
                 });
             } else if listed && ui.button("Pick single files…").clicked() {
@@ -2843,7 +2896,7 @@ mod tests {
         app.sizes = Some((
             "R58M".into(),
             Some(Measured {
-                files: Some(list),
+                files: Some(Arc::new(list)),
                 apps,
             }),
         ));
@@ -2852,7 +2905,11 @@ mod tests {
             for (rel, size) in files {
                 h.entry(rel.to_string()).or_default().insert(*size);
             }
-            (app.dest.join("Galaxy A14_R58M"), Some(Some(h)), Some(apps))
+            (
+                app.dest.join("Galaxy A14_R58M"),
+                Some(Some(Arc::new(h))),
+                Some(apps),
+            )
         });
         app.held = Some(("R58M".into(), app.dest.clone(), Some(Ok(held))));
         app
@@ -2884,7 +2941,7 @@ mod tests {
 
     #[test]
     fn the_estimate_counts_what_is_new_and_the_time_over_the_cable() {
-        let app = estimating(
+        let mut app = estimating(
             &[("DCIM/old.jpg", 5 * GB), ("DCIM/new.mp4", 12 * GB)],
             0,
             Some((&[("DCIM/old.jpg", 5 * GB)], Some(0))),
@@ -2898,6 +2955,44 @@ mod tests {
             "About 12.0 GB new since the last backup, about 10 minutes over this cable."
         );
         assert_eq!(warning, None);
+    }
+
+    #[test]
+    fn what_is_new_is_worked_out_again_only_when_the_files_or_the_choices_change() {
+        let on_phone = [("DCIM/old.jpg", 5 * GB), ("DCIM/new.mp4", 12 * GB)];
+        let mut app = estimating(&on_phone, 0, Some((&[("DCIM/old.jpg", 5 * GB)], Some(0))));
+        let new = |app: &mut App| {
+            app.estimate(true, false).unwrap();
+            app.fresh.as_ref().unwrap().new.bytes
+        };
+        assert_eq!(new(&mut app), 12 * GB);
+
+        // Marked, so a sum worked out again shows.
+        app.fresh.as_mut().unwrap().new.bytes = GB;
+        assert_eq!(new(&mut app), GB, "nothing changed");
+
+        app.pick.kinds[1] = false;
+        assert_eq!(new(&mut app), 0, "videos are not picked any more");
+        app.pick.kinds[1] = true;
+        assert_eq!(new(&mut app), 12 * GB, "and picked again");
+
+        // The same files, read from the phone once more: another list, looked through again.
+        app.fresh.as_mut().unwrap().new.bytes = GB;
+        let again = estimating(&on_phone, 0, None);
+        app.sizes = again.sizes;
+        assert_eq!(new(&mut app), 12 * GB, "the phone was read again");
+
+        // What the backup holds is gone, as when another folder is chosen for the backups.
+        app.held = again
+            .held
+            .map(|(serial, _, held)| (serial, app.dest.clone(), held));
+        assert_eq!(new(&mut app), 17 * GB, "a first backup copies everything");
+        app.fresh.as_mut().unwrap().new.bytes = GB;
+        assert_eq!(
+            new(&mut app),
+            GB,
+            "nothing changed before a first backup either"
+        );
     }
 
     #[test]
@@ -2957,7 +3052,7 @@ mod tests {
 
     #[test]
     fn half_the_apps_in_the_backup_leaves_the_rest_to_copy() {
-        let app = estimating(
+        let mut app = estimating(
             &[("DCIM/a.jpg", GB)],
             10 * GB,
             Some((&[("DCIM/a.jpg", GB)], Some(5 * GB))),
@@ -2975,7 +3070,7 @@ mod tests {
     #[test]
     fn all_apps_in_the_backup_say_new_or_updated_ones_are_copied() {
         let files = [("DCIM/a.jpg", GB)];
-        let app = estimating(&files, 10 * GB, Some((&files[..], Some(10 * GB))));
+        let mut app = estimating(&files, 10 * GB, Some((&files[..], Some(10 * GB))));
 
         assert_eq!(
             app.estimate(true, true).unwrap().0,
@@ -2993,7 +3088,7 @@ mod tests {
 
     #[test]
     fn a_first_backup_counts_files_and_apps_as_before() {
-        let app = estimating(&[("DCIM/a.jpg", 4 * GB)], 8 * GB, None);
+        let mut app = estimating(&[("DCIM/a.jpg", 4 * GB)], 8 * GB, None);
 
         let (line, warning) = app.estimate(true, true).unwrap();
 
@@ -3036,7 +3131,7 @@ mod tests {
 
     #[test]
     fn no_estimate_with_apps_picked_when_the_apps_folder_cannot_be_read() {
-        let app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], None)));
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], 10 * GB, Some((&[], None)));
 
         assert_eq!(app.estimate(true, true), None);
         assert_eq!(
@@ -3081,20 +3176,32 @@ mod tests {
 
         app.pick.files = false;
         app.pick.kinds = [false; 5];
-        app.pick.only.insert("DCIM/a.jpg".into());
+        app.pick.only = Arc::new(["DCIM/a.jpg".into()].into());
         assert_eq!(
             app.sizes_to_read("R58M"),
             Some(true),
             "single files with files off"
         );
 
-        app.pick.only.clear();
+        app.pick.only = Arc::default();
         app.choosing = true;
         assert_eq!(
             app.sizes_to_read("R58M"),
             Some(true),
             "the choose window with everything off"
         );
+    }
+
+    #[test]
+    fn the_sizes_are_kept_with_the_very_set_of_files_picked_by_hand() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB), ("DCIM/b.jpg", GB)], 0, None);
+        app.pick.only = Arc::new(["DCIM/a.jpg".into()].into());
+
+        app.measured().unwrap();
+
+        let (kept, tally) = app.tally.as_ref().unwrap();
+        assert!(Arc::ptr_eq(&kept.only, &app.pick.only));
+        assert_eq!(tally.count, 1);
     }
 
     #[test]
@@ -3142,7 +3249,7 @@ mod tests {
             "R58M",
             app.job_id,
             Some(Ok(Measured {
-                files: Some(vec![("DCIM/a.jpg".into(), 2 * GB)]),
+                files: Some(vec![("DCIM/a.jpg".into(), 2 * GB)].into()),
                 apps,
             })),
         );
@@ -3212,7 +3319,7 @@ mod tests {
         app.held = Some((
             "R58M".into(),
             app.dest.clone(),
-            Some(Ok(Some((root, Some(Some(estimate::Held::new())), None)))),
+            Some(Ok(Some((root, Some(Some(Arc::default())), None)))),
         ));
         let (line, _) = app.estimate(true, false).unwrap();
         assert!(line.contains("2.0 GB"), "{line}");
@@ -3312,7 +3419,7 @@ mod tests {
         app.held = Some((
             "R58M".into(),
             app.dest.clone(),
-            Some(Ok(Some((root, Some(Some(estimate::Held::new())), None)))),
+            Some(Ok(Some((root, Some(Some(Arc::default())), None)))),
         ));
         app.pick = only_contacts_pick();
         app.cable = Some(("R58M".into(), None));
@@ -3951,7 +4058,7 @@ mod tests {
                 p.kinds = kinds;
                 p.apps = false;
                 p.data = false;
-                p.only = ["DCIM/Camera/a.jpg".into()].into();
+                p.only = Arc::new(["DCIM/Camera/a.jpg".into()].into());
             });
 
             assert!(cmd.enabled, "files {files}, kinds {kinds:?}");
@@ -5102,7 +5209,7 @@ mod tests {
         app.sizes = Some((
             "R58M".into(),
             Some(Measured {
-                files: Some(vec![("DCIM/a.jpg".into(), 10)]),
+                files: Some(vec![("DCIM/a.jpg".into(), 10)].into()),
                 apps: 0,
             }),
         ));
@@ -5375,7 +5482,7 @@ mod tests {
         let ctx = app.ctx.clone();
         assert!(app.apply_fixture(&ctx, "pixel choose").is_empty());
         app.pick.files = false;
-        app.pick.only.insert("DCIM/Camera/a.jpg".into());
+        app.pick.only = Arc::new(["DCIM/Camera/a.jpg".into()].into());
 
         let text = drawn_choose(&mut app);
 

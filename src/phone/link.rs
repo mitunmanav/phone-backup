@@ -17,7 +17,7 @@ use crate::phone::adb::{
     sh_quote, stall,
 };
 use crate::phone::tar;
-use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
+use crate::phone::wire::{AHEAD, DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
 use crate::phone::{Landed, Listed, Outgoing, Sent};
 use crate::store::Tee;
 use std::collections::BTreeMap;
@@ -521,42 +521,52 @@ impl Link {
     /// Stop or an unplug ends it. With more than one lane (`PB_SYNC_LANES`), the files are
     /// shared out over that many sync connections, each on a thread of its own.
     pub(crate) fn pull(&self, serial: &str, remotes: &[&str], to: &Path) -> Vec<Option<Landed>> {
-        let all: Vec<(usize, &str)> = remotes.iter().copied().enumerate().collect();
-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(remotes.len());
-        landed.resize_with(remotes.len(), || None);
-        for (i, copy) in self.pull_some(serial, &all, remotes.len(), to) {
+        let count = remotes.len();
+        let all: Vec<Alone<'_>> = remotes
+            .iter()
+            .enumerate()
+            .map(|(i, remote)| (i, *remote, destination(count, remote, to)))
+            .collect();
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
+        landed.resize_with(count, || None);
+        self.pull_some(serial, &all, to, &mut landed);
+        landed
+    }
+
+    /// Pulls each file of `all` as [`Link::pull`] says, and puts its copy at its place in
+    /// `landed`. adb.exe is given the folder `to` for a file whose name is none a file here can
+    /// have.
+    fn pull_some(&self, serial: &str, all: &[Alone<'_>], to: &Path, landed: &mut [Option<Landed>]) {
+        for (i, copy) in self.pull_in_lanes(serial, all, to) {
             if let Some(slot) = landed.get_mut(i) {
                 *slot = copy;
             }
         }
-        landed
     }
 
-    /// Pulls `all` (each with its place in a pull of `count` files) as [`Link::pull`] says, and
-    /// gives each one's copy with its place, in any order. One Stop or an unplug ended leaves
-    /// out.
-    fn pull_some(
+    /// Pulls `all` as [`Link::pull_some`] says, and gives each one's copy with its place, in any
+    /// order. One Stop or an unplug ended leaves out.
+    fn pull_in_lanes(
         &self,
         serial: &str,
-        all: &[(usize, &str)],
-        count: usize,
+        all: &[Alone<'_>],
         to: &Path,
     ) -> Vec<(usize, Option<Landed>)> {
         let lanes = self.lanes.min(all.len()).max(1);
         if lanes == 1 {
-            self.pull_lane(serial, all, count, to)
+            self.pull_lane(serial, all, to)
         } else {
             // Each thread works for the same job, so it sees its Stop.
             let cancel = crate::job::Cancel::current();
             std::thread::scope(|s| {
                 let lanes: Vec<_> = (0..lanes)
                     .map(|lane| {
-                        let mine: Vec<(usize, &str)> =
-                            all.iter().skip(lane).step_by(lanes).copied().collect();
+                        let mine: Vec<Alone<'_>> =
+                            all.iter().skip(lane).step_by(lanes).cloned().collect();
                         let cancel = cancel.clone();
                         s.spawn(move || {
                             let _job = cancel.enter();
-                            self.pull_lane(serial, &mine, count, to)
+                            self.pull_lane(serial, &mine, to)
                         })
                     })
                     .collect();
@@ -581,14 +591,48 @@ impl Link {
         files: &[Listed<'_>],
         to: &Path,
     ) -> Vec<Option<Landed>> {
-        let count = files.len();
-        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
-        landed.resize_with(count, || None);
-        let folders = stream_folders(files, to);
+        let places = destinations(files, to);
+        let folders = stream_folders(files, &places);
+        self.pull_streamed(serial, files, &places, &folders, to)
+    }
+
+    /// [`Link::pull_listed`] for files of any folders, few of each: each to its own path of
+    /// `places`. The small ones come in one `tar` stream (or a few) of the folder all of them are
+    /// below, so a folder of one or two files costs the phone no program of its own.
+    pub(crate) fn pull_apart(
+        &self,
+        serial: &str,
+        files: &[Listed<'_>],
+        places: &[PathBuf],
+    ) -> Vec<Option<Landed>> {
+        let to = places.first().and_then(|p| p.parent());
+        let places: Vec<Option<PathBuf>> = places.iter().cloned().map(Some).collect();
+        let folders = stream_shared_folder(files, &places);
+        self.pull_streamed(
+            serial,
+            files,
+            &places,
+            &folders,
+            to.unwrap_or(Path::new("")),
+        )
+    }
+
+    /// Pulls each of `files` to its path of `places`: those of `folders` in `tar` streams on a phone
+    /// whose `tar` is to be trusted, and what a stream did not bring, with all the others, alone.
+    fn pull_streamed(
+        &self,
+        serial: &str,
+        files: &[Listed<'_>],
+        places: &[Option<PathBuf>],
+        folders: &BTreeMap<&str, Vec<usize>>,
+        to: &Path,
+    ) -> Vec<Option<Landed>> {
+        let mut landed: Vec<Option<Landed>> = Vec::with_capacity(files.len());
+        landed.resize_with(files.len(), || None);
         if !folders.is_empty() && self.streams(serial) {
             let mut go_on = self.go_on(serial);
-            let went_on = for_each_stream_part(&folders, files, |dir, part| {
-                let streamed = self.stream(serial, dir, part, files, to, &mut go_on);
+            let went_on = for_each_stream_part(folders, files, |dir, part| {
+                let streamed = self.stream(serial, dir, part, files, places, &mut go_on);
                 place_copies(&mut landed, streamed.at, streamed.copies);
                 !streamed.halted
             });
@@ -596,22 +640,19 @@ impl Link {
                 return landed;
             }
         }
-        let rest: Vec<(usize, &str)> = files
+        let rest: Vec<Alone<'_>> = files
             .iter()
+            .zip(places)
             .enumerate()
             .filter(|(i, _)| landed.get(*i).is_some_and(Option::is_none))
-            .map(|(i, f)| (i, f.remote))
+            .map(|(i, (file, place))| (i, file.remote, place.clone()))
             .collect();
-        for (i, copy) in self.pull_some(serial, &rest, count, to) {
-            if let Some(slot) = landed.get_mut(i) {
-                *slot = copy;
-            }
-        }
+        self.pull_some(serial, &rest, to, &mut landed);
         landed
     }
 
-    /// One `tar` stream of the files `part` of `files` (in the phone folder `dir`) into `to`, split
-    /// as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
+    /// One `tar` stream of the files `part` of `files` (below the phone folder `dir`), each to its
+    /// path of `places`, split as it arrives (see [`tar::split`]). Gives each copy that came as listed, with its place;
     /// the others are for [`Link::pull_listed`] to copy alone. Never handed to adb.exe: copying
     /// each file alone is how a stream that failed is made good.
     fn stream(
@@ -620,11 +661,11 @@ impl Link {
         dir: &str,
         part: &[usize],
         files: &[Listed<'_>],
-        to: &Path,
+        places: &[Option<PathBuf>],
         go_on: &mut dyn FnMut() -> bool,
     ) -> Streamed {
         let started = Instant::now();
-        let (wants, at) = tar_wants(part, files, to);
+        let (wants, at) = tar_wants(dir, part, files, places);
         let line = tar_line(dir, wants.iter().map(|w| String::from_utf8_lossy(&w.name)));
         let mut copies: Vec<Option<Landed>> = Vec::with_capacity(wants.len());
         copies.resize_with(wants.len(), || None);
@@ -665,25 +706,50 @@ impl Link {
         }
     }
 
-    /// Pulls `remotes` (each with its place in the whole pull of `count` files) one after
-    /// another on one sync connection, as [`Link::pull`] says.
+    /// Pulls `all` one after another on one sync connection, as [`Link::pull_some`] says. The next
+    /// files are asked for while one comes, so the phone sends them with no wait between.
     fn pull_lane(
         &self,
         serial: &str,
-        remotes: &[(usize, &str)],
-        count: usize,
+        all: &[Alone<'_>],
         to: &Path,
     ) -> Vec<(usize, Option<Landed>)> {
         let mut conn = self.take_kept(serial);
         let mut go_on = self.go_on(serial);
-        let mut landed = Vec::with_capacity(remotes.len());
-        for &(i, remote) in remotes {
+        let mut landed = Vec::with_capacity(all.len());
+        // Files up to here are asked for one at a time.
+        let mut one_by_one = 0;
+        for (at, &(i, remote, ref dest)) in all.iter().enumerate() {
             let started = Instant::now();
-            let dest = destination(count, remote, to);
             let shown = dest.as_deref().unwrap_or(to).to_string_lossy();
             let args = words(&["-s", serial, "pull", "-a", remote, &shown]);
-            let got = match &dest {
-                Some(dest) => self.fetch(&mut conn, serial, remote, dest, &mut go_on),
+            let got = match dest {
+                Some(dest) => {
+                    let mut fetch = |ahead: usize| {
+                        // With the files after it, up to one this connection does not copy.
+                        let asked = all
+                            .iter()
+                            .skip(at)
+                            .take(ahead)
+                            .map_while(|(_, remote, dest)| dest.as_ref().map(|_| *remote));
+                        self.on_sync(&mut conn, serial, |sync| {
+                            sync.ask(asked.clone())?;
+                            fetch_on(sync, remote, dest, &mut go_on)
+                        })
+                    };
+                    match at >= one_by_one && at.saturating_add(1) < all.len() {
+                        true => match fetch(AHEAD) {
+                            // A later file the phone refuses ends the connection, and can take
+                            // this one's bytes with it.
+                            Err(Miss::Failed(_)) => {
+                                one_by_one = at.saturating_add(AHEAD);
+                                fetch(1)
+                            }
+                            got => got,
+                        },
+                        false => fetch(1),
+                    }
+                }
                 None => Err(Miss::Failed(
                     "its name is not one a file here can have".into(),
                 )),
@@ -754,20 +820,6 @@ impl Link {
         done
     }
 
-    /// Copies the phone file `remote` to `dest` on the sync connection `conn` (see
-    /// [`Link::on_sync`]), hashing its bytes as they are written. On any error nothing is left
-    /// at `dest`.
-    fn fetch(
-        &self,
-        conn: &mut Option<SyncConn>,
-        serial: &str,
-        remote: &str,
-        dest: &Path,
-        go_on: &mut dyn FnMut() -> bool,
-    ) -> Got<Landed> {
-        self.on_sync(conn, serial, |sync| fetch_on(sync, remote, dest, go_on))
-    }
-
     /// `adb push`: copies each of `locals` to the phone path `to` (one file), or into the phone
     /// folder `to` (one ending in `/`, or several files) under its own name, with its time
     /// here. Stop or an unplug ends it.
@@ -836,18 +888,39 @@ impl Link {
     }
 }
 
-/// The files of `files` (all bound for the folder `to`) a stream may carry, by their phone
-/// folder: small, with a name that is a file name here and that `tar` cannot take for one of
-/// its options, in a folder with enough of them to be worth a stream of its own.
-fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<usize>> {
-    let count = files.len();
+/// A file to pull alone: its place in the whole pull, its phone path and where it goes, None when
+/// its name cannot be a file name here.
+type Alone<'a> = (usize, &'a str, Option<PathBuf>);
+
+/// Where each of `files` goes in the folder `to`, as [`destination`] says.
+fn destinations(files: &[Listed<'_>], to: &Path) -> Vec<Option<PathBuf>> {
+    files
+        .iter()
+        .map(|f| destination(files.len(), f.remote, to))
+        .collect()
+}
+
+/// The name `tar` gets for the phone file `remote` when it runs in the phone folder `dir`: None
+/// when the file is not below it, or `tar` could take the name for one of its options.
+fn name_below<'a>(dir: &str, remote: &'a str) -> Option<&'a str> {
+    let name = remote.strip_prefix(dir)?.strip_prefix('/')?;
+    (!name.starts_with('-') && tar::safe_name(name.as_bytes())).then_some(name)
+}
+
+/// The files of `files` a stream may carry, by their phone folder: small, with a path of `places`
+/// to go to and a name `tar` can be given, in a folder with enough of them to be worth a stream of
+/// its own.
+fn stream_folders<'a>(
+    files: &[Listed<'a>],
+    places: &[Option<PathBuf>],
+) -> BTreeMap<&'a str, Vec<usize>> {
     let mut folders: BTreeMap<&str, Vec<usize>> = BTreeMap::new();
-    for (i, file) in files.iter().enumerate() {
-        if let Some((dir, name)) = file.remote.rsplit_once('/')
+    for (i, (file, place)) in files.iter().zip(places).enumerate() {
+        if let Some((dir, _)) = file.remote.rsplit_once('/')
             && file.size <= STREAM_MOST
             && !dir.is_empty()
-            && !name.starts_with('-')
-            && destination(count, file.remote, to).is_some()
+            && name_below(dir, file.remote).is_some()
+            && place.is_some()
         {
             folders.entry(dir).or_default().push(i);
         }
@@ -856,6 +929,42 @@ fn stream_folders<'a>(files: &[Listed<'a>], to: &Path) -> BTreeMap<&'a str, Vec<
     // worth has them copied alone.
     folders.retain(|_, all| all.len() >= STREAM_LEAST);
     folders
+}
+
+/// The files of `files` one stream may carry together, as [`stream_folders`] says, under the phone
+/// folder all of them are below. None when they are too few, or in no one folder.
+fn stream_shared_folder<'a>(
+    files: &[Listed<'a>],
+    places: &[Option<PathBuf>],
+) -> BTreeMap<&'a str, Vec<usize>> {
+    let small: Vec<(usize, &str)> = files
+        .iter()
+        .zip(places)
+        .enumerate()
+        .filter(|(_, (file, place))| file.size <= STREAM_MOST && place.is_some())
+        .map(|(i, (file, _))| (i, file.remote))
+        .collect();
+    let folder = |remote: &'a str| remote.rsplit_once('/').map_or("", |(dir, _)| dir);
+    let mut dirs = small.iter().map(|&(_, remote)| folder(remote));
+    let Some(first) = dirs.next() else {
+        return BTreeMap::new();
+    };
+    let shared = dirs.fold(first, |shared, dir| {
+        let mut shared = shared;
+        while !(dir == shared || dir.strip_prefix(shared).is_some_and(|r| r.starts_with('/'))) {
+            shared = folder(shared);
+        }
+        shared
+    });
+    let all: Vec<usize> = small
+        .into_iter()
+        .filter(|(_, remote)| name_below(shared, remote).is_some())
+        .map(|(i, _)| i)
+        .collect();
+    if shared.is_empty() || all.len() < STREAM_LEAST {
+        return BTreeMap::new();
+    }
+    BTreeMap::from([(shared, all)])
 }
 
 /// Visits each `tar` stream `files` into `to` needs, as its phone folder and the files (their
@@ -889,32 +998,33 @@ fn place_copies(
     }
 }
 
-/// What a stream of the files `part` of `files` asks for, each with where its copy goes in `to`,
-/// and each one's place in `files`.
-fn tar_wants(part: &[usize], files: &[Listed<'_>], to: &Path) -> (Vec<tar::Want>, Vec<usize>) {
-    let count = files.len();
+/// What a stream of the files `part` of `files`, below the phone folder `dir`, asks for, each with
+/// its path of `places`, and each one's place in `files`.
+fn tar_wants(
+    dir: &str,
+    part: &[usize],
+    files: &[Listed<'_>],
+    places: &[Option<PathBuf>],
+) -> (Vec<tar::Want>, Vec<usize>) {
     let mut wants = Vec::with_capacity(part.len());
     let mut at = Vec::with_capacity(part.len());
     for &i in part {
         let Some(file) = files.get(i) else { continue };
-        let (Some(dest), Some((_, name))) = (
-            destination(count, file.remote, to),
-            file.remote.rsplit_once('/'),
-        ) else {
+        let (Some(Some(dest)), Some(name)) = (places.get(i), name_below(dir, file.remote)) else {
             continue;
         };
         wants.push(tar::Want {
             name: name.as_bytes().to_vec(),
             size: file.size,
             mtime: file.mtime,
-            dest,
+            dest: dest.clone(),
         });
         at.push(i);
     }
     (wants, at)
 }
 
-/// Gives what a phone's `tar` sends for some names of a phone folder, or None.
+/// Gives what a phone's `tar` sends for some names below a phone folder, or None.
 type OpenTar<'a> = dyn FnMut(&str, &[&str]) -> Option<Box<dyn Read>> + 'a;
 
 /// For made-up phones in tests: the streams of [`Link::pull_listed`], with `open` standing in
@@ -928,12 +1038,31 @@ pub fn pull_listed_by_streams(
     to: &Path,
     open: &mut OpenTar<'_>,
 ) -> Vec<Option<Landed>> {
-    let count = files.len();
-    let mut landed: Vec<Option<Landed>> = Vec::with_capacity(count);
-    landed.resize_with(count, || None);
-    let folders = stream_folders(files, to);
-    let _ = for_each_stream_part(&folders, files, |dir, part| {
-        let (wants, at) = tar_wants(part, files, to);
+    let places = destinations(files, to);
+    split_streams(files, &places, &stream_folders(files, &places), open)
+}
+
+/// The same for the streams of [`Link::pull_apart`], each file to its own path of `to`.
+#[doc(hidden)]
+pub fn pull_apart_by_streams(
+    files: &[Listed<'_>],
+    to: &[PathBuf],
+    open: &mut OpenTar<'_>,
+) -> Vec<Option<Landed>> {
+    let places: Vec<Option<PathBuf>> = to.iter().cloned().map(Some).collect();
+    split_streams(files, &places, &stream_shared_folder(files, &places), open)
+}
+
+fn split_streams(
+    files: &[Listed<'_>],
+    places: &[Option<PathBuf>],
+    folders: &BTreeMap<&str, Vec<usize>>,
+    open: &mut OpenTar<'_>,
+) -> Vec<Option<Landed>> {
+    let mut landed: Vec<Option<Landed>> = Vec::with_capacity(files.len());
+    landed.resize_with(files.len(), || None);
+    let _ = for_each_stream_part(folders, files, |dir, part| {
+        let (wants, at) = tar_wants(dir, part, files, places);
         let names: Vec<String> = wants
             .iter()
             .map(|w| String::from_utf8_lossy(&w.name).into_owned())
@@ -971,7 +1100,7 @@ pub(crate) const STREAM_MOST: u64 = 256 * 1024;
 /// about as much as a few requests, and each folder starts its own.
 pub(crate) const STREAM_LEAST: usize = 4;
 
-/// The `tar` line that sends the files `names` of the phone folder `dir`, its error output
+/// The `tar` line that sends the files `names` below the phone folder `dir`, its error output
 /// thrown away as it would come in the stream.
 fn tar_line<S: AsRef<str>>(dir: &str, names: impl Iterator<Item = S>) -> String {
     let mut line = format!("tar -cf - -C {}", sh_quote(dir));
@@ -982,7 +1111,7 @@ fn tar_line<S: AsRef<str>>(dir: &str, names: impl Iterator<Item = S>) -> String 
     line + " 2>/dev/null"
 }
 
-/// The files `all` of `files`, all in the phone folder `dir`, cut into parts whose `tar` line
+/// The files `all` of `files`, all below the phone folder `dir`, cut into parts whose `tar` line
 /// fits in [`LINE`] bytes (Android 6 refuses longer ones). A part holds at least one file.
 fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'a [usize]> {
     let head = tar_line::<&str>(dir, std::iter::empty()).len();
@@ -991,8 +1120,8 @@ fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'
     for (at, &i) in all.iter().enumerate() {
         let name = files
             .get(i)
-            .and_then(|f| f.remote.rsplit_once('/'))
-            .map_or("", |(_, n)| n);
+            .and_then(|f| name_below(dir, f.remote))
+            .unwrap_or_default();
         let add = sh_quote(name).len().saturating_add(1);
         if at > first && len.saturating_add(add) > LINE {
             parts.extend(all.get(first..at));
@@ -1530,6 +1659,95 @@ pub(crate) mod tests {
         assert_eq!(link.took_over(), 1);
     }
 
+    /// The phone sends each file only once it was asked for the next, so the test would hang if a
+    /// request waited for the file before it.
+    #[test]
+    fn the_next_files_are_asked_for_while_one_comes() {
+        let files: Vec<(String, Vec<u8>)> = (0..100)
+            .map(|i| format!("{i}.jpg"))
+            .chain(["last".into()])
+            .enumerate()
+            .map(|(i, name)| (format!("/sdcard/D/{name}"), vec![i as u8; 1000 + i]))
+            .collect();
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        fake.fail_with(Fault::WaitsForNext);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for ((remote, bytes), copy) in files.iter().zip(&landed) {
+            let at = dir.path().join(remote.rsplit_once('/').unwrap().1);
+            assert_eq!(&fs::read(&at).unwrap(), bytes, "{remote}");
+            let sum = crate::backup::sha256(&at).unwrap();
+            assert_eq!(copy.as_ref().unwrap().sum, sum, "{remote}");
+        }
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 1);
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), files.len());
+        assert_eq!(link.took_over(), 0);
+    }
+
+    /// The files asked for ahead are asked for again on a new connection, and none gets the bytes
+    /// of another.
+    #[test]
+    fn files_after_one_the_phone_refuses_still_come_each_with_its_own_bytes() {
+        let files: Vec<(String, Vec<u8>)> = (0..40)
+            .map(|i| (format!("/sdcard/D/{i}.jpg"), vec![i as u8; 10 + i]))
+            .collect();
+        let gone = [0, 7, 8, 39];
+        let on_phone: Vec<(&str, &[u8])> = files
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| !gone.contains(i))
+            .map(|(_, (p, b))| (p.as_str(), b.as_slice()))
+            .collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        for (i, (_, bytes)) in files.iter().enumerate() {
+            let got = fs::read(dir.path().join(format!("{i}.jpg"))).ok();
+            assert_eq!(got.as_ref(), (!gone.contains(&i)).then_some(bytes), "{i}");
+            assert_eq!(landed[i].is_some(), !gone.contains(&i), "{i}");
+        }
+        // Only the files that are not there went to adb.exe.
+        assert_eq!(link.took_over(), gone.len());
+    }
+
+    #[test]
+    fn stop_while_files_were_asked_for_ahead_keeps_no_half_file() {
+        let big = vec![1u8; 3 * DATA_MAX];
+        let names: Vec<String> = (0..20).map(|i| format!("/sdcard/D/{i}.jpg")).collect();
+        let on_phone: Vec<(&str, &[u8])> =
+            names.iter().map(|n| (n.as_str(), big.as_slice())).collect();
+        let fake = FakeServer::start(&on_phone, true);
+        let link = link(&fake);
+        let dir = tempfile::tempdir().unwrap();
+        let remotes: Vec<&str> = names.iter().map(String::as_str).collect();
+        let cancel = crate::job::Cancel::new();
+        let job = cancel.enter();
+        cancel.stop();
+
+        let landed = link.pull(SERIAL, &remotes, dir.path());
+
+        assert!(landed.iter().all(Option::is_none));
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+        assert_eq!(link.took_over(), 0);
+        // The connection, with files still to come on it, is not used again.
+        drop(job);
+        link.pull(SERIAL, &remotes[..1], &dir.path().join("one"));
+        assert_eq!(fs::read(dir.path().join("one")).unwrap(), big);
+        assert_eq!(fake.syncs.load(Ordering::Relaxed), 2);
+    }
+
     #[test]
     fn several_lanes_bring_every_file_in_its_order_on_a_connection_each() {
         let files: Vec<(String, Vec<u8>)> = (0..10)
@@ -1818,6 +2036,122 @@ pub(crate) mod tests {
         // Only the folder of four is worth a stream; each lone file is one request.
         assert_eq!(streams_run(&fake), 1);
         assert_eq!(fake.recvs.load(Ordering::Relaxed), 5);
+    }
+
+    /// Files of three folders, a name the same in each, one too big for a stream and one `tar` would
+    /// take for an option, and a place for each in `dir`.
+    fn apart(dir: &Path) -> (Vec<(String, Vec<u8>)>, Vec<PathBuf>) {
+        let files: Vec<(String, Vec<u8>)> = [
+            "Music/A/cover.jpg",
+            "Music/B/cover.jpg",
+            "Music/B/it's é.txt",
+            "Music/-C/cover.jpg",
+            "Notes/n.txt",
+        ]
+        .iter()
+        .enumerate()
+        .map(|(i, name)| (format!("/sdcard/{name}"), vec![i as u8 + 1; 10 + i]))
+        .chain([(
+            "/sdcard/Music/A/big.bin".into(),
+            vec![9; STREAM_MOST as usize + 1],
+        )])
+        .collect();
+        let to = (0..files.len())
+            .map(|i| dir.join(format!("one-{i}")))
+            .collect();
+        (files, to)
+    }
+
+    #[test]
+    fn small_files_of_many_folders_come_in_one_stream_each_to_its_own_place() {
+        use crate::phone::wire::fake::Tar;
+        let dir = tempfile::tempdir().unwrap();
+        let (files, to) = apart(dir.path());
+        let fake = fake_with(&files, Tar::Good);
+        let link = link(&fake);
+
+        let landed = link.pull_apart(SERIAL, &listed(&files), &to);
+
+        for (((remote, bytes), at), copy) in files.iter().zip(&to).zip(&landed) {
+            assert_eq!(&fs::read(at).unwrap(), bytes, "{remote}");
+            let sum = crate::backup::sha256(at).unwrap();
+            assert_eq!(copy.as_ref().unwrap().sum, sum, "{remote}");
+        }
+        assert_eq!(names_in(dir.path()).len(), files.len());
+        let lines = fake.lines.lock().unwrap();
+        let streams: Vec<&String> = lines.iter().filter(|l| l.starts_with("tar")).collect();
+        assert_eq!(
+            streams,
+            [
+                "tar -cf - -C '/sdcard' 'Music/A/cover.jpg' 'Music/B/cover.jpg' \
+                 'Music/B/it'\\''s é.txt' 'Music/-C/cover.jpg' 'Notes/n.txt' 2>/dev/null"
+            ]
+        );
+        assert_eq!(fake.recvs.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn a_stream_of_many_folders_that_is_wrong_in_any_way_still_brings_each_file_whole() {
+        use crate::phone::wire::fake::Tar;
+        for tar in [
+            Tar::Missing,
+            Tar::Old,
+            Tar::Vanished,
+            Tar::CutMidFile,
+            Tar::NoEnd,
+            Tar::Extra,
+            Tar::Drop,
+            Tar::Renamed,
+            Tar::WrongSize,
+            Tar::WrongTime,
+            Tar::Escape,
+            Tar::Garbage,
+            Tar::Twice,
+            Tar::Link,
+        ] {
+            let top = tempfile::tempdir().unwrap();
+            let dir = top.path().join("in");
+            fs::create_dir(&dir).unwrap();
+            let (files, to) = apart(&dir);
+            let fake = fake_with(&files, tar);
+            let link = link(&fake);
+
+            link.pull_apart(SERIAL, &listed(&files), &to);
+
+            for ((remote, bytes), at) in files.iter().zip(&to) {
+                assert_eq!(&fs::read(at).unwrap(), bytes, "{tar:?}: {remote}");
+            }
+            assert_eq!(names_in(top.path()), ["in"], "{tar:?}");
+            assert_eq!(names_in(&dir).len(), files.len(), "{tar:?}");
+        }
+    }
+
+    #[test]
+    fn files_that_share_no_folder_or_are_few_are_not_streamed() {
+        let shared = |remotes: &[&str]| {
+            let files: Vec<Listed> = remotes
+                .iter()
+                .map(|remote| Listed {
+                    remote,
+                    size: 1,
+                    mtime: 0,
+                })
+                .collect();
+            let places = vec![Some(PathBuf::new()); files.len()];
+            stream_shared_folder(&files, &places)
+                .into_iter()
+                .map(|(dir, all)| (dir.to_string(), all))
+                .collect::<Vec<_>>()
+        };
+        assert!(shared(&[]).is_empty());
+        assert!(shared(&["/s/a/1", "/s/a/2", "/s/a/3"]).is_empty());
+        assert!(shared(&["/s/a/1", "/s/a/2", "/s/a/3", "/t/a/4"]).is_empty());
+        assert_eq!(
+            shared(&["/s/a/1", "/s/a/2", "/s/ab/3", "/s/a/c/4"]),
+            [("/s".to_string(), vec![0, 1, 2, 3])]
+        );
+        // The third would be an option to tar.
+        assert!(shared(&["/s/1", "/s/2", "/s/-x/3", "/s/4"]).is_empty());
     }
 
     #[test]
