@@ -143,8 +143,6 @@ struct Walked {
     sums: HashMap<PathBuf, String>,
     /// The run has written the checksum file, which then holds no damaged lines any more.
     sums_written: bool,
-    /// The checksum file still holds lines that could not be used, until it is written.
-    damaged: bool,
     /// The sums hold changes not yet written to disk, such as normalized key spellings.
     sums_dirty: bool,
     /// The sums taken out of the checksum file before their files were downloaded; those of
@@ -161,11 +159,10 @@ impl Walked {
         sums: &mut BTreeMap<BackupRel, String>,
         replacing: &[&Path],
     ) -> Result<(), String> {
-        if drop_sums(root, sums, replacing, &mut self.held, self.damaged)
+        if drop_sums(root, sums, replacing, &mut self.held)
             .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
         {
             self.sums_written = true;
-            self.damaged = false;
             self.sums_dirty = false;
         }
         Ok(())
@@ -367,7 +364,6 @@ async fn backup_mtp(
     rec.normalize_sums(&root, &disk);
 
     let mut w = Walked {
-        damaged: sums_damaged,
         sums_dirty,
         ..Walked::default()
     };
@@ -1316,9 +1312,7 @@ fn phone_moment(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backup::checksums::{
-        backup_rel, drop_sums, load_sums, sha256, update_sums, write_sums,
-    };
+    use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
     use crate::disk::{After, Killable, cut_off};
     use std::sync::Arc;
 
@@ -1511,7 +1505,7 @@ mod tests {
         // A folder where the checksum file goes: nothing can be written there.
         fs::create_dir_all(root.join(crate::backup::CHECKSUMS).join("x")).unwrap();
 
-        assert!(drop_sums(root, &mut sums, &[&local], &mut Held::default(), false).is_err());
+        assert!(drop_sums(root, &mut sums, &[&local], &mut Held::default()).is_err());
         assert!(sums.contains_key("files/a.jpg"));
     }
 
@@ -1667,7 +1661,7 @@ mod tests {
         let mut sums = load_sums(root).unwrap();
         let rec = Recorder::named(root, "r1", 1);
 
-        drop_sums(root, &mut sums, &[&local], &mut Held::default(), false).unwrap();
+        drop_sums(root, &mut sums, &[&local], &mut Held::default()).unwrap();
         place(downloaded(&local, b"new"), &local, false, 3, false, &rec).unwrap();
         // The app ends here. The next run finds the copy up to date, so it is only kept.
         drop(rec);
@@ -1723,13 +1717,7 @@ mod tests {
 
                 let (_, cut) = cut_off(n, after, || -> io::Result<()> {
                     let rec = Recorder::named(root, "r1", 1);
-                    drop_sums(
-                        root,
-                        &mut sums,
-                        &[&all[0], &all[1]],
-                        &mut Held::default(),
-                        false,
-                    )?;
+                    drop_sums(root, &mut sums, &[&all[0], &all[1]], &mut Held::default())?;
                     for path in &all {
                         let mut staged = Staged::new(path)?;
                         staged.file()?.write_all(b"new")?;
@@ -1788,7 +1776,7 @@ mod tests {
             'walk: for folder in &folders {
                 let locals: Vec<PathBuf> = folder.iter().map(|p| root.join(p)).collect();
                 let replacing: Vec<&Path> = locals.iter().map(PathBuf::as_path).collect();
-                drop_sums(root, &mut sums, &replacing, &mut Held::default(), false).unwrap();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
                 for local in &locals {
                     if placed == cut {
                         break 'walk;
@@ -1833,9 +1821,7 @@ mod tests {
 
         let written: usize = files
             .iter()
-            .map(|f| {
-                usize::from(drop_sums(root, &mut sums, &[f], &mut Held::default(), false).unwrap())
-            })
+            .map(|f| usize::from(drop_sums(root, &mut sums, &[f], &mut Held::default()).unwrap()))
             .sum();
         // A folder with nothing listed to replace writes nothing.
         let none = drop_sums(
@@ -1843,7 +1829,6 @@ mod tests {
             &mut sums,
             &[&root.join("files/new.jpg")],
             &mut Held::default(),
-            false,
         )
         .unwrap();
 
@@ -2591,7 +2576,7 @@ mod tests {
             let started = Instant::now();
             for folder in &folders {
                 let replacing: Vec<&Path> = folder.iter().map(PathBuf::as_path).collect();
-                drop_sums(root, &mut sums, &replacing, &mut Held::default(), false).unwrap();
+                drop_sums(root, &mut sums, &replacing, &mut Held::default()).unwrap();
             }
             let took = started.elapsed();
 

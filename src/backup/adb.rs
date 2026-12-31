@@ -3,7 +3,7 @@
 use crate::backup::checksums::{
     Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
     load_sum_file, normalize_sums, renamed_damage_note, save_renamed, saved_or_read, unhashed,
-    update_sums_before, update_sums_with, write_sums_known,
+    update_sums_before, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -1447,7 +1447,7 @@ impl Copied {
         held: &mut Held,
     ) -> std::io::Result<()> {
         let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
-        if drop_sums(root, &mut self.sums.0, &refs, held, self.sums.1)? {
+        if drop_sums(root, &mut self.sums.0, &refs, held)? {
             // Written again, the file has no damaged lines left and holds the latest changes.
             self.sums.1 = false;
             self.dirty = false;
@@ -1602,7 +1602,7 @@ fn copy_files(
     let tried: Vec<PathBuf> = jobs.iter().map(|j| j.local.clone()).collect();
     let mut held = Held::default();
     let refs: Vec<&Path> = tried.iter().map(PathBuf::as_path).collect();
-    let written = drop_sums(root, &mut sums, &refs, &mut held, damaged).map_err(|e| {
+    let written = drop_sums(root, &mut sums, &refs, &mut held).map_err(|e| {
         format!(
             "Cannot write in {}: {e}{}",
             root.display(),
@@ -1913,10 +1913,10 @@ fn personal_first(
         .collect();
     let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
     let mut held = Held::default();
-    let wrote = drop_sums(root, &mut sums, &refs, &mut held, damaged).map_err(cannot)?;
+    let wrote = drop_sums(root, &mut sums, &refs, &mut held).map_err(cannot)?;
     // Lines that could not be used are in no sum taken out, yet may name a file about to change.
     if damaged && !wrote {
-        write_sums_known(root, &sums, true).map_err(cannot)?;
+        write_sums(root, &sums).map_err(cannot)?;
     }
     let dirty = dirty && !wrote && !damaged;
     let data = save_personal(phone, root, rec, picked, report);
@@ -2154,7 +2154,7 @@ mod tests {
     fn at(root: &Path, path: &str) -> PathBuf {
         root.at(&BackupRel::new(path).unwrap())
     }
-    use crate::backup::checksums::{read_sums, sha256, write_sums};
+    use crate::backup::checksums::{read_sums, sha256};
     use crate::backup::pull::tests::{FakePhone, job};
 
     /// The four `Device` methods the test phones here stub the same way.

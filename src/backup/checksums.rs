@@ -440,6 +440,33 @@ fn parse_sums(text: &str) -> SumFile {
     out
 }
 
+/// True when `text` has any line [`parse_sums`] cannot use or any path listed twice with
+/// different sums. Borrows slices directly from `text` and stops on the first defect so
+/// [`write_sums`] checks a huge checksum file without building a second `BTreeMap`.
+fn has_damaged_lines(text: &str) -> bool {
+    let mut seen: HashMap<&str, &str> = HashMap::new();
+    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((sum, rest)) = line.split_at_checked(64) else {
+            return true;
+        };
+        let Some(path) = rest.strip_prefix("  ").or_else(|| rest.strip_prefix(" *")) else {
+            return true;
+        };
+        if !sum.bytes().all(|b| b.is_ascii_hexdigit()) || !BackupRel::checks(path) {
+            return true;
+        }
+        if let Some(had) = seen.insert(path, sum)
+            && !had.eq_ignore_ascii_case(sum)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
 /// [`rel`] as a place inside the backup; None for a name that cannot be one.
 pub fn backup_rel(root: &Path, path: &Path) -> Option<BackupRel> {
@@ -811,9 +838,12 @@ fn update_sums_by(
     if sums.len() != before {
         changed = true;
     }
+    // Remember sums removed only because their files are in `fresh_names`: if hashing yields
+    // the exact same sum again, the table did not actually change.
+    let mut replaced_fresh: HashMap<BackupRel, String> = HashMap::new();
     for name in &fresh_names {
-        if sums.remove(name.as_str()).is_some() {
-            changed = true;
+        if let Some((key, sum)) = sums.remove_entry(name.as_str()) {
+            replaced_fresh.insert(key, sum);
         }
     }
     if disk::ignores_case(root) {
@@ -825,16 +855,21 @@ fn update_sums_by(
             .iter()
             .map(|n| disk::fold_case(n.as_str()))
             .collect();
-        let before_case = sums.len();
-        sums.retain(|path, _| {
-            let folded = disk::fold_case(path.as_str());
-            !fresh_folded.contains(&folded)
-                || !fresh_keys
-                    .iter()
-                    .any(|f| disk::fold_case(f.as_str()) == folded && same_file(root, path, f))
-        });
-        if sums.len() != before_case {
-            changed = true;
+        let drop_case: Vec<BackupRel> = sums
+            .keys()
+            .filter(|path| {
+                let folded = disk::fold_case(path.as_str());
+                fresh_folded.contains(&folded)
+                    && fresh_keys
+                        .iter()
+                        .any(|f| disk::fold_case(f.as_str()) == folded && same_file(root, path, f))
+            })
+            .cloned()
+            .collect();
+        for path in drop_case {
+            if let Some((key, sum)) = sums.remove_entry(&path) {
+                replaced_fresh.insert(key, sum);
+            }
         }
     }
     let mut todo: Vec<(&PathBuf, BackupRel)> = Vec::new();
@@ -857,7 +892,7 @@ fn update_sums_by(
         }
         match ready.remove(p) {
             Some(sum) => {
-                if sums.get(&key).map(String::as_str) != Some(sum.as_str()) {
+                if replaced_fresh.remove(&key).as_deref() != Some(sum.as_str()) {
                     changed = true;
                 }
                 sums.insert(key, sum);
@@ -890,7 +925,7 @@ fn update_sums_by(
     for ((_, key), sum) in todo.iter().zip(hashed) {
         match sum {
             Some(Ok(sum)) => {
-                if sums.get(key).map(String::as_str) != Some(sum.as_str()) {
+                if replaced_fresh.remove(key).as_deref() != Some(sum.as_str()) {
                     changed = true;
                 }
                 sums.insert(key.clone(), sum);
@@ -899,8 +934,11 @@ fn update_sums_by(
             None => {}
         }
     }
+    if !replaced_fresh.is_empty() {
+        changed = true;
+    }
     if changed {
-        write_sums_known(root, &sums, damaged)?;
+        write_sums(root, &sums)?;
     }
     Ok((unread, sums))
 }
@@ -924,24 +962,14 @@ pub fn unhashed(n: usize) -> String {
 /// unlocked, the file is signed (see `password::save_signed`).
 pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
     let path = root.at(&BackupRel::fixed(CHECKSUMS));
-    let damaged = fs::read(&path).is_ok_and(|old| {
-        let read = parse_sums(&String::from_utf8_lossy(&old));
-        read.bad_lines.saturating_add(read.twice) > 0
-    });
-    write_sums_known(root, sums, damaged)
-}
-
-/// [`write_sums`] when the caller already knows whether the checksum file there has lines that
-/// could not be used: the old file is then saved as [`DAMAGED_SUMS`] without being read and
-/// parsed again.
-pub(crate) fn write_sums_known(
-    root: &Path,
-    sums: &BTreeMap<BackupRel, String>,
-    damaged: bool,
-) -> io::Result<()> {
-    let path = root.at(&BackupRel::fixed(CHECKSUMS));
-    if damaged && let Ok(old) = fs::read(&path) {
-        write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
+    match fs::read(&path) {
+        Ok(old) => {
+            if has_damaged_lines(&String::from_utf8_lossy(&old)) {
+                write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
     let text = sums_text(sums);
     // `sha256sum -c` refuses a file with no line, so with no sum left there is no file: a
@@ -964,14 +992,11 @@ pub(crate) type Held = HashMap<PathBuf, String>;
 /// old sum beside a new copy and `sha256sum -c` still passes. What it takes goes in `held`,
 /// for [`give_back_sums`]. True when it wrote; a failed write leaves `sums` and `held` as they
 /// were. The USB-debugging and File transfer backups both use it, so they cannot drift apart.
-/// `damaged` says whether the checksum file there still has lines that could not be used, so
-/// the old file is saved as [`DAMAGED_SUMS`] without being read and parsed again.
 pub(crate) fn drop_sums(
     root: &Path,
     sums: &mut BTreeMap<BackupRel, String>,
     replacing: &[&Path],
     held: &mut Held,
-    damaged: bool,
 ) -> io::Result<bool> {
     if replacing.is_empty() {
         return Ok(false);
@@ -994,7 +1019,7 @@ pub(crate) fn drop_sums(
     if taken.is_empty() {
         return Ok(false);
     }
-    if let Err(e) = write_sums_known(root, sums, damaged) {
+    if let Err(e) = write_sums(root, sums) {
         sums.extend(taken);
         return Err(e);
     }
@@ -1963,20 +1988,53 @@ mod tests {
     }
 
     #[test]
-    fn write_sums_known_keeps_the_old_file_aside_only_when_said() {
+    fn has_damaged_lines_agrees_with_parse_sums_and_rehash_of_same_bytes_does_not_rewrite() {
+        let cases = [
+            format!("{ABC}  files/a.jpg\n"),
+            format!(
+                "{ABC}  files/a.jpg\r\n{}  files/a.jpg\r\n",
+                ABC.to_ascii_uppercase()
+            ),
+            format!("{ABC}  files/a.jpg\ngarbage\n"),
+            format!("{ABC}  files/a.jpg\n{}  files/a.jpg\n", "0".repeat(64)),
+            format!("{ABC}  ../outside.jpg\n"),
+            String::new(),
+        ];
+        for text in &cases {
+            let parsed = parse_sums(text);
+            assert_eq!(
+                has_damaged_lines(text),
+                parsed.bad_lines.saturating_add(parsed.twice) > 0,
+                "{text:?}"
+            );
+        }
+
+        // Re-hashing a fresh file whose bytes did not change must not rewrite checksums.sha256.
         let dir = backup(&[("files/a.jpg", "abc")]);
-        let damaged = format!("{ABC}  files/a.jpg\ngarbage\n");
-        fs::write(dir.path().join(CHECKSUMS), &damaged).unwrap();
-        let sums = load_sums(dir.path()).unwrap();
+        let root = dir.path();
+        let a = root.join("files/a.jpg");
+        update_sums(root, &[], std::slice::from_ref(&a), &quiet).unwrap();
+        let sums_path = root.join(CHECKSUMS);
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(60);
+        fs::File::options()
+            .write(true)
+            .open(&sums_path)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+        let before = fs::metadata(&sums_path).unwrap().modified().unwrap();
 
-        write_sums_known(dir.path(), &sums, false).unwrap();
-        assert!(!dir.path().join(DAMAGED_SUMS).exists());
+        update_sums(
+            root,
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&a),
+            &quiet,
+        )
+        .unwrap();
 
-        fs::write(dir.path().join(CHECKSUMS), &damaged).unwrap();
-        write_sums(dir.path(), &sums).unwrap();
         assert_eq!(
-            fs::read_to_string(dir.path().join(DAMAGED_SUMS)).unwrap(),
-            damaged
+            fs::metadata(&sums_path).unwrap().modified().unwrap(),
+            before
         );
     }
 
@@ -2644,7 +2702,7 @@ mod tests {
         let sealed = crate::password::crypt::sealed_path(&a);
         let mut held = Held::default();
 
-        let wrote = drop_sums(root, &mut sums, &[&sealed, &b, &c], &mut held, false).unwrap();
+        let wrote = drop_sums(root, &mut sums, &[&sealed, &b, &c], &mut held).unwrap();
         assert!(wrote);
         assert!(load_sums(root).unwrap().is_empty());
         // Only c.jpg was replaced before the run ended.
@@ -2754,7 +2812,7 @@ mod tests {
 
             for _ in 0..5 {
                 let started = Instant::now();
-                write_sums_known(dir.path(), &sums, false).unwrap();
+                write_sums(dir.path(), &sums).unwrap();
                 saved.push(started.elapsed());
                 let started = Instant::now();
                 assert_eq!(load_sums(dir.path()).unwrap().len(), sums.len());
