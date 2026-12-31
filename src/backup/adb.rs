@@ -2,8 +2,8 @@
 
 use crate::backup::checksums::{
     Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
-    load_sum_file, renamed_damage_note, save_renamed, saved_or_read, unhashed, update_sums_before,
-    update_sums_with, write_sums_known,
+    load_sum_file, normalize_sums, renamed_damage_note, save_renamed, saved_or_read, unhashed,
+    update_sums_before, update_sums_with, write_sums_known,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -90,7 +90,33 @@ fn under<'a>(path: &'a str, remote_root: &str) -> Option<&'a str> {
 /// A failed package list says so, as an empty one would also mean "no apps". An app whose
 /// installers could not all be listed is named after `APP_FAILED`. Installer paths are read a
 /// line at a time and quoted, so one with a space stays whole.
-const APPS: &str = r#"pkgs=$(pm list packages -3) || echo __pb_failed; for p in $(echo "$pkgs" | cut -d: -f2); do paths=$(pm path "$p") || { echo __pb_app_failed $p; continue; }; echo "$paths" | while IFS= read -r l; do a=${l#package:}; [ -n "$a" ] || continue; stat -c "%s %Y $p %n" "$a" || echo __pb_app_failed $p; done; done; echo __pb_end=0"#;
+///
+/// `pm` can take half a second to start on an older phone, so it is not asked about each app.
+/// `pm list packages -f` gives every app's `base.apk` (Android 6 writes `path=package`, and newer
+/// folder names hold `=` too, so the package is what follows the last one), and Android keeps an
+/// app's other installers beside it: at each start it reads every `.apk` in that folder as a piece
+/// of the app. Only a folder as Android's installer makes it is read this way: in `/data/app`,
+/// named after the app, holding `base.apk` and else only `split_….apk`. `pm path` is asked about
+/// every other app, which includes one whose folder is shut, went away meanwhile or holds
+/// anything else, one on an SD card, a shared library that Android keeps in several versions
+/// under one name, and one only in a work profile: `pm path` answers for the main user, so the
+/// folders are asked for `--user 0` too. The end line comes from the part that prints the
+/// installers, so when that part is cut short, the list is too.
+const APPS: &str = concat!(
+    r#"pkgs=$(pm list packages -3) || echo __pb_failed; "#,
+    r#"bases=$(pm list packages -3 -f --user 0) || bases=; "#,
+    r#"echo "$bases" | { seen=; while IFS= read -r l; do "#,
+    r#"case $l in package:/data/app/*/base.apk=?*) ;; *) continue ;; esac; "#,
+    r#"p=${l##*=}; d=${l#package:}; d=${d%/base.apk=*}; "#,
+    r#"case ${d##*/} in "$p"-*) ;; *) continue ;; esac; "#,
+    r#"set -- "$d"/*.apk; for a in "$d/base.apk" "$@"; do [ -f "$a" ] || continue 2; "#,
+    r#"case $a in "$d"/base.apk|"$d"/split_*.apk) ;; *) continue 2 ;; esac; done; "#,
+    r#"s=$(stat -c "%s %Y $p %n" "$@") || continue; echo "$s"; seen="$seen<$p>"; done; "#,
+    r#"for p in $(echo "$pkgs" | cut -d: -f2); do case $seen in *"<$p>"*) continue ;; esac; "#,
+    r#"paths=$(pm path "$p") || { echo __pb_app_failed $p; continue; }; "#,
+    r#"echo "$paths" | while IFS= read -r l; do a=${l#package:}; [ -n "$a" ] || continue; "#,
+    r#"stat -c "%s %Y $p %n" "$a" || echo __pb_app_failed $p; done; done; echo __pb_end=0; }"#,
+);
 
 /// The start of the line `APPS` prints for an app whose `pm path` or `stat` failed.
 const APP_FAILED: &str = "__pb_app_failed ";
@@ -773,12 +799,12 @@ pub fn adb_backup_prepared(
     let damaged = sum_file.damage_note();
     let changed = sum_file.changed_note();
     let sums_damaged = damaged.is_some();
-    let sums_before = sum_file.sums;
+    let mut sums_before = sum_file.sums;
     // Left by a backup that crashed; only this app writes there.
     remove_stale_pulling(&root);
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let rec = Recorder::start(&root, "USB or Wi-Fi")
+    let mut rec = Recorder::start(&root, "USB or Wi-Fi")
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
     if unmarked && BackupRel::new(&name).is_none_or(|own| root != dest.at(&own)) {
@@ -820,23 +846,28 @@ pub fn adb_backup_prepared(
     };
     let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
+    let dirs = disk.dir_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+    names.on_case_blind_drive(crate::disk::ignores_case(&root));
+    names.seed_folders(dirs.iter().map(String::as_str));
+    let mut sums_dirty = normalize_sums(&root, &disk, &mut sums_before);
+    rec.normalize_sums(&root, &disk);
 
     // Personal data comes first and its checksums are saved at once, so contacts, calls,
     // messages and calendar are safe even if the long file part stalls or the phone locks.
     let (mut sums_before, mut sums_damaged) = (sums_before, sums_damaged);
     let mut unread = 0;
     let mut data = if pick.saves_personal() {
-        let (data, sums, n) = personal_first(
+        let (data, sums, n, dirty) = personal_first(
             phone,
             &root,
-            (sums_before, sums_damaged),
+            (sums_before, sums_damaged, sums_dirty),
             &disk,
             &rec,
             (pick.personal, pick.keep_helper),
             report,
         )?;
-        (sums_before, sums_damaged, unread) = (sums, false, n);
+        (sums_before, sums_damaged, unread, sums_dirty) = (sums, false, n, dirty);
         data
     } else {
         Personal::default()
@@ -967,6 +998,7 @@ pub fn adb_backup_prepared(
         (&root, unread),
         jobs,
         (sums_before, sums_damaged),
+        sums_dirty,
         &existed,
         &rec,
         seal.as_ref(),
@@ -1213,6 +1245,7 @@ fn plan_storage(
         if let Some(rel) = under(path, remote_root) {
             names.hold_folders(&natural_on(top, rel, count));
             names.hold_own(&format!("{top}/{rel}"));
+            names.hold_remote(path);
         }
     }
     for (size, mtime, path) in rows {
@@ -1400,6 +1433,8 @@ struct Copied {
     ready: HashMap<PathBuf, String>,
     /// The checksum file as this step left it, and whether it still has damaged lines.
     sums: (BTreeMap<BackupRel, String>, bool),
+    /// The sums hold changes not yet written to disk, such as normalized key spellings.
+    dirty: bool,
 }
 
 impl Copied {
@@ -1413,8 +1448,9 @@ impl Copied {
     ) -> std::io::Result<()> {
         let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
         if drop_sums(root, &mut self.sums.0, &refs, held, self.sums.1)? {
-            // Written again, the file has no damaged lines left.
+            // Written again, the file has no damaged lines left and holds the latest changes.
             self.sums.1 = false;
+            self.dirty = false;
         }
         Ok(())
     }
@@ -1477,17 +1513,22 @@ impl Copied {
         let before = Before {
             sums: std::mem::take(&mut self.sums.0),
             damaged: self.sums.1,
+            dirty: self.dirty,
             disk: start,
             removed: rec.removed(),
         };
-        update_sums_before(
+        let saved = update_sums_before(
             root,
             &fresh,
             &known,
             std::mem::take(&mut self.ready),
             before,
             report,
-        )
+        );
+        if saved.is_ok() {
+            self.dirty = false;
+        }
+        saved
     }
 
     /// The files that are new this run (copies and `written`), and every file to give a sum.
@@ -1552,6 +1593,7 @@ fn copy_files(
     (root, unread): (&Path, usize),
     jobs: Vec<Job>,
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
+    dirty: bool,
     existed: &dyn Fn(&Path) -> bool,
     rec: &Recorder,
     seal: Option<&crypt::Key>,
@@ -1567,8 +1609,9 @@ fn copy_files(
             unread_note(unread)
         )
     })?;
-    // Written again, the file has no damaged lines left.
+    // Written again, the file has no damaged lines left and holds the latest changes.
     let damaged = damaged && !written;
+    let dirty = dirty && !written;
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let tile = |j: &Job| {
@@ -1644,6 +1687,7 @@ fn copy_files(
         ready,
         arrived: pulled.arrived,
         sums: (sums, damaged),
+        dirty,
     };
     if let Some(why) = pulled.stop {
         let saved = copied.save_sums(root, &[], unread, report);
@@ -1855,12 +1899,12 @@ pub(crate) fn listed(text: &str) -> bool {
 fn personal_first(
     phone: &dyn Device,
     root: &Path,
-    (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
+    (mut sums, damaged, dirty): (BTreeMap<BackupRel, String>, bool, bool),
     disk: &Disk,
     rec: &Recorder,
     picked: ([bool; 4], bool),
     report: &dyn Fn(Msg),
-) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
+) -> Result<(Personal, BTreeMap<BackupRel, String>, usize, bool), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
     let changing: Vec<PathBuf> = sums
         .keys()
@@ -1874,6 +1918,7 @@ fn personal_first(
     if damaged && !wrote {
         write_sums_known(root, &sums, true).map_err(cannot)?;
     }
+    let dirty = dirty && !wrote && !damaged;
     let data = save_personal(phone, root, rec, picked, report);
     // Drops before `data`, so a helper in `data` sees a swap before it is dropped.
     let _refresh = crate::job::RefreshPhone(phone);
@@ -1886,6 +1931,7 @@ fn personal_first(
         ready: HashMap::new(),
         // Written again, the file has no damaged lines left.
         sums: (sums, false),
+        dirty,
     };
     step.give_back_sums(held, &data.written);
     if let Some(why) = data.stop {
@@ -1895,7 +1941,7 @@ fn personal_first(
     let (unread, sums) = step
         .save_sums_after(root, &data.written, &data.held, disk, rec, report)
         .map_err(cannot)?;
-    Ok((data, sums, unread))
+    Ok((data, sums, unread, step.dirty))
 }
 
 /// True for a file of `data/`, plain or sealed, that saving the picked `kinds` can write: the
@@ -2025,7 +2071,7 @@ fn save_personal(
                     })
                 };
                 let mms = dir.at(&BackupRel::fixed("mms"));
-                let att = mms_attachments(phone, &mms, rec, &text, &saving);
+                let att = mms_attachments(phone, helper.as_ref(), &mms, rec, &text, &saving);
                 if !att.all_saved {
                     kept = Kept::Partly;
                 }
@@ -2563,6 +2609,7 @@ mod tests {
             (root, 0),
             vec![sealed.clone(), plain.clone()],
             (BTreeMap::new(), false),
+            false,
             &|_| false,
             &rec,
             Some(&key),
@@ -3016,46 +3063,337 @@ mod tests {
         assert_eq!(jobs_size(&jobs), u64::MAX);
     }
 
-    /// Runs `APPS` on this computer's shell, with a stand-in for the phone's `pm` that names an
-    /// app whose installers sit in a folder with a space in its name.
+    /// The question that names every app's `base.apk`.
+    #[cfg(unix)]
+    const BASES: &str = "list packages -3 -f --user 0";
+
+    /// What `parse_apps` read.
+    #[cfg(unix)]
+    type AppList = Option<(Vec<Apk>, BTreeSet<String>)>;
+
+    /// A phone on which `APPS` runs in this computer's shell: `/data/app` and the phone's other
+    /// folders are in a folder here, and a stand-in for `pm` gives the answers a test wrote down
+    /// and fails when it has none, as for an app that is gone.
+    #[cfg(unix)]
+    struct AppPhone {
+        dir: tempfile::TempDir,
+    }
+
+    #[cfg(unix)]
+    impl AppPhone {
+        fn new() -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            let dir = tempfile::tempdir().unwrap();
+            for made in ["bin", "said", "data/app"] {
+                fs::create_dir_all(dir.path().join(made)).unwrap();
+            }
+            let at = dir.path().display();
+            let pm = format!(
+                "#!/bin/sh\necho \"$*\" >> '{at}/asked'\ncat \"{at}/said/$*\" || exit 1\nif [ -f \"{at}/said/$*.then\" ]; then . \"{at}/said/$*.then\"; fi\n"
+            );
+            let bin = dir.path().join("bin/pm");
+            fs::write(&bin, pm).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+            let phone = Self { dir };
+            phone.pm("list packages -3", "");
+            phone.pm(BASES, "");
+            phone
+        }
+
+        /// `text` with its phone paths leading to this phone's folder on this computer.
+        fn here(&self, text: &str) -> String {
+            let at = self.dir.path().display();
+            text.replace("/data/app/", &format!("{at}/data/app/"))
+                .replace("/mnt/", &format!("{at}/mnt/"))
+        }
+
+        /// Makes `pm` answer `asked` with `said`.
+        fn pm(&self, asked: &str, said: &str) {
+            fs::write(self.dir.path().join("said").join(asked), self.here(said)).unwrap();
+        }
+
+        /// Adds `said` to what `pm` answers to `asked`.
+        fn pm_also(&self, asked: &str, said: &str) {
+            let answer = self.dir.path().join("said").join(asked);
+            let before = fs::read_to_string(&answer).unwrap();
+            fs::write(answer, before + &self.here(said)).unwrap();
+        }
+
+        /// Runs `line` right after `pm` answered `asked`.
+        fn after(&self, asked: &str, line: &str) {
+            let then = self.dir.path().join("said").join(format!("{asked}.then"));
+            fs::write(then, self.here(line)).unwrap();
+        }
+
+        /// Makes a file at `path` that holds its own path.
+        fn file(&self, path: &str) {
+            let path = PathBuf::from(self.here(path));
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(&path, path.to_str().unwrap()).unwrap();
+        }
+
+        /// Installs `pkg` with these installers, the base first.
+        fn install(&self, pkg: &str, installers: &[&str]) {
+            for path in installers {
+                self.file(path);
+            }
+            self.pm_also("list packages -3", &format!("package:{pkg}\n"));
+            self.pm_also(BASES, &format!("package:{}={pkg}\n", installers[0]));
+            let paths: String = installers
+                .iter()
+                .map(|p| format!("package:{p}\n"))
+                .collect();
+            self.pm(&format!("path {pkg}"), &paths);
+        }
+
+        /// The app list as the app reads it, in the order of the installers' paths, and what
+        /// `pm` was asked for it.
+        fn list(&self) -> (AppList, Vec<String>) {
+            let asked = self.dir.path().join("asked");
+            let _ = fs::remove_file(&asked);
+            let bin = self.dir.path().join("bin");
+            let out = std::process::Command::new("sh")
+                .args(["-c", &self.here(APPS)])
+                .env(
+                    "PATH",
+                    format!("{}:{}", bin.display(), std::env::var("PATH").unwrap()),
+                )
+                .output()
+                .unwrap();
+            let mut list = parse_apps(&String::from_utf8_lossy(&out.stdout));
+            if let Some((apks, _)) = &mut list {
+                apks.sort();
+            }
+            let asked = fs::read_to_string(asked).unwrap();
+            (list, asked.lines().map(String::from).collect())
+        }
+
+        /// The app list when `pm path` is asked about every app: the phone names no `base.apk`.
+        fn list_by_pm_path(&self) -> AppList {
+            let said = self.dir.path().join("said");
+            fs::rename(said.join(BASES), said.join("kept")).unwrap();
+            let (list, asked) = self.list();
+            fs::rename(said.join("kept"), said.join(BASES)).unwrap();
+            let paths = asked.iter().filter(|a| a.starts_with("path ")).count();
+            let apps = fs::read_to_string(said.join("list packages -3")).unwrap();
+            assert_eq!(paths, apps.lines().count(), "{asked:?}");
+            list
+        }
+
+        /// Checks that the list is the one `pm path` gives, and that `pm path` was asked about
+        /// `asked` and no other app.
+        fn lists_as_pm_path_does(&self, asked: &[&str]) {
+            let (list, said) = self.list();
+            assert!(list.is_some());
+            assert_eq!(list, self.list_by_pm_path());
+            let paths: Vec<&str> = said
+                .iter()
+                .filter_map(|a| a.strip_prefix("path "))
+                .collect();
+            assert_eq!(paths, asked);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn an_installer_whose_path_has_a_space_is_listed_whole() {
-        use std::os::unix::fs::PermissionsExt;
-        let dir = tempfile::tempdir().unwrap();
-        let apps = dir.path().join("my apps");
-        fs::create_dir_all(&apps).unwrap();
-        fs::write(apps.join("base.apk"), "four").unwrap();
-        fs::write(apps.join("split a.apk"), "").unwrap();
-        let bin = dir.path().join("bin");
-        fs::create_dir_all(&bin).unwrap();
-        let apps = apps.to_str().unwrap();
-        let pm = format!(
-            "#!/bin/sh\ncase \"$1 $2\" in\n\"list packages\") echo package:com.x ;;\n\"path com.x\") printf 'package:%s\\npackage:%s\\n' '{apps}/base.apk' '{apps}/split a.apk' ;;\n*) exit 1 ;;\nesac\n"
-        );
-        fs::write(bin.join("pm"), pm).unwrap();
-        fs::set_permissions(bin.join("pm"), fs::Permissions::from_mode(0o755)).unwrap();
-        let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
+        let phone = AppPhone::new();
+        let (base, split) = ("/mnt/my apps/base.apk", "/mnt/my apps/split a.apk");
+        phone.install("com.x", &[base, split]);
 
-        let out = std::process::Command::new("sh")
-            .arg("-c")
-            .arg(APPS)
-            .env("PATH", path)
-            .output()
-            .unwrap();
-        let (listed, failed) = parse_apps(&String::from_utf8_lossy(&out.stdout)).unwrap();
+        let (apks, failed) = phone.list().0.unwrap();
 
         assert!(failed.is_empty(), "{failed:?}");
-        let mut listed: Vec<(u64, String, String)> =
-            listed.into_iter().map(|(s, _, p, a)| (s, p, a)).collect();
-        listed.sort();
+        let listed: Vec<(u64, &str, String)> = apks
+            .iter()
+            .map(|(size, _, pkg, path)| (*size, pkg.as_str(), path.clone()))
+            .collect();
+        let row = |path: &str| (phone.here(path).len() as u64, "com.x", phone.here(path));
+        assert_eq!(listed, [row(base), row(split)]);
+    }
+
+    /// `pm` starts slowly on older phones, so 60 apps must not start it 60 times. The folders
+    /// are named as Android 6 and Android 11 name them.
+    #[cfg(unix)]
+    #[test]
+    fn the_phones_package_manager_is_not_started_for_each_app() {
+        let phone = AppPhone::new();
+        for n in 0..30 {
+            let old = format!("/data/app/com.old{n}-1");
+            phone.install(&format!("com.old{n}"), &[&format!("{old}/base.apk")]);
+            let new = format!("/data/app/~~aB_-{n}==/com.new{n}-x=y-Q==");
+            let pieces = ["base", "split_config.en", "split_config.arm64_v8a"];
+            let pieces = pieces.map(|name| format!("{new}/{name}.apk"));
+            phone.install(&format!("com.new{n}"), &pieces.each_ref().map(|p| &p[..]));
+            phone.file(&format!("{new}/lib/arm64/libx.so"));
+            phone.file(&format!("{new}/base.dm"));
+        }
+
+        let (list, asked) = phone.list();
+
+        assert_eq!(asked, ["list packages -3", BASES]);
+        let (apks, failed) = list.unwrap();
+        assert_eq!((apks.len(), failed.len()), (30 + 90, 0));
+        phone.lists_as_pm_path_does(&[]);
+    }
+
+    /// Only a folder as Android's installer makes it is taken at its word.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_kept_in_another_way_is_listed_by_its_own_paths() {
+        let phone = AppPhone::new();
+        phone.install("com.plain", &["/data/app/com.plain-1/base.apk"]);
+        phone.install("com.file", &["/data/app/com.file-1.apk"]);
+        phone.install("com.asec", &["/mnt/asec/com.asec-1/base.apk"]);
+        phone.install("com.card", &["/mnt/expand/57f8/app/com.card-1/base.apk"]);
+        phone.install("com.maker", &["/data/app/Maker/Maker.apk"]);
+        phone.install("com.named", &["/data/app/Named/base.apk"]);
+        phone.install("com.extra", &["/data/app/com.extra-1/base.apk"]);
+        phone.file("/data/app/com.extra-1/left over.apk");
+        phone.install("com.dir", &["/data/app/com.dir-1/base.apk"]);
+        phone.file("/data/app/com.dir-1/split_a.apk/x");
+
+        phone.lists_as_pm_path_does(&[
+            "com.file",
+            "com.asec",
+            "com.card",
+            "com.maker",
+            "com.named",
+            "com.extra",
+            "com.dir",
+        ]);
+        assert_eq!(phone.list().0.unwrap().0.len(), 8);
+    }
+
+    /// A shared library, such as the one Chrome uses, may be there in two versions that `pm`
+    /// calls by one name.
+    #[cfg(unix)]
+    #[test]
+    fn versions_of_a_library_under_one_name_are_not_mixed() {
+        let phone = AppPhone::new();
+        for version in ["_1", "_2"] {
+            let base = format!("/data/app/~~k==/com.lib{version}-x==/base.apk");
+            phone.install("com.lib", &[&base]);
+        }
+
+        phone.lists_as_pm_path_does(&["com.lib", "com.lib"]);
+    }
+
+    /// The phone lists an app of a work profile too, but `pm path` answers for the main user.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_only_in_a_work_profile_is_still_named_as_not_listed() {
+        let phone = AppPhone::new();
+        phone.install("com.x", &["/data/app/com.x-1/base.apk"]);
+        phone.file("/data/app/com.work-1/base.apk");
+        phone.pm_also("list packages -3", "package:com.work\n");
+
+        let (apks, failed) = phone.list().0.unwrap();
+
+        assert_eq!(apks.len(), 1);
+        assert_eq!(failed, BTreeSet::from(["com.work".to_string()]));
+    }
+
+    /// An update moves the app to a new folder, and removes the old one, here in the middle.
+    #[cfg(unix)]
+    #[test]
+    fn an_app_updated_or_removed_meanwhile_is_not_listed_from_its_old_folder() {
+        let phone = AppPhone::new();
+        let new = [
+            "/data/app/com.x-2/base.apk",
+            "/data/app/com.x-2/split_b.apk",
+        ];
+        phone.install("com.x", &new);
+        phone.install("com.gone", &["/data/app/com.gone-1/base.apk"]);
+        phone.install("com.y", &["/data/app/com.y-1/base.apk"]);
+        for old in ["base", "split_a"] {
+            phone.file(&format!("/data/app/com.x-1/{old}.apk"));
+        }
+        let said = phone.dir.path().join("said");
+        let bases = fs::read_to_string(said.join(BASES)).unwrap();
+        fs::write(said.join(BASES), bases.replace("com.x-2", "com.x-1")).unwrap();
+        fs::remove_file(said.join("path com.gone")).unwrap();
+        phone.after(BASES, "rm -r /data/app/com.x-1 /data/app/com.gone-1");
+
+        let (apks, failed) = phone.list().0.unwrap();
+
+        let paths: Vec<&str> = apks.iter().map(|a| a.3.as_str()).collect();
+        let [base, split] = new.map(|p| phone.here(p));
+        let kept = phone.here("/data/app/com.y-1/base.apk");
         assert_eq!(
-            listed,
-            [
-                (0, "com.x".into(), format!("{apps}/split a.apk")),
-                (4, "com.x".into(), format!("{apps}/base.apk")),
-            ]
+            BTreeSet::from_iter(paths),
+            BTreeSet::from([&base[..], &split, &kept])
         );
+        assert_eq!(failed, BTreeSet::from(["com.gone".to_string()]));
+    }
+
+    /// Whatever goes wrong with the phone's answer about the folders, each app is asked about.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_cut_or_odd_answer_about_the_folders_loses_no_app() {
+        let phone = AppPhone::new();
+        phone.install("com.x", &["/data/app/com.x-1/base.apk"]);
+        phone.install(
+            "com.x.pro",
+            &[
+                "/data/app/com.x.pro-1/base.apk",
+                "/data/app/com.x.pro-1/split_a.apk",
+            ],
+        );
+        let whole = phone.list_by_pm_path();
+        for said in [
+            "",
+            "Error: Unknown option: --user\n",
+            "package:com.x\npackage:com.x.pro\n",
+            "WARNING: linker: odd=com.x\n\n=\npackage:=\npackage:/data/app/=com.x\n",
+            "package:/data/app/com.x-1/base.apk=\npackage:/data/app//base.apk=com.x\n",
+            // The name cut short is another app's.
+            "package:/data/app/com.x.pro-1/base.apk=com.x",
+            "package:/data/app/com.x-1/base.apk=com.x.pro\n",
+            "package:/data/app/com.x-9/base.apk=com.x\npackage:/data/app/com.x.pro-1/ba",
+        ] {
+            phone.pm(BASES, said);
+            assert_eq!(phone.list().0, whole, "{said:?}");
+        }
+        phone.pm(BASES, "package:/data/app/com.x-1/base.apk=com.x\n");
+        phone.after(BASES, "exit 1");
+        let (list, asked) = phone.list();
+        assert_eq!(list, whole);
+        assert_eq!(asked.len(), 4, "{asked:?}");
+    }
+
+    /// The names of the apps are still what decides whether the phone listed its apps at all.
+    #[cfg(unix)]
+    #[test]
+    fn folders_do_not_stand_in_for_a_failed_app_list() {
+        let phone = AppPhone::new();
+        phone.install("com.x", &["/data/app/com.x-1/base.apk"]);
+        phone.after("list packages -3", "exit 1");
+
+        assert_eq!(phone.list().0, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_app_whose_folder_is_shut_is_listed_by_its_own_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let phone = AppPhone::new();
+        phone.install(
+            "com.x",
+            &[
+                "/data/app/com.x-1/base.apk",
+                "/data/app/com.x-1/split_a.apk",
+            ],
+        );
+        let folder = phone.here("/data/app/com.x-1");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o711)).unwrap();
+        // A shut folder does not stop root.
+        let asked: &[&str] = match fs::read_dir(&folder).is_err() {
+            true => &["com.x"],
+            false => &[],
+        };
+
+        phone.lists_as_pm_path_does(asked);
     }
 
     #[test]
@@ -3290,7 +3628,7 @@ mod tests {
                     let _ = personal_first(
                         &phone,
                         dir.path(),
-                        (sums.clone(), damaged),
+                        (sums.clone(), damaged, false),
                         disk,
                         rec,
                         ([true, false, false, false], false),
@@ -3334,6 +3672,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
 
         let note = copy.save_sums(dir.path(), &[], 0, &|_| {});
@@ -3358,6 +3697,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         assert_eq!(
             clean.save_sums(root, &[], 2, &|_| {}),
@@ -3388,6 +3728,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         let note = partly.save_sums(root, &[], 2, &|_| {});
         #[cfg(unix)]
@@ -3415,6 +3756,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), true),
+            dirty: false,
         };
         let mut problems = Vec::new();
         cancel.stop();
@@ -3456,6 +3798,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         let mut problems = Vec::new();
         cancel.stop();
@@ -3511,6 +3854,7 @@ mod tests {
             (root, 0),
             jobs,
             (before.clone(), false),
+            false,
             &|_| true,
             &rec,
             None,
@@ -3557,6 +3901,7 @@ mod tests {
             (root, 2),
             jobs,
             (before, false),
+            false,
             &|_| true,
             &rec,
             None,
@@ -3604,6 +3949,7 @@ mod tests {
                     (root, 0),
                     jobs,
                     (before.clone(), false),
+                    false,
                     &|_| true,
                     &rec,
                     None,
@@ -3647,6 +3993,7 @@ mod tests {
             (root, 0),
             jobs,
             (before.clone(), false),
+            false,
             &existed,
             &rec,
             None,
@@ -3682,6 +4029,7 @@ mod tests {
             (root, 0),
             jobs,
             (before, false),
+            false,
             &|p: &Path| p.ends_with("a.txt"),
             &rec,
             None,
@@ -3990,6 +4338,56 @@ mod tests {
                 .filter(|top| !folders.names.iter().any(|f| f == top))
                 .collect();
             assert!(wrong.is_empty(), "{wrong:?} are not in {folders:?}");
+        }
+
+        /// The app list, which looks into the apps' folders, names the same installers as
+        /// `pm path` does app by app, and Android lets it look into them. The helper is on the
+        /// phone meanwhile, as a fresh emulator has no app of its own.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn the_app_list_names_the_installers_pm_path_names() {
+            let serial = serial();
+            let helper = phone().helper(helper::Put::Fresh, &|_| {}).unwrap();
+            let said = shell(&serial, APPS);
+            // Without `pm path`, only the apps read from their folders are left.
+            let from_folders = shell(&serial, &APPS.replace("pm path", "false"));
+            let apps = shell(&serial, "pm list packages -3");
+            let mut wanted = Vec::new();
+            for pkg in apps
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("package:"))
+            {
+                let paths = shell(&serial, &format!("pm path {pkg}"));
+                for path in paths.lines().filter_map(|l| l.strip_prefix("package:")) {
+                    wanted.push(format!("{pkg} {}", path.trim_end()));
+                }
+            }
+            drop(helper);
+
+            // Read line by line, as `parse_apps` leaves the helper out.
+            let installers = |said: &str| -> Vec<String> {
+                let lines = said.lines().map(|l| l.trim_end_matches('\r'));
+                let mut all: Vec<String> = lines
+                    .filter_map(|l| parse_stat(l).map(|(_, _, rest)| rest.to_string()))
+                    .collect();
+                all.sort();
+                all
+            };
+            wanted.sort();
+            assert!(!wanted.is_empty(), "{apps}");
+            assert_eq!(installers(&said), wanted, "{said}");
+            assert!(parse_apps(&said).is_some(), "{said}");
+            let read = installers(&from_folders);
+            println!(
+                "{} installers, {} read from folders",
+                wanted.len(),
+                read.len()
+            );
+            assert!(
+                read.iter()
+                    .any(|l| l.starts_with("org.phonebackup.companion ")),
+                "{from_folders}"
+            );
         }
 
         /// The files under files/E2E that the backup's report lists as copied by its latest run,
@@ -4559,6 +4957,39 @@ mod tests {
                 folders: [top.to_string()].into(),
                 ..Pick::default()
             }
+        }
+
+        /// Checklist step 224: a folder of 2,000 files is listed whole on every Android version,
+        /// including Android 6 whose `xargs` drops a batch boundary entry.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_folder_of_two_thousand_files_is_listed_whole() {
+            let dir = Scratch::new("E2E-listing");
+            let tmp = tempfile::tempdir().unwrap();
+            let names: Vec<String> = (0..2000)
+                .map(|i| format!("IMG_20261219_{i:04}_long_enough_name.jpg"))
+                .collect();
+            let paths: Vec<String> = names.iter().map(|n| format!("{}/{n}", dir.0)).collect();
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            for batch in crate::phone::batches("touch", &refs, crate::phone::LINE) {
+                shell_each(&serial(), "touch", batch);
+            }
+
+            let list = listing(&phone(), &dir.0, &|_| {}).expect("the listing finished");
+
+            assert!(list.complete, "{:?}", list);
+            assert_eq!(list.rows.len(), 2000);
+            assert!(list.broken_names.is_empty());
+
+            let s = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-listing"), &quiet).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            assert_eq!(s.copied, 2000);
+            let saved: BTreeSet<String> = fs::read_dir(s.root.join("files").join("E2E-listing"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let want: BTreeSet<String> = names.into_iter().collect();
+            assert_eq!(saved, want);
         }
 
         /// Every file and folder under `dir`, at any depth.

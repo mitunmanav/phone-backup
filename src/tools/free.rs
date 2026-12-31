@@ -32,10 +32,12 @@ pub fn chosen_on_phone(folder: &Path, chosen: &HashSet<PathBuf>) -> Result<Vec<O
         .collect();
     // The phone holds the file itself, so a sealed copy is opened and hashed, in the same read
     // that checks it is the copy the list names.
+    let folded = backup::FoldedMap::new(folder, &sums);
     let sums = job::par_map(
         &jobs,
         |(local, ..)| {
-            let listed = sums.get(backup::rel(folder, local).as_str());
+            let listed = disk::BackupRel::new(&backup::rel(folder, local))
+                .and_then(|key| folded.get_unique_file(folder, &key));
             store::own_sum(local, listed.map(String::as_str)).unwrap_or_default()
         },
         &mut |_| {},
