@@ -248,6 +248,83 @@ impl<'de, T: Deserialize<'de>> Deserialize<'de> for List<T> {
     }
 }
 
+/// Reads a [`Scalar`] with the same validation (such as UTF-16 surrogates in strings) without
+/// allocating.
+#[derive(Default)]
+struct CheckScalar;
+
+impl<'de> Deserialize<'de> for CheckScalar {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CheckScalar;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("any value")
+            }
+            other_kinds_read_as_default!(seq, map);
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Reads an [`Entry`] with the same field validation as [`Entry`] without allocating.
+#[derive(Default)]
+struct CheckEntry;
+
+impl<'de> Deserialize<'de> for CheckEntry {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = CheckEntry;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a file")
+            }
+            other_kinds_read_as_default!(seq);
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CheckEntry, A::Error> {
+                while let Some(key) = map.next_key::<Key>()? {
+                    match key {
+                        Key::Path | Key::Size | Key::Sha256 => {
+                            map.next_value::<CheckScalar>()?;
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(CheckEntry)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// Reads a [`List`] with the same element validation as [`List`] without keeping its items.
+struct CheckList<T>(std::marker::PhantomData<T>);
+
+impl<T> Default for CheckList<T> {
+    fn default() -> Self {
+        CheckList(std::marker::PhantomData)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for CheckList<T> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for V<T> {
+            type Value = CheckList<T>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("a list")
+            }
+            other_kinds_read_as_default!(map);
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CheckList<T>, A::Error> {
+                while seq.next_element::<T>()?.is_some() {}
+                Ok(CheckList(std::marker::PhantomData))
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
 /// What of a record is read: all of it, or only the one field a caller needs, the rest read
 /// past without keeping anything.
 #[derive(Clone, Copy, PartialEq)]
@@ -255,6 +332,7 @@ pub(super) enum Want {
     All,
     Seq,
     Gone,
+    Started,
 }
 
 /// A run's `run.json` as written, its paths not yet checked.
@@ -290,16 +368,29 @@ impl<'de> Visitor<'de> for Want {
         let mut r = Record::default();
         while let Some(key) = map.next_key::<Key>()? {
             match key {
-                Key::Seq if all || self == Want::Seq => r.seq = map.next_value::<Scalar>()?.u64(),
+                Key::Seq if all || matches!(self, Want::Seq | Want::Started) => {
+                    r.seq = map.next_value::<Scalar>()?.u64();
+                }
                 Key::Gone if all || self == Want::Gone => {
                     r.gone = map.next_value::<List<Scalar>>()?.0;
                 }
-                Key::Started if all => r.started = map.next_value::<Scalar>()?.i64(),
+                Key::Started if all || self == Want::Started => {
+                    r.started = map.next_value::<Scalar>()?.i64();
+                }
                 Key::How if all => r.how = map.next_value::<Scalar>()?.str(),
                 Key::Finished if all => r.finished = map.next_value::<Scalar>()?.bool(),
                 Key::PhoneTimes if all => r.phone_times = map.next_value::<Scalar>()?.bool(),
                 Key::Added if all => r.added = map.next_value::<List<Entry>>()?.0,
                 Key::Replaced if all => r.replaced = map.next_value::<List<Entry>>()?.0,
+                Key::How | Key::Finished | Key::PhoneTimes if self == Want::Started => {
+                    map.next_value::<CheckScalar>()?;
+                }
+                Key::Gone if self == Want::Started => {
+                    map.next_value::<CheckList<CheckScalar>>()?;
+                }
+                Key::Added | Key::Replaced if self == Want::Started => {
+                    map.next_value::<CheckList<CheckEntry>>()?;
+                }
                 _ => {
                     map.next_value::<IgnoredAny>()?;
                 }

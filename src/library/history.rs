@@ -330,7 +330,7 @@ fn read_run(name: String, dir: &Path) -> Run {
 
 /// True when the run's folder `dir` holds a record this app wrote: one that says when it started.
 pub(super) fn is_record(dir: &Path) -> bool {
-    let run = read_record(String::new(), dir);
+    let run = read_record_of(String::new(), dir, Want::Started);
     !run.damaged && run.when > 0
 }
 
@@ -374,7 +374,7 @@ fn read_record_of(name: String, dir: &Path, want: Want) -> Run {
     };
     match want {
         Want::All => add_logged(&mut run, dir),
-        Want::Seq => seq_logged(&mut run, dir),
+        Want::Seq | Want::Started => seq_logged(&mut run, dir),
         // A run's log lists no file gone from the phone.
         Want::Gone => {}
     }
@@ -420,8 +420,8 @@ fn add_logged(run: &mut Run, dir: &Path) {
     }
 }
 
-/// [`add_logged`] for the run's place alone: the log's lines are read only until it is found.
-/// The place leads the log, so this is most often its first line.
+/// [`add_logged`] for the run's place and start time alone: the log's lines are read only until
+/// a header line is found. The header leads the log, so this is most often its first line.
 fn seq_logged(run: &mut Run, dir: &Path) {
     use std::io::BufRead as _;
     if run.seq != 0 {
@@ -434,14 +434,17 @@ fn seq_logged(run: &mut Run, dir: &Path) {
     // as `add_logged` finds it, so a new run still follows it.
     for line in std::io::BufReader::new(log).split(b'\n') {
         let Ok(line) = line else { return };
-        let Some(seq) = std::str::from_utf8(&line)
+        let Some(l) = std::str::from_utf8(&line)
             .ok()
             .and_then(|l| read_log_line(l.trim_end_matches('\r')))
-            .and_then(|l| l.seq.u64())
         else {
             continue;
         };
+        let Some(seq) = l.seq.u64() else {
+            continue;
+        };
         run.seq = seq;
+        run.when = l.when.i64().unwrap_or(run.when);
         if seq != 0 {
             return;
         }
@@ -1857,6 +1860,33 @@ mod tests {
         let run = runs(root);
         assert_eq!(run.len(), 1);
         assert_eq!(run[0].replaced[0].sum.as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn is_record_agrees_with_read_record_on_log_recovery_and_bad_escapes() {
+        let dir = tempfile::tempdir().unwrap();
+        let recovered = dir.path().join("recovered");
+        fs::create_dir_all(&recovered).unwrap();
+        fs::write(recovered.join(RUN), r#"{"started":0}"#).unwrap();
+        fs::write(
+            recovered.join(LOG),
+            "{\"seq\":1,\"when\":1700000000,\"how\":\"USB or Wi-Fi\"}\n",
+        )
+        .unwrap();
+        let full = read_record(String::new(), &recovered);
+        assert_eq!(is_record(&recovered), !full.damaged && full.when > 0);
+        assert!(is_record(&recovered));
+
+        let bad_escape = dir.path().join("bad_escape");
+        fs::create_dir_all(&bad_escape).unwrap();
+        fs::write(
+            bad_escape.join(RUN),
+            r#"{"started":1700000000,"how":"\uD800"}"#,
+        )
+        .unwrap();
+        let full_bad = read_record(String::new(), &bad_escape);
+        assert!(full_bad.damaged);
+        assert!(!is_record(&bad_escape));
     }
 
     #[test]
@@ -3718,6 +3748,23 @@ mod tests {
                 "runs: 20 versions: runs {took:?}, versions {counting:?}; {}",
                 peak_memory()
             );
+        }
+
+        /// Checking whether a finished record with 200,000 added files says when its run started.
+        #[test]
+        #[ignore = "timing run"]
+        fn is_record_of_a_200_000_file_run() {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path();
+            put_run(root, "r01", 1, added(0, 200_000));
+            let run_dir = root.join(HISTORY).join("r01");
+
+            let started = Instant::now();
+            let ours = is_record(&run_dir);
+            let took = started.elapsed();
+
+            assert!(ours);
+            println!("is_record: 200,000-file record {took:?}; {}", peak_memory());
         }
 
         /// Starting a run in a backup of 200,000 checksums, with the sums the backup already
