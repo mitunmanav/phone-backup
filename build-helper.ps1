@@ -28,6 +28,10 @@ if ($LASTEXITCODE -ne 0) { throw "The helper did not build (exit code $LASTEXITC
 $env:PB_REQUIRE_HELPER = '1'
 Push-Location $root
 try {
+    # Local build only: skip whole-program optimization so a rebuild takes seconds, not minutes.
+    # Release packaging builds separately with Cargo.toml's full LTO.
+    $env:CARGO_PROFILE_RELEASE_LTO = 'off'
+    $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS = '16'
     cargo build --release
     if ($LASTEXITCODE -ne 0) { throw "Phone Backup did not build (exit code $LASTEXITCODE)." }
 } finally {
