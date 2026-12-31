@@ -390,7 +390,7 @@ impl App {
                         backup::read_sizes(&phone, files)
                     };
                     sizes = Some(answer.clone().map(|(list, apps)| Measured {
-                        files: files.then_some(list),
+                        files: files.then(|| list.into()),
                         apps,
                     }));
                     answer
@@ -1866,7 +1866,7 @@ mod tests {
         let plugged_at = app.job_id;
         let (reading, _) = app.begin_sizes_reading("R58M");
         let sizes = Measured {
-            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)].into()),
             apps: 5,
         };
 
@@ -2078,7 +2078,7 @@ mod tests {
             app.dest.clone(),
             Some(Ok(Some((
                 root.clone(),
-                Some(Some(estimate::Held::new())),
+                Some(Some(Arc::default())),
                 Some(Some(0)),
             )))),
         ));
@@ -4067,7 +4067,7 @@ mod tests {
         );
 
         let sizes = Measured {
-            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)].into()),
             apps: 5,
         };
         app.take_sizes_answer(reading, "R58M", app.job_id, Some(Ok(sizes.clone())));
@@ -4094,7 +4094,7 @@ mod tests {
             "R58M",
             app.job_id,
             Some(Ok(Measured {
-                files: Some(vec![("DCIM/old.jpg".to_string(), 1)]),
+                files: Some(vec![("DCIM/old.jpg".to_string(), 1)].into()),
                 apps: 2,
             })),
         );
@@ -4109,7 +4109,7 @@ mod tests {
         assert_eq!(app.sizes, Some(("R58M".into(), None)));
 
         let sizes = Measured {
-            files: Some(vec![("DCIM/new.jpg".to_string(), 3)]),
+            files: Some(vec![("DCIM/new.jpg".to_string(), 3)].into()),
             apps: 4,
         };
         app.take_sizes_answer(new, "R58M", app.job_id, Some(Ok(sizes.clone())));
@@ -4119,7 +4119,7 @@ mod tests {
     #[test]
     fn known_sizes_stay_while_a_reading_runs_and_a_look_that_read_none_leaves_no_mark() {
         let sizes = Measured {
-            files: Some(vec![("DCIM/a.jpg".to_string(), 10)]),
+            files: Some(vec![("DCIM/a.jpg".to_string(), 10)].into()),
             apps: 5,
         };
         let mut known = app();

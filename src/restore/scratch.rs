@@ -10,7 +10,7 @@
 
 use crate::backup::too_long;
 use crate::disk::{BackupRel, BackupRoot};
-use crate::store::{copy_hashed, copy_plain, copy_read_hashed, copy_read_hashed_inside, is_sealed};
+use crate::store::{copy_opened_until, copy_read_hashed, copy_read_hashed_inside, is_sealed};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -137,13 +137,15 @@ impl Scratch {
     /// when it is sealed or its path is too long for adb.exe. The copy gets `mtime` (Unix
     /// seconds) as its time, so the phone shows the file's own date, not today's. With a copy
     /// and `need_sum` comes the SHA-256 of its bytes, those the phone gets, made as they are
-    /// written. Fails when a copy is needed and there is no folder for it.
+    /// written. Fails when a copy is needed and there is no folder for it, or once `stop` says
+    /// to end the copy.
     pub(super) fn pushable(
         local: &Path,
         name: &str,
         mtime: i64,
         into: Option<&Path>,
         need_sum: bool,
+        stop: &dyn Fn() -> bool,
     ) -> std::io::Result<(PathBuf, Option<String>)> {
         if !needs_copy(local) {
             return Ok((local.to_path_buf(), None));
@@ -153,13 +155,7 @@ impl Scratch {
         room_for(local, into)?;
         // A new file, written whole and opened if sealed: it never takes the original's
         // read-only mark, so it can take its time below.
-        let sum = match need_sum {
-            true => Some(copy_hashed(local, &copy, None)?.sum),
-            false => {
-                copy_plain(local, &copy, None)?;
-                None
-            }
-        };
+        let sum = copy_opened_until(local, &copy, need_sum, stop)?;
         if mtime > 0 {
             let when = UNIX_EPOCH + Duration::from_secs(mtime as u64);
             fs::File::options()
@@ -173,17 +169,7 @@ impl Scratch {
     /// The plain copy, named `name` in `into`, of the file at `local` (one [`needs_copy`] sends
     /// through a copy), whose bytes as stored must have the SHA-256 `sum`. They are hashed as the
     /// copy is made, so the file is read once. Ok(None), with no copy left, when they do not
-    /// match: the file is damaged.
-    pub(crate) fn opened_if_whole(
-        local: &Path,
-        name: &str,
-        into: Option<&Path>,
-        sum: &str,
-    ) -> std::io::Result<Option<PathBuf>> {
-        Self::opened_if_whole_until(local, name, into, sum, &|| false)
-    }
-
-    /// [`Scratch::opened_if_whole`], ending early once `stop` says to.
+    /// match: the file is damaged. Fails once `stop` says to end.
     pub(crate) fn opened_if_whole_until(
         local: &Path,
         name: &str,
@@ -481,8 +467,41 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let file = temp.path().join("a.jpg");
         fs::write(&file, "x").unwrap();
-        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true).unwrap();
+        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true, &|| false).unwrap();
         assert_eq!((at, sum), (file, None));
+    }
+
+    /// Every read of a file asks whether to stop first, so the asks count the reads.
+    #[test]
+    fn stop_while_a_sealed_file_is_opened_ends_without_reading_the_rest() {
+        use crate::password::{Scope, forget, set_password};
+        let root = tempfile::tempdir().unwrap();
+        set_password(root.path(), "pw", Scope::All).unwrap();
+        let film = root.path().join("files/film.mp4");
+        fs::create_dir_all(film.parent().unwrap()).unwrap();
+        let bytes = vec![7; 8 << 20];
+        let sealed = crate::store::write_file(root.path(), &film, &bytes).unwrap();
+        let temp = tempfile::tempdir().unwrap();
+        let into = temp.path();
+        let asked = std::cell::Cell::new(0);
+        let push = |stop_at: usize| {
+            asked.set(0);
+            Scratch::pushable(&sealed, "film.mp4", 0, Some(into), true, &|| {
+                asked.set(asked.get() + 1);
+                asked.get() >= stop_at
+            })
+        };
+
+        let cut = push(3);
+        let reads = asked.get();
+        let left = fs::read_dir(into).unwrap().count();
+        let whole = push(usize::MAX);
+
+        forget(root.path());
+        assert!(cut.is_err());
+        assert_eq!((reads, left), (3, 0));
+        assert!(asked.get() > 5 * reads, "{}", asked.get());
+        assert_eq!(fs::read(whole.unwrap().0).unwrap(), bytes);
     }
 
     /// Windows only: on Linux a long path needs no copy.
@@ -497,8 +516,10 @@ mod tests {
         let mut scratch = Scratch::new_in(temp.path()).unwrap();
         let (first, second) = (scratch.batch().unwrap(), scratch.batch().unwrap());
 
-        let (_, without) = Scratch::pushable(&file, "a.jpg", 0, Some(&first), false).unwrap();
-        let (copy, with) = Scratch::pushable(&file, "a.jpg", 0, Some(&second), true).unwrap();
+        let (_, without) =
+            Scratch::pushable(&file, "a.jpg", 0, Some(&first), false, &|| false).unwrap();
+        let (copy, with) =
+            Scratch::pushable(&file, "a.jpg", 0, Some(&second), true, &|| false).unwrap();
 
         assert_eq!(without, None);
         assert_eq!(with, Some(crate::backup::sha256(&copy).unwrap()));
@@ -629,8 +650,11 @@ mod tests {
         let mut scratch = Scratch::new_in(temp.path()).unwrap();
         let into = scratch.batch().unwrap();
 
-        let pushed = Scratch::pushable(&sealed, "film.mp4", 0, Some(&into), false).unwrap_err();
-        let opened = Scratch::opened_if_whole(&sealed, "film.mp4", Some(&into), "00").unwrap_err();
+        let pushed =
+            Scratch::pushable(&sealed, "film.mp4", 0, Some(&into), false, &|| false).unwrap_err();
+        let opened =
+            Scratch::opened_if_whole_until(&sealed, "film.mp4", Some(&into), "00", &|| false)
+                .unwrap_err();
 
         assert_eq!(pushed.kind(), std::io::ErrorKind::StorageFull);
         assert_eq!(opened.kind(), std::io::ErrorKind::StorageFull);
@@ -648,7 +672,7 @@ mod tests {
         fs::write(&file, "x").unwrap();
 
         assert!(!needs_copy(&file));
-        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true).unwrap();
+        let (at, sum) = Scratch::pushable(&file, "a.jpg", 0, None, true, &|| false).unwrap();
         assert_eq!((at, sum), (file, None));
     }
 
@@ -667,7 +691,7 @@ mod tests {
         let mut scratch = Scratch::new_in(temp.path()).unwrap();
         let into = scratch.batch().unwrap();
 
-        let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into), true);
+        let got = Scratch::pushable(&file, "a.jpg", 1_700_000_000, Some(&into), true, &|| false);
 
         let mut perms = fs::metadata(&file).unwrap().permissions();
         #[allow(clippy::permissions_set_readonly_false)]

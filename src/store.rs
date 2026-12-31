@@ -806,6 +806,19 @@ pub(crate) fn copy_hashed(src: &Path, dst: &Path, seal: Option<&crypt::Key>) -> 
     })
 }
 
+/// [`copy_plain`] to a plain file, ending early once `stop` says to. With `hash`, returns the
+/// SHA-256 of the copy's bytes, made as they are written.
+pub(crate) fn copy_opened_until(
+    src: &Path,
+    dst: &Path,
+    hash: bool,
+    stop: &dyn Fn() -> bool,
+) -> io::Result<Option<String>> {
+    let src = locate(src).ok_or(io::ErrorKind::NotFound)?;
+    copy_with(&src, dst, None, false, hash, stop, |at| fs::File::open(at))
+        .map(|c| hash.then_some(c.sum))
+}
+
 /// [`copy_plain`] that also hashes what it reads, in the same pass, and returns that SHA-256:
 /// the bytes as stored, which `checksums.sha256` lists. Ends early once `stop` says to.
 pub(crate) fn copy_read_hashed(

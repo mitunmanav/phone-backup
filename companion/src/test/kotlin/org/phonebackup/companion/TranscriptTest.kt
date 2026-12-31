@@ -1,9 +1,15 @@
 package org.phonebackup.companion
 
 import java.io.File
+import java.io.FileNotFoundException
+import java.io.FilterInputStream
+import java.io.IOException
+import java.io.InputStream
 import java.io.Reader
+import kotlin.io.encoding.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -88,6 +94,48 @@ class TranscriptTest {
         assertTrue(protocol.connection(lines.reader()) { false })
 
         assertEquals(1, said.size)
+    }
+
+    /** The answers to one `read_part` of a phone that opens `file` for it. */
+    private fun readPart(file: InputStream): List<JSONObject> {
+        val memory = MemoryPhone(JSONObject().put("app", "0.1").put("sdk", 34).put("perms", JSONObject()))
+        val phone = object : Phone by memory {
+            override fun openPart(part: Long) = file
+        }
+        val said = mutableListOf<JSONObject>()
+        val lines = "{\"id\": 1, \"op\": \"hello\", \"token\": \"t\"}\n{\"id\": 2, \"op\": \"read_part\", \"part\": 7}\n"
+        Protocol(phone, "t", "p") { message, _ -> said += message }.connection(lines.reader())
+        return said.drop(1)
+    }
+
+    @Test
+    fun anAttachmentLongerThanALineComesInOrderAndWhole() {
+        val bytes = ByteArray(2 * PART_CHUNK + 5) { (it * 31).toByte() }
+        // Given a few bytes at a time, as a pipe from another app can.
+        val slow = object : FilterInputStream(bytes.inputStream()) {
+            override fun read(into: ByteArray, offset: Int, length: Int) = super.read(into, offset, minOf(length, 1000))
+        }
+
+        val said = readPart(slow)
+
+        assertEquals(4, said.size)
+        assertTrue(said.dropLast(1).all { it.getString("data").length <= 64 * 1024 })
+        assertArrayEquals(bytes, said.dropLast(1).map { Base64.decode(it.getString("data")) }.reduce(ByteArray::plus))
+        assertEquals(bytes.size, said.last().getInt("size"))
+    }
+
+    @Test
+    fun anAttachmentThatFailsPartwayIsAnsweredWithAnErrorAndTheConnectionGoesOn() {
+        val failing = object : InputStream() {
+            private var left = PART_CHUNK + 1
+            override fun read(): Int = if (left-- > 0) 1 else throw IOException("the phone's storage failed")
+        }
+
+        val said = readPart(failing)
+
+        assertEquals(2, said.size)
+        assertFalse(said.last().has("end"))
+        assertEquals("query_failed", said.last().getString("error"))
     }
 
     /** Sends `text` one letter a read, calling `each` after every letter, then ends. */
@@ -186,6 +234,12 @@ class TranscriptTest {
             val items = kept[kind] ?: return false
             items.forEach(each)
             return true
+        }
+
+        /** The files of the transcript's `part_files`, by part id; Android throws for one it has not. */
+        override fun openPart(part: Long): InputStream {
+            val file = state.optJSONObject("part_files")?.optString("$part", null) ?: throw FileNotFoundException("part $part")
+            return Base64.decode(file).inputStream()
         }
 
         override fun isMessagesApp() = smsApp == "org.phonebackup.companion"
