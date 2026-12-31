@@ -84,6 +84,10 @@ pub(crate) struct Names {
     reserved: HashMap<String, String>,
     /// Files in the backup, in folded case, to their own spelling.
     on_disk: HashMap<String, String>,
+    /// Files in the backup, spelled exactly as they are there.
+    exact_on_disk: HashSet<String>,
+    /// Folders in the backup, in folded case, to their own spelling.
+    disk_folders: HashMap<String, String>,
     /// Paths handed out this run, in folded case.
     taken: HashSet<String>,
     /// Folders in the backup, in folded case: those of the files in it and of the paths handed
@@ -91,6 +95,12 @@ pub(crate) struct Names {
     folders: HashSet<String>,
     /// Files in the backup held for the phone file with exactly their name.
     held: HashSet<String>,
+    /// Phone paths listed in this run (when the full listing is known ahead of time), so a
+    /// reserved entry whose phone path differs only in capitals can be reused once that path is
+    /// gone from the phone.
+    held_remotes: HashSet<String>,
+    /// True when the drive holding the backup ignores letter case (Windows, FAT, exFAT).
+    any_case: bool,
     /// This run's choices for each phone path: (path in the backup, the phone's own name as a
     /// path). A phone that lists one file twice has two choices for it.
     chosen: BTreeMap<String, Vec<(String, String)>>,
@@ -118,13 +128,18 @@ impl Names {
             .into_iter()
             .map(|(local, remote)| (local.to_string(), remote))
             .collect();
-        let on_disk: HashMap<String, String> = on_disk
-            .into_iter()
-            .map(|p| (fold_case(p), p.to_string()))
+        let mut disk_files: Vec<String> = on_disk.into_iter().map(String::from).collect();
+        disk_files.sort();
+        let exact_on_disk: HashSet<String> = disk_files.iter().cloned().collect();
+        let on_disk: HashMap<String, String> = disk_files
+            .iter()
+            .map(|p| (fold_case(p), p.clone()))
             .collect();
+        let mut disk_folders = HashMap::new();
         let mut folders = HashSet::new();
-        for path in on_disk.keys() {
-            add_folders(&mut folders, path);
+        for path in &disk_files {
+            add_disk_folders(&mut disk_folders, path);
+            add_folders(&mut folders, &fold_case(path));
         }
         let mut before_by_fold: HashMap<String, Vec<String>> = HashMap::new();
         for local in before.keys() {
@@ -161,12 +176,28 @@ impl Names {
                 .map(|(local, remote)| (fold_case(local), remote.clone()))
                 .collect(),
             on_disk,
+            exact_on_disk,
+            disk_folders,
             before,
             taken: HashSet::new(),
             folders,
             held: HashSet::new(),
+            held_remotes: HashSet::new(),
+            any_case: false,
             chosen: BTreeMap::new(),
         }
+    }
+
+    /// Marks that the backup sits on a drive that ignores letter case, so a saved entry in
+    /// `renamed.txt` with old folder capitals can adopt the file's real spelling on disk.
+    pub(crate) fn on_case_blind_drive(&mut self, any_case: bool) {
+        self.any_case = any_case;
+    }
+
+    /// Notes a phone path present in this run, so a case-only rename back to its natural name
+    /// reuses the saved path once the previous spelling is gone from the phone.
+    pub(crate) fn hold_remote(&mut self, remote: &str) {
+        self.held_remotes.insert(remote.to_string());
     }
 
     /// Holds the folders of `natural` (a path [`claim`](Names::claim) will be given), so a file
@@ -174,6 +205,17 @@ impl Names {
     /// listing holds every folder before it claims any file.
     pub(crate) fn hold_folders(&mut self, natural: &str) {
         add_folders(&mut self.folders, &fold_case(natural));
+    }
+
+    /// Adds folders already in the backup, including empty ones, so a new file keeps their
+    /// spelling.
+    pub(crate) fn seed_folders<'a>(&mut self, dirs: impl IntoIterator<Item = &'a str>) {
+        let mut dirs: Vec<&str> = dirs.into_iter().collect();
+        dirs.sort();
+        for dir in dirs {
+            add_dir(&mut self.disk_folders, dir);
+            add_dir_folders(&mut self.folders, &fold_case(dir));
+        }
     }
 
     /// Holds a file already in the backup under `own`, the name of a phone file that
@@ -188,10 +230,25 @@ impl Names {
     /// The path in the backup for the phone file `remote`. `own` is the phone's name as a path
     /// in the backup (such as "files/x:y/p.jpg"), `natural` the same made legal on Windows.
     pub(crate) fn claim(&mut self, remote: &str, own: &str, natural: &str) -> String {
-        if let Some(local) = self.given.get(remote).cloned()
+        if let Some(mut local) = self.given.get(remote).cloned()
             && !self.folders.contains(&fold_case(&local))
             && self.taken.insert(fold_case(&local))
         {
+            if !self.exact_on_disk.contains(&local) {
+                local = match self
+                    .any_case
+                    .then(|| self.on_disk.get(&fold_case(&local)))
+                    .flatten()
+                    .filter(|real| {
+                        !self
+                            .reserved
+                            .get(&fold_case(real))
+                            .is_some_and(|r| r != remote)
+                    }) {
+                    Some(real) => real.clone(),
+                    None => self.saved_folders(&local),
+                };
+            }
             return self.record(remote, local, own);
         }
         for n in 1.. {
@@ -200,11 +257,18 @@ impl Names {
                 n => numbered(natural, n),
             };
             let key = fold_case(&candidate);
-            let reserved_for_other = self.reserved.get(&key).is_some_and(|r| r != remote);
+            let case_only_reuse = self.reserved.get(&key).is_some_and(|r| {
+                r != remote
+                    && !self.held_remotes.is_empty()
+                    && fold_case(r) == fold_case(remote)
+                    && !self.held_remotes.contains(r)
+            });
+            let reserved_for_other =
+                !case_only_reuse && self.reserved.get(&key).is_some_and(|r| r != remote);
             let unlisted_file = self
                 .on_disk
                 .get(&key)
-                .filter(|_| !self.reserved.contains_key(&key));
+                .filter(|_| case_only_reuse || !self.reserved.contains_key(&key));
             // Only the phone file with exactly this name may take a file renamed.txt does not
             // list, or one with this name in other letter case when the phone has no such file.
             let its_own = candidate == own
@@ -218,14 +282,30 @@ impl Names {
             }
             self.taken.insert(key);
             // A phone file renamed in letter case only keeps the spelling already in the backup.
-            let local = unlisted_file.cloned().unwrap_or(candidate);
+            let local = match unlisted_file {
+                Some(local) => local.clone(),
+                None => self.saved_folders(&candidate),
+            };
             return self.record(remote, local, own);
         }
         unreachable!("1.. never ends")
     }
 
+    /// `candidate` with its deepest folder prefix already in the backup spelled as it is there.
+    fn saved_folders(&self, candidate: &str) -> String {
+        let mut at = candidate;
+        while let Some((dir, _)) = at.rsplit_once('/') {
+            if let Some(real) = self.disk_folders.get(&fold_case(dir)) {
+                return format!("{real}{}", &candidate[dir.len()..]);
+            }
+            at = dir;
+        }
+        candidate.to_string()
+    }
+
     fn record(&mut self, remote: &str, local: String, own: &str) -> String {
         let folded = fold_case(&local);
+        add_disk_folders(&mut self.disk_folders, &local);
         add_folders(&mut self.folders, &folded);
         if let Some(choices) = self.chosen.get_mut(remote) {
             // A phone file named twice in one run, which a phone that lists a file twice can
@@ -309,6 +389,43 @@ impl Names {
     /// The [`changes`](Names::changes) are saved: none is listed again.
     pub(crate) fn saved(&mut self) {
         self.touched.clear();
+    }
+}
+
+/// Remembers each folder prefix of `path` as it is spelled on disk, the first spelling kept.
+fn add_disk_folders(disk_folders: &mut HashMap<String, String>, path: &str) {
+    let mut at = path;
+    while let Some((dir, _)) = at.rsplit_once('/') {
+        disk_folders
+            .entry(fold_case(dir))
+            .or_insert_with(|| dir.to_string());
+        at = dir;
+    }
+}
+
+/// Remembers `dir` and each parent folder as spelled on disk, the first spelling kept.
+fn add_dir(disk_folders: &mut HashMap<String, String>, dir: &str) {
+    let mut at = dir;
+    loop {
+        disk_folders
+            .entry(fold_case(at))
+            .or_insert_with(|| at.to_string());
+        match at.rsplit_once('/') {
+            Some((parent, _)) => at = parent,
+            None => break,
+        }
+    }
+}
+
+/// Adds `dir` (a folder path with `/`, in folded case) and each parent to `folders`.
+fn add_dir_folders(folders: &mut HashSet<String>, dir: &str) {
+    let mut at = dir;
+    loop {
+        folders.insert(at.to_string());
+        match at.rsplit_once('/') {
+            Some((parent, _)) => at = parent,
+            None => break,
+        }
     }
 }
 
@@ -813,6 +930,19 @@ mod tests {
         let mut plain = names(&[("files/Docs/x.txt", "/sdcard/Docs/x.txt")], &[]);
         run(&mut plain, &["/sdcard/Docs/x.txt"]);
         assert!(plain.renamed().is_empty());
+    }
+
+    #[test]
+    fn a_new_file_in_an_existing_folder_keeps_the_folders_saved_spelling() {
+        let mut n = names(&[], &["files/DCIM/Camera/a.jpg"]);
+
+        let got = run(&mut n, &["/sdcard/DCIM/camera/New/b.jpg"]);
+
+        assert_eq!(got, ["files/DCIM/Camera/New/b.jpg"]);
+        assert_eq!(
+            n.renamed()["files/DCIM/Camera/New/b.jpg"],
+            "/sdcard/DCIM/camera/New/b.jpg"
+        );
     }
 
     #[test]

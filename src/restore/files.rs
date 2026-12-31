@@ -1,13 +1,13 @@
 //! Restoring saved files to a phone, as they are now or as of an earlier run.
 
 use crate::backup::{
-    CARD_NAMES, CHECKSUMS, Job, Pick, RESTORE_REPORT, SUMS_CHANGED, app_folder_denied,
-    card_names_damage_note, load_names_counted, load_renamed_counted, load_sums, phone_sums, rel,
-    renamed_damage_note, report_lost, save_report, tag,
+    CARD_NAMES, CHECKSUMS, Folded, FoldedMap, Job, Pick, RESTORE_REPORT, SUMS_CHANGED,
+    app_folder_denied, card_names_damage_note, load_names_counted, load_renamed_counted, load_sums,
+    phone_sums, rel, renamed_damage_note, report_lost, same_file, save_report, tag,
 };
 use crate::disk::{
-    BackupRel, BackupRoot, Inside, PhonePath, no_link_below, remove_stale_staging,
-    stale_staging_note, walk,
+    BackupRel, BackupRoot, Inside, PhonePath, fold_case, ignores_case, no_link_below,
+    remove_stale_staging, stale_staging_note, walk,
 };
 use crate::job::{JobError, Msg, hold_phone, stopped};
 use crate::library::{AsOf, HISTORY, as_of, try_changed_records};
@@ -24,7 +24,7 @@ use crate::restore::publish::{
 use crate::restore::scratch::Scratch;
 use crate::store::{
     ReadSum, StoredFile, first_locked, locate, own_listed_sum, plain_path, plain_rel,
-    plain_sha256_until, plain_size, same_contents,
+    plain_sha256_until, plain_size, same_contents, stored,
 };
 use crate::words::{count, files, or_list, size, were};
 use std::cell::RefCell;
@@ -204,7 +204,7 @@ fn why_not(take: Take) -> Why {
 /// True when the files of `a` and `b` are the same file: sizes that differ tell them apart,
 /// the sums listed for two plain copies decide, two sealed copies with the same time other
 /// than 0 are the same, else the bytes are read with [`same_contents`].
-fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job) -> bool {
+fn copies_same(root: &Path, sums: &FoldedMap<'_, String>, a: &Job, b: &Job) -> bool {
     if a.size != b.size {
         return false;
     }
@@ -215,7 +215,8 @@ fn copies_same(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job
     ) {
         let sum = |p: &Path| {
             let at = rel(root, p);
-            own_listed_sum(p, sums.get(at.as_str()).map(String::as_str))
+            let listed = BackupRel::new(&at).and_then(|key| sums.get_unique_file(root, &key));
+            own_listed_sum(p, listed.map(String::as_str))
         };
         if let (Some(sa), Some(sb)) = (sum(&a.local), sum(&b.local)) {
             return sa == sb;
@@ -350,6 +351,8 @@ fn scan(
     out.renamed_bad = renamed_bad;
     out.card_names_bad = card_names_bad;
     let asked = only.map(|paths| asked_keys(folder, paths));
+    let renamed_map = FoldedMap::folders_only(folder, &out.renamed);
+    let card_names_map = FoldedMap::folders_only(folder, &out.card_names);
     let mut taken = Taken::default();
     for (local_root, remote_root) in roots {
         let found = walk(&local_root, app_folder);
@@ -371,8 +374,9 @@ fn scan(
             let plain_rel = plain_rel(&f.rel);
             // First of all: an older copy of a damaged file goes back under this name too.
             let remote = match restore_destination(
-                &out.renamed,
-                &out.card_names,
+                folder,
+                &renamed_map,
+                &card_names_map,
                 &top,
                 &remote_root,
                 plain_rel,
@@ -458,37 +462,59 @@ pub(crate) fn all_saved_files(folder: &Path) -> Result<Vec<Job>, String> {
 /// over File transfer its real path from `card-names.txt` below `remote_root`. Err names an entry
 /// of `card-names.txt` that is not inside `top`, so it cannot name a file on that card.
 fn remote_for(
-    renamed: &BTreeMap<BackupRel, String>,
-    cards: &BTreeMap<BackupRel, String>,
+    root: &Path,
+    renamed: &FoldedMap<'_, String>,
+    cards: &FoldedMap<'_, String>,
     top: &str,
     remote_root: &str,
     plain_rel: &str,
 ) -> Result<String, String> {
     let key = format!("{top}/{plain_rel}");
-    if top.starts_with("storage_")
-        && let Some(real) = cards.get(key.as_str())
-    {
-        return match real.strip_prefix(&format!("{top}/")) {
-            Some(inner) if !inner.is_empty() => Ok(format!("{remote_root}/{inner}")),
-            _ => Err(real.clone()),
+    let key_rel = BackupRel::new(&key);
+    if top.starts_with("storage_") {
+        let found = match &key_rel {
+            Some(k) => cards.get_file(root, k),
+            None => Folded::Missing,
         };
+        match found {
+            Folded::Found(real) => {
+                return match real.split_once('/') {
+                    Some((prefix, inner))
+                        if !inner.is_empty()
+                            && (prefix == top
+                                || (ignores_case(root) && fold_case(prefix) == fold_case(top))) =>
+                    {
+                        Ok(format!("{remote_root}/{inner}"))
+                    }
+                    _ => Err(real.clone()),
+                };
+            }
+            Folded::Ambiguous => return Err(key),
+            Folded::Missing => {}
+        }
     }
-    Ok(renamed
-        .get(key.as_str())
-        .cloned()
-        .unwrap_or_else(|| format!("{remote_root}/{plain_rel}")))
+    let found = match &key_rel {
+        Some(k) => renamed.get_file(root, k),
+        None => Folded::Missing,
+    };
+    match found {
+        Folded::Found(real) => Ok(real.clone()),
+        Folded::Ambiguous => Err(key),
+        Folded::Missing => Ok(format!("{remote_root}/{plain_rel}")),
+    }
 }
 
 /// [`remote_for`] checked by [`validate_restore_destination`], returning the phone path to name
 /// when it is not safe to write there.
 fn restore_destination(
-    renamed: &BTreeMap<BackupRel, String>,
-    cards: &BTreeMap<BackupRel, String>,
+    root: &Path,
+    renamed: &FoldedMap<'_, String>,
+    cards: &FoldedMap<'_, String>,
     top: &str,
     remote_root: &str,
     plain_rel: &str,
 ) -> Result<String, String> {
-    let remote = remote_for(renamed, cards, top, remote_root, plain_rel)?;
+    let remote = remote_for(root, renamed, cards, top, remote_root, plain_rel)?;
     match validate_restore_destination(remote_root, &remote) {
         Ok(()) => Ok(remote),
         Err(_) => Err(remote),
@@ -524,6 +550,44 @@ fn scan_as_of(
     for l in &scan.left {
         latest.insert(plain_rel(&rel(root, &l.local)).to_string());
     }
+    let ignores_case = crate::disk::ignores_case(root);
+    let latest_folded: HashMap<String, Vec<&str>> = if ignores_case {
+        let mut map: HashMap<String, Vec<&str>> = HashMap::new();
+        for l in &latest {
+            map.entry(crate::disk::fold_case(l))
+                .or_default()
+                .push(l.as_str());
+        }
+        map
+    } else {
+        HashMap::new()
+    };
+    let same_latest = |key: &str| -> bool {
+        if latest.contains(key) {
+            return true;
+        }
+        if !ignores_case {
+            return false;
+        }
+        let Some(key_actual) = BackupRel::new(key).and_then(|k| stored(&root.at(&k))) else {
+            return false;
+        };
+        let Some(candidates) = latest_folded.get(&crate::disk::fold_case(key)) else {
+            return false;
+        };
+        let Some(key_rel) = BackupRel::new(&rel(root, &key_actual)) else {
+            return false;
+        };
+        candidates.iter().any(|l| {
+            let Some(actual) = BackupRel::new(l).and_then(|k| stored(&root.at(&k))) else {
+                return false;
+            };
+            let Some(rel) = BackupRel::new(&rel(root, &actual)) else {
+                return false;
+            };
+            same_file(root, &key_rel, &rel)
+        })
+    };
     // Each copy the version keeps, or why it is not there.
     let mut left = Vec::new();
     let mut jobs = Vec::new();
@@ -634,7 +698,7 @@ fn scan_as_of(
     let mut only_old: Vec<(&String, &PathBuf)> = v
         .swap
         .iter()
-        .filter(|(key, _)| !latest.contains(key.as_str()))
+        .filter(|(key, _)| !same_latest(key.as_str()))
         .filter(|(key, _)| {
             asked
                 .as_ref()
@@ -642,6 +706,8 @@ fn scan_as_of(
         })
         .collect();
     only_old.sort();
+    let renamed_map = FoldedMap::folders_only(root, &scan.renamed);
+    let card_names_map = FoldedMap::folders_only(root, &scan.card_names);
     for (key, _) in only_old {
         let Some((top, inner)) = key.split_once('/') else {
             continue;
@@ -658,7 +724,8 @@ fn scan_as_of(
             continue;
         };
         let remote =
-            match restore_destination(&scan.renamed, &scan.card_names, top, remote_root, inner) {
+            match restore_destination(root, &renamed_map, &card_names_map, top, remote_root, inner)
+            {
                 Ok(remote) => remote,
                 Err(remote) => {
                     scan.left.push(Left {
@@ -694,12 +761,21 @@ fn scan_as_of(
 /// How many files of `v` lie in the backup folder `top`, app folders aside: those still in the
 /// latest copy and those kept in history.
 fn held_as_of(root: &Path, v: &AsOf, top: &str) -> usize {
+    let any_case = ignores_case(root);
     let mut keys: BTreeSet<String> = BTreeSet::new();
+    let mut swap_folded: HashMap<String, Vec<String>> = HashMap::new();
     for key in v.swap.keys() {
         if let Some(inner) = key.strip_prefix(&format!("{top}/"))
             && !in_app_folder(inner)
         {
-            keys.insert(plain_rel(key).to_string());
+            let plain = plain_rel(key).to_string();
+            if any_case {
+                swap_folded
+                    .entry(fold_case(&plain))
+                    .or_default()
+                    .push(plain.clone());
+            }
+            keys.insert(plain);
         }
     }
     if let Some(dir) = BackupRel::new(top).map(|rel| root.at(&rel))
@@ -707,8 +783,22 @@ fn held_as_of(root: &Path, v: &AsOf, top: &str) -> usize {
     {
         for f in walk(&dir, app_folder).files {
             let key = format!("{top}/{}", f.rel);
-            if !in_app_folder(&f.rel) && v.file(root, &key).is_some() {
-                keys.insert(plain_rel(&key).to_string());
+            let plain = plain_rel(&key);
+            if in_app_folder(&f.rel) || v.file(root, &key).is_none() {
+                continue;
+            }
+            let covered_by_swap = any_case
+                && !keys.contains(plain)
+                && swap_folded.get(&fold_case(plain)).is_some_and(|list| {
+                    BackupRel::new(plain).is_some_and(|a| {
+                        list.iter().any(|s| {
+                            BackupRel::new(s)
+                                .is_some_and(|b| crate::backup::same_file_or_gone(root, &a, &b))
+                        })
+                    })
+                });
+            if !covered_by_swap {
+                keys.insert(plain.to_string());
             }
         }
     }
@@ -734,7 +824,13 @@ fn old_copy(root: &Path, local: PathBuf, remote: String) -> Option<Job> {
 }
 
 /// The phone path `local` would go back to, or None for a path a files restore does not handle.
-fn remote_of(root: &Path, scan: &Scan, local: &Path) -> Option<String> {
+fn remote_of(
+    root: &Path,
+    scan: &Scan,
+    renamed: &FoldedMap<'_, String>,
+    cards: &FoldedMap<'_, String>,
+    local: &Path,
+) -> Option<String> {
     let (top, inner) = storage_path(root, local)?;
     let remote_root = scan
         .roots
@@ -749,14 +845,8 @@ fn remote_of(root: &Path, scan: &Scan, local: &Path) -> Option<String> {
             },
         });
     Some(
-        remote_for(
-            &scan.renamed,
-            &scan.card_names,
-            &top,
-            &remote_root,
-            plain_rel(&inner),
-        )
-        .unwrap_or_else(|entry| entry),
+        remote_for(root, renamed, cards, &top, &remote_root, plain_rel(&inner))
+            .unwrap_or_else(|entry| entry),
     )
 }
 
@@ -770,6 +860,8 @@ fn leftovers(root: &Path, scan: &Scan, only: &HashSet<PathBuf>, jobs: &[Job]) ->
         .filter(|l| l.why != Why::NoSize)
         .map(|l| l.local.as_path())
         .collect();
+    let renamed = FoldedMap::folders_only(root, &scan.renamed);
+    let cards = FoldedMap::folders_only(root, &scan.card_names);
     let mut found: Vec<String> = only
         .iter()
         .filter(|p| !jobs.contains(p.as_path()) && !named.contains(p.as_path()))
@@ -784,7 +876,7 @@ fn leftovers(root: &Path, scan: &Scan, only: &HashSet<PathBuf>, jobs: &[Job]) ->
             if missing || unplaced {
                 return None;
             }
-            remote_of(root, scan, p)
+            remote_of(root, scan, &renamed, &cards, p)
         })
         .collect();
     found.sort();
@@ -994,18 +1086,20 @@ fn sums_changed(root: &Path) -> bool {
 /// keeps them: a copy cut off by a Stop or a crash never gets one, so it may not be whole.
 /// Empty for a backup from before checksums (no `sums`). Copies from history were moved there
 /// whole.
-fn not_whole(
-    root: &Path,
-    sums: Option<&BTreeMap<BackupRel, String>>,
-    jobs: &[Job],
-) -> HashSet<PathBuf> {
+fn not_whole(root: &Path, sums: Option<&FoldedMap<'_, String>>, jobs: &[Job]) -> HashSet<PathBuf> {
     let Some(sums) = sums else {
         return HashSet::new();
     };
     let history = root.at(&BackupRel::fixed(HISTORY));
     jobs.iter()
         .map(|j| &j.local)
-        .filter(|p| !p.starts_with(&history) && !sums.contains_key(rel(root, p).as_str()))
+        .filter(|p| {
+            if p.starts_with(&history) {
+                return false;
+            }
+            let at = rel(root, p);
+            !BackupRel::new(&at).is_some_and(|key| sums.get_unique_file(root, &key).is_some())
+        })
         .cloned()
         .collect()
 }
@@ -1016,7 +1110,7 @@ fn not_whole(
 /// sum is not listed and goes as before.
 fn expected_sums(
     root: &Path,
-    sums: Option<&BTreeMap<BackupRel, String>>,
+    sums: Option<&FoldedMap<'_, String>>,
     jobs: &[Job],
     version: Option<&AsOf>,
 ) -> HashMap<PathBuf, String> {
@@ -1026,7 +1120,9 @@ fn expected_sums(
             let listed = if j.local.starts_with(&history) {
                 version?.sum_of(&j.local)
             } else {
-                sums?.get(rel(root, &j.local).as_str()).map(String::as_str)
+                let at = rel(root, &j.local);
+                let key = BackupRel::new(&at)?;
+                sums?.get_unique_file(root, &key).map(String::as_str)
             };
             let sum = own_listed_sum(&j.local, listed)?;
             Some((j.local.clone(), sum.to_string()))
@@ -1507,7 +1603,11 @@ fn restore_files_as(
     // A copy that may not be whole is never pushed: it would count as on the phone from then on.
     let root = backup_root(folder);
     let sums = backup_sums(root)?;
-    let cut = not_whole(root, sums.as_ref(), &jobs);
+    let empty = BTreeMap::new();
+    let listed = sums.as_ref().unwrap_or(&empty);
+    let folded_sums = FoldedMap::new(root, listed);
+    let sums_map = sums.as_ref().map(|_| &folded_sums);
+    let cut = not_whole(root, sums_map, &jobs);
     let (mut left_out, mut jobs): (Vec<Job>, Vec<Job>) =
         jobs.into_iter().partition(|j| cut.contains(&j.local));
     // Of two copies of one phone file, the other goes back when the first may not be whole.
@@ -1538,7 +1638,7 @@ fn restore_files_as(
                 continue;
             }
             match job {
-                Some(j) if not_whole(root, sums.as_ref(), std::slice::from_ref(&j)).is_empty() => {
+                Some(j) if not_whole(root, sums_map, std::slice::from_ref(&j)).is_empty() => {
                     open.remove(&remote);
                     jobs.push(j);
                     chosen = true;
@@ -1549,15 +1649,13 @@ fn restore_files_as(
         }
     }
     // Each other copy is said only when it holds another file than the one going back.
-    let empty = BTreeMap::new();
-    let listed = sums.as_ref().unwrap_or(&empty);
     let going: HashMap<&str, &Job> = jobs.iter().map(|j| (j.remote.as_str(), j)).collect();
     let mut kept = Vec::new();
     for l in left {
         let same = l.why == Why::Same
             && going.get(l.remote.as_str()).is_some_and(|job| {
                 old_copy(root, l.local.clone(), l.remote.clone())
-                    .is_some_and(|copy| copies_same(root, listed, job, &copy))
+                    .is_some_and(|copy| copies_same(root, &folded_sums, job, &copy))
             });
         if !same {
             kept.push(l);
@@ -1570,7 +1668,7 @@ fn restore_files_as(
     let left_out: Vec<&Job> = left_out.iter().collect();
     let left_out_said = left_out_lines(&scan, &left_out);
     let want = if pick.check_before_restore && !check {
-        expected_sums(backup_root(folder), sums.as_ref(), &jobs, version)
+        expected_sums(backup_root(folder), sums_map, &jobs, version)
     } else {
         HashMap::new()
     };
@@ -2578,6 +2676,183 @@ mod tests {
         dir
     }
 
+    /// A phone in memory that records pushes and answers the shell lines a restore sends.
+    #[derive(Default)]
+    struct RestorePhone {
+        pushed: std::sync::Mutex<Vec<PathBuf>>,
+    }
+
+    impl Device for RestorePhone {
+        fn serial(&self) -> &str {
+            "restore-test"
+        }
+        fn id(&self) -> String {
+            "RESTOREPHONE".into()
+        }
+        fn shell(&self, line: &str) -> Result<String, String> {
+            Ok(if line == STORAGES {
+                "emulated\n__pb_end=0\n".into()
+            } else if line.contains("find ") {
+                "__pb_end=0\n".into()
+            } else if line.contains("stat -f") {
+                "100000 4096\n".into()
+            } else if line.contains(END) {
+                format!("{END}\n")
+            } else {
+                String::new()
+            })
+        }
+        fn shell_to_end(&self, line: &str) -> Result<String, String> {
+            Ok(if line.contains("phone-backup-done") {
+                if line.contains("stat -c '%n|%s'") {
+                    "OK:0\nOK:1\nphone-backup-done\n".into()
+                } else {
+                    "phone-backup-done\n".into()
+                }
+            } else {
+                String::new()
+            })
+        }
+        fn pull(&self, _: &[&str], _: &Path) {}
+        fn push(&self, locals: &[PathBuf], _: &str) -> Result<(), String> {
+            self.pushed.lock().unwrap().extend(locals.iter().cloned());
+            Ok(())
+        }
+        fn install(&self, _: &[PathBuf]) -> Result<(), String> {
+            Err("not in this test".into())
+        }
+        fn connected(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn an_existing_backup_with_other_folder_capitals_restores_and_verifies() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let new = root.join("files/Photos/new.jpg");
+        let renamed = root.join("files/Photos/A_b.jpg");
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&new, "new photo").unwrap();
+        fs::write(&renamed, "renamed photo").unwrap();
+        fs::write(
+            root.join(CHECKSUMS),
+            format!(
+                "{}  files/photos/new.jpg\n{}  files/photos/A_b.jpg\n",
+                sha256(&new).unwrap(),
+                sha256(&renamed).unwrap()
+            ),
+        )
+        .unwrap();
+        fs::write(
+            root.join(crate::backup::RENAMED),
+            "files/photos/A_b.jpg\t/sdcard/photos/a:b.jpg\n",
+        )
+        .unwrap();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+
+        let phone = RestorePhone::default();
+        let pick = Pick {
+            check_before_restore: true,
+            check_after_restore: false,
+            ..Pick::default()
+        };
+        let (said, failed) =
+            restore_files_as(&phone, root, None, None, false, &pick, &|_| {}).unwrap();
+
+        assert_eq!(failed, 0, "{said}");
+        assert!(said.starts_with("Copied 2 files back"), "{said}");
+        assert_eq!(phone.pushed.lock().unwrap().len(), 2);
+        assert!(
+            crate::backup::verify(root, &|_| {})
+                .unwrap()
+                .starts_with("All 2 ")
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_folder_folded_rename_entry_is_left_unsafe() {
+        let dir = backup(&["files/Photos/a_b.jpg"]);
+        let root = dir.path();
+        fs::write(
+            root.join(crate::backup::RENAMED),
+            "files/photos/a_b.jpg\t/sdcard/photos/a:b.jpg\nfiles/PHOTOS/a_b.jpg\t/sdcard/PHOTOS/a:b.jpg\n",
+        )
+        .unwrap();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+
+        let scan = scan(root, None, None, false).unwrap();
+
+        assert!(remotes(&scan.jobs).is_empty(), "{:?}", scan.jobs);
+        assert_eq!(left_names(&scan, Why::Unsafe).len(), 1);
+    }
+
+    #[test]
+    fn an_ambiguous_folded_checksum_entry_is_not_trusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let new = root.join("files/Photos/new.jpg");
+        fs::create_dir_all(new.parent().unwrap()).unwrap();
+        fs::write(&new, "new photo").unwrap();
+        let sum = sha256(&new).unwrap();
+        fs::write(
+            root.join(CHECKSUMS),
+            format!("{sum}  files/photos/new.jpg\n{sum}  files/PHOTOS/new.jpg\n"),
+        )
+        .unwrap();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+        assert!(crate::backup::verify(root, &|_| {}).is_err());
+
+        let phone = RestorePhone::default();
+        let pick = Pick {
+            check_before_restore: true,
+            check_after_restore: false,
+            ..Pick::default()
+        };
+        let (said, failed) =
+            restore_files_as(&phone, root, None, None, false, &pick, &|_| {}).unwrap();
+
+        assert!(failed > 0, "{said}");
+        assert!(phone.pushed.lock().unwrap().is_empty());
+        assert!(said.contains("no checksum"), "{said}");
+    }
+
+    #[test]
+    fn an_older_version_does_not_add_a_wrong_case_swap_twice() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        if !crate::disk::ignores_case(root) {
+            return;
+        }
+        let a = root.join("files/DCIM/Camera/a.jpg");
+        fs::create_dir_all(a.parent().unwrap()).unwrap();
+        fs::write(&a, "old").unwrap();
+        let rec = crate::library::Recorder::named(root, "r1", 1);
+        rec.added(&a, 3);
+        rec.finish();
+        let rec = crate::library::Recorder::named(root, "r2", 2);
+        rec.keep_old(&a).unwrap();
+        fs::remove_file(&a).unwrap();
+        fs::write(&a, "new").unwrap();
+        rec.finish();
+        let record = root.join("history/r2/run.json");
+        let text = fs::read_to_string(&record).unwrap();
+        fs::write(&record, text.replace("DCIM/Camera", "DCIM/camera")).unwrap();
+
+        let first = as_of(root, "r1").unwrap();
+        let scan = scan_as_of(root, None, Some(&first), None).unwrap();
+
+        assert_eq!(remotes(&scan.jobs), ["/sdcard/DCIM/Camera/a.jpg"]);
+        assert_eq!(fs::read_to_string(&scan.jobs[0].local).unwrap(), "old");
+        assert!(left_names(&scan, Why::Twin).is_empty());
+    }
+
     /// Gives the test file at `path` the time `secs` after 1_700_000_000 (after 1980, so FAT32
     /// and exFAT drives keep the distinct times instead of clamping them).
     fn set_test_time(path: &Path, secs: u64) {
@@ -3228,7 +3503,7 @@ mod tests {
     }
 
     fn same_copies(root: &Path, sums: &BTreeMap<BackupRel, String>, a: &Job, b: &Job) -> bool {
-        copies_same(root, sums, a, b)
+        copies_same(root, &FoldedMap::new(root, sums), a, b)
     }
 
     #[test]
@@ -3592,7 +3867,8 @@ mod tests {
         fs::write(root.join("files/b.jpg"), "abd").unwrap();
         let (jobs, _) = saved_files(root, None).unwrap();
         let sums = backup_sums(root).unwrap();
-        let want = expected_sums(root, sums.as_ref(), &jobs, None);
+        let folded = sums.as_ref().map(|s| FoldedMap::new(root, s));
+        let want = expected_sums(root, folded.as_ref(), &jobs, None);
 
         let (changed, sent) =
             changed_since_backup(jobs.iter().collect(), &want, &|| false).unwrap();
@@ -3726,7 +4002,7 @@ mod tests {
         let (jobs, _) = saved_files(dir.path(), None).unwrap();
         let sums = backup_sums(dir.path()).unwrap();
         assert!(sums.is_none());
-        assert!(not_whole(dir.path(), sums.as_ref(), &jobs).is_empty());
+        assert!(not_whole(dir.path(), None, &jobs).is_empty());
     }
 
     #[test]

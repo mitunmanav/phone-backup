@@ -530,6 +530,9 @@ pub(crate) struct Before<'a> {
     pub(crate) sums: BTreeMap<BackupRel, String>,
     /// The checksum file has lines that could not be used, so it is written again.
     pub(crate) damaged: bool,
+    /// The sums were changed in memory since the file was read, such as keys whose letter case
+    /// was normalized, so the file is written even when nothing else changed.
+    pub(crate) dirty: bool,
     /// The folder as it was at the start of the run.
     pub(crate) disk: &'a Disk,
     /// Files the run has moved out of the latest folder since (see `Recorder::removed`).
@@ -558,6 +561,144 @@ pub(crate) fn update_sums_before(
     )
 }
 
+/// Maps each folded path in `there` to its one real path, or to None when two paths fold alike.
+fn build_folded_there(there: &HashSet<String>) -> HashMap<String, Option<BackupRel>> {
+    let mut map: HashMap<String, Option<BackupRel>> = HashMap::new();
+    for name in there {
+        let Some(key) = BackupRel::new(name) else {
+            continue;
+        };
+        match map.get_mut(&disk::fold_case(name)) {
+            Some(slot) => *slot = None,
+            None => {
+                map.insert(disk::fold_case(name), Some(key));
+            }
+        }
+    }
+    map
+}
+
+/// Rewrites the sums whose path differs only in letter case from the one file on disk with that
+/// folded name, when the disk itself confirms it is that file. A stale sum under another
+/// spelling is dropped when the real spelling already has a sum. When two keys in the sums fold
+/// to the same name, neither is trusted as the unique source: both stay as they are so Verify and
+/// Restore flag the ambiguity instead of silently picking one. True when any key changed.
+fn normalize_sums_with(
+    root: &Path,
+    disk: &Disk,
+    sums: &mut BTreeMap<BackupRel, String>,
+    there: &HashSet<String>,
+    folded_there: &HashMap<String, Option<BackupRel>>,
+) -> bool {
+    let folded_sources = folded_sum_keys(sums);
+    let stale: Vec<BackupRel> = sums
+        .keys()
+        .filter(|key| disk.covers(key.as_str()) && !there.contains(key.as_str()))
+        .cloned()
+        .collect();
+    let mut changed = false;
+    for key in stale {
+        let folded = disk::fold_case(key.as_str());
+        let Some(Some(real)) = folded_there.get(&folded) else {
+            continue;
+        };
+        if !same_file(root, &key, real) {
+            continue;
+        }
+        if sums.contains_key(real) {
+            sums.remove(&key);
+            changed = true;
+            continue;
+        }
+        if !matches!(folded_sources.get(&folded), Some(Some(only)) if *only == key) {
+            continue;
+        }
+        if let Some(sum) = sums.remove(&key) {
+            changed = true;
+            sums.insert(real.clone(), sum);
+        }
+    }
+    changed
+}
+
+/// [`normalize_sums_with`] on a walk of the backup, for the loaded checksum file before a run
+/// uses its keys. True when any key changed.
+pub(crate) fn normalize_sums(
+    root: &Path,
+    disk: &Disk,
+    sums: &mut BTreeMap<BackupRel, String>,
+) -> bool {
+    if !disk::ignores_case(root) {
+        return false;
+    }
+    let there: HashSet<String> = disk.files.keys().map(|p| rel(root, p)).collect();
+    let folded_there = build_folded_there(&there);
+    normalize_sums_with(root, disk, sums, &there, &folded_there)
+}
+
+/// True when `a` and `b` name the same file on disk under `root`: neither is reached through a
+/// link, both are plain files, and on Unix they have the same device and inode while on Windows
+/// they have the same real path. A path that only differs in letter case matches on a drive
+/// that ignores case; two distinct files on a case-sensitive drive do not.
+pub(crate) fn same_file(root: &Path, a: &BackupRel, b: &BackupRel) -> bool {
+    if a == b {
+        return true;
+    }
+    let (pa, pb) = (root.at(a), root.at(b));
+    if !disk::no_link_below(root, &pa) || !disk::no_link_below(root, &pb) {
+        return false;
+    }
+    let (ma, mb) = match (fs::symlink_metadata(&pa), fs::symlink_metadata(&pb)) {
+        (Ok(a), Ok(b)) => (a, b),
+        _ => return false,
+    };
+    if !ma.is_file() || !mb.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ma.dev() == mb.dev() && ma.ino() == mb.ino()
+    }
+    #[cfg(windows)]
+    {
+        matches!(
+            (fs::canonicalize(&pa), fs::canonicalize(&pb)),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        false
+    }
+}
+
+/// True when `a` and `b` are the same file on disk (plain or sealed), or when neither plain
+/// nor sealed copy exists on disk at all (`NotFound`, such as a history-only path or a file
+/// since removed). A path present on disk without its folded twin is not matched, nor is a
+/// non-`NotFound` metadata error treated as absent.
+pub(crate) fn same_file_or_gone(root: &Path, a: &BackupRel, b: &BackupRel) -> bool {
+    let locate = |key: &BackupRel| -> Option<Option<BackupRel>> {
+        let plain = root.at(key);
+        match fs::symlink_metadata(&plain) {
+            Ok(_) => return Some(Some(key.clone())),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+        let sealed = crate::password::crypt::sealed_path(&plain);
+        match fs::symlink_metadata(&sealed) {
+            Ok(_) => Some(backup_rel(root, &sealed)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(None),
+            Err(_) => None,
+        }
+    };
+    match (locate(a), locate(b)) {
+        (Some(Some(sa)), Some(Some(sb))) => same_file(root, &sa, &sb),
+        (Some(None), Some(None)) => true,
+        _ => false,
+    }
+}
+
 /// `update_sums_with`, with `hash` making each new sum, from `before` when the run knows it.
 /// Once `stop` is true, only `fresh` files are still hashed: they are on this computer already
 /// and would have no sum otherwise. Returns, with the files left unread, the sums as saved.
@@ -572,13 +713,13 @@ fn update_sums_by(
     stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
 ) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
-    let (old, damaged, start, removed) = match before {
-        Some(b) => (b.sums, b.damaged, Some(b.disk), b.removed),
+    let (old, damaged, dirty, start, removed) = match before {
+        Some(b) => (b.sums, b.damaged, b.dirty, Some(b.disk), b.removed),
         None => {
             let file = load_sum_file(root)?;
             // A file with lines that could not be used is written again, its old self kept aside.
             let damaged = file.bad_lines.saturating_add(file.twice) > 0;
-            (file.sums, damaged, None, HashSet::new())
+            (file.sums, damaged, false, None, HashSet::new())
         }
     };
     let mut sums = old.clone();
@@ -589,13 +730,39 @@ fn update_sums_by(
     // place of one whose name differs in letter case: then the folder is walked again.
     let names =
         |disk: &Disk| -> HashSet<String> { disk.files.keys().map(|p| rel(root, p)).collect() };
-    let at_start = start.map(|disk| (disk, names(disk))).filter(|(_, there)| {
-        let folded: HashSet<String> = there.iter().map(|n| disk::fold_case(n)).collect();
-        !fresh
-            .iter()
-            .map(|p| rel(root, p))
-            .any(|n| !there.contains(&n) && folded.contains(&disk::fold_case(&n)))
-    });
+    let fresh_names: Vec<String> = fresh.iter().map(|p| rel(root, p)).collect();
+    let at_start = start
+        .map(|disk| (disk, names(disk)))
+        .filter(|(disk, there)| {
+            let folded: HashSet<String> = there.iter().map(|n| disk::fold_case(n)).collect();
+            if fresh_names
+                .iter()
+                .any(|n| !there.contains(n) && folded.contains(&disk::fold_case(n)))
+            {
+                return false;
+            }
+            if !disk::ignores_case(root) {
+                return true;
+            }
+            // Every folder that was there at the start, empty ones and parents of files included.
+            // A fresh file in a brand-new folder needs no re-walk; one whose parent folder already
+            // exists under other capitals does, so its spelling and the folder listing are rebuilt.
+            let mut dirs: Vec<String> = disk.dir_rels(root);
+            for n in there {
+                let mut at = n.as_str();
+                while let Some((dir, _)) = at.rsplit_once('/') {
+                    dirs.push(dir.to_string());
+                    at = dir;
+                }
+            }
+            let exact_dirs: HashSet<&str> = dirs.iter().map(String::as_str).collect();
+            let folded_dirs: HashSet<String> = dirs.iter().map(|d| disk::fold_case(d)).collect();
+            !fresh_names.iter().any(|n| {
+                n.rsplit_once('/').is_some_and(|(dir, _)| {
+                    !exact_dirs.contains(dir) && folded_dirs.contains(&disk::fold_case(dir))
+                })
+            })
+        });
     // A run that walked its data alone walks it again alone.
     let data_only = start.is_some_and(|disk| disk.data_only);
     let walked;
@@ -611,6 +778,12 @@ fn update_sums_by(
             (&walked, there, false)
         }
     };
+    let folded_there: HashMap<String, Option<BackupRel>> = if disk::ignores_case(root) {
+        build_folded_there(&there)
+    } else {
+        HashMap::new()
+    };
+    normalize_sums_with(root, disk, &mut sums, &there, &folded_there);
     let present = |key: &BackupRel| {
         // A file outside the folder walked was not looked at: its line stays as it was.
         if !disk.covers(key.as_str()) {
@@ -631,17 +804,40 @@ fn update_sums_by(
         if ask { found() } else { listed }
     };
     sums.retain(|path, _| present(path));
-    for p in fresh {
-        sums.remove(rel(root, p).as_str());
+    for name in &fresh_names {
+        sums.remove(name.as_str());
     }
-    let mut todo: Vec<&PathBuf> = Vec::new();
+    if disk::ignores_case(root) {
+        let fresh_keys: Vec<BackupRel> = fresh_names
+            .iter()
+            .filter_map(|n| BackupRel::new(n))
+            .collect();
+        let fresh_folded: HashSet<String> = fresh_keys
+            .iter()
+            .map(|n| disk::fold_case(n.as_str()))
+            .collect();
+        sums.retain(|path, _| {
+            let folded = disk::fold_case(path.as_str());
+            !fresh_folded.contains(&folded)
+                || !fresh_keys
+                    .iter()
+                    .any(|f| disk::fold_case(f.as_str()) == folded && same_file(root, path, f))
+        });
+    }
+    let mut todo: Vec<(&PathBuf, BackupRel)> = Vec::new();
     // A file can be known twice, such as a list both copied and kept; it is read once.
     let mut queued = std::collections::HashSet::new();
     for p in known {
         // A name that is not a backup path never gets a sum: nothing could read it back.
-        let Some(key) = backup_rel(root, p) else {
+        let Some(mut key) = backup_rel(root, p) else {
             continue;
         };
+        if !there.contains(key.as_str())
+            && let Some(Some(real)) = folded_there.get(&disk::fold_case(key.as_str()))
+            && same_file(root, &key, real)
+        {
+            key = real.clone();
+        }
         // A file that failed to copy may be gone; it gets its sum when it is there again.
         if sums.contains_key(&key) || !present(&key) || queued.contains(&key) {
             continue;
@@ -651,8 +847,8 @@ fn update_sums_by(
                 sums.insert(key, sum);
             }
             None => {
-                queued.insert(key);
-                todo.push(p);
+                queued.insert(key.clone());
+                todo.push((p, key));
             }
         }
     }
@@ -661,7 +857,7 @@ fn update_sums_by(
     // None when Stop left the file unread, Err when it could not be read.
     let hashed = par_map(
         &todo,
-        |p| (arrived.contains(p) || !stop()).then(|| hash(p)),
+        |(p, _)| (arrived.contains(p) || !stop()).then(|| hash(p)),
         &mut |n| {
             // Many files: say how far it got, a few times a second at most.
             if todo.len() > 100 && n / 100 != said / 100 {
@@ -675,18 +871,16 @@ fn update_sums_by(
         },
     );
     let mut unread = 0;
-    for (p, sum) in todo.iter().zip(hashed) {
+    for ((_, key), sum) in todo.iter().zip(hashed) {
         match sum {
             Some(Ok(sum)) => {
-                if let Some(key) = backup_rel(root, p) {
-                    sums.insert(key, sum);
-                }
+                sums.insert(key.clone(), sum);
             }
             Some(Err(_)) => unread = usize::saturating_add(unread, 1),
             None => {}
         }
     }
-    if sums != old || damaged {
+    if sums != old || damaged || dirty {
         write_sums(root, &sums)?;
     }
     Ok((unread, sums))
@@ -744,23 +938,101 @@ pub(crate) fn drop_sums(
     replacing: &[&Path],
     held: &mut Held,
 ) -> io::Result<bool> {
+    if replacing.is_empty() {
+        return Ok(false);
+    }
+    // Built lazily only when a file present on disk may have a folded alias in `sums`.
+    let mut folded: Option<HashMap<String, Vec<BackupRel>>> = None;
     let mut taken = Vec::new();
+    let mut held_now = Vec::new();
     for path in replacing {
-        for p in [path.to_path_buf(), crate::store::plain_path(path)] {
-            if let Some((key, sum)) = backup_rel(root, &p).and_then(|k| sums.remove_entry(&k)) {
-                taken.push((p, key, sum));
+        let plain = crate::store::plain_path(path);
+        let olds = std::iter::once(path.to_path_buf()).chain((plain != *path).then_some(plain));
+        for p in olds {
+            let removed = take_sums(root, sums, &mut folded, &p);
+            if let Some((_, sum)) = removed.first() {
+                held_now.push((p, sum.clone()));
             }
+            taken.extend(removed);
         }
     }
     if taken.is_empty() {
         return Ok(false);
     }
     if let Err(e) = write_sums(root, sums) {
-        sums.extend(taken.into_iter().map(|(_, key, sum)| (key, sum)));
+        sums.extend(taken);
         return Err(e);
     }
-    held.extend(taken.into_iter().map(|(p, _, sum)| (p, sum)));
+    held.extend(held_now);
     Ok(true)
+}
+
+fn folded_sum_keys(sums: &BTreeMap<BackupRel, String>) -> HashMap<String, Option<BackupRel>> {
+    let mut map = HashMap::new();
+    for key in sums.keys() {
+        match map.get_mut(&disk::fold_case(key.as_str())) {
+            Some(slot) => *slot = None,
+            None => {
+                map.insert(disk::fold_case(key.as_str()), Some(key.clone()));
+            }
+        }
+    }
+    map
+}
+
+fn folded_sum_groups(sums: &BTreeMap<BackupRel, String>) -> HashMap<String, Vec<BackupRel>> {
+    let mut map: HashMap<String, Vec<BackupRel>> = HashMap::new();
+    for key in sums.keys() {
+        map.entry(disk::fold_case(key.as_str()))
+            .or_default()
+            .push(key.clone());
+    }
+    map
+}
+
+/// Takes every sum of `p` out of `sums`: its exact key first, plus on a drive that ignores
+/// case any other key folding alike that the disk confirms is `p`. Skips building the folded
+/// index when `p` is not on disk (a brand-new file has no confirmed alias).
+fn take_sums(
+    root: &Path,
+    sums: &mut BTreeMap<BackupRel, String>,
+    folded: &mut Option<HashMap<String, Vec<BackupRel>>>,
+    p: &Path,
+) -> Vec<(BackupRel, String)> {
+    let Some(key) = backup_rel(root, p) else {
+        return Vec::new();
+    };
+    let mut removed = Vec::new();
+    if let Some(found) = sums.remove_entry(&key) {
+        removed.push(found);
+    }
+    if !disk::ignores_case(root) || fs::symlink_metadata(p).is_err() {
+        return removed;
+    }
+    let index = folded.get_or_insert_with(|| folded_sum_groups(sums));
+    let folded_key = disk::fold_case(key.as_str());
+    let Some(group) = index.get_mut(&folded_key) else {
+        return removed;
+    };
+    let mut keep = Vec::new();
+    for other in group.drain(..) {
+        if other == key {
+            continue;
+        }
+        if same_file(root, &key, &other) {
+            if let Some(found) = sums.remove_entry(&other) {
+                removed.push(found);
+            }
+        } else {
+            keep.push(other);
+        }
+    }
+    if keep.is_empty() {
+        index.remove(&folded_key);
+    } else {
+        *group = keep;
+    }
+    removed
 }
 
 /// Gives back the sums [`drop_sums`] held for files the run did not replace, however the run
@@ -890,19 +1162,128 @@ struct Unlisted {
     links: usize,
 }
 
+/// What a [`FoldedMap`] found for a path.
+pub(crate) enum Folded<'a, V> {
+    Found(&'a V),
+    Missing,
+    Ambiguous,
+}
+
+/// A map of backup paths looked up by exact name first, then by a folded name unique on a drive
+/// that ignores letter case. Built once so each lookup is O(1).
+pub(crate) struct FoldedMap<'a, V> {
+    map: &'a BTreeMap<BackupRel, V>,
+    folded: HashMap<String, Option<(&'a BackupRel, &'a V)>>,
+    folders_only: bool,
+}
+
+impl<'a, V> FoldedMap<'a, V> {
+    pub(crate) fn new(root: &Path, map: &'a BTreeMap<BackupRel, V>) -> Self {
+        let mut folded = HashMap::new();
+        if disk::ignores_case(root) {
+            for (key, value) in map {
+                insert_folded(&mut folded, disk::fold_case(key.as_str()), key, value);
+            }
+        }
+        Self {
+            map,
+            folded,
+            folders_only: false,
+        }
+    }
+
+    /// Folds only the folder part, as a file name in another letter case is another file.
+    pub(crate) fn folders_only(root: &Path, map: &'a BTreeMap<BackupRel, V>) -> Self {
+        let mut folded = HashMap::new();
+        if disk::ignores_case(root) {
+            for (key, value) in map {
+                if let Some((folder, name)) = key.as_str().rsplit_once('/') {
+                    insert_folded(
+                        &mut folded,
+                        format!("{}/{}", disk::fold_case(folder), name),
+                        key,
+                        value,
+                    );
+                }
+            }
+        }
+        Self {
+            map,
+            folded,
+            folders_only: true,
+        }
+    }
+
+    /// The value for `key`: its exact entry first with no disk access, else a unique folded
+    /// entry when the disk confirms it is the same file (or when neither is on disk).
+    pub(crate) fn get_file(&self, root: &Path, key: &BackupRel) -> Folded<'a, V> {
+        if let Some(value) = self.map.get(key.as_str()) {
+            return Folded::Found(value);
+        }
+        if self.folded.is_empty() {
+            return Folded::Missing;
+        }
+        let lookup = if self.folders_only {
+            let Some((folder, name)) = key.as_str().rsplit_once('/') else {
+                return Folded::Missing;
+            };
+            format!("{}/{}", disk::fold_case(folder), name)
+        } else {
+            disk::fold_case(key.as_str())
+        };
+        match self.folded.get(&lookup) {
+            Some(Some((matched_key, value))) => {
+                if same_file_or_gone(root, key, matched_key) {
+                    Folded::Found(*value)
+                } else {
+                    Folded::Missing
+                }
+            }
+            Some(None) => Folded::Ambiguous,
+            None => Folded::Missing,
+        }
+    }
+
+    pub(crate) fn get_unique_file(&self, root: &Path, key: &BackupRel) -> Option<&'a V> {
+        match self.get_file(root, key) {
+            Folded::Found(value) => Some(value),
+            Folded::Missing | Folded::Ambiguous => None,
+        }
+    }
+}
+
+fn insert_folded<'a, V>(
+    folded: &mut HashMap<String, Option<(&'a BackupRel, &'a V)>>,
+    key: String,
+    entry: &'a BackupRel,
+    value: &'a V,
+) {
+    match folded.get_mut(&key) {
+        Some(slot) => *slot = None,
+        None => {
+            folded.insert(key, Some((entry, value)));
+        }
+    }
+}
+
 /// Looks through the backup, history aside, for what Verify cannot check by the sums.
 fn without_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> Unlisted {
     let found = walk(root, |rel| rel == HISTORY);
     // A phone folder that is itself a link counts too: "files" holds phone files.
     let in_phone_folder = |p: &PathBuf| holds_phone_files(&format!("{}/", rel(root, p)));
     let merged = format!("data/{MERGED}");
+    let listed = FoldedMap::new(root, sums);
     Unlisted {
         unreadable: found.errors.len(),
         links: found.links.iter().filter(|p| in_phone_folder(p)).count(),
         unsummed: found
             .files
             .into_iter()
-            .filter(|f| holds_phone_files(&f.rel) && !sums.contains_key(f.rel.as_str()))
+            .filter(|f| {
+                holds_phone_files(&f.rel)
+                    && BackupRel::new(&f.rel)
+                        .is_none_or(|key| listed.get_unique_file(root, &key).is_none())
+            })
             // Fix contacts made it from contacts.vcf, and can make it again.
             .filter(|f| plain_path(Path::new(&f.rel)) != Path::new(&merged))
             .map(|f| f.rel)
@@ -1418,6 +1799,7 @@ mod tests {
         let before = Before {
             sums: BTreeMap::new(),
             damaged: false,
+            dirty: false,
             disk: &start,
             removed: HashSet::new(),
         };
@@ -1928,6 +2310,39 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_only_folded_map_keeps_the_file_names_case() {
+        let dir = backup(&[("files/Photos/A_b.jpg", "abc")]);
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let map = BTreeMap::from([(
+            BackupRel::fixed("files/Photos/A_b.jpg"),
+            "right".to_string(),
+        )]);
+        let folded = FoldedMap::folders_only(root, &map);
+        let key = |s: &str| BackupRel::new(s).unwrap();
+
+        assert_eq!(
+            folded
+                .get_unique_file(root, &key("files/Photos/A_b.jpg"))
+                .map(String::as_str),
+            Some("right")
+        );
+        assert_eq!(
+            folded
+                .get_unique_file(root, &key("files/photos/A_b.jpg"))
+                .map(String::as_str),
+            Some("right")
+        );
+        assert!(
+            folded
+                .get_unique_file(root, &key("files/photos/a_b.jpg"))
+                .is_none()
+        );
+    }
+
+    #[test]
     fn a_name_that_changed_only_in_letter_case_keeps_one_line() {
         let dir = backup(&[("files/img.jpg", "abc")]);
         let sums = BTreeMap::from([(BackupRel::fixed("files/IMG.JPG"), ABC.to_string())]);
@@ -1937,6 +2352,116 @@ mod tests {
             read_sums(dir.path()).keys().collect::<Vec<_>>(),
             ["files/img.jpg"]
         );
+    }
+
+    #[test]
+    fn an_unchanged_backup_writes_the_normalized_checksum_spelling() {
+        let dir = backup(&[("files/img.jpg", "abc")]);
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let wrong = BackupRel::new("files/IMG.JPG").unwrap();
+        write_sums(root, &BTreeMap::from([(wrong, ABC.to_string())])).unwrap();
+        let disk = Disk::read(root);
+        let mut sums = read_sums(root);
+        let dirty = normalize_sums(root, &disk, &mut sums);
+        assert!(dirty);
+        assert_eq!(
+            sums.keys().map(BackupRel::as_str).collect::<Vec<_>>(),
+            ["files/img.jpg"]
+        );
+
+        let before = Before {
+            sums,
+            damaged: false,
+            dirty,
+            disk: &disk,
+            removed: HashSet::new(),
+        };
+        let (_, saved) = update_sums_before(
+            root,
+            &[],
+            &[root.join("files/img.jpg")],
+            HashMap::new(),
+            before,
+            &quiet,
+        )
+        .unwrap();
+
+        assert_eq!(
+            fs::read_to_string(root.join(CHECKSUMS)).unwrap(),
+            format!("{ABC}  files/img.jpg\n")
+        );
+        assert_eq!(
+            saved.keys().map(BackupRel::as_str).collect::<Vec<_>>(),
+            ["files/img.jpg"]
+        );
+    }
+
+    #[test]
+    fn two_wrong_case_checksum_lines_for_one_file_are_not_collapsed() {
+        let dir = backup(&[("files/Photos/a.jpg", "abc")]);
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let other = "0".repeat(64);
+        let first = BackupRel::new("files/photos/a.jpg").unwrap();
+        let second = BackupRel::new("files/PHOTOS/a.jpg").unwrap();
+        write_sums(
+            root,
+            &BTreeMap::from([
+                (first.clone(), ABC.to_string()),
+                (second.clone(), other.clone()),
+            ]),
+        )
+        .unwrap();
+        let disk = Disk::read(root);
+        let mut sums = read_sums(root);
+
+        let dirty = normalize_sums(root, &disk, &mut sums);
+
+        assert!(!dirty);
+        assert_eq!(sums.len(), 2);
+        assert_eq!(sums[&first], ABC);
+        assert_eq!(sums[&second], other);
+    }
+
+    #[test]
+    fn a_new_folder_at_a_fresh_look_does_not_walk_the_folder_again() {
+        let dir = backup(&[("files/a.jpg", "abc")]);
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let sums = BTreeMap::from([(BackupRel::new("files/a.jpg").unwrap(), ABC.to_string())]);
+        write_sums(root, &sums).unwrap();
+        let start = Disk::read(root);
+        let b = root.join("files/NewFolder/b.jpg");
+        fs::create_dir_all(b.parent().unwrap()).unwrap();
+        fs::write(&b, "b").unwrap();
+        let before = Before {
+            sums,
+            damaged: false,
+            dirty: false,
+            disk: &start,
+            removed: HashSet::new(),
+        };
+        let walks = crate::disk::walks();
+
+        let (_, saved) = update_sums_before(
+            root,
+            std::slice::from_ref(&b),
+            std::slice::from_ref(&b),
+            HashMap::new(),
+            before,
+            &quiet,
+        )
+        .unwrap();
+
+        assert_eq!(crate::disk::walks() - walks, 0);
+        assert!(saved.contains_key("files/NewFolder/b.jpg"));
     }
 
     /// Runs `during` on a backup made of `files` with every file summed, as a run does after it
@@ -1959,6 +2484,7 @@ mod tests {
                 let before = Before {
                     sums,
                     damaged: false,
+                    dirty: false,
                     disk: &start,
                     removed: rec.removed(),
                 };
@@ -1997,6 +2523,24 @@ mod tests {
         assert_eq!(from_start, fresh_look);
         assert!(!from_start.contains("files/b.jpg"));
         assert!(from_start.contains("files/d.jpg"));
+    }
+
+    #[test]
+    fn a_new_file_in_a_folder_named_in_other_capitals_matches_a_fresh_look() {
+        let (from_start, fresh_look) =
+            saved_both_ways(&[("files/DCIM/Camera/a.jpg", "a")], |root, _| {
+                let planned = root.join("files/DCIM/camera/b.jpg");
+                fs::create_dir_all(planned.parent().unwrap()).unwrap();
+                fs::write(&planned, "b").unwrap();
+                let a = root.join("files/DCIM/Camera/a.jpg");
+                (vec![planned.clone()], vec![a, planned])
+            });
+        assert_eq!(from_start, fresh_look);
+        #[cfg(windows)]
+        assert!(
+            from_start.contains("  files/DCIM/Camera/b.jpg\n"),
+            "{from_start}"
+        );
     }
 
     #[test]
@@ -2063,6 +2607,29 @@ mod tests {
             assert_eq!(saved.get(&key), Some(&sha256(p).unwrap()), "{key}");
         }
         assert!(verify(root, &|_| {}).is_ok());
+    }
+
+    #[test]
+    fn normalize_sums_drops_a_stale_wrong_case_line_beside_the_real_one() {
+        let dir = backup(&[("files/DCIM/Camera/b.jpg", "current")]);
+        let root = dir.path();
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let real = BackupRel::fixed("files/DCIM/Camera/b.jpg");
+        let stale = BackupRel::fixed("files/DCIM/camera/b.jpg");
+        let good = sha256(&root.join("files/DCIM/Camera/b.jpg")).unwrap();
+        let mut sums = BTreeMap::from([
+            (real.clone(), good.clone()),
+            (stale.clone(), "0".repeat(64)),
+        ]);
+
+        let changed = normalize_sums(root, &Disk::read(root), &mut sums);
+
+        assert!(changed);
+        assert_eq!(sums.len(), 1);
+        assert_eq!(sums.get(&real), Some(&good));
+        assert!(!sums.contains_key(&stale));
     }
 
     mod big {

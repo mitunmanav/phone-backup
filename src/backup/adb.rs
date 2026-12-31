@@ -2,8 +2,8 @@
 
 use crate::backup::checksums::{
     Before, CHECKSUMS, Hasher, Held, RENAMED, drop_sums, give_back_sums, load_renamed_counted,
-    load_sum_file, renamed_damage_note, save_renamed, saved_or_read, unhashed, update_sums_before,
-    update_sums_with, write_sums,
+    load_sum_file, normalize_sums, renamed_damage_note, save_renamed, saved_or_read, unhashed,
+    update_sums_before, update_sums_with, write_sums,
 };
 use crate::backup::data::{keep_data, mms_attachments, sums_lost, vcard};
 use crate::backup::listing::{END, listing, listing_command, parse_listing, parse_stat};
@@ -799,12 +799,12 @@ pub fn adb_backup_prepared(
     let damaged = sum_file.damage_note();
     let changed = sum_file.changed_note();
     let sums_damaged = damaged.is_some();
-    let sums_before = sum_file.sums;
+    let mut sums_before = sum_file.sums;
     // Left by a backup that crashed; only this app writes there.
     remove_stale_pulling(&root);
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let rec = Recorder::start(&root, "USB or Wi-Fi")
+    let mut rec = Recorder::start(&root, "USB or Wi-Fi")
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
     if unmarked && BackupRel::new(&name).is_none_or(|own| root != dest.at(&own)) {
@@ -846,23 +846,28 @@ pub fn adb_backup_prepared(
     };
     let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
+    let dirs = disk.dir_rels(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+    names.on_case_blind_drive(crate::disk::ignores_case(&root));
+    names.seed_folders(dirs.iter().map(String::as_str));
+    let mut sums_dirty = normalize_sums(&root, &disk, &mut sums_before);
+    rec.normalize_sums(&root, &disk);
 
     // Personal data comes first and its checksums are saved at once, so contacts, calls,
     // messages and calendar are safe even if the long file part stalls or the phone locks.
     let (mut sums_before, mut sums_damaged) = (sums_before, sums_damaged);
     let mut unread = 0;
     let mut data = if pick.saves_personal() {
-        let (data, sums, n) = personal_first(
+        let (data, sums, n, dirty) = personal_first(
             phone,
             &root,
-            (sums_before, sums_damaged),
+            (sums_before, sums_damaged, sums_dirty),
             &disk,
             &rec,
             (pick.personal, pick.keep_helper),
             report,
         )?;
-        (sums_before, sums_damaged, unread) = (sums, false, n);
+        (sums_before, sums_damaged, unread, sums_dirty) = (sums, false, n, dirty);
         data
     } else {
         Personal::default()
@@ -993,6 +998,7 @@ pub fn adb_backup_prepared(
         (&root, unread),
         jobs,
         (sums_before, sums_damaged),
+        sums_dirty,
         &existed,
         &rec,
         seal.as_ref(),
@@ -1239,6 +1245,7 @@ fn plan_storage(
         if let Some(rel) = under(path, remote_root) {
             names.hold_folders(&natural_on(top, rel, count));
             names.hold_own(&format!("{top}/{rel}"));
+            names.hold_remote(path);
         }
     }
     for (size, mtime, path) in rows {
@@ -1426,6 +1433,8 @@ struct Copied {
     ready: HashMap<PathBuf, String>,
     /// The checksum file as this step left it, and whether it still has damaged lines.
     sums: (BTreeMap<BackupRel, String>, bool),
+    /// The sums hold changes not yet written to disk, such as normalized key spellings.
+    dirty: bool,
 }
 
 impl Copied {
@@ -1439,8 +1448,9 @@ impl Copied {
     ) -> std::io::Result<()> {
         let refs: Vec<&Path> = changing.iter().map(PathBuf::as_path).collect();
         if drop_sums(root, &mut self.sums.0, &refs, held)? {
-            // Written again, the file has no damaged lines left.
+            // Written again, the file has no damaged lines left and holds the latest changes.
             self.sums.1 = false;
+            self.dirty = false;
         }
         Ok(())
     }
@@ -1503,17 +1513,22 @@ impl Copied {
         let before = Before {
             sums: std::mem::take(&mut self.sums.0),
             damaged: self.sums.1,
+            dirty: self.dirty,
             disk: start,
             removed: rec.removed(),
         };
-        update_sums_before(
+        let saved = update_sums_before(
             root,
             &fresh,
             &known,
             std::mem::take(&mut self.ready),
             before,
             report,
-        )
+        );
+        if saved.is_ok() {
+            self.dirty = false;
+        }
+        saved
     }
 
     /// The files that are new this run (copies and `written`), and every file to give a sum.
@@ -1578,6 +1593,7 @@ fn copy_files(
     (root, unread): (&Path, usize),
     jobs: Vec<Job>,
     (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
+    dirty: bool,
     existed: &dyn Fn(&Path) -> bool,
     rec: &Recorder,
     seal: Option<&crypt::Key>,
@@ -1593,8 +1609,9 @@ fn copy_files(
             unread_note(unread)
         )
     })?;
-    // Written again, the file has no damaged lines left.
+    // Written again, the file has no damaged lines left and holds the latest changes.
     let damaged = damaged && !written;
+    let dirty = dirty && !written;
     // Bytes to copy for each tile (KINDS, then apps), so each tile shows its own progress.
     let apps_dir = root.at(&BackupRel::fixed("apps"));
     let tile = |j: &Job| {
@@ -1670,6 +1687,7 @@ fn copy_files(
         ready,
         arrived: pulled.arrived,
         sums: (sums, damaged),
+        dirty,
     };
     if let Some(why) = pulled.stop {
         let saved = copied.save_sums(root, &[], unread, report);
@@ -1881,12 +1899,12 @@ pub(crate) fn listed(text: &str) -> bool {
 fn personal_first(
     phone: &dyn Device,
     root: &Path,
-    (mut sums, damaged): (BTreeMap<BackupRel, String>, bool),
+    (mut sums, damaged, dirty): (BTreeMap<BackupRel, String>, bool, bool),
     disk: &Disk,
     rec: &Recorder,
     picked: ([bool; 4], bool),
     report: &dyn Fn(Msg),
-) -> Result<(Personal, BTreeMap<BackupRel, String>, usize), String> {
+) -> Result<(Personal, BTreeMap<BackupRel, String>, usize, bool), String> {
     let cannot = |e: std::io::Error| format!("Cannot write in {}: {e}", root.display());
     let changing: Vec<PathBuf> = sums
         .keys()
@@ -1900,6 +1918,7 @@ fn personal_first(
     if damaged && !wrote {
         write_sums(root, &sums).map_err(cannot)?;
     }
+    let dirty = dirty && !wrote && !damaged;
     let data = save_personal(phone, root, rec, picked, report);
     // Drops before `data`, so a helper in `data` sees a swap before it is dropped.
     let _refresh = crate::job::RefreshPhone(phone);
@@ -1912,6 +1931,7 @@ fn personal_first(
         ready: HashMap::new(),
         // Written again, the file has no damaged lines left.
         sums: (sums, false),
+        dirty,
     };
     step.give_back_sums(held, &data.written);
     if let Some(why) = data.stop {
@@ -1921,7 +1941,7 @@ fn personal_first(
     let (unread, sums) = step
         .save_sums_after(root, &data.written, &data.held, disk, rec, report)
         .map_err(cannot)?;
-    Ok((data, sums, unread))
+    Ok((data, sums, unread, step.dirty))
 }
 
 /// True for a file of `data/`, plain or sealed, that saving the picked `kinds` can write: the
@@ -2589,6 +2609,7 @@ mod tests {
             (root, 0),
             vec![sealed.clone(), plain.clone()],
             (BTreeMap::new(), false),
+            false,
             &|_| false,
             &rec,
             Some(&key),
@@ -3607,7 +3628,7 @@ mod tests {
                     let _ = personal_first(
                         &phone,
                         dir.path(),
-                        (sums.clone(), damaged),
+                        (sums.clone(), damaged, false),
                         disk,
                         rec,
                         ([true, false, false, false], false),
@@ -3651,6 +3672,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
 
         let note = copy.save_sums(dir.path(), &[], 0, &|_| {});
@@ -3675,6 +3697,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         assert_eq!(
             clean.save_sums(root, &[], 2, &|_| {}),
@@ -3705,6 +3728,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         let note = partly.save_sums(root, &[], 2, &|_| {});
         #[cfg(unix)]
@@ -3732,6 +3756,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), true),
+            dirty: false,
         };
         let mut problems = Vec::new();
         cancel.stop();
@@ -3773,6 +3798,7 @@ mod tests {
             errors: Vec::new(),
             ready: HashMap::new(),
             sums: (BTreeMap::new(), false),
+            dirty: false,
         };
         let mut problems = Vec::new();
         cancel.stop();
@@ -3828,6 +3854,7 @@ mod tests {
             (root, 0),
             jobs,
             (before.clone(), false),
+            false,
             &|_| true,
             &rec,
             None,
@@ -3874,6 +3901,7 @@ mod tests {
             (root, 2),
             jobs,
             (before, false),
+            false,
             &|_| true,
             &rec,
             None,
@@ -3921,6 +3949,7 @@ mod tests {
                     (root, 0),
                     jobs,
                     (before.clone(), false),
+                    false,
                     &|_| true,
                     &rec,
                     None,
@@ -3964,6 +3993,7 @@ mod tests {
             (root, 0),
             jobs,
             (before.clone(), false),
+            false,
             &existed,
             &rec,
             None,
@@ -3999,6 +4029,7 @@ mod tests {
             (root, 0),
             jobs,
             (before, false),
+            false,
             &|p: &Path| p.ends_with("a.txt"),
             &rec,
             None,
@@ -4926,6 +4957,39 @@ mod tests {
                 folders: [top.to_string()].into(),
                 ..Pick::default()
             }
+        }
+
+        /// Checklist step 224: a folder of 2,000 files is listed whole on every Android version,
+        /// including Android 6 whose `xargs` drops a batch boundary entry.
+        #[test]
+        #[ignore = "needs a phone or emulator: set PB_E2E_SERIAL"]
+        fn a_folder_of_two_thousand_files_is_listed_whole() {
+            let dir = Scratch::new("E2E-listing");
+            let tmp = tempfile::tempdir().unwrap();
+            let names: Vec<String> = (0..2000)
+                .map(|i| format!("IMG_20261219_{i:04}_long_enough_name.jpg"))
+                .collect();
+            let paths: Vec<String> = names.iter().map(|n| format!("{}/{n}", dir.0)).collect();
+            let refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+            for batch in crate::phone::batches("touch", &refs, crate::phone::LINE) {
+                shell_each(&serial(), "touch", batch);
+            }
+
+            let list = listing(&phone(), &dir.0, &|_| {}).expect("the listing finished");
+
+            assert!(list.complete, "{:?}", list);
+            assert_eq!(list.rows.len(), 2000);
+            assert!(list.broken_names.is_empty());
+
+            let s = adb_backup(&phone(), "E2E", tmp.path(), only("E2E-listing"), &quiet).unwrap();
+            assert!(s.errors.is_empty(), "{:?}", s.errors);
+            assert_eq!(s.copied, 2000);
+            let saved: BTreeSet<String> = fs::read_dir(s.root.join("files").join("E2E-listing"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            let want: BTreeSet<String> = names.into_iter().collect();
+            assert_eq!(saved, want);
         }
 
         /// Every file and folder under `dir`, at any depth.

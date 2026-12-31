@@ -11,7 +11,7 @@ use phone_backup::backup::{
     mtp_backup_answers, mtp_shows_no_storage, read_folders, read_sizes, sha256, update_sums,
     verify, write_sums,
 };
-use phone_backup::disk::{FAT32_MOST, is_staging, walk};
+use phone_backup::disk::{FAT32_MOST, ignores_case, is_staging, walk};
 use phone_backup::job::{Cancel, FolderQuestion, JobError, Msg};
 use phone_backup::library::{file_as_of, runs};
 use phone_backup::password::{Scope, forget, protect, set_password};
@@ -2943,6 +2943,194 @@ fn a_folder_renamed_only_in_capitals_leaves_nothing_gone_from_the_phone() {
     }
     let said = verify(&root, &quiet).unwrap();
     assert!(said.starts_with("All "), "{said}");
+}
+
+#[test]
+fn a_folder_renamed_only_in_capitals_verifies_and_restores_after_one_backup() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "first");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    phone.remove("/sdcard/DCIM/Camera/a.jpg");
+    phone.put("/sdcard/DCIM/camera/a.jpg", "first");
+    phone.put("/sdcard/DCIM/camera/b.jpg", "second");
+    phone.put("/sdcard/DCIM/camera/c:d.jpg", "colon");
+
+    back_up(&phone, dest.path());
+
+    let verified = verify(&root, &quiet);
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    assert!(
+        verified.as_deref().is_ok_and(|s| s.starts_with("All ")),
+        "{verified:?}"
+    );
+    assert_eq!(failed, 0, "{said}");
+    for (path, body) in [
+        ("/sdcard/DCIM/camera/a.jpg", "first"),
+        ("/sdcard/DCIM/camera/b.jpg", "second"),
+        ("/sdcard/DCIM/camera/c:d.jpg", "colon"),
+    ] {
+        assert_eq!(new.file(path).as_deref(), Some(body.as_bytes()), "{path}");
+    }
+
+    phone.put_at("/sdcard/DCIM/camera/b.jpg", "second, longer", TIME + 60);
+    phone.put_at("/sdcard/DCIM/camera/c:d.jpg", "colon, longer", TIME + 60);
+    back_up(&phone, dest.path());
+    let verified = verify(&root, &quiet);
+    let newer = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&newer, &root, None, None, false, &quiet).unwrap();
+    assert!(
+        verified.as_deref().is_ok_and(|s| s.starts_with("All ")),
+        "{verified:?}"
+    );
+    assert_eq!(failed, 0, "{said}");
+    for (path, body) in [
+        ("/sdcard/DCIM/camera/a.jpg", "first"),
+        ("/sdcard/DCIM/camera/b.jpg", "second, longer"),
+        ("/sdcard/DCIM/camera/c:d.jpg", "colon, longer"),
+    ] {
+        assert_eq!(newer.file(path).as_deref(), Some(body.as_bytes()), "{path}");
+    }
+}
+
+#[test]
+fn a_new_file_in_an_empty_folder_of_other_capitals_verifies_and_restores() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/Documents/keep.txt", "keep");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    fs::create_dir_all(root.join("files/DCIM/Camera")).unwrap();
+    phone.put("/sdcard/DCIM/camera/b.jpg", "second");
+
+    back_up(&phone, dest.path());
+
+    let verified = verify(&root, &quiet);
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    assert!(
+        verified.as_deref().is_ok_and(|s| s.starts_with("All ")),
+        "{verified:?}"
+    );
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/camera/b.jpg").as_deref(),
+        Some(&b"second"[..])
+    );
+    assert!(new.file("/sdcard/DCIM/Camera/b.jpg").is_none());
+
+    phone.put_at("/sdcard/DCIM/camera/b.jpg", "second, longer", TIME + 60);
+    phone.put("/sdcard/DCIM/camera/c:d.jpg", "colon");
+    back_up(&phone, dest.path());
+    let verified = verify(&root, &quiet);
+    assert!(
+        verified.as_deref().is_ok_and(|s| s.starts_with("All ")),
+        "{verified:?}"
+    );
+    let newer = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&newer, &root, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        newer.file("/sdcard/DCIM/camera/b.jpg").as_deref(),
+        Some(&b"second, longer"[..])
+    );
+    assert_eq!(
+        newer.file("/sdcard/DCIM/camera/c:d.jpg").as_deref(),
+        Some(&b"colon"[..])
+    );
+    assert!(newer.file("/sdcard/DCIM/Camera/c:d.jpg").is_none());
+}
+
+#[test]
+fn wrong_capital_checksums_and_renames_from_2_1_2_become_the_real_names() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "photo");
+    phone.put("/sdcard/DCIM/Camera/c:d.jpg", "colon");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+    if !ignores_case(&root) {
+        return;
+    }
+    let a = root.join("files/DCIM/Camera/a.jpg");
+    let c = root.join("files/DCIM/Camera/c_d.jpg");
+    fs::write(
+        root.join(CHECKSUMS),
+        format!(
+            "{}  files/DCIM/camera/a.jpg\n{}  files/DCIM/camera/c_d.jpg\n",
+            sha256(&a).unwrap(),
+            sha256(&c).unwrap()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("renamed.txt"),
+        "files/DCIM/camera/c_d.jpg\t/sdcard/DCIM/Camera/c:d.jpg\n",
+    )
+    .unwrap();
+
+    phone.put_at("/sdcard/DCIM/Camera/c:d.jpg", "colon edited", TIME + 60);
+    back_up(&phone, dest.path());
+
+    let verified = verify(&root, &quiet).unwrap();
+    assert_eq!(
+        verified,
+        "All 2 files match. Nothing has changed since they were backed up. The 1 file kept from older versions match too."
+    );
+    let sums = load_sums(&root).unwrap();
+    assert_eq!(
+        sums.keys().map(|k| k.as_str()).collect::<Vec<_>>(),
+        ["files/DCIM/Camera/a.jpg", "files/DCIM/Camera/c_d.jpg"]
+    );
+    let renamed = load_renamed(&root).unwrap();
+    assert_eq!(renamed.len(), 1, "{renamed:?}");
+    assert!(
+        renamed.contains_key("files/DCIM/Camera/c_d.jpg"),
+        "{renamed:?}"
+    );
+
+    let new = FakePhone::new();
+    let (said, failed) =
+        phone_backup::restore::restore_files(&new, &root, None, None, false, &quiet).unwrap();
+    assert_eq!(failed, 0, "{said}");
+    assert_eq!(
+        new.file("/sdcard/DCIM/Camera/a.jpg").as_deref(),
+        Some(&b"photo"[..])
+    );
+    assert_eq!(
+        new.file("/sdcard/DCIM/Camera/c:d.jpg").as_deref(),
+        Some(&b"colon edited"[..])
+    );
+}
+
+#[test]
+fn renaming_a_folder_back_to_its_original_capitals_reuses_the_saved_file() {
+    let phone = FakePhone::new();
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "first");
+    let dest = folder();
+    let root = back_up(&phone, dest.path());
+
+    phone.remove("/sdcard/DCIM/Camera/a.jpg");
+    phone.put("/sdcard/DCIM/camera/a.jpg", "first");
+    phone.put("/sdcard/DCIM/camera/b.jpg", "second");
+    back_up(&phone, dest.path());
+
+    phone.remove("/sdcard/DCIM/camera/a.jpg");
+    phone.remove("/sdcard/DCIM/camera/b.jpg");
+    phone.put("/sdcard/DCIM/Camera/a.jpg", "first");
+    phone.put("/sdcard/DCIM/Camera/b.jpg", "second");
+    back_up(&phone, dest.path());
+
+    let entries: Vec<String> = fs::read_dir(root.join("files/DCIM/Camera"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries.len(), 2, "{entries:?}");
+    let verified = verify(&root, &quiet).unwrap();
+    assert!(verified.starts_with("All 2 "), "{verified}");
 }
 
 // File transfer (MTP) mode, with the MTP library's own pretend phone (`common::FakeMtp`).

@@ -1643,9 +1643,9 @@ fn answer(s: &mut State, id: &str, line: &str) -> String {
     let w = words(line);
     let arg = |i: usize| w.get(i).map(String::as_str).unwrap_or("");
     let under = |root: &str| format!("{}/", root.trim_end_matches('/'));
-    if let Some(at) = line.find("-exec stat") {
-        // The listing, found by the `find` of its file-by-file way. It lists in batches
-        // instead when the phone's find and xargs pass its test; both print the same.
+    if let Some(at) = line.find("-print0 2>&3") {
+        // The listing, found by the `find` of its first way. It lists in batches or by NUL
+        // names instead when the phone's find and tools pass their tests; all print the same.
         let from = line[..at].rfind("find ").unwrap_or(0);
         let root = under(words(&line[from..]).get(1).map_or("", String::as_str));
         // Then the names with a line break, each ending in NUL.
