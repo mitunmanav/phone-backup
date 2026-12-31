@@ -8,7 +8,7 @@ use crate::job::Msg;
 use crate::store::StoredFile;
 use crate::words::{count, files};
 use crate::{restore, store};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
@@ -86,7 +86,7 @@ pub(crate) fn sort_photos(
     // backup is not exported as if it were whole. Sealed photos are checked by opening them.
     let sums = restore::backup_sums(root)?;
     let folded_sums = sums.as_ref().map(|s| FoldedMap::new(root, s));
-    let mut taken = HashSet::new();
+    let mut taken = HashMap::new();
     // Every photo is read never through a link or junction, even one swapped in after the
     // listing.
     let inside = Inside::new(root);
@@ -167,13 +167,14 @@ fn file_month(secs: i64) -> Option<(u16, u16)> {
 /// file there that is not this photo, moves on to the next name. Same size and time is not
 /// enough: the contents are compared too, so a different photo is never taken as exported.
 /// Only "not found" makes a name free: a name `look` cannot check is an error, so a file
-/// there is never written over.
+/// there is never written over. `taken` maps each folded path to the next suffix to try when
+/// that path is used as a base.
 fn target(
     dir: &Path,
     path: &Path,
     size: u64,
     time: Option<SystemTime>,
-    taken: &mut HashSet<String>,
+    taken: &mut HashMap<String, usize>,
     look: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
 ) -> io::Result<(PathBuf, bool)> {
     // A sealed photo is exported opened, under its own name.
@@ -181,6 +182,7 @@ fn target(
     let stem = plain.file_stem().unwrap_or_default().to_string_lossy();
     let ext = plain.extension().map(|e| e.to_string_lossy());
     let mut n: usize = 1;
+    let mut base: Option<String> = None;
     loop {
         let name = match (n, &ext) {
             (1, _) => plain
@@ -191,19 +193,26 @@ fn target(
             (_, Some(ext)) => format!("{stem} ({n}).{ext}"),
             (_, None) => format!("{stem} ({n})"),
         };
+        let cur = n;
         n = n.saturating_add(1);
         let target = dir.join(&name);
-        if !taken.insert(fold_case(&target.to_string_lossy())) {
-            continue;
-        }
-        match look(&target) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((target, false)),
-            Err(e) => {
-                return Err(io::Error::new(
-                    e.kind(),
-                    format!("cannot check {}: {e}", target.display()),
-                ));
+        let key = fold_case(&target.to_string_lossy());
+        let entry = match taken.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => {
+                if cur == 1 {
+                    n = *entry.get();
+                    base = Some(entry.key().clone());
+                }
+                continue;
             }
+            std::collections::hash_map::Entry::Vacant(entry) => entry,
+        };
+        let done = match look(&target) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((target, false)),
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("cannot check {}: {e}", target.display()),
+            )),
             Ok(m)
                 if m.is_file()
                     && m.len() == size
@@ -211,13 +220,20 @@ fn target(
                     && !same_file_id(path, &target)
                     && same_photo(path, &target) =>
             {
-                return Ok((target, true));
+                Ok((target, true))
             }
             // Someone else's file, or an older version of this photo: left as it is.
             Ok(_) => {
-                taken.remove(&fold_case(&target.to_string_lossy()));
+                // Keep this gap for later photos to try again.
+                base = None;
+                continue;
             }
+        };
+        entry.insert(2);
+        if let Some(base) = base {
+            taken.insert(base, n);
         }
+        return done;
     }
 }
 
@@ -757,6 +773,16 @@ mod tests {
         assert_eq!(fs::read_to_string(camera.join("a.jpg")).unwrap(), "one");
     }
 
+    /// Calls `target` for a one-byte photo with no time.
+    fn take<P: AsRef<Path>>(
+        dir: &Path,
+        source: P,
+        taken: &mut HashMap<String, usize>,
+        look: &dyn Fn(&Path) -> io::Result<fs::Metadata>,
+    ) -> io::Result<(PathBuf, bool)> {
+        target(dir, source.as_ref(), 1, None, taken, look)
+    }
+
     #[test]
     fn a_name_that_cannot_be_checked_is_not_taken_as_free() {
         let dir = tempfile::tempdir().unwrap();
@@ -764,18 +790,105 @@ mod tests {
             Err(io::Error::from(io::ErrorKind::PermissionDenied))
         };
 
-        let found = target(
-            dir.path(),
-            Path::new("a.jpg"),
-            3,
-            None,
-            &mut HashSet::new(),
-            &denied,
-        );
+        let found = take(dir.path(), "a.jpg", &mut HashMap::new(), &denied);
 
         let e = found.unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied);
         assert!(e.to_string().contains("a.jpg"), "{e}");
+    }
+
+    #[test]
+    fn a_file_on_disk_that_is_not_this_photo_is_retried_for_each_photo() {
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("other");
+        fs::write(&other, "not this photo").unwrap();
+        let mut taken = HashMap::new();
+        let looks = std::cell::RefCell::new(Vec::new());
+        let look = |p: &Path| -> io::Result<fs::Metadata> {
+            looks
+                .borrow_mut()
+                .push(p.file_name().unwrap().to_string_lossy().into_owned());
+            if p.ends_with("a.jpg") {
+                fs::metadata(&other)
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        };
+
+        let first = take(dir.path(), "files/DCIM/a.jpg", &mut taken, &look).unwrap();
+        let second = take(dir.path(), "files/DCIM/a.jpg", &mut taken, &look).unwrap();
+
+        assert_eq!(first, (dir.path().join("a (2).jpg"), false));
+        assert_eq!(second, (dir.path().join("a (3).jpg"), false));
+        assert_eq!(
+            *looks.borrow(),
+            ["a.jpg", "a (2).jpg", "a.jpg", "a (3).jpg"]
+        );
+    }
+
+    #[test]
+    fn a_natural_suffix_name_taken_by_another_photo_is_not_reused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = HashMap::new();
+        let free = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+
+        let one = take(dir.path(), "files/DCIM/a.jpg", &mut taken, &free).unwrap();
+        let two = take(dir.path(), "files/DCIM/a (2).jpg", &mut taken, &free).unwrap();
+        let again = take(dir.path(), "files/DCIM/a.jpg", &mut taken, &free).unwrap();
+
+        assert_eq!(one, (dir.path().join("a.jpg"), false));
+        assert_eq!(two, (dir.path().join("a (2).jpg"), false));
+        assert_eq!(again, (dir.path().join("a (3).jpg"), false));
+    }
+
+    #[test]
+    fn names_that_differ_only_in_case_keep_their_own_letters() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = HashMap::new();
+        let free = |_: &Path| Err(io::Error::from(io::ErrorKind::NotFound));
+
+        let first = take(dir.path(), "A.JPG", &mut taken, &free).unwrap();
+        let second = take(dir.path(), "a.jpg", &mut taken, &free).unwrap();
+
+        assert_eq!(first, (dir.path().join("A.JPG"), false));
+        assert_eq!(second, (dir.path().join("a (2).jpg"), false));
+    }
+
+    #[test]
+    fn a_name_whose_check_failed_stays_taken_for_later_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut taken = HashMap::new();
+        let look = |p: &Path| -> io::Result<fs::Metadata> {
+            if p.ends_with("a.jpg") {
+                Err(io::Error::from(io::ErrorKind::PermissionDenied))
+            } else {
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            }
+        };
+
+        let first = take(dir.path(), "a.jpg", &mut taken, &look);
+        let second = take(dir.path(), "a.jpg", &mut taken, &look).unwrap();
+
+        assert_eq!(first.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(second, (dir.path().join("a (2).jpg"), false));
+    }
+
+    #[test]
+    fn a_name_already_holding_the_same_photo_stays_taken_for_later_photos() {
+        let dir = tempfile::tempdir().unwrap();
+        let src = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("a.jpg"), "a").unwrap();
+        fs::write(src.path().join("a.jpg"), "a").unwrap();
+        let mut taken = HashMap::new();
+        let look = |p: &Path| fs::symlink_metadata(p);
+        let source = src.path().join("a.jpg");
+
+        let first = take(dir.path(), &source, &mut taken, &look).unwrap();
+        fs::write(&source, "b").unwrap();
+        let second = take(dir.path(), &source, &mut taken, &look).unwrap();
+
+        assert_eq!(first, (dir.path().join("a.jpg"), true));
+        assert_eq!(second, (dir.path().join("a (2).jpg"), false));
     }
 
     #[test]
@@ -1101,6 +1214,55 @@ mod tests {
         let whole = exif("2019:05:01 10:00:00");
         for end in 0..whole.len() - 1 {
             let _ = exif_month(&whole[..end]);
+        }
+    }
+
+    /// Timing runs: `cargo speed`.
+    mod speed {
+        use super::*;
+        use std::cell::Cell;
+        use std::time::Instant;
+
+        fn timed(dir: &Path, sources: &[String]) -> (Duration, usize) {
+            let mut taken = HashMap::new();
+            let looks = Cell::new(0);
+            let look = |_: &Path| -> io::Result<fs::Metadata> {
+                looks.set(looks.get() + 1);
+                Err(io::Error::from(io::ErrorKind::NotFound))
+            };
+            let started = Instant::now();
+            for name in sources {
+                target(dir, Path::new(name), 3, None, &mut taken, &look).unwrap();
+            }
+            (started.elapsed(), looks.get())
+        }
+
+        /// 50,000 photos with 500 basenames repeated across 100 folders in one month, against
+        /// the same number of calls with a different basename each time.
+        #[test]
+        #[ignore = "timing run"]
+        fn repeated_names_in_one_month() {
+            let dir = tempfile::tempdir().unwrap();
+            let month = dir.path().join("2026/01");
+            fs::create_dir_all(&month).unwrap();
+            let repeated: Vec<String> = (0..100)
+                .flat_map(|folder| {
+                    (0..500).map(move |name| format!("files/DCIM/{folder}/IMG_{name:03}.jpg"))
+                })
+                .collect();
+            let unique: Vec<String> = (0..50_000)
+                .map(|name| format!("files/DCIM/IMG_{name:05}.jpg"))
+                .collect();
+
+            let (repeated_time, repeated_looks) = timed(&month, &repeated);
+            let (unique_time, unique_looks) = timed(&month, &unique);
+
+            assert_eq!(repeated.len(), 50_000);
+            assert_eq!(repeated_looks, 50_000);
+            assert_eq!(unique_looks, 50_000);
+            println!(
+                "photos: 50,000 repeated names in {repeated_time:?}; unique control in {unique_time:?}"
+            );
         }
     }
 }
