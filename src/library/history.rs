@@ -861,6 +861,13 @@ fn existing(path: &Path) -> std::io::Result<Option<fs::Metadata>> {
     }
 }
 
+/// Changes a run announced ahead in its log, so it logs each only once.
+#[derive(Default)]
+struct Logged {
+    new: HashSet<BackupRel>,
+    replaced: HashSet<BackupRel>,
+}
+
 /// Records one run while it happens. Each copy kept and each file added goes into the run's
 /// log on the drive as it happens, and `run.json` is saved once, when the run ends, so a
 /// stopped, failed, crashed or powered-off run still lists the copies it moved aside and the
@@ -884,9 +891,8 @@ pub struct Recorder {
     failed: RefCell<Option<String>>,
     /// The last save is done.
     ended: Cell<bool>,
-    /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`]:
-    /// (true for a kept copy, false for a new file; its path inside the backup).
-    logged: RefCell<HashSet<(bool, BackupRel)>>,
+    /// Changes whose log line is already on the drive, announced ahead with [`Recorder::expect`].
+    logged: RefCell<Logged>,
     /// The paths of `run.replaced`, kept beside it so asking whether this run kept a copy of a
     /// file does not search the whole list.
     kept: RefCell<HashSet<BackupRel>>,
@@ -983,7 +989,7 @@ impl Recorder {
             log_failed: Cell::new(false),
             failed: RefCell::new(None),
             ended: Cell::new(false),
-            logged: RefCell::new(HashSet::new()),
+            logged: RefCell::new(Logged::default()),
             kept: RefCell::new(HashSet::new()),
             removed: RefCell::new(HashSet::new()),
         })
@@ -1185,7 +1191,7 @@ impl Recorder {
     /// next moment. A logged copy that was never made is not listed. One announced ahead is
     /// on the drive already.
     fn log_replaced(&self, kept: &Replaced) {
-        if !self.logged.borrow().contains(&(true, kept.path.clone())) {
+        if !self.logged.borrow().replaced.contains(&kept.path) {
             self.log_all(&[replaced_line(kept)]);
         }
     }
@@ -1198,11 +1204,12 @@ impl Recorder {
     /// version before this run never had it.
     pub(crate) fn expect(&self, files: &[(&Path, u64, bool)]) {
         let mut lines = Vec::new();
-        let mut keys = Vec::new();
+        let mut new_keys = Vec::new();
+        let mut replaced_keys = Vec::new();
         for (path, size, new) in files {
             if *new && let Some(key) = backup_rel(&self.root, path) {
                 lines.push(added_line(&key, *size));
-                keys.push((false, key));
+                new_keys.push(key);
             }
             let plain = plain_path(path);
             let olds = std::iter::once(*path).chain((plain != *path).then_some(plain.as_path()));
@@ -1223,11 +1230,13 @@ impl Recorder {
                     size: meta.len(),
                 };
                 lines.push(replaced_line(&kept));
-                keys.push((true, key));
+                replaced_keys.push(key);
             }
         }
         if !lines.is_empty() && self.log_all(&lines) {
-            self.logged.borrow_mut().extend(keys);
+            let mut logged = self.logged.borrow_mut();
+            logged.new.extend(new_keys);
+            logged.replaced.extend(replaced_keys);
         }
     }
 
@@ -1243,7 +1252,7 @@ impl Recorder {
         let Some(path) = backup_rel(&self.root, path) else {
             return;
         };
-        if !self.logged.borrow().contains(&(false, path.clone())) {
+        if !self.logged.borrow().new.contains(&path) {
             self.log_all(&[added_line(&path, size)]);
         }
         self.run.borrow_mut().added.push((path, size));
@@ -1277,7 +1286,7 @@ impl Recorder {
     /// Appends `lines` to the run's log, written in one go and synced to the drive once before
     /// the backup goes on, so a power cut right after still finds them. False when they could
     /// not be.
-    fn log_all(&self, lines: &[serde_json::Value]) -> bool {
+    fn log_all(&self, lines: &[String]) -> bool {
         let mut log = self.log.borrow_mut();
         let fresh = log.is_none();
         let written = (|| {
@@ -1293,18 +1302,26 @@ impl Recorder {
             let Some(file) = log.as_mut() else {
                 return Ok(());
             };
-            let mut text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            let size = lines
+                .iter()
+                .map(|l| l.len().saturating_add(1))
+                .sum::<usize>();
+            let mut text = String::with_capacity(size.saturating_add(64));
             // The run's place and start lead its log, so a run stopped by a crash before its
             // record was saved still sorts where it ran.
             if fresh {
                 let run = self.run.borrow();
-                text.insert_str(
-                    0,
-                    &format!(
-                        "{}\n",
-                        serde_json::json!({"seq": run.seq, "when": run.when, "how": run.how})
-                    ),
-                );
+                text.push_str("{\"how\":");
+                push_json_string(&mut text, &run.how);
+                text.push_str(",\"seq\":");
+                text.push_str(&run.seq.to_string());
+                text.push_str(",\"when\":");
+                text.push_str(&run.when.to_string());
+                text.push_str("}\n");
+            }
+            for line in lines {
+                text.push_str(line);
+                text.push('\n');
             }
             append_synced(file, &text)
         })();
@@ -1432,16 +1449,50 @@ fn gone_from_with(
         .collect()
 }
 
+/// `s` written as a JSON string into `out`.
+fn push_json_string(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// The log line of a copy kept in history.
-fn replaced_line(kept: &Replaced) -> serde_json::Value {
-    serde_json::json!({
-        "replaced": { "path": kept.path.as_str(), "size": kept.size, "sha256": kept.sum }
-    })
+fn replaced_line(kept: &Replaced) -> String {
+    let mut out = String::with_capacity(kept.path.len().saturating_add(64));
+    out.push_str("{\"replaced\":{\"path\":");
+    push_json_string(&mut out, kept.path.as_str());
+    out.push_str(",\"sha256\":");
+    match &kept.sum {
+        Some(sum) => push_json_string(&mut out, sum),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"size\":");
+    out.push_str(&kept.size.to_string());
+    out.push_str("}}");
+    out
 }
 
 /// The log line of a file new in the backup.
-fn added_line(path: &BackupRel, size: u64) -> serde_json::Value {
-    serde_json::json!({ "added": { "path": path.as_str(), "size": size } })
+fn added_line(path: &BackupRel, size: u64) -> String {
+    let mut out = String::with_capacity(path.len().saturating_add(48));
+    out.push_str("{\"added\":{\"path\":");
+    push_json_string(&mut out, path.as_str());
+    out.push_str(",\"size\":");
+    out.push_str(&size.to_string());
+    out.push_str("}}");
+    out
 }
 
 /// The local date and time as a folder name: "2026-11-10_143205".
@@ -2138,6 +2189,48 @@ mod tests {
         std::mem::forget(rec);
 
         assert_eq!(file_as_of(root, Some("r1"), "files/new.txt"), Ok(None));
+    }
+
+    #[test]
+    fn log_lines_are_the_same_json_as_before() {
+        let path = BackupRel::fixed("files/a.jpg");
+        assert_eq!(
+            added_line(&path, 3),
+            r#"{"added":{"path":"files/a.jpg","size":3}}"#
+        );
+        assert_eq!(
+            replaced_line(&Replaced {
+                path: path.clone(),
+                size: 3,
+                sum: Some("ab".into()),
+            }),
+            r#"{"replaced":{"path":"files/a.jpg","sha256":"ab","size":3}}"#
+        );
+        assert_eq!(
+            replaced_line(&Replaced {
+                path,
+                size: 3,
+                sum: None,
+            }),
+            r#"{"replaced":{"path":"files/a.jpg","sha256":null,"size":3}}"#
+        );
+        let mut escaped = String::new();
+        push_json_string(&mut escaped, "a\"b\\c\nd");
+        assert_eq!(escaped, r#""a\"b\\c\nd""#);
+    }
+
+    #[test]
+    fn expect_logs_replacement_for_a_file_that_appeared_even_when_marked_new() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        let appeared = root.join("files/a.txt");
+        let rec = Recorder::named(root, "r2", 2);
+
+        rec.expect(&[(&appeared, 3, true)]);
+
+        let log = fs::read_to_string(root.join("history/r2/run.log")).unwrap();
+        assert!(log.contains(r#""replaced":{"path":"files/a.txt""#), "{log}");
     }
 
     #[test]
