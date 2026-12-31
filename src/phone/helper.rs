@@ -1283,7 +1283,7 @@ pub(crate) fn text_rows_equal(items: &[Value], keys: &[&str], text: &str) -> boo
         let Some((number, after)) = after.split_at_checked(digits) else {
             return false;
         };
-        if number.parse::<usize>() != Ok(n) {
+        if (number.len() > 1 && number.starts_with('0')) || number.parse::<usize>() != Ok(n) {
             return false;
         }
         let Some(after) = after.strip_prefix(' ') else {
@@ -2232,6 +2232,16 @@ mod tests {
             &values,
             &keys,
             &text.replace('\n', "\r\n")
+        ));
+        assert!(!text_rows_equal(
+            &values,
+            &keys,
+            &text.replacen("Row: 0 ", "Row: 00 ", 1)
+        ));
+        assert!(!text_rows_equal(
+            &values,
+            &keys,
+            &text.replacen("Row: 1 ", "Row: 01 ", 1)
         ));
     }
 
