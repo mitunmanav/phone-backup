@@ -3,7 +3,9 @@ package org.phonebackup.companion
 import android.database.Cursor
 import java.lang.reflect.Proxy
 import org.json.JSONObject
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Test
 
 class RowsTest {
@@ -28,6 +30,8 @@ class RowsTest {
                 "moveToNext" -> (++at < rows.size)
                 "getType" -> rows[at][args[0] as Int].type
                 "getString" -> rows[at][args[0] as Int].text
+                "getLong" -> rows[at][args[0] as Int].text?.toLong() ?: 0L
+                "isNull" -> rows[at][args[0] as Int].text == null
                 "getBlob" -> rows[at][args[0] as Int].bytes
                 "close" -> null
                 else -> throw UnsupportedOperationException(method.name)
@@ -134,5 +138,51 @@ class RowsTest {
         assertEquals("Book club", withGroupTitle(member, groups).optString(GROUP_TITLE))
         assertEquals(false, withGroupTitle(unknown, groups).has(GROUP_TITLE))
         assertEquals(false, withGroupTitle(phone, groups).has(GROUP_TITLE))
+    }
+
+    /** The stretches of dates for texts of these dates, null for one without a date. */
+    private fun pages(size: Int, vararg dates: Long?) =
+        datePages(Rows(listOf("date"), dates.map { listOf(it?.let(::number) ?: empty) }).cursor, size)
+
+    private fun textOf(date: Long?) = JSONObject().apply { if (date != null) put("date", date.toString()) }
+
+    @Test
+    fun everyTextIsInOneStretchOfDatesAndTextsOfOneMomentStayTogether() {
+        val dates = arrayOf<Long?>(90, 80, 80, 80, 70, 60, 60, 50, null, null)
+
+        val pages = pages(2, *dates)
+
+        assertEquals(listOf("date>=?", "date>=? AND date<?", "(date<? OR date IS NULL)"), pages.map { it.where })
+        assertArrayEquals(arrayOf("80"), pages[0].args)
+        assertArrayEquals(arrayOf("60", "80"), pages[1].args)
+        assertArrayEquals(arrayOf("60"), pages[2].args)
+        // Also texts that came, or were dated, after the dates were read.
+        for (date in dates.toList() + listOf(95L, 75L, 1L)) {
+            assertEquals("$date", 1, pages.count { it.holds(textOf(date)) })
+        }
+    }
+
+    @Test
+    fun aShortListIsAskedForAtOnce() {
+        for (few in listOf(pages(3), pages(3, 90, 80), pages(3, 90, 80, 70), pages(3, 90, 90, 90, 90, 90))) {
+            assertNull(few.single().where)
+            assertNull(few.single().args)
+            assertEquals(true, few.single().holds(textOf(5)))
+            assertEquals(true, few.single().holds(textOf(null)))
+        }
+    }
+
+    @Test
+    fun aPhoneThatDoesNotGiveTheNewestFirstIsAskedForEveryTextAtOnce() {
+        val pages = pages(2, 50, 60, 70, 80, 90)
+
+        assertNull(pages.single().where)
+    }
+
+    @Test
+    fun aPhoneWithADateThatIsNoWholeNumberIsAskedForEveryTextAtOnce() {
+        val dates = listOf(number(90), number(80), text("7.5e1"), number(70)).map { listOf(it) }
+
+        assertNull(datePages(Rows(listOf("date"), dates).cursor, 2).single().where)
     }
 }

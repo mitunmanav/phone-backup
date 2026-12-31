@@ -294,9 +294,24 @@ class BridgeService : Service() {
         emptyMap()
     }
 
-    /** Texts with the SIM each was on; a phone whose provider lacks that column is listed without it. */
+    /**
+     * Texts with the SIM each was on; a phone whose provider lacks that column is listed without
+     * it. Asked for a stretch of dates at a time (see [datePages]); a phone that will not give the
+     * dates alone is asked for all at once.
+     */
     private fun listSms(each: (JSONObject) -> Unit) {
-        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row -> rows(Telephony.Sms.CONTENT_URI, columns, each = row) }, each)
+        val pages = try {
+            rowsOf(Telephony.Sms.CONTENT_URI, arrayOf("date")).use { datePages(it) }
+        } catch (_: Exception) {
+            listOf(DatePage())
+        }
+        listedRows(SMS_LIST_FIELDS, SMS_FIELDS, { columns, row ->
+            for (page in pages) {
+                rowsOf(Telephony.Sms.CONTENT_URI, columns, page.where, page.args).use { rows ->
+                    eachRow(rows) { if (page.holds(it)) row(it) }
+                }
+            }
+        }, each)
     }
 
     /** Every event's reminders, by the event's id; none when the phone will not tell. */
@@ -341,11 +356,12 @@ class BridgeService : Service() {
     }
 
     /**
-     * The rows at `uri`. A provider that gives no rows at all (one that is missing or disabled)
-     * throws, so the request fails with `query_failed` and is never read as "nothing there".
+     * The rows at `uri`, or those `where` fits. A provider that gives no rows at all (one that is
+     * missing or disabled) throws, so the request fails with `query_failed` and is never read as
+     * "nothing there".
      */
-    private fun rowsOf(uri: Uri, columns: Array<String>): Cursor =
-        contentResolver.query(uri, columns, null, null, null)
+    private fun rowsOf(uri: Uri, columns: Array<String>, where: String? = null, args: Array<String>? = null): Cursor =
+        contentResolver.query(uri, columns, where, args, null)
             ?: throw IllegalStateException("no answer from $uri")
 
     /** The text `columns` of every row at `uri`, as a list of objects. */
