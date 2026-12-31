@@ -344,8 +344,8 @@ async fn backup_mtp(
     let mut journals = Journals::open(&root)
         .map_err(|e| cannot(&format!("{RENAMED_JOURNAL} or {CARD_NAMES_JOURNAL}"), e))?;
     let exact = keeps_phone_times(&root);
-    let mut rec =
-        Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
+    let mut rec = Recorder::start_with_sums(&root, "MTP", sums.clone())
+        .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     // The one walk of the backup also removes the copies other runs left half written.
     let (disk, left) = Disk::read_and_clean(&root, &|n| report(Msg::Status(checked_here(n))));
     let stale = stale_staging_note(&left);

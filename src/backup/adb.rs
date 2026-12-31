@@ -804,7 +804,7 @@ pub fn adb_backup_prepared(
     remove_stale_pulling(&root);
     // Copies this run replaces go to history/<run>; dropped on any early return, it still
     // saves what it moved.
-    let mut rec = Recorder::start(&root, "USB or Wi-Fi")
+    let mut rec = Recorder::start_with_sums(&root, "USB or Wi-Fi", sums_before.clone())
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     let mut notes = Vec::new();
     if unmarked && BackupRel::new(&name).is_none_or(|own| root != dest.at(&own)) {
