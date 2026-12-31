@@ -2036,11 +2036,7 @@ fn save_personal(
             }
         }
         let keys = helper::kind_of(file).map_or(&[][..], |(_, keys)| keys);
-        let fuller = helper::fuller(
-            old.clone(),
-            keys,
-            helper.as_ref().and_then(|h| h.read(file)),
-        );
+        let fuller = helper::fuller(&old, keys, helper.as_ref().and_then(|h| h.read(file)));
         let (text, json) = (fuller.text, fuller.json);
         // A cut-off answer still starts with "Row:" and would replace the last full copy.
         if let Some(e) = phone.interrupted() {

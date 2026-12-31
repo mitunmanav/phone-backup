@@ -4,7 +4,7 @@
 use super::text::{EVENT_KEYS, records, rows};
 use super::time::{utc_date, utc_stamp};
 use super::zone;
-use crate::phone::helper::text_rows;
+use crate::phone::helper::{text_rows, text_rows_equal};
 use chrono::{Datelike, NaiveDate, NaiveDateTime};
 use chrono_tz::Tz;
 use serde_json::Value;
@@ -55,7 +55,9 @@ fn items(json: &str, text: &str) -> Option<Vec<Value>> {
     serde_json::from_str::<Vec<Value>>(json)
         .ok()
         .filter(|items| {
-            records(&text_rows(items, &EVENT_KEYS), &EVENT_KEYS) == records(text, &EVENT_KEYS)
+            text_rows_equal(items, &EVENT_KEYS, text)
+                || records(&text_rows(items, &EVENT_KEYS), &EVENT_KEYS)
+                    == records(text, &EVENT_KEYS)
         })
 }
 

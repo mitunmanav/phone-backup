@@ -76,18 +76,18 @@ pub(super) fn saved_items_inside(
     // the text of a run that wrote a JSON is that JSON's own rows.
     let mut json_unused = false;
     let mut items = |keys: &[&str]| -> Vec<Value> {
-        let text_rows_now = records(&text, keys);
         let json_name = data_file(kind).replace(".txt", ".json");
         let json = read(&json_name);
         if let Some(Some(json)) = &json
             && let Ok(items) = serde_json::from_str::<Vec<Value>>(json)
-            && records(&text_rows(&items, keys), keys) == text_rows_now
+            && (crate::phone::helper::text_rows_equal(&items, keys, &text)
+                || records(&text_rows(&items, keys), keys) == records(&text, keys))
         {
             return items;
         }
         // Unreadable, damaged or stale: the user hears that details may be missing.
         json_unused = json != Some(None);
-        text_rows_now
+        records(&text, keys)
             .into_iter()
             .map(|row| {
                 let fields = keys.iter().zip(row).filter(|(_, v)| !v.is_empty());

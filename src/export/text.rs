@@ -31,7 +31,11 @@ fn parts_split(text: &str) -> Option<(&str, &str)> {
 
 pub(crate) fn mms_tables(text: &str) -> Option<MmsTables> {
     // adb on Windows ends each line with \r\n.
-    let text = text.replace("\r\n", "\n");
+    let text = if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(text)
+    };
     let (list, rest) = parts_split(&text)?;
     let (parts, addresses) = rest.rsplit_once("\nAddresses:\n")?;
     let mut part_rows = rows(parts.trim_end(), &["_id", "mid", "ct", "cl", "text"]);
@@ -205,6 +209,9 @@ pub(crate) fn records(text: &str, keys: &[&str]) -> Vec<Vec<String>> {
     // A selected row is put together once, only now that it is known to hold every key.
     let record = |start: usize, end: usize| {
         let head = lines.get(start).copied().and_then(row_head)?;
+        if end == start.saturating_add(1) {
+            return values(head, keys, &delimiters, last_delimiter.as_deref());
+        }
         let more = lines.get(start.saturating_add(1)..end).unwrap_or_default();
         let text = std::iter::once(head)
             .chain(more.iter().copied())
@@ -254,20 +261,29 @@ fn values(
         rest = r;
         tail = Some(t);
     }
-    let mut values = Vec::new();
+    let mut values = Vec::with_capacity(
+        delimiters
+            .len()
+            .saturating_add(1)
+            .saturating_add(usize::from(tail.is_some())),
+    );
+    let own = |v: &str| {
+        if v == "NULL" {
+            String::new()
+        } else {
+            v.to_string()
+        }
+    };
     for delimiter in delimiters {
         let (value, next) = rest.split_once(delimiter.as_str())?;
-        values.push(value);
+        values.push(own(value));
         rest = next;
     }
-    values.push(rest);
-    values.extend(tail);
-    Some(
-        values
-            .into_iter()
-            .map(|v| if v == "NULL" { "" } else { v }.to_string())
-            .collect(),
-    )
+    values.push(own(rest));
+    if let Some(tail) = tail {
+        values.push(own(tail));
+    }
+    Some(values)
 }
 
 /// Output of several `content query` runs one after another, split into one text per run. Each
