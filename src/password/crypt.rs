@@ -167,12 +167,16 @@ fn derive_password(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Resul
     Ok(Key(out))
 }
 
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+type DerivedKey = (String, Vec<u8>, u32, u32, u32);
+
+#[cfg(any(test, feature = "cheap-test-passwords"))]
+type DerivedCache = std::collections::HashMap<DerivedKey, Key>;
+
 /// Full-cost derivations kept for the test run, so repeated old-backup fixtures derive once.
 /// Cheap test settings skip this: they cost less than the lock.
 #[cfg(any(test, feature = "cheap-test-passwords"))]
-static DERIVED: std::sync::Mutex<
-    Option<std::collections::HashMap<(String, Vec<u8>, u32, u32, u32), Key>>,
-> = std::sync::Mutex::new(None);
+static DERIVED: std::sync::Mutex<Option<DerivedCache>> = std::sync::Mutex::new(None);
 
 #[cfg(any(test, feature = "cheap-test-passwords"))]
 fn memoized(password: &str, salt: &[u8], m: u32, t: u32, p: u32) -> Result<Key, String> {
