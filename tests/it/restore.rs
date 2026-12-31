@@ -1492,6 +1492,43 @@ fn stop_during_the_last_app_install_says_stopped_not_refused() {
     );
 }
 
+/// A locked installer is opened into a copy just before its install: Stop meanwhile installs
+/// nothing more, and the app is not called damaged.
+#[test]
+fn stop_while_a_locked_installer_is_opened_says_stopped_and_does_not_install_it() {
+    let dest = folder();
+    let old = FakePhone::new();
+    old.add_app("com.first", &[("base.apk", "first")]);
+    old.add_app("com.second", &[("base.apk", "second")]);
+    let pick = Pick {
+        files: false,
+        data: false,
+        ..Pick::default()
+    };
+    let root = adb_backup(&old, "Pixel", dest.path(), pick, &quiet)
+        .unwrap()
+        .root;
+    set_password(&root, "pw", Scope::All).unwrap();
+    protect(&root, &quiet).unwrap();
+    let new = FakePhone::new();
+    let cancel = Cancel::new();
+    let _job = cancel.enter();
+    let stop_at_the_last = |m: Msg| {
+        if matches!(m, Msg::Status(s) if s.starts_with("Installing app 2 of 2")) {
+            cancel.stop();
+        }
+    };
+
+    let said = restore_apps(&new, &root, None, false, &stop_at_the_last);
+
+    forget(&root);
+    assert_eq!(
+        said.unwrap_err(),
+        "You stopped the restore. Apps installed so far stay on the phone."
+    );
+    assert_eq!(new.installed_bytes(), [[b"first".to_vec()]]);
+}
+
 #[test]
 fn stop_before_the_saved_apps_are_checked_ends_the_restore_and_its_check() {
     let dest = folder();
@@ -3352,6 +3389,40 @@ fn a_protected_restore_deletes_each_batchs_opened_copies_before_the_next() {
     assert_eq!(new.paths(), old.paths());
     assert_eq!(new.files_pushed_from_disk(), 6);
     assert_eq!(new.earlier_pushes_left(), [0, 0, 0]);
+}
+
+/// Without the direct way, locked files are opened into copies, and files not checked before are
+/// hashed, before their push: Stop meanwhile sends none of them.
+#[test]
+fn stop_while_files_are_made_ready_for_a_push_sends_none_of_them() {
+    for locked in [false, true] {
+        let dest = folder();
+        let (_, root) = backed_up(dest.path());
+        if locked {
+            set_password(&root, "pw", Scope::All).unwrap();
+            protect(&root, &quiet).unwrap();
+        }
+        let new = FakePhone::new();
+        new.push_only();
+        let cancel = Cancel::new();
+        let _job = cancel.enter();
+        new.before_sending(move || cancel.stop());
+        let pick = Pick {
+            check_before_restore: false,
+            ..files_only()
+        };
+
+        let said = restore_version(&new, "Pixel", &root, pick, None, None, false, &quiet);
+
+        forget(&root);
+        assert_eq!(
+            said.unwrap_err(),
+            "You stopped the restore. 0 files were copied back and stay on the phone.",
+            "locked: {locked}"
+        );
+        assert_eq!(new.pushed(), Vec::<String>::new(), "locked: {locked}");
+        assert_eq!(new.paths(), Vec::<String>::new(), "locked: {locked}");
+    }
 }
 
 /// A protected backup of 150 files in 2 folders, the phone it was made from, and the folder.
