@@ -89,13 +89,13 @@ check. `check_list` in `src/password/lists.rs` is the example.
 ## Branches and releases
 
 - `main` holds only released code, each release tagged `vX.Y.Z`. A merge to `main` that changes the app publishes it.
-- Work for the next version goes on one branch, `dev/X.Y.Z`: `dev/2.2.0` now. At release it merges to `main` and is deleted.
-- Cloud work lands on a temporary `claude/...` branch. The owner moves the `dev` branch onto it, then deletes it.
-- Dependabot opens its pull requests from `dependabot/...` branches against the `dev` branch, one grouped request per kind of dependency. Its commits may change only dependency versions; anything else is redone as the owner's commit.
+- Work for the next version goes on one permanent branch, `development` (older versioned `dev/X.Y.Z` branches are also accepted). At release it merges to `main` and stays open for the next version.
+- Feature and cloud work lands on a temporary `claude/...` branch. The owner merges it into `development`, then deletes it.
+- Dependabot opens its pull requests from `dependabot/...` branches against `development`, one grouped request per kind of dependency. Its commits may change only dependency versions; anything else is redone as the owner's commit.
 - Any other branch name fails `Check the branch name`.
 - Work is planned each week and released every two weeks: whatever is finished and green ships, library updates with it. A patch release in between is only for a security fix that affects users.
-- At each release: merge the `dev` branch into `main`, check that Release published it, start the next `dev` branch from `main`, point every `target-branch` in `.github/dependabot.yml` at it, and delete the old one.
-- Dependabot security updates open against `main`. Change the pull request's base to the `dev` branch, unless it is that security patch release.
+- At each release: merge `development` into `main`, check that Release published it, and sync `development` with `main` for the next version.
+- Dependabot security updates open against `main`. Change the pull request's base to `development`, unless it is that security patch release.
 
 ## Pull requests
 
@@ -103,5 +103,5 @@ check. `check_list` in `src/password/lists.rs` is the example.
 - Include tests for changed backup, restore, parsing, or device-detection behavior.
 - Describe any manual checks, including Windows version and phone connection mode when relevant.
 - Call out changes that could affect existing backups or restore behavior.
-- Version numbers: every release raises `version` in `Cargo.toml` (and `Cargo.lock`, by running `cargo build`), on the `dev/X.Y.Z` branch, to the X.Y.Z it is named for: the next patch (2.1.0 to 2.1.1) when it holds only fixes, the next minor (2.2.0) with a feature, the next major (3.0.0) for a big change. Release refuses a version that is already out, so pull requests to the `dev` branch leave it as it is.
+- Version numbers: every release raises `version` in `Cargo.toml` (and `Cargo.lock`, by running `cargo build`), on `development`, to the next patch (2.1.0 to 2.1.1) when it holds only fixes, the next minor (2.2.0) with a feature, the next major (3.0.0) for a big change. Release refuses a version that is already out, so pull requests to `development` leave it as it is.
 - Do not include real phone backups, contacts, messages, serial numbers, or unredacted logs in issues or pull requests.

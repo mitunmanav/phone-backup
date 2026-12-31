@@ -1,13 +1,12 @@
 version: 2
-# Updates go to the work branch, not main, and ship with the next release: a merge to main
-# publishes the app. At each release, point every target-branch below at the next work branch
-# (Branches and releases in CONTRIBUTING.md). Until that branch exists, Dependabot opens nothing.
-# Each entry opens one grouped pull request at a time, not one per dependency. Security updates
-# are not grouped, and GitHub opens them against main.
+# Updates go to the permanent development branch, not main, and ship with the next release: a merge
+# to main publishes the app (Branches and releases in CONTRIBUTING.md). Each entry opens one grouped
+# pull request at a time, not one per dependency. Security updates are not grouped, and GitHub opens
+# them against main.
 updates:
   - package-ecosystem: cargo
     directory: "/"
-    target-branch: "dev/2.2.0"
+    target-branch: "development"
     schedule:
       interval: weekly
     groups:
@@ -17,7 +16,7 @@ updates:
 
   - package-ecosystem: github-actions
     directory: "/"
-    target-branch: "dev/2.2.0"
+    target-branch: "development"
     schedule:
       interval: weekly
     groups:
@@ -30,7 +29,7 @@ updates:
   # a layout check holds fuzz/Cargo.lock to.
   - package-ecosystem: cargo
     directory: "/fuzz"
-    target-branch: "dev/2.2.0"
+    target-branch: "development"
     schedule:
       interval: monthly
     allow:
@@ -42,7 +41,7 @@ updates:
 
   - package-ecosystem: npm
     directory: "/.github/site"
-    target-branch: "dev/2.2.0"
+    target-branch: "development"
     schedule:
       interval: monthly
     groups:
@@ -53,7 +52,7 @@ updates:
   # The phone helper does ship, inside the app: weekly, like the app's own crates.
   - package-ecosystem: gradle
     directory: "/companion"
-    target-branch: "dev/2.2.0"
+    target-branch: "development"
     schedule:
       interval: weekly
     groups:

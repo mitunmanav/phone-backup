@@ -2195,6 +2195,7 @@ fn allowed_branch(name: &str) -> bool {
         }
     };
     name == "main"
+        || name == "development"
         || name.strip_prefix("dev/").is_some_and(numbers)
         || name.strip_prefix("claude/").is_some_and(|r| !r.is_empty())
         || name
@@ -2233,7 +2234,7 @@ fn the_plans_name_only_branches_the_branch_check_allows() {
         for branch in plan_branches(&fs::read_to_string(&path).unwrap()) {
             assert!(
                 allowed_branch(&branch),
-                "docs/plans/{name} names the branch `{branch}`, which `Check the branch name` refuses. Work goes on `dev/X.Y.Z` or a `claude/...` branch (CONTRIBUTING.md, Branches and releases)."
+                "docs/plans/{name} names the branch `{branch}`, which `Check the branch name` refuses. Work goes on `development`, `dev/X.Y.Z`, or a `claude/...` branch (CONTRIBUTING.md, Branches and releases)."
             );
         }
     }

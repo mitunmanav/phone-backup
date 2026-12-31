@@ -59,8 +59,8 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          # Keeps Gradle and its downloads on main and dev/* only, matching ci.yml.
-          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
+          # Keeps Gradle and its downloads on main, development and dev/* only, matching ci.yml.
+          cache: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       # The helper tests install it. Signed with the debug key, as in CI.
       - name: Build companion app
@@ -73,7 +73,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # Every phone test is in the library, so the window and its crates, most of the build,
       # stay out.

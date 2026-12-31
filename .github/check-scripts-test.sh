@@ -150,7 +150,7 @@ if OWNER="$OWNER" bash "$here/check-commits.sh" HEAD~1..HEAD ^squashed >/dev/nul
 fi
 expect fail "a commit already on main, when main is not left out"
 
-for name in main dev/2.1.1 dev/10.0.12 claude/project-thread-abc dependabot/cargo/zeroize-1.9.2; do
+for name in main development dev/2.1.1 dev/10.0.12 claude/project-thread-abc dependabot/cargo/zeroize-1.9.2; do
   bash "$here/check-branch.sh" "$name" >/dev/null || { echo "FAILED: branch $name refused"; failures=1; }
 done
 for name in version-2 dev/next dev/2.1 feature/x claude/ mainline; do

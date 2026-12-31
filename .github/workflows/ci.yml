@@ -13,7 +13,7 @@ on:
 permissions:
   contents: read
 
-# Built dependencies are kept between runs (rust-cache). Only main's and dev/* branches' runs save
+# Built dependencies are kept between runs (rust-cache). Only main, development and dev/* branches' runs save
 # them: a branch push can read main's cache and its own (a pull request can also read its base
 # branch's), never another branch's. Every branch saving its own went over GitHub's 10 GB, which
 # threw main's away, so a new branch found none and its Windows checks took up to 44 minutes, not
@@ -76,9 +76,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          # Keeps Gradle and its downloads between runs on main and dev/*; feature branches skip
+          # Keeps Gradle and its downloads between runs on main, development and dev/*; feature branches skip
           # saving a ~500 MB Gradle cache they never read again once the APK is cached.
-          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
+          cache: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       # Before cargo: build.rs embeds the APK in the app. The helper's own tests run first.
       - name: Build companion app
@@ -91,7 +91,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -160,9 +160,9 @@ jobs:
         with:
           distribution: temurin
           java-version: 21
-          # Keeps Gradle and its downloads between runs on main and dev/*; feature branches skip
+          # Keeps Gradle and its downloads between runs on main, development and dev/*; feature branches skip
           # saving a ~500 MB Gradle cache they never read again once the APK is cached.
-          cache: ${{ (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
+          cache: ${{ (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/')) && 'gradle' || '' }}
 
       - name: Build companion app
         if: steps.helper.outputs.cache-hit != 'true'
@@ -174,8 +174,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          # Only main and dev/* runs save it: branch pushes read main's or their own; PRs also read their base.
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          # Only main, development and dev/* runs save it: branch pushes read main's or their own; PRs also read their base.
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # Test builds skip full LTO so CI finishes faster; Release keeps Cargo.toml's full LTO.
       - name: Build release binary
@@ -226,7 +226,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -340,7 +340,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Run tests
         run: cargo test --locked --no-fail-fast
@@ -414,7 +414,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Run Clippy
         run: cargo clippy --locked --all-targets -- -D warnings
@@ -435,7 +435,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # How many of the library's lines the tests reach, on this run's page. A report, never a
       # gate: the `linux-tests` job decides, so a problem here leaves the job green. A run of its own,
@@ -522,7 +522,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       - name: Build the tests
         run: |
@@ -884,7 +884,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
 
       # Test packages skip full LTO so CI finishes faster; Release keeps Cargo.toml's full LTO.
       - name: Build the program
@@ -974,7 +974,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+          save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/development' || startsWith(github.ref, 'refs/heads/dev/') }}
           workspaces: fuzz
 
       - name: Build every fuzz target

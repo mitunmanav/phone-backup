@@ -43,7 +43,7 @@ What each level runs and where each kind of test goes: [TESTING.md](TESTING.md).
 - A test that needs a phone sits in `on_phone` and is named in the checklist: `phone_tests_sit_in_on_phone`, `every_phone_test_waits_for_a_phone_and_has_a_checklist_step`.
 - Each checklist step is marked auto or manual: `every_checklist_step_is_marked_auto_or_manual`.
 - Commits are by the owner and name no co-author or tool; Dependabot's only change dependency versions: `Check each new commit's author and message`.
-- Branches are `main`, `dev/X.Y.Z`, `claude/...` or `dependabot/...` ([CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases)): `Check the branch name`.
+- Branches are `main`, `development`, `dev/X.Y.Z`, `claude/...` or `dependabot/...` ([CONTRIBUTING.md](CONTRIBUTING.md#branches-and-releases)): `Check the branch name`.
 - Workflow actions are pinned to a commit: `Check that every action is pinned to a commit`.
 - Workflow scripts take step values from `env`: `workflow_scripts_take_step_values_from_env_not_their_text`.
 - Every branch is checked; only Release is tied to `main`: `every_branch_push_runs_the_checks`.
