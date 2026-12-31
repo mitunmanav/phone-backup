@@ -19,7 +19,8 @@ One object a line, each with one key:
   `sms_role_request` the answer to the PC's last request to become it (`""` when
   left out). `zone` is the phone's time zone (`UTC` when left out). `contacts`,
   `calllog`, `calendar`, `sms` and `mms` are the items the phone lists, as the
-  helper sends them.
+  helper sends them. `part_files` holds the files of picture messages as Base64
+  text, by part id.
 - `{"send": ...}` is a line the PC sends: an object, or text sent as it is.
 - `{"get": {...}}` is the next line the helper must answer, compared as JSON.
 - `{"closed": true}` says the helper closes the connection here; it ends the file.

@@ -113,7 +113,8 @@ pub(super) const CANNOT_KEEP: &str =
 /// Looks over every entry first: an archive mixing files with and without a password, or
 /// holding two entries whose names differ only in case (one would overwrite the other on
 /// Windows), or a name that would land outside the folder or that Windows cannot keep, or
-/// far too many entries, is refused.
+/// far too many entries, is refused. Only the archive's list is read, which is in memory by
+/// now; unpacking checks each file's own header as it opens the file.
 pub(super) fn survey<R: Read + io::Seek>(a: &mut zip::ZipArchive<R>) -> Result<Survey, String> {
     survey_within(a, &LIMITS)
 }
@@ -136,7 +137,7 @@ fn survey_within<R: Read + io::Seek>(
     };
     for i in 0..a.len() {
         let damaged = || "This file is not a zip archive, or it is damaged.".to_string();
-        let f = a.by_index_raw(i).map_err(|_| damaged())?;
+        let f = a.by_index_data(i).map_err(|_| damaged())?;
         let name = f.name().map_err(|_| damaged())?.into_owned();
         // Every name is kept, with a copy in lower case and each folder above it, so their
         // total is what the list costs in memory.
@@ -296,6 +297,21 @@ mod tests {
         let why = directory_fits_within(&mut file, &SMALL).unwrap();
         assert!(why.unwrap_err().contains("far more files"));
         assert!(directory_fits(&mut file).unwrap().is_ok());
+    }
+
+    #[test]
+    fn an_archive_is_looked_over_in_its_list_alone() {
+        let zip = zip_of(1_000, "a");
+        let own: Vec<usize> = (0..zip.len())
+            .map(|i| zip.by_index_data(i).unwrap().header_start() as usize)
+            .collect();
+        let mut file = bytes_of(zip).into_inner();
+        for start in own {
+            file[start..start + 30].fill(0);
+        }
+        let mut zip = zip::ZipArchive::new(io::Cursor::new(file)).unwrap();
+
+        assert_eq!(survey_within(&mut zip, &SMALL).unwrap().names.len(), 1_000);
     }
 
     #[test]

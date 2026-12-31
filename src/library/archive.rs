@@ -5,8 +5,8 @@
 //! files that are already compressed are stored as they are; text is compressed.
 
 use crate::backup::{
-    CARD_NAMES, CHECKSUMS, PHONE_TAG, RENAMED, load_names_counted, load_renamed, load_sums, rel,
-    save_names, write_sums,
+    CARD_NAMES, CHECKSUMS, FoldedMap, PHONE_TAG, RENAMED, load_names_counted, load_renamed,
+    load_sums, rel, save_names, write_sums,
 };
 use crate::disk::{
     self, BackupRel, BackupRoot, STAGING_PREFIX, Staged, free_on, is_staging, process_alive,
@@ -218,6 +218,7 @@ pub fn save_archive(
     // change on the next backup, and must not read as damage then.
     // Checksums that cannot be read would make an archive that lists nothing to check.
     let listed = load_sums(root).map_err(|e| format!("Cannot read {e}"))?;
+    let listed_map = FoldedMap::new(root, &listed);
     let mut staged = Staged::new(to).map_err(|e| format!("Cannot create {}: {e}", to.display()))?;
     let file = staged
         .file()
@@ -257,7 +258,10 @@ pub fn save_archive(
         let listed_sum = added.map_err(|e| format!("Cannot add {name}: {e}"))?;
         let sum = w.sum();
         contents.insert(name.to_string(), sum.clone());
-        if let Some(old) = listed.get(rel(root, f).as_str()) {
+        let listed_key = rel(root, f);
+        if let Some(old) =
+            BackupRel::new(&listed_key).and_then(|key| listed_map.get_unique_file(root, &key))
+        {
             // A plain file that rotted since its backup keeps its old sum, so the damage
             // still shows. A sealed file that opened is whole since it was sealed (its seal
             // is checked), and is listed by its sealed bytes; it is listed by any other sum
@@ -426,15 +430,10 @@ fn check_mark(
 
 /// True when the zip file holds files with a password.
 pub fn archive_has_password(zip_file: &Path) -> Result<bool, String> {
-    let mut a = open_zip(zip_file)?;
-    for i in 0..a.len() {
-        if let Ok(f) = a.by_index_raw(i)
-            && f.encrypted()
-        {
-            return Ok(true);
-        }
-    }
-    Ok(false)
+    let a = open_zip(zip_file)?;
+    // The zip's list, already in memory, says so for every file: asking each file's own header
+    // would jump across the whole zip.
+    Ok((0..a.len()).any(|i| a.by_index_data(i).is_ok_and(|f| f.encrypted())))
 }
 
 fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<BufReader<fs::File>>, String> {
@@ -1480,6 +1479,38 @@ mod tests {
         let zip = out.path().join("Pixel.zip");
 
         let said = save_archive(root.path(), &zip, None, &|_| {}, &|| false).unwrap();
+
+        assert!(
+            said.contains("1 file had changed since it was backed up; the archive keeps its old checksum, so Verify will list it."),
+            "{said}"
+        );
+        let mut text = String::new();
+        open_zip(&zip)
+            .unwrap()
+            .by_name(CHECKSUMS)
+            .unwrap()
+            .read_to_string(&mut text)
+            .unwrap();
+        assert!(text.contains(&format!("{old}  files/DCIM/a.jpg")), "{text}");
+    }
+
+    #[test]
+    fn a_wrong_case_checksum_line_still_keeps_a_damaged_files_old_sum_in_the_archive() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let root = root.path();
+        let out = out.path();
+        backup(root);
+        if !disk::ignores_case(root) {
+            return;
+        }
+        let mut sums = load_sums(root).unwrap();
+        let old = sums.remove("files/DCIM/a.jpg").unwrap();
+        sums.insert(BackupRel::new("files/dcim/a.jpg").unwrap(), old.clone());
+        write_sums(root, &sums).unwrap();
+        fs::write(root.join("files/DCIM/a.jpg"), "phot0").unwrap();
+        let zip = out.join("Pixel.zip");
+
+        let said = save_archive(root, &zip, None, &|_| {}, &|| false).unwrap();
 
         assert!(
             said.contains("1 file had changed since it was backed up; the archive keeps its old checksum, so Verify will list it."),
@@ -2627,6 +2658,75 @@ mod tests {
             err,
             "This archive is damaged or uses a kind of zip this app cannot open."
         );
+        assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
+    }
+
+    /// Where each file's own header starts in the zip `bytes`, in the order of the zip's list.
+    fn own_headers(bytes: &[u8]) -> Vec<usize> {
+        let a = zip::ZipArchive::new(io::Cursor::new(bytes)).unwrap();
+        (0..a.len())
+            .map(|i| a.by_index_data(i).unwrap().header_start() as usize)
+            .collect()
+    }
+
+    #[test]
+    fn whether_an_archive_has_a_password_is_read_from_its_list_alone() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        for pw in [None, Some("pw")] {
+            zip_with(&zip, &[("files/a.jpg", pw), ("files/b.jpg", pw)]);
+            let mut bytes = fs::read(&zip).unwrap();
+            for start in own_headers(&bytes) {
+                bytes[start..start + 30].fill(0);
+            }
+            fs::write(&zip, bytes).unwrap();
+
+            assert_eq!(archive_has_password(&zip), Ok(pw.is_some()));
+        }
+    }
+
+    /// The files' own headers are wiped one at a time, which the zip's list does not show: also
+    /// a folder's, a skipped password file's, and the last file's, met when all others are
+    /// unpacked.
+    #[test]
+    fn a_file_whose_own_header_is_damaged_refuses_the_archive_and_leaves_nothing() {
+        for pw in [None, Some("pw")] {
+            let out = tempfile::tempdir().unwrap();
+            let zip = out.path().join("Pixel.zip");
+            let names = ["files/DCIM/", "files/a.jpg", LOCK, "files/b.jpg"];
+            zip_with(&zip, &names.map(|name| (name, pw)));
+            let whole = fs::read(&zip).unwrap();
+            for (name, start) in names.iter().zip(own_headers(&whole)) {
+                let mut bytes = whole.clone();
+                bytes[start..start + 30].fill(0);
+                fs::write(&zip, bytes).unwrap();
+
+                let err = open_archive(&zip, out.path(), pw, &|_| {}, &|| false)
+                    .err()
+                    .unwrap();
+
+                assert_eq!(err, DAMAGED_OR_UNKNOWN, "{name}");
+                assert_eq!(left_beside_zip(out.path()), Vec::<String>::new(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_zip_whose_list_points_outside_it_is_refused_and_leaves_nothing() {
+        let out = tempfile::tempdir().unwrap();
+        let zip = out.path().join("Pixel.zip");
+        zip_with(&zip, &[("files/a.jpg", None), ("files/b.jpg", None)]);
+        let mut bytes = fs::read(&zip).unwrap();
+        let last = bytes.windows(4).rposition(|w| w == [0x50, 0x4b, 1, 2]);
+        let place = last.unwrap() + 42;
+        bytes[place..place + 4].copy_from_slice(&0x7f00_0000u32.to_le_bytes());
+        fs::write(&zip, bytes).unwrap();
+
+        let err = open_archive(&zip, out.path(), None, &|_| {}, &|| false)
+            .err()
+            .unwrap();
+
+        assert_eq!(err, DAMAGED_OR_UNKNOWN);
         assert_eq!(left_beside_zip(out.path()), Vec::<String>::new());
     }
 

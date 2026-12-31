@@ -5,8 +5,8 @@ use crate::backup::adb::{not_backed_up, not_saved_here};
 use crate::backup::checksums::{
     Before, CARD_NAMES, CARD_NAMES_JOURNAL, CHECKSUMS, Held, Journal, RENAMED, RENAMED_JOURNAL,
     card_names_damage_note, drop_sums, give_back_sums, load_names_counted, load_renamed_counted,
-    load_sum_file, name_change_line, renamed_damage_note, save_names, save_renamed, saved_or_read,
-    unhashed, update_sums_before,
+    load_sum_file, name_change_line, normalize_sums, renamed_damage_note, save_names, save_renamed,
+    saved_or_read, unhashed, update_sums_before,
 };
 use crate::backup::data::sums_lost;
 use crate::backup::local::{
@@ -143,6 +143,8 @@ struct Walked {
     sums: HashMap<PathBuf, String>,
     /// The run has written the checksum file, which then holds no damaged lines any more.
     sums_written: bool,
+    /// The sums hold changes not yet written to disk, such as normalized key spellings.
+    sums_dirty: bool,
     /// The sums taken out of the checksum file before their files were downloaded; those of
     /// files not replaced go back when the sums are saved, however the walk ended.
     held: Held,
@@ -161,6 +163,7 @@ impl Walked {
             .map_err(|e| format!("Cannot write in {}: {e}", root.display()))?
         {
             self.sums_written = true;
+            self.sums_dirty = false;
         }
         Ok(())
     }
@@ -218,10 +221,15 @@ impl Walked {
         let before = Before {
             sums,
             damaged: damaged && !self.sums_written,
+            dirty: self.sums_dirty && !self.sums_written,
             disk,
             removed: rec.removed(),
         };
-        update_sums_before(root, &self.copied, &known, ready, before, report)
+        let saved = update_sums_before(root, &self.copied, &known, ready, before, report);
+        if saved.is_ok() {
+            self.sums_dirty = false;
+        }
+        saved
     }
 }
 
@@ -336,18 +344,29 @@ async fn backup_mtp(
     let mut journals = Journals::open(&root)
         .map_err(|e| cannot(&format!("{RENAMED_JOURNAL} or {CARD_NAMES_JOURNAL}"), e))?;
     let exact = keeps_phone_times(&root);
-    let rec =
+    let mut rec =
         Recorder::start(&root, "MTP").map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
     // The one walk of the backup also removes the copies other runs left half written.
     let (disk, left) = Disk::read_and_clean(&root, &|n| report(Msg::Status(checked_here(n))));
     let stale = stale_staging_note(&left);
     let saved = disk.plain_rels(&root);
+    let dirs = disk.dir_rels(&root);
+    let any_case = crate::disk::ignores_case(&root);
     let mut names = Names::new(renamed_before, saved.iter().map(String::as_str));
+    names.on_case_blind_drive(any_case);
+    names.seed_folders(dirs.iter().map(String::as_str));
     // SD cards have no path on the phone that MTP tells, so their renamed files go in a list of
     // their own, which keeps their names the same from run to run.
     let mut cards = Names::new(cards_before, saved.iter().map(String::as_str));
+    cards.on_case_blind_drive(any_case);
+    cards.seed_folders(dirs.iter().map(String::as_str));
+    let sums_dirty = normalize_sums(&root, &disk, &mut sums);
+    rec.normalize_sums(&root, &disk);
 
-    let mut w = Walked::default();
+    let mut w = Walked {
+        sums_dirty,
+        ..Walked::default()
+    };
     let walked = walk(
         &device,
         &root,
@@ -1295,6 +1314,7 @@ mod tests {
     use super::*;
     use crate::backup::checksums::{backup_rel, load_sums, sha256, update_sums, write_sums};
     use crate::disk::{After, Killable, cut_off};
+    use std::sync::Arc;
 
     /// When the clocks of central Europe move on and back in 2026: 01:00 UTC on 29 March and
     /// on 25 October.
@@ -2279,7 +2299,7 @@ mod tests {
         assert!(walks(&pick, "Music."));
         assert!(walks(&pick, "music:"));
 
-        pick.only = ["Download/a.pdf".to_string(), "b.txt".to_string()].into();
+        pick.only = Arc::new(["Download/a.pdf".to_string(), "b.txt".to_string()].into());
         assert!(walks(&pick, "Download"));
         assert!(!walks(&pick, "DCIM"));
     }
