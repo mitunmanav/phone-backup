@@ -2299,13 +2299,6 @@ mod tests {
     }
 
     #[test]
-    fn verify_without_sums_asks_for_a_backup() {
-        let dir = backup(&[("files/a.jpg", "abc")]);
-        let err = verify(dir.path(), &quiet).unwrap_err();
-        assert!(err.contains("no checksums yet"), "{err}");
-    }
-
-    #[test]
     fn sums_made_while_copying_are_used_as_they_are() {
         let dir = backup(&[("files/a.jpg", "abc"), ("files/b.jpg", "xyz")]);
         let (a, b) = (

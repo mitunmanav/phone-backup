@@ -222,6 +222,28 @@ fn every_ignored_test_says_why() {
 }
 
 #[test]
+fn the_tests_that_caught_a_mistake_are_still_there() {
+    let list = read("docs/good-tests.md");
+    let names: Vec<&str> = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `")?.split_once('`'))
+        .map(|(name, _)| name.rsplit("::").next().unwrap())
+        .collect();
+    assert!(names.len() > 30, "docs/good-tests.md lists its tests.");
+    let tests: String = ["src", "tests/it"]
+        .iter()
+        .flat_map(|dir| rust_files(dir))
+        .map(|(_, path)| fs::read_to_string(path).unwrap())
+        .collect();
+    for name in names {
+        assert!(
+            tests.contains(&format!("fn {name}(")),
+            "docs/good-tests.md: `{name}` caught a real mistake, and it is gone. Put it back, or give the list its new name."
+        );
+    }
+}
+
+#[test]
 fn phone_tests_sit_in_on_phone() {
     for dir in ["src", "tests"] {
         for (rel, path) in rust_files(dir) {

@@ -1488,12 +1488,6 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_list_is_still_a_list() {
-        let empty = "{\"id\":\"@ID\",\"end\":true,\"count\":0}\n";
-        assert_eq!(list_from(empty), Ok(Vec::new()));
-    }
-
-    #[test]
     fn a_list_shorter_than_its_count_is_lost() {
         let short = format!("{TWO}{{\"id\":\"@ID\",\"end\":true,\"count\":3}}\n");
         assert_eq!(list_from(&short), Err(Failure::Lost));

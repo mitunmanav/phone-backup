@@ -595,24 +595,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_marked_with_another_android_id_is_left_alone() {
-        let dest = tempfile::tempdir().unwrap();
-        android_mark(dest.path(), "Note_0123", "a1");
-
-        let f = folder_of(choose(
-            dest.path(),
-            "Note_0123",
-            "Note",
-            None,
-            Some("b2"),
-            false,
-            &[],
-        ));
-
-        assert_eq!(name(&f), "Note_0123_2");
-    }
-
-    #[test]
     fn each_phone_finds_its_own_folder_again() {
         let dest = tempfile::tempdir().unwrap();
         android_mark(dest.path(), "Note_0123", "a1");

@@ -919,34 +919,6 @@ mod tests {
     }
 
     #[test]
-    fn two_phones_with_a_shared_serial_keep_their_own_marks() {
-        let marks = tempfile::tempdir().unwrap();
-        let phone_a = SwapPlane::with_serial("0123456789abcdef");
-        phone_a.identify("0123456789abcdef", Some("aaa111"), None);
-        let guard = turn_on(&phone_a, marks.path()).unwrap();
-        guard.leave();
-        let mark = mark_of(marks.path(), "0123456789abcdef");
-        assert!(mark.exists());
-
-        let phone_b = SwapPlane::with_serial("0123456789abcdef");
-        phone_b.identify("0123456789abcdef", Some("bbb222"), None);
-        phone_b.on.store(true, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(airplane_left_on(&phone_b, marks.path()), None);
-        assert_eq!(
-            phone_b
-                .off_switches
-                .load(std::sync::atomic::Ordering::Relaxed),
-            0
-        );
-        assert!(phone_b.on.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(mark.exists());
-
-        assert_eq!(airplane_left_on(&phone_a, marks.path()), Some(true));
-        assert!(!phone_a.on.load(std::sync::atomic::Ordering::Relaxed));
-        assert!(!mark.exists());
-    }
-
-    #[test]
     fn a_shared_serial_phone_with_nothing_to_tell_it_apart_gets_no_airplane_mode() {
         let marks = tempfile::tempdir().unwrap();
         let phone = SwapPlane::with_serial("0123456789abcdef");

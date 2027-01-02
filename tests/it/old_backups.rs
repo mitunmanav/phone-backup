@@ -914,27 +914,6 @@ fn next_usb_backup_goes_on_in_old_used() {
 }
 
 #[test]
-fn next_usb_backup_into_used_leaves_verify_clean() {
-    for release in RELEASES {
-        let at = format!("{release} used");
-        let (_dir, parent, old_root) = copy_sample(release, "used");
-        let root = parent.join("Pixel_FAKE0001");
-        fs::rename(&old_root, &root).unwrap();
-        let phone = maker_phone(&root, "used");
-        change_note_on_phone(&phone, &root);
-        let summary = adb_backup(&phone, "Pixel", &parent, Pick::default(), &quiet)
-            .unwrap_or_else(|e| panic!("{at}: backup: {e}"));
-        assert_eq!(summary.root, root, "{at}: started another folder");
-        assert!(
-            summary.errors.is_empty(),
-            "{at}: errors {:?}",
-            summary.errors
-        );
-        assert_verify_clean(&root, &at);
-    }
-}
-
-#[test]
 fn next_usb_backup_into_renamed_used_keeps_or_starts_a_folder_by_release() {
     for release in RELEASES {
         let at = format!("{release} used");

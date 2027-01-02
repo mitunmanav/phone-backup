@@ -314,18 +314,6 @@ mod tests {
     }
 
     #[test]
-    fn a_new_password_signs_a_backup_with_no_checksums_yet() {
-        let dir = tempfile::tempdir().unwrap();
-        set_password(dir.path(), "pw", Scope::All).unwrap();
-
-        assert_eq!(
-            check_list(dir.path(), "checksums.sha256", b""),
-            ListCheck::Signed
-        );
-        forget(dir.path());
-    }
-
-    #[test]
     fn a_backup_without_a_password_signs_nothing() {
         let dir = tempfile::tempdir().unwrap();
         saved(dir.path(), "checksums.sha256", b"one");

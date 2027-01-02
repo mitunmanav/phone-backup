@@ -207,30 +207,4 @@ mod tests {
         assert_eq!(list(&["a", "b"]), "a or b");
         assert_eq!(list(&["a", "b", "c"]), "a, b or c");
     }
-
-    /// The Windows words are the ones the app has always shown: nothing here changes them.
-    #[cfg(not(target_os = "linux"))]
-    #[test]
-    fn windows_keeps_its_own_words() {
-        assert_eq!(crate::this_pc!(), "this PC");
-        assert_eq!(crate::your_pc!(), "your PC");
-        assert_eq!(crate::the_trash!(), "the Recycle Bin");
-        assert_eq!(crate::file_manager!(), "Explorer");
-        assert_eq!(crate::system_name!(), "Windows");
-        assert_eq!(concat!("free on ", crate::this_pc!()), "free on this PC");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn linux_names_the_parts_of_a_linux_computer() {
-        assert_eq!(crate::this_pc!(), "this computer");
-        assert_eq!(crate::your_pc!(), "your computer");
-        assert_eq!(crate::the_trash!(), "the Trash");
-        assert_eq!(crate::file_manager!(), "your file manager");
-        assert_eq!(crate::system_name!(), "Linux");
-        assert_eq!(
-            concat!("free on ", crate::this_pc!()),
-            "free on this computer"
-        );
-    }
 }

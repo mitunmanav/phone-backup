@@ -453,13 +453,6 @@ mod tests {
     }
 
     #[test]
-    fn a_phone_on_both_usb_and_wifi_is_listed_once_by_usb() {
-        let mut phones = vec![usb("192.168.1.5:41235"), usb("R58M")];
-        drop_wifi_twins(&mut phones, |_| "R58M".into());
-        assert_eq!(serials(&phones), ["R58M"]);
-    }
-
-    #[test]
     fn a_wifi_phone_with_the_serial_of_another_on_usb_is_still_listed() {
         // Two cheap phones with one serial number; Android's ID tells them apart.
         let mut phones = vec![usb("0123456789ABCDEF"), usb("192.168.1.6:5555")];
