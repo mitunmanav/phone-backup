@@ -738,7 +738,8 @@ footer { position: relative; background: var(--hero); }
   .pair-up { height: 300px; padding-inline: 0; }
   .pair-up .handset { font-size: 7px; }
   .road [data-px] { width: 30px; height: 48px; }
-  .screening { --side: 20px; padding-inline: 0; }
+  .screening { --side: 20px; margin-top: 44px; padding-inline: 0; }
+  .screening::before { top: -36px; }
   .curtain { display: none; }
   .cinema .seats > :is(:first-child, :last-child) { display: none; }
   /* Wide pictures show their busy part at a readable size, not the whole window shrunk. */
