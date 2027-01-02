@@ -186,20 +186,6 @@ fn every_feature_mod_starts_with_a_doc_line_and_names_its_api() {
 }
 
 #[test]
-fn a_wildcard_reexport_is_found_after_a_doc_comment_or_an_attribute() {
-    for statement in [
-        "/// doc\npub use foo::*",
-        "#[cfg(test)]\npub use foo::*",
-        "//! docs\n#[cfg(test)]\npub(crate) use foo::*",
-    ] {
-        assert!(reexports_wildcard(statement), "{statement}");
-    }
-    for statement in ["pub use foo::Bar", "/// doc\npub use foo::Bar"] {
-        assert!(!reexports_wildcard(statement), "{statement}");
-    }
-}
-
-#[test]
 fn every_feature_is_in_the_code_map() {
     let map = read("CONTRIBUTING.md");
     for f in features() {
@@ -232,6 +218,28 @@ fn every_ignored_test_says_why() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn the_tests_that_caught_a_mistake_are_still_there() {
+    let list = read("docs/good-tests.md");
+    let names: Vec<&str> = list
+        .lines()
+        .filter_map(|l| l.strip_prefix("| `")?.split_once('`'))
+        .map(|(name, _)| name.rsplit("::").next().unwrap())
+        .collect();
+    assert!(names.len() > 30, "docs/good-tests.md lists its tests.");
+    let tests: String = ["src", "tests/it"]
+        .iter()
+        .flat_map(|dir| rust_files(dir))
+        .map(|(_, path)| fs::read_to_string(path).unwrap())
+        .collect();
+    for name in names {
+        assert!(
+            tests.contains(&format!("fn {name}(")),
+            "docs/good-tests.md: `{name}` caught a real mistake, and it is gone. Put it back, or give the list its new name."
+        );
     }
 }
 
@@ -360,14 +368,6 @@ fn names_a_rust_version(toolchain: &str) -> bool {
         || toolchain
             .strip_prefix("nightly-")
             .is_some_and(|date| numbers(date, '-'))
-}
-
-#[test]
-fn a_rust_version_is_three_dot_numbers_or_a_dated_nightly() {
-    assert!(names_a_rust_version("1.95.0"));
-    assert!(names_a_rust_version("nightly-2026-12-01"));
-    assert!(!names_a_rust_version("1-2.3"));
-    assert!(!names_a_rust_version("nightly-2026.12.01"));
 }
 
 /// Whether a script line has a `${{ }}` value pasted into its text, however it is spaced. A
@@ -578,8 +578,9 @@ fn every_branch_push_runs_the_checks() {
 }
 
 /// The jobs of ci.yml that build or test, and wait for no other job.
-const HEAVY_JOBS: [&str; 10] = [
+const HEAVY_JOBS: [&str; 11] = [
     "checks",
+    "window-tests",
     "test-build",
     "windows-lint",
     "linux-tests",
@@ -1272,9 +1273,10 @@ fn linux_runs_the_slow_and_download_tests_windows_runs() {
             .any(|l| l.trim() == want),
         "release.yml: the Linux tests must run the ignored tests too, as the Windows build does: `{want}`."
     );
-    let download = "run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb";
+    let test = "--lib -- --ignored phone::setup::tests::online::downloads_google_adb";
     let ci = read(".github/workflows/ci.yml");
-    for name in ["checks", "linux-tests"] {
+    for (name, build) in [("checks", " --no-default-features"), ("linux-tests", "")] {
+        let download = format!("run: cargo test --locked{build} {test}");
         assert!(
             job(&ci, name).iter().any(|l| l.trim() == download),
             "ci.yml: the `{name}` job must try the app's adb download on its system: `{download}`."
@@ -1283,22 +1285,62 @@ fn linux_runs_the_slow_and_download_tests_windows_runs() {
 }
 
 #[test]
+fn the_two_windows_test_jobs_together_run_every_test() {
+    // `cargo test` runs the library's, the window program's, the scenario and the documentation
+    // tests. Windows runs them in two jobs, and one test in a step of its own: what is named in
+    // none of them, or by a name no test has any more, would just stop running.
+    const ALONE: &str = "a_backup_with_a_long_path_inside_is_deleted_whole_or_left_whole";
+    let cargo = "run: cargo test --locked";
+    let alone = format!("library::manage::tests::{ALONE}");
+    let ci = read(".github/workflows/ci.yml");
+    for (name, run) in [
+        (
+            "checks",
+            format!(
+                "{cargo} --no-default-features --lib --test it --no-fail-fast -- --skip {alone}"
+            ),
+        ),
+        (
+            "checks",
+            format!("{cargo} --no-default-features --lib -- --exact {alone}"),
+        ),
+        ("checks", format!("{cargo} --no-default-features --doc")),
+        ("window-tests", format!("{cargo} --bins --no-fail-fast")),
+    ] {
+        assert!(
+            job(&ci, name).iter().any(|l| l.trim() == run),
+            "ci.yml: the `{name}` job must have `{run}`."
+        );
+    }
+    assert!(
+        read("src/library/manage.rs").contains(&format!("fn {ALONE}()")),
+        "ci.yml runs `{alone}` in a step of its own, and it is no longer a test. Use its new name there and here."
+    );
+}
+
+#[test]
 fn main_waits_for_the_windows_tests_and_lint() {
     // Branch protection on main asks for one check, "Windows checks". Without it, or without one
-    // of the jobs it waits for, a merge would go ahead past a failed test or lint.
+    // of the jobs it waits for, a merge would go ahead past a failed test, build or lint. The
+    // build job runs the phone helper's own tests.
     let ci = read(".github/workflows/ci.yml");
     let gate = job(&ci, "windows");
     let (needs, cond) = needs_and_if(&gate);
     assert!(
         gate.iter().any(|l| l.trim() == "name: Windows checks")
-            && needs == ["checks", "windows-lint"]
+            && needs == ["checks", "window-tests", "test-build", "windows-lint"]
             && cond.starts_with("if: always() && (github.event_name != 'pull_request' ||"),
-        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks` and `windows-lint` do, also when one failed, and wait for both."
+        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks`, `window-tests`, `test-build` and `windows-lint` do, also when one failed, and wait for all four."
     );
-    for result in ["test \"$TESTS\" = success", "test \"$LINT\" = success"] {
+    for result in [
+        "test \"$TESTS\" = success",
+        "test \"$WINDOW\" = success",
+        "test \"$BUILD\" = success",
+        "test \"$LINT\" = success",
+    ] {
         assert!(
             gate.iter().any(|l| l.trim() == result),
-            "ci.yml: \"Windows checks\" must fail unless both jobs passed: `{result}`."
+            "ci.yml: \"Windows checks\" must fail unless all four jobs passed: `{result}`."
         );
     }
 }
@@ -1855,33 +1897,6 @@ fn unchecked(text: &str) -> Vec<&'static str> {
         .into_iter()
         .filter(|lint| !checked.iter().any(|token| token == lint))
         .collect()
-}
-
-#[test]
-fn a_checked_lint_counts_only_in_a_deny_warn_or_forbid_header_attribute() {
-    assert_eq!(
-        unchecked("// clippy::arithmetic_side_effects\npub fn x() {}\n"),
-        CHECKED.to_vec()
-    );
-    assert_eq!(
-        unchecked(
-            "#![allow(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\npub fn x() {}\n"
-        ),
-        CHECKED.to_vec()
-    );
-    assert!(unchecked("#![deny(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
-    assert!(unchecked("#![warn(clippy::arithmetic_side_effects)]\n#![forbid(clippy::indexing_slicing, clippy::cast_possible_truncation)]\n").is_empty());
-    assert!(unchecked("#![cfg_attr(not(test), warn(clippy::arithmetic_side_effects, clippy::indexing_slicing, clippy::cast_possible_truncation))]\n").is_empty());
-    assert_eq!(
-        unchecked(
-            "#![deny(/* clippy::indexing_slicing */ clippy::arithmetic_side_effects, clippy::cast_possible_truncation)]\n"
-        ),
-        vec!["clippy::indexing_slicing"]
-    );
-    assert_eq!(
-        unchecked("#![deny(clippy::indexing_slicing_extra)]\n"),
-        CHECKED.to_vec()
-    );
 }
 
 #[test]

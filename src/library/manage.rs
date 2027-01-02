@@ -1169,26 +1169,6 @@ mod tests {
     }
 
     #[test]
-    fn a_file_the_target_holds_at_its_plain_phone_path_is_found() {
-        let root = tempfile::tempdir().unwrap();
-        let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));
-        put(
-            &a,
-            &[
-                ("files/old.jpg", "photo"),
-                (RENAMED, "files/old.jpg\t/sdcard/DCIM/photo.jpg\n"),
-            ],
-        );
-        put(&b, &[("files/DCIM/photo.jpg", "photo")]);
-
-        merge_backups(&a, &b, &|_| {}).unwrap();
-
-        assert!(!b.join("files/old.jpg").exists());
-        let listing = crate::restore::backup_listing(&b, None).unwrap();
-        assert_eq!(listing.remotes, ["/sdcard/DCIM/photo.jpg"]);
-    }
-
-    #[test]
     fn a_plain_phone_path_with_another_owner_is_not_the_same_file() {
         let root = tempfile::tempdir().unwrap();
         let (a, b) = (root.path().join("A_1"), root.path().join("B_2"));

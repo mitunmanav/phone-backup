@@ -40,6 +40,7 @@ What each level runs and where each kind of test goes: [TESTING.md](TESTING.md).
 - Each feature is a folder in `src/` with a scenario file in `tests/it/` and a code map row: `every_library_module_is_a_feature_folder_or_a_shared_file`, `every_feature_has_a_scenario_file_listed_in_main`, `every_feature_is_in_the_code_map`.
 - An ignored test says why: `every_ignored_test_says_why`.
 - Tests do not wait on a timer: `tests_do_not_wait_on_a_timer`.
+- A test that caught a real mistake ([docs/good-tests.md](docs/good-tests.md)) stays: `the_tests_that_caught_a_mistake_are_still_there`.
 - A test that needs a phone sits in `on_phone` and is named in the checklist: `phone_tests_sit_in_on_phone`, `every_phone_test_waits_for_a_phone_and_has_a_checklist_step`.
 - Each checklist step is marked auto or manual: `every_checklist_step_is_marked_auto_or_manual`.
 - Commits are by the owner and name no co-author or tool; Dependabot's only change dependency versions: `Check each new commit's author and message`.

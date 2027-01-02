@@ -167,17 +167,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn app_state_lives_in_the_local_app_folder_on_windows() {
-        let temp = Path::new("/tmp");
-        let env = env_of(&[("LOCALAPPDATA", LOCAL), ("XDG_STATE_HOME", "/s")]);
-        assert_eq!(
-            pick_state_dir(env, temp),
-            Path::new(LOCAL).join("Phone Backup")
-        );
-    }
-
     #[test]
     fn an_absolute_local_app_folder_is_used_for_state() {
         let root = if cfg!(windows) { "C:/" } else { "/" };

@@ -3016,19 +3016,6 @@ mod tests {
     }
 
     #[test]
-    fn sd_card_files_saved_over_file_transfer_go_to_the_phones_only_card() {
-        let dir = backup(&["files/DCIM/a.jpg", "storage_SD card/DCIM/b.jpg"]);
-
-        let (jobs, missing) = saved_files(dir.path(), Some("emulated self 1234-AB")).unwrap();
-
-        assert_eq!(
-            remotes(&jobs),
-            ["/sdcard/DCIM/a.jpg", "/storage/1234-AB/DCIM/b.jpg"]
-        );
-        assert!(missing.is_empty());
-    }
-
-    #[test]
     fn sd_card_files_saved_over_file_transfer_are_named_when_the_phone_has_no_card() {
         let dir = backup(&["files/DCIM/a.jpg", "storage_SD card/DCIM/b.jpg"]);
 

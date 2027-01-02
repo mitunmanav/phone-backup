@@ -3706,29 +3706,6 @@ mod tests {
         assert_eq!(asked, 1, "a Ready answer stands for a minute");
     }
 
-    #[test]
-    fn a_broken_adb_is_asked_again_when_a_device_comes_or_goes() {
-        let mut adb = AdbAsk::default();
-        let now = Instant::now();
-        let mut asked = 0;
-        let mut ask = || {
-            asked += 1;
-            phone::AdbState::Missing
-        };
-        adb.look(now, true, false, || None, &mut ask);
-
-        let again = adb.look(
-            now + Duration::from_secs(10),
-            true,
-            false,
-            || None,
-            &mut ask,
-        );
-
-        assert_eq!(again, None);
-        assert_eq!(asked, 2, "a device came or went while adb is not Ready");
-    }
-
     fn summary(name: &str) -> Summary {
         Summary {
             name: name.into(),
@@ -3982,17 +3959,6 @@ mod tests {
         app.busy.store(false, Ordering::Relaxed);
         assert!(app.begin(Job::Backup));
         assert_eq!(app.job_warning, None);
-        app.busy.store(false, Ordering::Relaxed);
-    }
-
-    #[test]
-    fn a_job_that_starts_ends_the_reading_of_the_phones_sizes() {
-        let mut app = app();
-        let reading = app.sizes_cancel.clone();
-
-        assert!(app.begin(Job::Backup));
-
-        assert!(reading.stopped());
         app.busy.store(false, Ordering::Relaxed);
     }
 

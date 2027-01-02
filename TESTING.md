@@ -104,6 +104,17 @@ powershell -ExecutionPolicy Bypass -File measure-window.ps1
 It takes about fifteen minutes. Leave the computer alone meanwhile, or the numbers include what
 else ran.
 
+## Test builds
+
+`cargo test` optimises only the crates named under `[profile.test.package]` in `Cargo.toml`: the
+ones the tests lean on. The window's crates are built plainly, so a build from nothing takes
+under two minutes on 4 cores, not five. When a new dependency makes tests slow, add it there.
+
+On GitHub, a branch finds no built crates: GitHub lets it read only its own and `main`'s, and
+`main`'s are deleted after a week without a run. So its checks build everything, each time. Two
+things keep that short: the list above, and on Windows two jobs side by side, "Windows tests"
+(the library and the scenarios, built without the window) and "Windows window tests".
+
 ## Where each kind of test goes
 
 | Kind | Where | Marked |
@@ -286,6 +297,10 @@ stand-in of its own (see `backup/pull.rs` and `tools/free.rs`).
 - Folders come from `tempfile::tempdir()` (`common::folder()` in scenarios), so they are
   removed even when the test fails.
 - No sleeps, no real phone, no internet outside the marked groups.
+- It can fail: name the wrong edit to our own code that it alone would catch. Not worth a test:
+  what the compiler already proves, what a library does, exact words or constants copied from the
+  code, a helper of the tests, and a removed feature that is still gone.
+- A test listed in [docs/good-tests.md](docs/good-tests.md) has caught a real mistake. It stays.
 - Outside `on_phone`, no test sets the global Stop or Pause flag: tests run side by side. The
   fake phone's `stop_after_pulls` stands in for Stop.
 - A password test calls `password::forget(root)` at the end.

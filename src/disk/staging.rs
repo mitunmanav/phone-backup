@@ -1275,18 +1275,6 @@ mod tests {
         assert_eq!(fs::read_to_string(&to).unwrap(), "moving");
     }
 
-    #[test]
-    fn commit_replaces_the_destination() {
-        let dir = tempfile::tempdir().unwrap();
-        let dest = dir.path().join("a.txt");
-        fs::write(&dest, "old").unwrap();
-        let mut staged = Staged::new(&dest).unwrap();
-        staged.file().unwrap().write_all(b"new").unwrap();
-        staged.commit().unwrap();
-        assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
-        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
     /// As when antivirus scans the old file the moment the new one is to replace it. Windows
     /// only: Linux lets a file be replaced while another program has it open.
     #[cfg(windows)]

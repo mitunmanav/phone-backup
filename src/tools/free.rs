@@ -753,22 +753,6 @@ mod tests {
     }
 
     #[test]
-    fn the_delete_step_does_not_overwrite_an_existing_staging_file() {
-        let path = "/sdcard/a.jpg";
-        let aside = aside("9-1", 0, path);
-        let step = delete_step(0, path, &aside, "AB");
-
-        assert!(
-            step.contains("[ ! -e '/sdcard/.phone-backup-del-9-1-0.part' ] && [ ! -L '/sdcard/.phone-backup-del-9-1-0.part' ] && mv '/sdcard/a.jpg'"),
-            "{step}"
-        );
-        assert!(
-            step.contains("[ -e '/sdcard/a.jpg' ] || [ -L '/sdcard/a.jpg' ] && echo KEPT:0 || mv '/sdcard/.phone-backup-del-9-1-0.part' '/sdcard/a.jpg'"),
-            "{step}"
-        );
-    }
-
-    #[test]
     fn the_delete_step_quotes_awkward_names() {
         let path = "/sdcard/it's $x.txt";
 

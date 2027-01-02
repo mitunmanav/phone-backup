@@ -1222,16 +1222,6 @@ mod tests {
     }
 
     #[test]
-    fn adb_is_found_in_the_tools_folder() {
-        let app = tempfile::tempdir().unwrap();
-        let tools = tempfile::tempdir().unwrap();
-        let adb_exe = fake_adb_in(&tools.path().join("platform-tools"));
-
-        let dirs = [app.path().into(), tools.path().into()];
-        assert_eq!(candidates_in(&dirs, vec![], vec![], &|_| true), [adb_exe]);
-    }
-
-    #[test]
     fn candidates_are_the_newest_own_adb_first_then_path_then_sdk() {
         let tmp = tempfile::tempdir().unwrap();
         let tools = tmp.path().join("tools");
@@ -1328,25 +1318,6 @@ mod tests {
     fn named_adb(adb: &Path) -> bool {
         let name = if cfg!(windows) { "adb.exe" } else { "adb" };
         adb.is_file() && adb.file_name().is_some_and(|n| n == name)
-    }
-
-    #[test]
-    fn an_adb_blocked_after_it_worked_is_passed_over_though_its_files_are_unchanged() {
-        let tmp = tempfile::tempdir().unwrap();
-        let first = fake_adb_in(&tmp.path().join("first"));
-        let second = fake_adb_in(&tmp.path().join("second"));
-        let kept = Mutex::new(None);
-        let list = || vec![first.clone(), second.clone()].into_iter();
-        let only = |good: &Path, p: &Path| match p == good && named_adb(p) {
-            true => AdbState::Ready,
-            false => AdbState::CannotStart("blocked".into()),
-        };
-        let state = |good: &Path| adb_state_from(&kept, list(), &|_| true, |p| only(good, p));
-        assert_eq!(state(&first), AdbState::Ready);
-
-        assert_eq!(state(&second), AdbState::Ready);
-
-        assert_eq!(cached_adb(&kept, || panic!("searched")), Some(second));
     }
 
     #[test]

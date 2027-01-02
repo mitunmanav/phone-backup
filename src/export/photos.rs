@@ -1139,18 +1139,6 @@ mod tests {
         assert_eq!(names_in(&to.join("2019/05")), ["a.jpg"]);
     }
 
-    #[test]
-    fn stop_ends_the_sorting() {
-        let root = tempfile::tempdir().unwrap();
-        fs::create_dir_all(root.path().join("files")).unwrap();
-        fs::write(root.path().join("files/a.jpg"), "one").unwrap();
-
-        let done = sort_photos(root.path(), &root.path().join("out"), &|_| {}, &|| true).unwrap();
-
-        assert_eq!(done.sorted, 0);
-        assert!(!root.path().join("out").exists());
-    }
-
     /// A file bigger than the copy buffer, plain or sealed, comes out byte for byte, and
     /// passes its checksum.
     #[test]

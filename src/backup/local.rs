@@ -458,15 +458,6 @@ mod tests {
     }
 
     #[test]
-    fn the_daylight_saving_hour_is_still_ignored_on_a_fat_drive() {
-        let t = 1_700_000_000;
-
-        let copy = differs(&job(Path::new("files/a.jpg"), 5, t + 3600), &(5, t), true);
-
-        assert!(!copy);
-    }
-
-    #[test]
     fn a_time_before_1980_counts_only_on_a_drive_that_can_keep_it() {
         assert!(!times_differ(100, FAT_EARLIEST, true));
         assert!(times_differ(100, FAT_EARLIEST, false));

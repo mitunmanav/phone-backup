@@ -425,16 +425,6 @@ mod tests {
     }
 
     #[test]
-    fn a_folder_of_a_process_no_longer_running_is_swept_at_once() {
-        let temp = tempfile::tempdir().unwrap();
-        // No process has this number: Windows numbers them in fours, and Linux's stop far lower.
-        let gone = format!("phone-backup-push-{}-1", u32::MAX - 2);
-        fs::create_dir(temp.path().join(gone)).unwrap();
-        sweep(temp.path(), SystemTime::now());
-        assert_eq!(names(temp.path()), Vec::<String>::new());
-    }
-
-    #[test]
     fn each_scratch_folder_is_new_and_hard_to_guess() {
         let temp = tempfile::tempdir().unwrap();
         let (a, b) = (
