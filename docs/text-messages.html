@@ -90,9 +90,11 @@
     <div class="wrap">
       <h2>Read them without the phone <span class="beta">Beta</span></h2>
       <p>Pick a person and scroll, or search every conversation at once. Pictures show in the messages they came with.</p>
-      <picture class="shot zoom">
-        <source srcset="pictures/read-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
-        <img src="pictures/read-light.webp" width="1500" height="547" loading="lazy" alt="Text messages from a backup, with a list of people on the left and a conversation on the right.">
+      <picture class="shot">
+        <source srcset="pictures/read-small-dark.webp" media="(prefers-color-scheme: dark) and (max-width: 640px)" width="1080" height="1284" data-dark>
+        <source srcset="pictures/read-dark.webp" media="(prefers-color-scheme: dark)" width="1712" height="576" data-dark>
+        <source srcset="pictures/read-small-light.webp" media="(max-width: 640px)" width="1080" height="1284">
+        <img src="pictures/read-light.webp" width="1712" height="576" loading="lazy" alt="Text messages from a backup, with a list of people on the left and a conversation on the right.">
       </picture>
     </div>
   </section>

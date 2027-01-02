@@ -231,13 +231,13 @@ table + .fine { margin-top: 18px; max-width: 90ch; }
 .sheets .wide .wrap { grid-template-columns: 1fr 1fr; align-items: start; }
 .sheets .wide .ticks { margin-top: 8px; }
 .sheets .wide .shot { grid-column: 1 / -1; }
+/* How wide each picture is for its height, so it fills the sheet as far as the window allows. */
+#transfer { --r: 3.5; }
+#tools { --r: 5; }
 .sheets .tall .wrap { grid-template-columns: 1.1fr 1fr; }
 .sheets .tall .shot { width: 100%; max-width: 620px; justify-self: end; }
-.sheets .tall .shot img { max-height: 74vh; object-fit: cover; object-position: top; }
-/* A phone held sideways is too low for that: there the whole picture shows. */
-@media (max-height: 500px) { .sheets .tall .shot img { max-height: none; } }
 @media (min-width: 1000px) and (min-height: 700px) {
-  .sheets .wide .shot { width: min(100%, calc((100vh - 440px) * 2.3)); }
+  .sheets .wide .shot { width: min(100%, calc((100vh - 440px) * var(--r, 3))); }
   .sheets > section { position: sticky; top: 0; min-height: 100vh; padding-block: 48px; border-radius: 28px 28px 0 0; box-shadow: 0 -1px 0 var(--line); }
   .sheets > section:first-child { border-radius: 0; box-shadow: none; }
 }
@@ -502,7 +502,7 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 .inside .every { margin-top: 28px; border: 0; border-top: 1px solid var(--line); }
 @media (min-width: 900px) { .parcel:nth-child(4n+2) { margin-inline: 3% 1%; } .parcel:nth-child(4n+3) { margin-inline: 1% 4%; } .parcel:nth-child(4n+4) { margin-inline: 2.5% 2%; } }
 @media (max-width: 640px) {
-  .tiles img { width: 100%; margin-left: 0; aspect-ratio: 683 / 486; }
+  .tiles img { width: 100%; margin-left: 0; aspect-ratio: 1080 / 984; }
   .parcel > summary { display: grid; grid-template-columns: auto 1fr auto; }
   .parcel > summary h3 { grid-column: 1 / -1; grid-row: 2; }
   .inside { padding-inline: 18px; }
@@ -763,8 +763,6 @@ footer { position: relative; background: var(--hero); }
   .screening::before { top: -36px; }
   .curtain { display: none; }
   .cinema .seats > :is(:first-child, :last-child) { display: none; }
-  /* Wide pictures show their busy part at a readable size, not the whole window shrunk. */
-  .shot.zoom img { width: 185%; max-width: none; }
   .also { grid-template-columns: 1fr; }
   thead { position: absolute; clip-path: inset(50%); }
   table, tbody, tr, th, td { display: block; }
