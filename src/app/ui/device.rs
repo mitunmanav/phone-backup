@@ -218,6 +218,15 @@ impl App {
 
     /// One line for each phone low on battery and not charging.
     pub(crate) fn battery_warnings(&self, ui: &mut egui::Ui, t: &Tokens) {
+        // Once the page's job is done, a low battery can no longer cut it short.
+        if self.page_done() {
+            return;
+        }
+        let during = match self.tab {
+            Tab::Restore => "the restore",
+            Tab::Transfer => "the transfer",
+            _ => "the backup",
+        };
         let many = self.connected().0.len() > 1;
         let low: Vec<(String, u8)> = self
             .phones
@@ -241,13 +250,22 @@ impl App {
             ui.add(
                 egui::Label::new(
                     RichText::new(format!(
-                        "{who} at {level}% and not charging. Charge the phone so it does not switch off mid-backup."
+                        "{who} at {level}% and not charging. Charge the phone so it does not switch off during {during}."
                     ))
                     .color(t.warning),
                 )
                 .wrap(),
             );
         }
+    }
+
+    /// Whether the job of the page shown has finished.
+    fn page_done(&self) -> bool {
+        let finished = match self.tab {
+            Tab::Backup => matches!(self.result, Some(Ok(_))),
+            _ => matches!(self.restore_msg, Some(Ok(_))),
+        };
+        finished && !self.busy.load(Ordering::Relaxed)
     }
 
     /// Connect over Wi-Fi and a report button per phone, drawn by `button`, with how the report
@@ -412,6 +430,7 @@ impl App {
 mod tests {
     use super::*;
     use crate::jobs::End;
+    use crate::on_screen::Window;
     use std::time::Duration;
 
     fn app_with(phones: Vec<Phone>) -> App {
@@ -421,6 +440,30 @@ mod tests {
         );
         app.phones = Some(phones);
         app
+    }
+
+    #[test]
+    fn the_battery_warning_names_the_job_and_goes_when_it_is_done() {
+        let warned = |tab, done: bool| {
+            let mut app = app_with(Vec::new());
+            let ctx = app.ctx.clone();
+            assert!(app.apply_fixture(&ctx, "worst").is_empty());
+            app.tab = tab;
+            app.result = done.then(|| Ok(Vec::new()));
+            app.restore_msg = done.then(|| Ok(("Copied 3 files.".into(), 0)));
+            let window = Window::of(&mut app, vec2(960.0, 1600.0));
+            let warning = window.find("not charging").map(|w| w.text.clone());
+            warning
+        };
+
+        for (tab, job) in [
+            (Tab::Backup, "switch off during the backup."),
+            (Tab::Restore, "switch off during the restore."),
+            (Tab::Transfer, "switch off during the transfer."),
+        ] {
+            assert!(warned(tab, false).is_some_and(|w| w.ends_with(job)));
+            assert_eq!(warned(tab, true), None);
+        }
     }
 
     fn apply_next(app: &mut App) {
