@@ -12,6 +12,13 @@ pub(crate) fn valid_addr(addr: &str) -> bool {
     })
 }
 
+/// The two steps of the Wi-Fi dialog. Each has its own button, and its answer right under it.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum WifiStep {
+    Pair,
+    Connect,
+}
+
 /// A Wi-Fi answer counts only for the latest request: a late one from an earlier QR code or
 /// pairing must not hide a new code or end a pairing that is still running.
 pub(crate) fn wifi_answer_counts(asked: u64, latest: u64) -> bool {
@@ -41,7 +48,8 @@ pub(crate) fn qr_image(ui: &mut egui::Ui, qr: &qrcodegen::QrCode) {
 }
 
 impl App {
-    pub(crate) fn run_wifi(&mut self, args: Vec<String>) {
+    fn run_wifi(&mut self, step: WifiStep, args: Vec<String>) {
+        self.wifi_step = step;
         self.stop_qr();
         self.wifi_working = true;
         self.wifi_msg = None;
@@ -65,6 +73,7 @@ impl App {
     pub(crate) fn show_qr(&mut self) {
         let (name, password, text) = phone::qr_code();
         self.qr = qrcodegen::QrCode::encode_text(&text, qrcodegen::QrCodeEcc::Medium).ok();
+        self.wifi_step = WifiStep::Pair;
         self.wifi_msg = None;
         self.wifi_req += 1;
         let asked = self.wifi_req;
@@ -118,6 +127,7 @@ impl App {
             super::restore_tab::forget_typing(&self.ctx);
             Some(vec!["pair".into(), addr, code])
         } else {
+            self.wifi_step = WifiStep::Pair;
             self.wifi_msg = Some(Err(
                 "Type the address with its port, like 192.168.1.5:37145, and the 6-digit code."
                     .into(),
@@ -180,8 +190,9 @@ impl App {
             .clicked()
             && let Some(args) = self.pair_args()
         {
-            self.run_wifi(args);
+            self.run_wifi(WifiStep::Pair, args);
         }
+        self.wifi_answer(ui, t, WifiStep::Pair);
         ui.add_space(12.0);
         ui.label(RichText::new("2. Connect").font(semibold(14.0)));
         ui.label(muted(
@@ -199,24 +210,34 @@ impl App {
         {
             let addr = self.connect_addr.trim().to_string();
             if valid_addr(&addr) {
-                self.run_wifi(vec!["connect".into(), addr]);
+                self.run_wifi(WifiStep::Connect, vec!["connect".into(), addr]);
             } else {
+                self.wifi_step = WifiStep::Connect;
                 self.wifi_msg = Some(Err(
                     "Type the address with its port, like 192.168.1.5:41235.".into(),
                 ));
             }
         }
-        match &self.wifi_msg {
-            _ if working => {
-                ui.label("Working…");
-            }
-            Some(Ok(m)) => {
-                ui.label(m);
-            }
-            Some(Err(m)) => {
-                ui.label(RichText::new(m).color(t.error));
-            }
-            None => {}
+        self.wifi_answer(ui, t, WifiStep::Connect);
+    }
+
+    /// What came of the button of `step`, right under it and scrolled into sight when it is new.
+    fn wifi_answer(&self, ui: &mut egui::Ui, t: &Tokens, step: WifiStep) {
+        if self.wifi_step != step {
+            return;
+        }
+        let said = match &self.wifi_msg {
+            _ if self.wifi_working => RichText::new("Working…"),
+            Some(Ok(m)) => RichText::new(m),
+            Some(Err(m)) => RichText::new(m).color(t.error),
+            None => return,
+        };
+        let text = said.text().to_string();
+        let shown = ui.add(egui::Label::new(said).wrap());
+        let id = egui::Id::unique("wifi-answer");
+        let seen = ui.data_mut(|d| std::mem::replace(d.get_temp_mut_or_default(id), text.clone()));
+        if seen != text {
+            shown.scroll_to_me(None);
         }
     }
 }
@@ -263,6 +284,40 @@ mod tests {
         app.pair_code = "12345".into();
         assert!(app.pair_args().is_none());
         assert_eq!(app.pair_code, "12345");
+    }
+
+    #[test]
+    fn a_wrong_pairing_address_is_said_right_under_pair() {
+        use crate::on_screen::{NORMAL, SMALLEST, Window};
+        for (size, qr) in [(NORMAL, true), (NORMAL, false), (SMALLEST, true)] {
+            let mut app = crate::App::with(
+                crate::egui::Context::default(),
+                crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+            );
+            app.wifi_open = true;
+            if qr {
+                let low = qrcodegen::QrCodeEcc::Medium;
+                app.qr = qrcodegen::QrCode::encode_text("WIFI:T:ADB;S:a;P:b;;", low).ok();
+            }
+            let mut window = Window::of(&mut app, size);
+            for _ in 0..20 {
+                if window
+                    .words
+                    .iter()
+                    .any(|w| w.text == "Pair" && w.in_sight())
+                {
+                    break;
+                }
+                window.scroll(&mut app, 40.0);
+            }
+
+            window.press(&mut app, "Pair");
+
+            let said = window.find("and the 6-digit code.").unwrap().at;
+            let pair = window.control("Pair").unwrap().at;
+            assert!(window.sees("and the 6-digit code."), "{size:?}");
+            assert!((0.0..40.0).contains(&(said.top() - pair.bottom())));
+        }
     }
 
     #[test]

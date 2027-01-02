@@ -36,6 +36,7 @@ pub(crate) use tools_page::DupesTicked;
 #[cfg(any(debug_assertions, test))]
 pub(crate) use tools_page::TOOL_COUNT;
 pub(crate) use widgets::*;
+pub(crate) use wifi::WifiStep;
 
 /// The test fonts: the proportional family for the named families the app draws with.
 #[cfg(test)]

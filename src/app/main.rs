@@ -657,6 +657,8 @@ struct App {
     pair_code: String,
     connect_addr: String,
     wifi_msg: Option<Result<String, String>>,
+    /// The step of the Wi-Fi dialog that `wifi_msg` and "Working…" are about: they show there.
+    wifi_step: ui::WifiStep,
     wifi_working: bool,
     wifi_open: bool,
     /// The QR code on screen while waiting for the phone to scan it.
@@ -1150,6 +1152,7 @@ impl App {
             pair_code: String::new(),
             connect_addr: prefs.connect_addr,
             wifi_msg: None,
+            wifi_step: ui::WifiStep::Connect,
             wifi_working: false,
             wifi_open: false,
             qr: None,

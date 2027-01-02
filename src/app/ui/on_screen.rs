@@ -17,6 +17,12 @@ pub(crate) struct Words {
     clip: Rect,
 }
 
+impl Words {
+    pub(crate) fn in_sight(&self) -> bool {
+        self.clip.contains_rect(self.at.shrink(1.0))
+    }
+}
+
 /// One thing a screen reader is told of.
 pub(crate) struct Heard {
     pub(crate) label: String,
@@ -51,9 +57,9 @@ impl Window {
         window
     }
 
-    /// Draws a few more frames, so what the last press changed is on screen.
+    /// Draws a second of frames, so what the last press changed is on screen and at rest.
     pub(crate) fn settle(&mut self, app: &mut App) {
-        for _ in 0..4 {
+        for _ in 0..10 {
             self.frame(app, Vec::new());
         }
     }
@@ -108,7 +114,7 @@ impl Window {
     pub(crate) fn sees(&self, text: &str) -> bool {
         self.words
             .iter()
-            .any(|w| w.text.contains(text) && w.clip.contains_rect(w.at.shrink(1.0)))
+            .any(|w| w.text.contains(text) && w.in_sight())
     }
 
     /// What can be pressed or typed in under the name `label`.
@@ -137,16 +143,13 @@ impl Window {
         let middle = egui::pos2(self.size.x / 2.0, self.size.y / 2.0);
         self.frame(app, vec![egui::Event::PointerMoved(middle), wheel]);
         self.settle(app);
-        self.settle(app);
     }
 
     /// Rests the pointer on what is named `label` until its hint would show.
     pub(crate) fn rest_on(&mut self, app: &mut App, label: &str) {
         let at = self.middle_of(label);
         self.frame(app, vec![egui::Event::PointerMoved(at)]);
-        for _ in 0..3 {
-            self.settle(app);
-        }
+        self.settle(app);
     }
 
     /// Presses the middle of what is named `label`, then draws what came of it.
