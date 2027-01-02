@@ -163,12 +163,12 @@ fn backup_card(
         ),
         (
             "\u{E8C8}",
-            "Copy",
-            "Copies this backup's files into another backup.",
+            "Combine",
+            "Adds this backup's files to another backup. This one stays as it is.",
         ),
         (
             "\u{E72E}",
-            "Lock",
+            "Password",
             "Protects the backup with a password, or changes or removes its password.",
         ),
         (
@@ -185,7 +185,15 @@ fn backup_card(
     } else {
         on as u8 as f32
     };
-    let (rect, _) = ui.allocate_exact_size(vec2(w, 56.0 + 46.0 * open), egui::Sense::hover());
+    // Two rows where one would cut their names.
+    let across = if (w - 12.0) / ACTIONS.len() as f32 >= 64.0 {
+        ACTIONS.len()
+    } else {
+        ACTIONS.len() / 2
+    };
+    let rows = ACTIONS.len().div_ceil(across) as f32;
+    let (rect, _) =
+        ui.allocate_exact_size(vec2(w, 56.0 + 46.0 * rows * open), egui::Sense::hover());
     let top = Rect::from_min_size(rect.min, vec2(w, 56.0));
     let sense = if locked {
         egui::Sense::hover()
@@ -270,12 +278,16 @@ fn backup_card(
     );
     if open > 0.5 {
         let fade = (open - 0.5) * 2.0;
-        let cell_w = (w - 12.0) / ACTIONS.len() as f32;
+        let cell_w = (w - 12.0) / across as f32;
         for (k, (glyph, name, hint)) in ACTIONS.iter().enumerate() {
             // Copying needs another backup to copy into.
             let live = !locked && (k != 5 || many);
             let cell = Rect::from_min_size(
-                rect.min + vec2(6.0 + k as f32 * cell_w, 54.0),
+                rect.min
+                    + vec2(
+                        6.0 + (k % across) as f32 * cell_w,
+                        54.0 + 46.0 * (k / across) as f32,
+                    ),
                 vec2(cell_w, 46.0),
             );
             let sense = if live {
@@ -291,13 +303,11 @@ fn backup_card(
             ring(ui, &a, cell, 6, t);
             let ink = if live { t.ink } else { t.muted }.gamma_multiply(fade);
             icon(ui, cell.center_top() + vec2(0.0, 15.0), glyph, 14.0, ink);
-            // Narrow windows get smaller words, so none is cut short.
-            let words = if cell_w < 50.0 { 11.0 } else { 12.0 };
             put(
                 ui,
                 cell.center_top() + vec2(0.0, 25.0),
                 Align2::CENTER_TOP,
-                txt(name, words, 400.0, ink),
+                txt(name, 12.0, 400.0, ink),
                 cell_w - 2.0,
             );
             if a.clicked() {
@@ -414,10 +424,31 @@ fn history_list(
             "No older versions yet. Each backup from now on adds one.",
         ));
     }
-    // The newest run is the latest itself, so it is listed for what it did but not picked.
-    for (k, run) in runs.iter().rev().enumerate() {
+    // The newest run is the latest itself, so it is listed for what it did but not picked. One
+    // that changed nothing left the backup as the one before it did.
+    let same = |k: usize, run: &library::Run| {
+        k > 0 && run.changed_nothing() && pick.as_deref() != Some(run.name.as_str())
+    };
+    let left_out = runs
+        .iter()
+        .rev()
+        .enumerate()
+        .filter(|(k, r)| same(*k, r))
+        .count();
+    let shown: Vec<_> = runs
+        .iter()
+        .rev()
+        .enumerate()
+        .filter(|(k, r)| !same(*k, r))
+        .collect();
+    for (k, run) in shown {
         ui.add_space(4.0);
-        let label = format!("{}, {}", run.title(), run.how);
+        // Backups made by older versions of the app name it "MTP".
+        let how = match run.how.as_str() {
+            "MTP" => "File transfer",
+            how => how,
+        };
+        let label = format!("{}, {how}", run.day_and_time());
         if k == 0 {
             ui.label(RichText::new(format!("{label} (latest)")).font(semibold(14.0)));
         } else if ui
@@ -434,6 +465,14 @@ fn history_list(
                 let _ = phone::start_alone(phone::explorer().arg(dir));
             }
         });
+    }
+    if left_out > 0 {
+        ui.add_space(4.0);
+        let said = match left_out {
+            1 => "1 backup that changed nothing is not listed.".to_string(),
+            n => format!("{} backups that changed nothing are not listed.", count(n)),
+        };
+        ui.label(muted(&said));
     }
 }
 
@@ -808,7 +847,7 @@ impl App {
                         name: name.clone(),
                         ..Default::default()
                     }
-                    .title()
+                    .day_and_time()
                 ),
                 None => "Version: latest…".to_string(),
             };
@@ -929,10 +968,10 @@ impl App {
             Some(has) => {
                 const GLYPHS: [&str; 4] = ["\u{E77B}", "\u{E717}", "\u{E787}", "\u{E8BD}"];
                 const LINES: [&str; 4] = [
-                    "Not doubled",
-                    "Not doubled",
-                    "Own calendar",
-                    "Asks on phone",
+                    "Only new ones",
+                    "Only new ones",
+                    "New calendar",
+                    "Phone will ask",
                 ];
                 for k in 0..4 {
                     items.push(item(
@@ -1109,7 +1148,7 @@ impl App {
             Job::Backup => format!("Backing up…{percent}"),
             Job::Verify => format!("Checking the backup…{percent}"),
             Job::Drill => format!("Testing a restore…{percent}"),
-            Job::Copy => format!("Copying between backups…{percent}"),
+            Job::Copy => format!("Combining backups…{percent}"),
             Job::Delete => "Deleting the backup…".into(),
             Job::Export => format!("Exporting…{percent}"),
             Job::Protect => format!("Changing the backup's protection…{percent}"),
@@ -1236,8 +1275,8 @@ impl App {
                 (true, Job::Protect) => "Not finished",
                 (false, Job::Delete) => "Backup deleted",
                 (true, Job::Delete) => "Backup not deleted",
-                (false, _) => "Copy finished",
-                (true, _) => "Copy stopped",
+                (false, _) => "Backups combined",
+                (true, _) => "Combining stopped",
             };
             return Some(Answer::new(title, text, bad));
         }
@@ -1643,13 +1682,13 @@ impl App {
                     .collect();
                 confirm(
                     ctx,
-                    "Copy files into another backup",
-                    "Copy files",
+                    "Combine with another backup",
+                    "Combine",
                     "Cancel",
                     into.is_some(),
                     |ui| {
                         ui.label(format!(
-                            "Copies every file of {name} into the backup you choose."
+                            "Adds every file of {name} to the backup you choose. This one stays as it is."
                         ));
                         ui.label(muted("Files already there are kept. A file with the same name but different contents is saved as name (2)."));
                         ui.add_space(4.0);
@@ -2250,7 +2289,7 @@ fn no_recovery_key(why: &str) -> Ask {
     Ask::Note(
         "No recovery key yet".into(),
         format!(
-            "The password is set, but its recovery key could not be made: {why} Choose Lock on the backup, then Make a recovery key, to try again."
+            "The password is set, but its recovery key could not be made: {why} Choose Password on the backup, then Make a recovery key, to try again."
         ),
     )
 }
@@ -3168,6 +3207,45 @@ mod tests {
             let copied = window.find("Copied 3 files").unwrap();
             assert_eq!(airplane.color, t.error);
             assert!(airplane.at.top() < copied.at.top());
+        }
+    }
+
+    #[test]
+    fn the_versions_list_plain_days_and_leaves_out_backups_that_changed_nothing() {
+        let run = |name: &str, how: &str, new: usize| library::Run {
+            name: name.into(),
+            how: how.into(),
+            added: vec![(disk::BackupRel::fixed("files/a.jpg"), 0); new],
+            finished: true,
+            ..Default::default()
+        };
+        let mut app = ready_to_restore();
+        let root = app.chosen.clone().unwrap();
+        let runs = vec![
+            run("2026-10-14_082233", "MTP", 3),
+            run("2026-10-15_090000", "USB or Wi-Fi", 0),
+            run("2026-11-10_143205", "USB or Wi-Fi", 0),
+        ];
+        app.show_ask(Ask::History(root, runs, None));
+
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees("14 Oct 2026, 08:22, File transfer"));
+        assert!(window.sees("10 Nov 2026, 14:32, USB or Wi-Fi (latest)"));
+        assert!(window.find("15 Oct 2026").is_none());
+        assert!(window.sees("1 backup that changed nothing is not listed."));
+    }
+
+    #[test]
+    fn every_button_of_a_backup_shows_its_whole_name() {
+        let mut app = ready_to_restore();
+        for size in [vec2(NORMAL.x, 1600.0), vec2(SMALLEST.x, 2400.0)] {
+            let window = Window::of(&mut app, size);
+
+            for name in ["Rename", "Combine", "Password", "Delete"] {
+                let words = window.words.iter().find(|w| w.text == name);
+                assert!(words.is_some_and(|w| !w.cut), "{name}");
+            }
         }
     }
 

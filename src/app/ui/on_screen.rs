@@ -13,6 +13,8 @@ pub(crate) struct Words {
     pub(crate) text: String,
     pub(crate) at: Rect,
     pub(crate) color: Color32,
+    /// Shortened with "…" because they did not fit.
+    pub(crate) cut: bool,
     /// The part of the window they may be painted in.
     clip: Rect,
 }
@@ -103,6 +105,7 @@ impl Window {
                 self.words.push(Words {
                     text: t.galley.text().to_string(),
                     at: t.visual_bounding_rect(),
+                    cut: t.galley.elided,
                     color: t
                         .override_text_color
                         .or(painted)

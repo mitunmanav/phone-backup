@@ -32,7 +32,7 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 | 9 | 32 | Apps restore, and one already installed is left alone |
 | 10 | 35 | A restore cut by an unplug finishes next time, with nothing doubled |
 | 11 | 71, 76 | Restored files match their backup, and Gallery shows them on their old dates |
-| 12 | 50, 54 | A locked backup restores, and Lock turns on and off |
+| 12 | 50, 54 | A locked backup restores, and Password sets and removes one |
 | 13 | 77 | Transfer and Tools show the Beta tag and the Report a problem link |
 | 14 | 75 | The Store version backs up over USB and leaves no adb.exe running |
 
@@ -240,12 +240,12 @@ step whose hardware you do not have (an SD card, a second phone) and write down 
 51. [manual] Delete a backup. Look for: it goes to the Recycle Bin and can be put back.
 52. [manual] Save a backup as one zip and open it in 7-Zip and in Explorer. Look for: both open it, with
     the right file times.
-53. [manual] On Windows, choose Lock on a backup with "Everything" protected, open one of its photos
+53. [manual] On Windows, choose Password on a backup with "Everything" protected, open one of its photos
     from the Read page in another program, then end the app with Task Manager and start it
-    again. Look for: the Lock dialog says an opened protected file is an unprotected copy in
+    again. Look for: the Password dialog says an opened protected file is an unprotected copy in
     Windows' temporary folder until Phone Backup closes; after the restart, no
     `phone-backup-open-` folder is left in `%TEMP%`.
-54. [manual] On a backup with a password, choose Lock, then Change password. Look for: the dialog says a
+54. [manual] On a backup with a password, choose Password, then Change password. Look for: the dialog says a
     copy made earlier still opens with the old password, and that if someone may know it,
     removing the password and setting a new one makes a new key.
 

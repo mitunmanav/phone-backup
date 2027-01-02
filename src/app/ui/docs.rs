@@ -158,7 +158,7 @@ impl App {
                     (
                         "\u{E8B7}",
                         "Where your backups go",
-                        "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Lock on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved. If you lose it, only the recovery key you were given opens the backup. File names stay visible.",
+                        "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Password on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved. If you lose it, only the recovery key you were given opens the backup. File names stay visible.",
                     ),
                     (
                         "\u{E774}",
@@ -357,7 +357,7 @@ impl App {
                     "A first backup is about as big as what is on the phone.",
                     |ui| self.folder_row(ui, t),
                 );
-                ui.add(egui::Label::new(muted("Backups are ordinary files unless you give one a password with Lock in Restore. Privacy and the license are in Settings.")).wrap());
+                ui.add(egui::Label::new(muted("Backups are ordinary files unless you give one a password in Restore. Privacy and the license are in Settings.")).wrap());
             }
         }
         ui.add_space(24.0);

@@ -92,6 +92,35 @@ impl Run {
         }
     }
 
+    /// "10 Nov 2026, 14:32" from the folder name, or the name itself.
+    pub fn day_and_time(&self) -> String {
+        const MONTHS: [&str; 12] = [
+            "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+        ];
+        let title = self.title();
+        let Some((day, time)) = title.split_once(' ') else {
+            return title;
+        };
+        let parts: Vec<&str> = day.split('-').collect();
+        let [year, month, day] = parts[..] else {
+            return title;
+        };
+        let name = month
+            .parse::<usize>()
+            .ok()
+            .and_then(|m| MONTHS.get(m.checked_sub(1)?));
+        match (name, day.parse::<u8>()) {
+            (Some(name), Ok(day)) => format!("{day} {name} {year}, {time}"),
+            _ => title,
+        }
+    }
+
+    /// Whether the backup is the same after this run as before it.
+    pub fn changed_nothing(&self) -> bool {
+        let parts = self.added.len() + self.replaced.len() + self.gone.len() + self.bad_paths;
+        self.finished && parts == 0
+    }
+
     /// What the run did, in a few words: "12 new, 3 replaced, 1 gone from the phone".
     pub fn said(&self) -> String {
         let mut parts = Vec::new();
@@ -1818,6 +1847,7 @@ mod tests {
             ..Run::default()
         };
         assert_eq!(run.title(), "2026-11-11 15:32");
+        assert_eq!(run.day_and_time(), "11 Nov 2026, 15:32");
     }
 
     #[test]
