@@ -45,8 +45,7 @@ impl App {
     /// The backup folder in a read-only box, with Change… beside it.
     pub(crate) fn folder_row(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let busy = self.running();
-        if ui
-            .add_enabled(!busy, egui::Button::new("Change…"))
+        if quiet(ui, t, "Change…", !busy)
             .on_disabled_hover_text(WAIT_FOR_JOB)
             .clicked()
         {

@@ -983,7 +983,8 @@ pub(crate) fn dialog(
         .frame(dialog_frame(ctx))
         .show(ctx, |ui| {
             dialog_layout(ui, ctx.content_rect(), width, title, false, body, |ui| {
-                ui.button(button).clicked()
+                let t = tokens(ui.visuals().dark_mode);
+                quiet(ui, &t, button, true).clicked()
             })
         });
     modal.inner || modal.should_close()

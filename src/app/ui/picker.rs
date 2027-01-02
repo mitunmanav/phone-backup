@@ -626,12 +626,12 @@ fn big_view(
     // A narrow window gives the photo's name a line of its own.
     let narrow = bar.x < 560.0;
     ui.allocate_ui_with_layout(bar, row, |ui| {
-        back = ui.button("Back to the files").clicked();
+        back = quiet(ui, t, "Back to the files", true).clicked();
         if !narrow {
             ui.add_space(8.0);
             tick(ui);
         }
-        if unshown && ui.button("Open in Photos").clicked() {
+        if unshown && quiet(ui, t, "Open in Photos", true).clicked() {
             seen.outside = Some(path.clone());
         }
     });
@@ -769,11 +769,11 @@ fn select_tools(
     let (all, none) = if rtl {
         ui.add(chosen);
         ui.add_space(8.0);
-        let none = ui.button("Select none").clicked();
-        (ui.button("Select all").clicked(), none)
+        let none = quiet(ui, t, "Select none", true).clicked();
+        (quiet(ui, t, "Select all", true).clicked(), none)
     } else {
-        let all = ui.button("Select all").clicked();
-        let none = ui.button("Select none").clicked();
+        let all = quiet(ui, t, "Select all", true).clicked();
+        let none = quiet(ui, t, "Select none", true).clicked();
         ui.add(chosen);
         (all, none)
     };
@@ -822,7 +822,7 @@ fn fetching(ui: &mut egui::Ui, t: &Tokens, f: &Fetch) -> bool {
     ui.ctx()
         .request_repaint_after(std::time::Duration::from_millis(100));
     ui.horizontal(|ui| {
-        let cancel = ui.button("Cancel").clicked();
+        let cancel = quiet(ui, t, "Cancel", true).clicked();
         ui.add(
             egui::ProgressBar::new(came as f32 / f.total.max(1) as f32)
                 .desired_width(160.0)
@@ -1404,7 +1404,7 @@ impl App {
                                         ("empty", _) => format!("Untick {} empty files", count(n)),
                                         (_, _) => format!("Untick {} {word}", files(n)),
                                     };
-                                    if ui.button(label).clicked() {
+                                    if quiet(ui, t, &label, true).clicked() {
                                         for ((path, ..), f) in list.iter().zip(&p.flags) {
                                             if f & bit != 0 {
                                                 p.chosen.remove(path);

@@ -1449,7 +1449,7 @@ impl App {
                     said_lines(ui, &rest, t.ink);
                     // A clean one has the report on the main button.
                     if *failed > 0 {
-                        self.open_restore_report(ui);
+                        self.open_restore_report(ui, t);
                     }
                 });
             }
@@ -1473,7 +1473,7 @@ impl App {
                     let (wrong, rest) = sorted(e);
                     said_lines(ui, &wrong, t.error);
                     said_lines(ui, &rest, t.ink);
-                    self.open_restore_report(ui);
+                    self.open_restore_report(ui, t);
                 });
             }
             None => {}
@@ -2282,10 +2282,10 @@ impl App {
         ask
     }
 
-    pub(crate) fn open_restore_report(&self, ui: &mut egui::Ui) {
+    pub(crate) fn open_restore_report(&self, ui: &mut egui::Ui, t: &Tokens) {
         if let Some(path) = &self.restore_report {
             ui.add_space(4.0);
-            if ui.button("Open report").clicked() {
+            if quiet(ui, t, "Open report", true).clicked() {
                 let _ = phone::start_alone(phone::explorer().arg(path));
             }
         }

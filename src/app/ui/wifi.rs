@@ -149,10 +149,7 @@ impl App {
                 ui.add(egui::Spinner::new().size(16.0));
                 ui.label("Waiting for the phone to scan the code…");
             });
-        } else if ui
-            .add_enabled(!working, egui::Button::new("Show QR code"))
-            .clicked()
-        {
+        } else if quiet(ui, t, "Show QR code", !working).clicked() {
             self.show_qr();
         }
         ui.add_space(8.0);
@@ -185,9 +182,7 @@ impl App {
         } else {
             fields(ui);
         }
-        if ui
-            .add_enabled(!working, egui::Button::new("Pair"))
-            .clicked()
+        if quiet(ui, t, "Pair", !working).clicked()
             && let Some(args) = self.pair_args()
         {
             self.run_wifi(WifiStep::Pair, args);
@@ -204,10 +199,7 @@ impl App {
                 .desired_width(f32::INFINITY),
         )
         .accessible_name("IP address and port to connect to");
-        if ui
-            .add_enabled(!working, egui::Button::new("Connect"))
-            .clicked()
-        {
+        if quiet(ui, t, "Connect", !working).clicked() {
             let addr = self.connect_addr.trim().to_string();
             if valid_addr(&addr) {
                 self.run_wifi(WifiStep::Connect, vec!["connect".into(), addr]);

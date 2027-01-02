@@ -362,7 +362,7 @@ impl App {
         }
         ui.add_space(24.0);
         ui.horizontal(|ui| {
-            if step > 0 && ui.button("Back").clicked() {
+            if step > 0 && quiet(ui, t, "Back", true).clicked() {
                 self.intro = Some(step - 1);
                 self.tab_at = Instant::now();
             }

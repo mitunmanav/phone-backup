@@ -2506,14 +2506,14 @@ impl App {
                     if picked == 1 { "is" } else { "are" }
                 ));
                 ui.horizontal(|ui| {
-                    if listed && ui.button("Change…").clicked() {
+                    if listed && quiet(ui, t, "Change…", true).clicked() {
                         open_files = true;
                     }
-                    if ui.button("Back up by type and folder").clicked() {
+                    if quiet(ui, t, "Back up by type and folder", true).clicked() {
                         pick.only = Arc::default();
                     }
                 });
-            } else if listed && ui.button("Pick single files…").clicked() {
+            } else if listed && quiet(ui, t, "Pick single files…", true).clicked() {
                 open_files = true;
             }
             // Greyed out while single files are picked: they decide alone.
