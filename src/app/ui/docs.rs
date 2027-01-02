@@ -148,7 +148,7 @@ impl App {
                     (
                         "\u{E8EA}",
                         "What it reads",
-                        "The phone you connect, to show what is on it. It copies only what you choose, and only when you start a backup, restore or tool.",
+                        "The phone you connect, to show what is on it. It copies only what you choose, when you start a backup, restore or tool. A phone that you let back itself up also copies when you plug it in, while the app is open.",
                     ),
                     (
                         "\u{E88E}",
@@ -158,7 +158,7 @@ impl App {
                     (
                         "\u{E8B7}",
                         "Where your backups go",
-                        "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Lock on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved, and a lost password cannot be recovered. File names stay visible.",
+                        "Into the backup folder you choose, as ordinary files that anyone who can open that folder can read. To protect a backup, choose Lock on it in Restore: contacts, calls, messages and calendar, or everything, are then encrypted with your password (AES-256). The password is never saved. If you lose it, only the recovery key you were given opens the backup. File names stay visible.",
                     ),
                     (
                         "\u{E774}",
@@ -295,7 +295,7 @@ impl App {
                     )))
                     .wrap(),
                 );
-                ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (without their photos), messages and the calendar. Next time, only what changed is copied.").wrap());
+                ui.add(egui::Label::new("Photos, videos and files, and with USB debugging also apps, contacts (with small photos), messages and the calendar. Next time, only what changed is copied.").wrap());
                 ui.add(
                     egui::Label::new(muted(
                         "No account and no cloud. Your backups stay on this computer.",
