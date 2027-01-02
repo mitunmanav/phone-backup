@@ -260,6 +260,11 @@ fn try_saved(path: &Path, top: bool) -> std::io::Result<Option<Saved>> {
     }))
 }
 
+/// The name a backup folder goes by where nothing but its path is known: as `saved` names it.
+pub fn name_of(folder: &str) -> String {
+    model_of(folder, true)
+}
+
 /// The phone model in a backup folder's name "<model>_<id>", or "<model>_<id>_<n>" for a second
 /// phone with the same model and serial number (only a folder `marked` with its phone's ID).
 fn model_of(folder: &str, marked: bool) -> String {

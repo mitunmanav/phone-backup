@@ -161,6 +161,9 @@ impl App {
                 "Transfer finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
             ),
+            Phase::Stopped if self.restore_waits_for_password() => {
+                (WAITS_FOR_PASSWORD.into(), GOES_ON.into())
+            }
             Phase::Stopped => (
                 self.stopped_at.map_or("Transfer stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())

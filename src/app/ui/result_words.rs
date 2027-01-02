@@ -1,5 +1,7 @@
 //! A restore's own words, sorted for reading: what went wrong or needs the user first, then what
-//! went well, one sentence to a line.
+//! went well, one sentence to a line. And what a job that only waits says in their place.
+
+use crate::*;
 
 /// What a sentence that says something went wrong holds. One that slips through is still shown,
 /// among the rest.
@@ -104,6 +106,20 @@ fn sentences(line: &str) -> Vec<&str> {
     out.push(line[from..].trim());
     out.retain(|s| !s.is_empty());
     out
+}
+
+/// What a job that asked for its backup's password says until it is typed: it has not failed,
+/// and goes on by itself.
+pub(crate) const WAITS_FOR_PASSWORD: &str = "Waiting for the password";
+pub(crate) const GOES_ON: &str = "It goes on once you type it.";
+
+/// That a job waits for the password, in the place of its result.
+pub(crate) fn waits_for_password(ui: &mut egui::Ui, t: &Tokens) {
+    result_box(t).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(WAITS_FOR_PASSWORD).font(semibold(16.0)));
+        ui.label(GOES_ON);
+    });
 }
 
 #[cfg(test)]

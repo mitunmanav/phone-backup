@@ -1142,10 +1142,7 @@ impl App {
                 let _ = phone::start_alone(phone::explorer().arg(path));
             }
             Some((1, path)) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name = shown_name(&self.backups, &path);
                 self.show_ask(Ask::Rename(path, name, None));
             }
             Some((2, path)) => self.verify(path),
@@ -1212,6 +1209,9 @@ impl App {
                 finished_with(n),
                 restore_done_note(n, self.restore_report.is_some()).into(),
             ),
+            Phase::Stopped if self.restore_waits_for_password() => {
+                (WAITS_FOR_PASSWORD.into(), GOES_ON.into())
+            }
             Phase::Stopped => (
                 self.stopped_at.map_or("Restore stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
@@ -1335,6 +1335,20 @@ impl App {
         })
     }
 
+    /// Whether the restore or transfer that stopped has its password question up.
+    pub(crate) fn restore_waits_for_password(&self) -> bool {
+        self.asks_password_for(|rerun| {
+            matches!(rerun, Rerun::Job(Job::Restore) | Rerun::Transfer(_))
+        })
+    }
+
+    /// Whether a password question is up, or waiting its turn, whose answer runs `job` again.
+    pub(crate) fn asks_password_for(&self, job: impl Fn(&Rerun) -> bool) -> bool {
+        let asks = self.ask.iter().chain(&self.asks_waiting);
+        asks.into_iter()
+            .any(|a| matches!(a, Ask::Unlock(_, _, _, Some(rerun), ..) if job(rerun)))
+    }
+
     /// Shows `said` as the answer to what was just pressed, in sight at the top of the page.
     fn answer_with(&mut self, said: Result<String, String>) {
         self.tidy_msg = Some(said);
@@ -1440,6 +1454,10 @@ impl App {
                         self.open_restore_report(ui);
                     }
                 });
+            }
+            Some(Err(_)) if self.restore_waits_for_password() => {
+                ui.add_space(8.0);
+                waits_for_password(ui, t);
             }
             Some(Err(e)) => {
                 ui.add_space(8.0);
@@ -1845,6 +1863,8 @@ impl App {
                     }
                 }
                 Some(Ask::OpenArchive(zip, pw, _)) => self.check_zip_password(zip, pw),
+                // The name it already goes by: nothing to change.
+                Some(Ask::Rename(path, name, _)) if name == shown_name(&self.backups, &path) => {}
                 Some(Ask::Rename(path, name, _)) => self.rename(path, name),
                 Some(Ask::Folder(folder, yes)) => self.answer_folder(folder, yes),
                 None => {}
@@ -2334,6 +2354,17 @@ fn no_recovery_key(why: &str) -> Ask {
     )
 }
 
+/// The name the backup `path` goes by, without the phone's ID its folder's name ends with.
+fn shown_name(backups: &[library::Saved], path: &Path) -> String {
+    match backups.iter().find(|b| b.path == path) {
+        Some(b) => b.name.clone(),
+        None => path.file_name().map_or_else(
+            || path.display().to_string(),
+            |n| library::name_of(&n.to_string_lossy()),
+        ),
+    }
+}
+
 /// A backup's name for a dialog, and its size when known. A folder not in the list goes by its
 /// own name, not its full path, which would also become the printable key page's file name.
 fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>) {
@@ -2341,13 +2372,7 @@ fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>
         .iter()
         .find(|b| b.path == path)
         .map(|b| (App::label(backups, b), b.bytes))
-        .unwrap_or_else(|| {
-            let name = path.file_name().map_or_else(
-                || path.display().to_string(),
-                |n| n.to_string_lossy().into_owned(),
-            );
-            (name, None)
-        })
+        .unwrap_or_else(|| (shown_name(backups, path), None))
 }
 
 /// What the dialog before a restore or transfer (`what`) says. Airplane mode is left out for a
@@ -3575,8 +3600,45 @@ mod tests {
     fn a_backup_not_in_the_list_goes_by_its_folder_name() {
         let (name, bytes) = backup_label(&[], Path::new("D:/Backups/Pixel_8_ab12"));
 
-        assert_eq!(name, "Pixel_8_ab12");
+        assert_eq!(name, "Pixel_8");
         assert_eq!(bytes, None);
+    }
+
+    #[test]
+    fn rename_starts_from_the_name_on_the_page_and_keeps_it_when_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_PIXEL8PRO0001");
+        fs::create_dir_all(root.join("files")).unwrap();
+        let mut app = ready_to_restore();
+        app.fixture = Fixture::Real;
+        app.backups = vec![saved(root.to_str().unwrap(), "Pixel 8")];
+        app.chosen = Some(root.clone());
+        let name = shown_name(&app.backups, &root);
+        app.show_ask(Ask::Rename(root.clone(), name, None));
+        let mut window = Window::of(&mut app, NORMAL);
+
+        assert!(!window.sees("PIXEL8PRO0001"));
+        window.press(&mut app, "Rename");
+
+        assert!(app.ask.is_none());
+        assert!(!app.renaming, "nothing to rename");
+    }
+
+    #[test]
+    fn a_restore_that_asks_for_the_password_waits_and_did_not_stop() {
+        let mut app = ready_to_restore();
+        app.job = Job::Restore;
+        app.restore_msg = Some(Err("The backup is locked.".into()));
+        let root = app.chosen.clone().unwrap();
+        app.show_ask(Ask::unlock(root, Some(Rerun::Job(Job::Restore))));
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees(WAITS_FOR_PASSWORD));
+        assert!(!window.sees("Restore stopped"));
+
+        app.ask = None;
+        let window = Window::of(&mut app, NORMAL);
+        assert!(window.sees("Restore stopped"));
     }
 
     #[test]

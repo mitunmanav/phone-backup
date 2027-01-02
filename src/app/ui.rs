@@ -31,7 +31,7 @@ pub(crate) use picker::*;
 pub(crate) use progress::{Pace, problems};
 pub(crate) use read_page::*;
 pub(crate) use restore_preview::{lines_kept, narrows, parts_of};
-pub(crate) use result_words::sorted;
+pub(crate) use result_words::{GOES_ON, WAITS_FOR_PASSWORD, sorted, waits_for_password};
 pub(crate) use shell::{WAIT_FOR_JOB, side_page};
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};

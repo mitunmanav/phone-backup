@@ -1319,6 +1319,9 @@ impl App {
             ),
             Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
+            Phase::Stopped if self.backup_waits_for_password() => {
+                (WAITS_FOR_PASSWORD.into(), GOES_ON.into())
+            }
             Phase::Stopped => (
                 self.stopped_at.map_or("Backup stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
@@ -2797,10 +2800,19 @@ impl App {
         }
     }
 
+    /// Whether the backup that stopped has its password question up.
+    fn backup_waits_for_password(&self) -> bool {
+        self.asks_password_for(crate::events::backs_up)
+    }
+
     /// What the last backup left to say, if anything: a clean one says it all in the bar below.
     fn backup_result(&self, ui: &mut egui::Ui, t: &Tokens) {
         let muted = |s: &str| RichText::new(s).color(t.muted);
         match &self.result {
+            Some(Err(_)) if self.backup_waits_for_password() => {
+                ui.add_space(16.0);
+                waits_for_password(ui, t);
+            }
             Some(Err(e)) => {
                 ui.add_space(16.0);
                 result_box(t).show(ui, |ui| {
@@ -3150,6 +3162,23 @@ mod tests {
         window.settle(&mut app);
         window.settle(&mut app);
         assert!(window.control("Copy problem list").is_some());
+    }
+
+    #[test]
+    fn a_backup_that_asks_for_the_password_waits_and_did_not_stop() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        app.result = Some(Err("The backup is locked.".into()));
+        app.show_ask(Ask::unlock(
+            "Galaxy_R58M".into(),
+            Some(Rerun::Job(Job::Backup)),
+        ));
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees(WAITS_FOR_PASSWORD));
+        assert!(window.sees("Password for Galaxy"));
+        assert!(!window.sees("Backup stopped"));
     }
 
     /// A backup of 9 files that went well.

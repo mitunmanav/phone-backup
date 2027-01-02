@@ -55,9 +55,14 @@ fn mtp_phones(phones: &[Phone]) -> Vec<(String, Option<String>)> {
 /// Whether a password question runs a backup once unlocked: a backup by hand or by itself does;
 /// questions that only unlock a backup for something else do not.
 fn runs_a_backup(rerun: &Option<Rerun>) -> bool {
+    rerun.as_ref().is_some_and(backs_up)
+}
+
+/// Whether `rerun` is a backup, by hand or by itself.
+pub(crate) fn backs_up(rerun: &Rerun) -> bool {
     matches!(
         rerun,
-        Some(Rerun::Job(Job::Backup) | Rerun::Backup(_) | Rerun::ByItself(_))
+        Rerun::Job(Job::Backup) | Rerun::Backup(_) | Rerun::ByItself(_)
     )
 }
 
