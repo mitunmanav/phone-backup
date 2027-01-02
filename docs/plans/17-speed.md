@@ -173,6 +173,45 @@ not time a window with anything drawn in it.
 Not measured, for want of a phone: change 3b (a 512 KB stream limit on Wi-Fi), adb burst mode
 and the File transfer listing in one request per folder. Checklist steps 115 to 117.
 
+### Waits nobody asked for (2027-01-02)
+
+Looked for time in which neither side works, not for slow code. Measured on a Linux virtual machine
+(4 cores of a Xeon at 2.1 GHz, ext4 on a virtual drive counted as an internal SSD), a release build without
+link-time optimization, old (`eac4445`) and new code taking turns in one session. Not measured on
+Windows or with a phone.
+
+| What | Before | After | Why |
+|---|---|---|---|
+| A 4 KB file copied alone, through Google's adb server 37.0.3 | 44 ms | 0.2 ms | acknowledged at once (below) |
+| The same, 300 KB | 35 ms | 2.6 to 3.0 ms | same |
+| The same, 3 MB | 48 to 50 ms | 22 to 25 ms | same; the rest is the pretend phone |
+| 20,000 small files through the fake adb server (`direct`) | 4.6 to 4.9 s | 1.2 to 1.4 s | same; the fake server sends as the real one does, in more pieces than a phone may |
+| Sums dropped in 100 folders of a 200,000-file backup (`mtpsums`) | 20.5 to 23.1 s | 4.1 to 4.2 s | the file is compared with what the run knows, not read line by line |
+| Checksum file of 200,000 lines saved / read (`sums`) | 240 to 251 / 169 to 172 ms | 72 to 75 / 83 to 86 ms | names checked by bytes; lines already in order |
+| Getting ready, 100,000 files (`ready`), all six steps | 590 to 605 ms | 280 to 282 ms | folders listed side by side on an internal SSD |
+| Verify, 50,000 small files | 302 to 309 ms | 116 to 132 ms | no wait on a clock; one call to open a file |
+| History check, 20,000 copies | 168 to 173 ms | 67 to 70 ms | no wait on a clock |
+| Walk, 50,000 files | 71 to 73 ms | 29 to 30 ms | folders listed side by side on an internal SSD |
+
+- **Delayed acknowledgements.** The adb server leaves Nagle's algorithm on for the connections it
+  takes, so it holds a small packet back until the one before is acknowledged; the system
+  holds the acknowledgement back for 40 ms (up to 200 ms on Windows). On a connection kept open for a
+  whole job, each file copied alone waited that out: every file over 256 KB, and every file on a phone
+  without a good `tar`. `src/phone/prompt.rs` acknowledges at once. The pretend phone behind the real
+  server sent `STAT` and `DATA` in packets of their own; a phone that sends them together waits
+  less. Step 112 of the checklist shows what a real phone gains.
+- **A wait on a clock.** `par_map_on` slept up to 50 ms at a time to see whether its threads were done. It
+  is now told when the last one is.
+- **One call to open a file on Linux.** `openat2` refuses links on the way itself, in place of four calls
+  that looked for them; where it does not work, the four calls are still made.
+
+Left as they are, because what remains is the drive: 20,000 files at 0.06 to 0.07 ms each against 0.049 ms
+for the bare file calls (`floor`), and the 20 MB checksum file written and flushed once per
+folder with replaced files, which only another file format could avoid.
+
+`twenty_thousand_files` also timed the fake phone again: it looked through all its files for each one
+asked about. Without that the restore takes 0.9 s, not 9.8 s, with the same app code.
+
 ## Where the big multiples can come from
 
 Small cuts add up to 2 or 3 times at most. These are the changes that can each give 10 times

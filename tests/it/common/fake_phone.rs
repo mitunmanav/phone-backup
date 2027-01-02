@@ -1598,7 +1598,13 @@ fn remove(s: &mut State, path: &str) {
 /// True when the phone has the file `path`, or a folder there with files in it.
 fn exists(s: &State, path: &str) -> bool {
     let inside = format!("{path}/");
-    s.files.contains_key(path) || s.files.keys().any(|f| f.starts_with(&inside))
+    // The paths are in order, so the first one from `inside` on tells: looking at every file for
+    // every file asked about made a restore of 20,000 files time this instead of the app.
+    s.files.contains_key(path)
+        || s.files
+            .range(inside.clone()..)
+            .next()
+            .is_some_and(|(f, _)| f.starts_with(&inside))
 }
 
 /// A restore's clean-up line: each step `rm -rf 'D'; [ -e 'D' ] && echo 'D'`.
