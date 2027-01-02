@@ -265,22 +265,95 @@ impl App {
         });
         // The pixel set is for the website and Store pictures: an ordinary, matching result.
         let pixel = self.fixture == Fixture::Pixel;
+        let mut rows = None;
         self.preview = first_adb.zip(self.chosen.clone()).map(|(serial, path)| {
             let plan = (serial, path, true, true, None, [true; 4]);
             if pixel {
+                rows = Some((plan.clone(), checked_rows()));
                 return (plan, Ok("Files: will copy 6,212 files (2.1 GB) to the phone. 1,284 files already on the phone will be skipped; nothing is replaced.\nApps: will install 38 of 40. The rest are already on the phone.".into()));
             }
+            rows = Some((plan.clone(), checked_rows()));
             (plan, Ok("Files: will copy 128,456 files (214.7 GB) to the phone. 1,284 files already on the phone will be skipped; nothing is replaced. This phone has no SD card named 3A1F-0C2B or 9C33-6BD5, so those files cannot be restored.\nApps: will install 212 of 214, for example com.northwindindustries.holdings.expensereports.enterprise, com.whatsapp, org.mozilla.firefox. The rest are already on the phone.".into()))
         });
+        self.rows = rows;
     }
+}
+
+/// The kinds a check of an ordinary backup lists.
+#[cfg(any(debug_assertions, test))]
+fn checked_rows() -> Vec<restore::Row> {
+    let row = |kind, part, in_backup, already, bytes, examples: &[&str]| restore::Row {
+        kind,
+        part,
+        in_backup,
+        already,
+        add: in_backup - already,
+        bytes,
+        examples: examples.iter().map(|e| e.to_string()).collect(),
+    };
+    let names = restore::PERSONAL;
+    vec![
+        row(
+            "Files",
+            restore::Part::Files,
+            7_496,
+            1_284,
+            Some(2_100_000_000),
+            &[
+                "DCIM/Camera/PXL_20240817_183455123.NIGHT.jpg",
+                "Download/invoice.pdf",
+                "Music/a.mp3",
+            ],
+        ),
+        row(
+            "Apps",
+            restore::Part::Apps,
+            40,
+            2,
+            None,
+            &["com.whatsapp", "org.mozilla.firefox"],
+        ),
+        row(
+            names[0],
+            restore::Part::Personal(0),
+            312,
+            300,
+            None,
+            &["Ana", "Ben", "Chitra"],
+        ),
+        row(
+            names[1],
+            restore::Part::Personal(1),
+            2_041,
+            0,
+            None,
+            &["+91 98765 43210"],
+        ),
+        row(
+            names[2],
+            restore::Part::Personal(2),
+            88,
+            0,
+            None,
+            &["Dentist", "Meera's birthday"],
+        ),
+        row(
+            names[3],
+            restore::Part::Personal(3),
+            14_220,
+            0,
+            None,
+            &["+91 98765 43210"],
+        ),
+    ]
 }
 
 #[cfg(any(debug_assertions, test))]
 impl App {
-    // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
+    // PB_FIXTURE="worst|empty|one|many|pixel [restore] [checked|refused] [transfer] [tools] [tool=<0-6>] [history] [settings] [sound] [privacy] [license] [intro[=<step>]]
     // [delete|rename|copy|password|password-menu|unlock|recovery] [takeover] [light|dark] [wifi] [busy [paused] [install]] [stopask] [stoptool] [choose] [pickfiles] [done] [stopped] [noadb[=working|failed|blocked|slow]] [badusb] [stuck] [noperm] [zoom=<factor>] [scroll=<px>] [pick=<backup folder> [big=<file>]]
     // [read=<backup folder> [contacts|calls|calendar]] [size=<w>x<h>] [shot=<file.png>] [frames]" opens
-    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; choose opens "Choose folders and files"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing (working: getting it, failed: the download failed, blocked: it is there but cannot start, slow: it is there but did not answer); badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; noperm shows a phone this user may not open (no udev rule on Linux); pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
+    // straight on test data; delete, rename and copy open that dialog for the first backup; takeover opens the question before a restore; wifi opens its dialog; checked shows the chosen backup as checked; refused, as checked and not fitting the phone; choose opens "Choose folders and files"; busy shows a job running; paused shows it paused; install shows it at the step that installs the helper app; stopask asks whether to stop it; stoptool asks whether to stop a running duplicate search; done and stopped show a backup that finished cleanly or was stopped; noadb shows adb missing (working: getting it, failed: the download failed, blocked: it is there but cannot start, slow: it is there but did not answer); badusb shows a USB device Windows could not use; stuck shows a phone adb cannot talk to; noperm shows a phone this user may not open (no udev rule on Linux); pick= opens the file picker on a real folder; big= then shows one of its files large; read= opens the Read page on a real folder; intro opens the first-run steps; shot= saves a
     // picture of the window and closes; frames prints a line with the time of each frame drawn.
     // update=working|new|same|failed also shows that result of Check for updates.
     /// Returns the words it does not know.
@@ -300,6 +373,12 @@ impl App {
                 "many" => self.load_fixture(Fixture::Many),
                 "pixel" => self.load_fixture(Fixture::Pixel),
                 "checked" => self.fixture_checked(),
+                "refused" => {
+                    self.fixture_checked();
+                    if let Some((_, said)) = &mut self.preview {
+                        *said = Err("Not enough room on the phone: this needs 214.7 GB, and 9.1 GB is free. Nothing was changed.".into());
+                    }
+                }
                 "restore" => self.tab = Tab::Restore,
                 "transfer" => self.tab = Tab::Transfer,
                 "history" => {

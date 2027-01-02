@@ -49,7 +49,8 @@ impl App {
             .map(|(_, rows)| rows.as_slice())
     }
 
-    /// The table of `rows`. Unticking a row leaves that kind out of the restore.
+    /// The table of `rows`, never wider than the room there is. Unticking a row leaves that kind
+    /// out of the restore.
     pub(crate) fn preview_table(
         &mut self,
         ui: &mut egui::Ui,
@@ -57,44 +58,85 @@ impl App {
         rows: &[Row],
         plan: &Plan,
     ) {
-        let busy = self.busy.load(Ordering::Relaxed);
+        let room = ui.available_width();
+        if room < TABLE_FITS {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            for row in rows {
+                let on = self.kind_tick(ui, row, plan);
+                let ink = if on { t.ink } else { t.muted };
+                ui.indent(row.kind, |ui| {
+                    let said = format!(
+                        "Will add {}. In the backup: {}. On the phone already: {}.",
+                        will_add(row),
+                        count(row.in_backup),
+                        count(row.already),
+                    );
+                    ui.add(egui::Label::new(RichText::new(said).color(ink)).wrap());
+                });
+            }
+            return;
+        }
+        // The examples take what the numbers leave, and go first when that is too little.
+        let examples = room - TABLE_FITS;
+        let examples = (examples >= 120.0).then_some(examples);
         let head = |s: &str| RichText::new(s).font(semibold(13.0)).color(t.muted);
         egui::Grid::new("restore_preview")
             .num_columns(5)
             .spacing([18.0, 6.0])
             .show(ui, |ui| {
-                ui.label(head("Restore"));
-                ui.label(head("In backup"));
-                ui.label(head("On phone already"));
-                ui.label(head("Will add"));
-                ui.label(head("For example"));
+                for name in ["Restore", "In backup", "On phone already", "Will add"] {
+                    ui.label(head(name));
+                }
+                if examples.is_some() {
+                    ui.label(head("For example"));
+                }
                 ui.end_row();
                 for row in rows {
-                    let mut on = takes(plan, row.part);
-                    let tick = ui.add_enabled(!busy, egui::Checkbox::new(&mut on, row.kind));
-                    if tick.changed() {
-                        match row.part {
-                            Part::Files => self.restore_files = on,
-                            Part::Apps => self.restore_apps = on,
-                            Part::Personal(k) => {
-                                if let Some(p) = self.restore_personal.get_mut(k) {
-                                    *p = on;
-                                }
-                            }
-                        }
-                    }
+                    let on = self.kind_tick(ui, row, plan);
                     let ink = if on { t.ink } else { t.muted };
                     ui.label(RichText::new(count(row.in_backup)).color(ink));
                     ui.label(RichText::new(count(row.already)).color(ink));
-                    let add = match row.bytes {
-                        Some(b) if row.add > 0 => format!("{} ({})", count(row.add), size(b)),
-                        _ => count(row.add),
-                    };
-                    ui.label(RichText::new(add).font(semibold(14.0)).color(ink));
-                    ui.label(RichText::new(row.examples.join(", ")).color(t.muted));
+                    ui.label(RichText::new(will_add(row)).font(semibold(14.0)).color(ink));
+                    if let Some(w) = examples {
+                        ui.scope(|ui| {
+                            ui.set_max_width(w);
+                            let all = row.examples.join(", ");
+                            let text = RichText::new(&all).color(t.muted);
+                            ui.add(egui::Label::new(text).truncate());
+                        });
+                    }
                     ui.end_row();
                 }
             });
+    }
+
+    /// The tick of one kind in the check's table. Returns whether it is restored.
+    fn kind_tick(&mut self, ui: &mut egui::Ui, row: &Row, plan: &Plan) -> bool {
+        let busy = self.busy.load(Ordering::Relaxed);
+        let mut on = takes(plan, row.part);
+        let tick = ui.add_enabled(!busy, egui::Checkbox::new(&mut on, row.kind));
+        if tick.changed() {
+            match row.part {
+                Part::Files => self.restore_files = on,
+                Part::Apps => self.restore_apps = on,
+                Part::Personal(k) => {
+                    if let Some(p) = self.restore_personal.get_mut(k) {
+                        *p = on;
+                    }
+                }
+            }
+        }
+        on
+    }
+}
+
+/// The width the table's four columns of ticks and numbers need.
+const TABLE_FITS: f32 = 500.0;
+
+fn will_add(row: &Row) -> String {
+    match row.bytes {
+        Some(b) if row.add > 0 => format!("{} ({})", count(row.add), size(b)),
+        _ => count(row.add),
     }
 }
 
