@@ -38,7 +38,7 @@ jobs:
     name: Windows tests
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -67,21 +67,32 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
 
+      # The library's tests and the scenario tests. Every command of this job leaves the window out
+      # (--no-default-features): its crates are most of a build, and nothing here needs them.
       # Built without the phone helper, as on Linux: no test reads it, and building it held the
       # tests up for over two minutes. "Windows test build" builds it and runs its own tests.
       # The tests flush every file they write to the drive, and the runner's usual temporary
-      # folder is on C:, its slow one.
+      # folder is on C:, its slow one: on D: the library's tests took 54 seconds, not 240.
+      # Left out: one test that deletes a path too long for the Recycle Bin. On D: Windows asks
+      # the person whether to delete it for good, and nobody is here to answer.
       - name: Run tests
         env:
           TMP: ${{ runner.temp }}
           TEMP: ${{ runner.temp }}
-        run: cargo test --locked --no-fail-fast
+        run: cargo test --locked --no-default-features --lib --test it --no-fail-fast -- --skip library::manage::tests::a_backup_with_a_long_path_inside_is_deleted_whole_or_left_whole
+
+      - name: Run the long path test on the system drive
+        run: cargo test --locked --no-default-features --lib -- --exact library::manage::tests::a_backup_with_a_long_path_inside_is_deleted_whole_or_left_whole
+
+      # The examples in the library's documentation, which cargo runs only by themselves.
+      - name: Run documentation tests
+        run: cargo test --locked --no-default-features --doc
 
       # For the Linux side of "Backups across systems" below to read.
       - name: Make a backup for Linux to read
         env:
           PB_ACROSS_OUT: ${{ runner.temp }}/across
-        run: cargo test --locked --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
+        run: cargo test --locked --no-default-features --test it -- --ignored --exact restore::across_systems::makes_a_backup_for_the_other_system
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -95,7 +106,7 @@ jobs:
         shell: bash
         run: |
           mkdir test-programs
-          cargo test --locked --test it --no-run --message-format=json |
+          cargo test --locked --no-default-features --test it --no-run --message-format=json |
             jq -r 'select(.profile.test and .target.name == "it") | .executable' | tr -d '\r' |
             while read -r program; do cp "$program" test-programs/it.exe; done
 
@@ -109,7 +120,30 @@ jobs:
       # Downloads Google's adb the way the app does, so the signature check is tried on the
       # real file.
       - name: Check the adb download
-        run: cargo test --locked --lib -- --ignored phone::setup::tests::online::downloads_google_adb
+        run: cargo test --locked --no-default-features --lib -- --ignored phone::setup::tests::online::downloads_google_adb
+
+  # The window program's own tests, beside the library's above and not after them: building the
+  # window's crates takes longer than running every other test.
+  window-tests:
+    name: Windows window tests
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/')
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, no tags
+        with:
+          toolchain: 1.100.0
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/dev/') }}
+
+      - name: Run the window's tests
+        run: cargo test --locked --bins --no-fail-fast
 
   # The release exe, with its phone helper, beside the tests above and not after them: the build
   # is the longest step after the tests.
@@ -224,11 +258,11 @@ jobs:
           CLIPPY_CONF_DIR: clippy/backup-paths
         run: cargo clippy --locked --lib -- -A clippy::disallowed_methods
 
-  # The check `main` asks for before a merge, by this name: it passes only when the three jobs
+  # The check `main` asks for before a merge, by this name: it passes only when the four jobs
   # above have. A job that is skipped would count as passed, so this one runs whenever they are meant to.
   windows:
     name: Windows checks
-    needs: [checks, test-build, windows-lint]
+    needs: [checks, window-tests, test-build, windows-lint]
     if: always() && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.fork || github.base_ref == 'main' || startsWith(github.head_ref, 'dependabot/'))
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -236,11 +270,13 @@ jobs:
       - name: The Windows tests, test build and lint passed
         env:
           TESTS: ${{ needs.checks.result }}
+          WINDOW: ${{ needs.window-tests.result }}
           BUILD: ${{ needs.test-build.result }}
           LINT: ${{ needs.windows-lint.result }}
         run: |
-          echo "Windows tests: $TESTS. Windows test build: $BUILD. Windows lint: $LINT."
+          echo "Windows tests: $TESTS. Windows window tests: $WINDOW. Windows test build: $BUILD. Windows lint: $LINT."
           test "$TESTS" = success
+          test "$WINDOW" = success
           test "$BUILD" = success
           test "$LINT" = success
 
@@ -368,7 +404,7 @@ jobs:
         run: |
           sudo apt-get update -q
           sudo apt-get install -y -q --no-install-recommends xvfb libegl1 libegl-mesa0 libgl1-mesa-dri libxkbcommon-x11-0
-          cargo build --locked
+          cargo build --locked --profile test
           PB_FIXTURE="one shot=$RUNNER_TEMP/window.png" timeout 180 xvfb-run -a -s "-screen 0 1280x800x24" ./target/debug/phone-backup
           test -s "$RUNNER_TEMP/window.png"
 

@@ -149,7 +149,7 @@ codegen-units = 256
 incremental = true
 strip = false
 
-# Hashing and image decoding are slow unoptimized; tests and debug runs use optimized
+# Hashing and image decoding are slow unoptimized, and so is the window: debug runs use optimized
 # dependencies while the app's own code still builds quickly.
 [profile.dev.package."*"]
 opt-level = 2
@@ -158,6 +158,56 @@ debug = false
 # Password keys take a moment even when optimised; unoptimised they take many seconds.
 [profile.dev.package.argon2]
 opt-level = 3
+
+# Test builds optimise only the crates named here, which the tests lean on: hashing, sealing, zip,
+# pictures, JSON and made-up inputs. Optimising all 500, most of them the window's or only run
+# while building, took a build from nothing from 1 min 46 s to 4 min 41 s, and the tests ran no
+# faster (4 cores, Linux, 2027-01-02). A new dependency that makes tests slow belongs in this list.
+[profile.test.package]
+"*".opt-level = 0
+aes.opt-level = 2
+aes-gcm.opt-level = 2
+base64ct.opt-level = 2
+blake2.opt-level = 2
+block-buffer.opt-level = 2
+cipher.opt-level = 2
+cpubits.opt-level = 2
+crc32fast.opt-level = 2
+crypto-common.opt-level = 2
+ctr.opt-level = 2
+digest.opt-level = 2
+fdeflate.opt-level = 2
+flate2.opt-level = 2
+ghash.opt-level = 2
+hkdf.opt-level = 2
+hmac.opt-level = 2
+image.opt-level = 2
+image-webp.opt-level = 2
+itoa.opt-level = 2
+memchr.opt-level = 2
+miniz_oxide.opt-level = 2
+mtp-rs.opt-level = 2
+png.opt-level = 2
+polyval.opt-level = 2
+proptest.opt-level = 2
+rand.opt-level = 2
+rand_core.opt-level = 2
+rand_xorshift.opt-level = 2
+serde_core.opt-level = 2
+serde_json.opt-level = 2
+sha1.opt-level = 2
+sha2.opt-level = 2
+simd-adler32.opt-level = 2
+typenum.opt-level = 2
+hybrid-array.opt-level = 2
+universal-hash.opt-level = 2
+weezl.opt-level = 2
+zip.opt-level = 2
+zlib-rs.opt-level = 2
+zune-core.opt-level = 2
+zune-heic.opt-level = 2
+zune-jpeg.opt-level = 2
+argon2.opt-level = 3
 
 # Debug and test builds carry the file and line of each function, which a failed test's backtrace
 # shows, and no more. With everything a debugger can use, a rebuild took 5 GB of memory, not 3,
