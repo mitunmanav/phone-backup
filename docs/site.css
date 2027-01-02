@@ -7,7 +7,7 @@
   --ink: #202731; --soft: #4F5A68; --line: #DCE1E7; --tint: #FFF1E4;
   --link: #A5480F; --btn: #202731; --btn-ink: #FFFFFF; --number: #C4500B; --hero-soft: #46382D;
   --orange: #FF741C; --deep: #C4500B; --peach: #FFC997; --skin: #DB9A6C; --jacket: #2F3440; --shoes: #141414; --frame: #202731; --edge: #FFFFFF;
-  --ring: #202731;
+  --ring: #202731; --over: #FF741C;
 }
 /* Dark follows the device unless the header's button (theme.js) picked a theme; the two dark blocks must match. */
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
@@ -15,7 +15,7 @@
   --ink: #FFFFFF; --soft: #C2CAD4; --line: #414C5A; --tint: #2D3643;
   --link: #FFC997; --btn: #FF741C; --btn-ink: #1A1006; --number: #FF8A3F; --hero-soft: #C2CAD4;
   --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; --edge: transparent;
-  --ring: #FF741C;
+  --ring: #FF741C; --over: #FFFFFF;
 } }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -23,7 +23,7 @@
   --ink: #FFFFFF; --soft: #C2CAD4; --line: #414C5A; --tint: #2D3643;
   --link: #FFC997; --btn: #FF741C; --btn-ink: #1A1006; --number: #FF8A3F; --hero-soft: #C2CAD4;
   --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; --edge: transparent;
-  --ring: #FF741C;
+  --ring: #FF741C; --over: #FFFFFF;
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] .top .gh { color: #FFFFFF; }
@@ -65,7 +65,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .92em; over
 .btn.quiet { background: none; color: var(--ink); box-shadow: inset 0 0 0 2px currentColor; }
 :is(.btn, .chip, .store-badge, .tries button, .top .get) { transition: scale .16s cubic-bezier(.23, 1, .32, 1); }
 :is(.btn, .chip, .store-badge, .tries button, .top .get):active { scale: .97; }
-@media (hover: hover) { .btn:hover { background: color-mix(in srgb, var(--btn) 86%, var(--orange)); } .btn.quiet:hover { background: var(--tint); } }
+@media (hover: hover) { .btn:hover { background: color-mix(in srgb, var(--btn) 86%, var(--over)); } .btn.quiet:hover { background: var(--tint); } }
 .beta, .test { display: inline-block; padding: 3px 7px; border-radius: 4px; background: var(--tint); color: var(--link); font-size: .8rem; font-weight: 600; line-height: 1.2; letter-spacing: 0; vertical-align: middle; }
 [data-px] { display: block; flex-shrink: 0; line-height: 0; }
 [data-px] svg { display: block; width: 100%; height: 100%; }
@@ -79,7 +79,7 @@ code { font-family: "Cascadia Code", Consolas, monospace; font-size: .92em; over
 .top nav a { padding-block: 12px; white-space: nowrap; text-underline-offset: 7px; text-decoration-thickness: 3px; }
 .top nav a[aria-current] { text-decoration-line: underline; text-decoration-color: var(--orange); }
 .top .get { display: inline-flex; align-items: center; min-height: 44px; padding: 0 16px; border-radius: 6px; background: var(--btn); color: var(--btn-ink); font-weight: 600; }
-@media (hover: hover) { .top nav a:hover { text-decoration-line: underline; } .top .get:hover { background: color-mix(in srgb, var(--btn) 86%, var(--orange)); } }
+@media (hover: hover) { .top nav a:hover { text-decoration-line: underline; } .top .get:hover { background: color-mix(in srgb, var(--btn) 86%, var(--over)); } }
 .top .gh { display: grid; place-items: center; width: 44px; height: 44px; margin-inline: -10px; color: #000000; }
 .gh svg { fill: currentColor; }
 .theme { display: grid; place-items: center; width: 44px; height: 44px; margin-inline: -12px; padding: 0; border: 0; background: none; color: var(--ink); cursor: pointer; }
@@ -556,9 +556,9 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 @media (max-width: 640px) { .route { --u: 5px; } .way { min-height: 190px; } .way [data-px="courier"] { width: 40px; height: 64px; transform: translateX(calc(100cqw - 46px)); } .cloud b { font-size: .92rem; } }
 
 /* --- Promo: a small cinema --- */
-.cinema { --ring: #FF741C; --hero: #151A21; --ink: #FFFFFF; --hero-soft: #C2CAD4; --btn: #FF741C; --btn-ink: #1A1006; --tint: #2D3643; --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; }
+.cinema { --ring: #FF741C; --over: #FFFFFF; --hero: #151A21; --ink: #FFFFFF; --hero-soft: #C2CAD4; --btn: #FF741C; --btn-ink: #1A1006; --tint: #2D3643; --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; }
 /* The header is in the dark with it. */
-.top:has(+ main .cinema) { --ring: #FF741C; --hero: #151A21; --ink: #FFFFFF; --btn: #FF741C; --btn-ink: #1A1006; }
+.top:has(+ main .cinema) { --ring: #FF741C; --over: #FFFFFF; --hero: #151A21; --ink: #FFFFFF; --btn: #FF741C; --btn-ink: #1A1006; }
 :root .top:has(+ main .cinema) .gh { color: #FFFFFF; }
 .cinema { position: relative; padding-block: 36px 64px; overflow: clip; background: #2A2024; color: var(--ink); transition: background-color .9s; }
 .cinema.playing { background: #0B0E12; }
