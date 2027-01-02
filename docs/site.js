@@ -187,6 +187,8 @@
   // stop. He lives in the bottom right corner. Wherever you drag or throw him, he glides that way on the wind
   // and walks the rest. He never stands on exactly the same spot. A short scroll does not move him. He talks
   // about the part you are reading, and a press gets a joke.
+  // A phone has no free margin for him, so there he does not fly along: he stands in the empty strip at the end
+  // of a part, scrolls away with it, and speaks only when pressed.
   const JOKES = ["Careful. This side up.", "That tickles.", "Photos are light. Videos are leg day.", "I am eight pixels wide and very proud of it.", "I would shake your hand, but mine is one pixel.",
     "My lunch break was in version 1.0.", "I never peek inside the boxes. Courier's honour.", "Two copies are better than one. Two of me would be too many.", "Drag me. Go on. I have a parachute.", "No, I do not deliver pizza. I have asked.",
     "Yes, I have a rocket. No, it is not in the budget.", "Four boxes is my limit. Do not tell the boss.", "I was drawn in an afternoon. It shows. I like it.", "My cap has its own fan club. It is me."];
@@ -224,6 +226,22 @@
     // His corner: the free margin on the right, or the edge of a narrow window. Anywhere within reach of it is home.
     const home = () => { const free = (wide - 1200) / 2; return wide - W - (free > 90 ? (free - W) / 2 : Math.max(12, 3 * u + 2)); };
     const reach = () => W * .44;
+    // The same width as in site.css, "Small screens".
+    const small = matchMedia("(max-width: 760px)"), strips = $$("main > section, .sheets > section, .legal");
+    // His height there: 16 dots of 3px.
+    const TALL = 48;
+    let settling;
+    // The lowest strip in the window that is high enough for him. With none there, he stays where he was, out of sight.
+    const plant = () => {
+      if (!s.out) return show(false);
+      measure();
+      const spot = strips.findLast(p => { const end = p.getBoundingClientRect().bottom; return end > 2 * TALL && end <= high + 1 && parseFloat(getComputedStyle(p).paddingBottom) >= TALL; });
+      if (!spot || (spot === el.parentNode && !el.hidden)) return;
+      spot.append(el); show(true); bubble.hidden = true;
+      el.style.transform = body.style.rotate = "";
+      s.x = wide; s.floor = true; pose(still.matches ? "" : "land");
+      if (!still.matches) idle();
+    };
     measure();
     const place = () => { el.style.transform = `translate3d(${s.x.toFixed(1)}px, ${s.y.toFixed(1)}px, 0)`; body.style.rotate = `${s.lean ?? 0}deg`; };
 
@@ -235,7 +253,8 @@
         if (!s.floor || document.hidden) return idle(turn);
         const line = part?.dataset.say, trip = s.flew;
         s.flew = null;
-        if (trip !== "flung" && line && !said.has(line)) { said.add(line); pose("wave"); say(line); }
+        if (small.matches) { if (turn > 4) { pose("nap"); s.asleep = true; return; } pose(pick(["wave", "sit", "look"])); }
+        else if (trip !== "flung" && line && !said.has(line)) { said.add(line); pose("wave"); say(line); }
         else if (trip === "flung" || (trip && Math.random() < 0.5)) { pose("wave"); say(pick(trip === "flung" ? FLUNG : trip === "rise" ? DOCKED : LANDED), 3600); }
         else if (turn > 4) { pose("nap"); s.asleep = true; return; }
         else pose(pick(["wave", "juggle", "sit", "look"]));
@@ -297,11 +316,12 @@
       if (!s.out && s.y < -H - 100) { s.run = false; s.launch = 0; s.way = ""; s.rush = false; show(false); return; }
       requestAnimationFrame(frame);
     }
-    const go = () => { if (!s.run) { s.run = true; s.floor = false; s.last = performance.now(); top = scrollY; clearTimeout(quiet); measure(); requestAnimationFrame(frame); } };
-    const stand = () => { measure(); s.x = home(); s.y = high - H; s.lean = 0; place(); pose(); };
+    const go = () => { if (!s.run && !small.matches) { s.run = true; s.floor = false; s.last = performance.now(); top = scrollY; clearTimeout(quiet); measure(); requestAnimationFrame(frame); } };
+    const stand = () => { if (small.matches) return plant(); measure(); s.x = home(); s.y = high - H; s.lean = 0; place(); pose(); };
 
     const enter = on => {
       s.out = on;
+      if (small.matches) return plant();
       if (on) { if (el.hidden) { show(true); measure(); s.x = home(); s.y = -H - 90; } }
       else bubble.hidden = true;
       if (still.matches) { show(on); stand(); } else if (on || !el.hidden) go();
@@ -319,6 +339,7 @@
     }, { rootMargin: "-50% 0px -49% 0px" });
     for (const p of told) parts.observe(p);
     const onScroll = () => {
+      if (small.matches) { clearTimeout(settling); settling = setTimeout(plant, 160); return; }
       const now = performance.now(), y = scrollY;
       if (now - s.scrolled > 420) s.from = last;
       if (y !== last) s.up = y < last;
@@ -328,7 +349,12 @@
       if (s.floor && !bubble.matches(":hover, :focus-within")) bubble.hidden = true;
       go();
     };
-    const onSize = () => { measure(); if (!el.hidden) still.matches ? stand() : go(); };
+    const onSize = () => {
+      // From a phone's width to a wider one he comes out of his strip, and the other way round he finds one.
+      if (small.matches) return plant();
+      if (el.parentNode !== document.body) { document.body.append(el); s.floor = false; }
+      measure(); if (!el.hidden) still.matches ? stand() : go();
+    };
     addEventListener("scroll", onScroll, { passive: true });
     addEventListener("resize", onSize);
 
@@ -336,7 +362,7 @@
     const speed = hand();
     // He can be caught in the air, and follows the hand exactly. Let go, he keeps its speed and then flies home.
     body.addEventListener("pointerdown", e => {
-      if (e.button || !e.isPrimary) return;
+      if (e.button || !e.isPrimary || small.matches) return;
       dragged = false; grab = { x: e.clientX, y: e.clientY, dx: e.clientX - s.x, dy: e.clientY - s.y }; body.setPointerCapture(e.pointerId); speed.to(e);
       if (!s.floor && !still.matches) { s.held = true; s.launch = 0; go(); }
     });
@@ -355,13 +381,13 @@
     bye.addEventListener("click", () => leave());
     function leave() {
       try { localStorage.setItem("courier", "away"); } catch {}
-      seen?.disconnect(); parts.disconnect(); clearTimeout(quiet); clearTimeout(hush);
+      seen?.disconnect(); parts.disconnect(); clearTimeout(quiet); clearTimeout(hush); clearTimeout(settling);
       removeEventListener("scroll", onScroll); removeEventListener("resize", onSize);
       s.run = true; el.remove(); shell.remove(); pal = null; label();
     }
     // The arrow to the top: no countdown, he leaves with you.
-    const rush = () => { if (el.hidden || still.matches || s.held) return; if (s.floor) blast(s.x + W / 2, innerHeight, u); s.rush = true; s.flew = "rise"; bubble.hidden = true; };
-    pal = { leave, rush, tell: (text, ms) => { if (!el.hidden) say(text, ms); } };
+    const rush = () => { if (el.hidden || still.matches || s.held || small.matches) return; if (s.floor) blast(s.x + W / 2, innerHeight, u); s.rush = true; s.flew = "rise"; bubble.hidden = true; };
+    pal = { leave, rush, tell: (text, ms) => { if (!el.hidden && !small.matches) say(text, ms); } };
     if (called) {
       show(true); s.out = s.floor = true; stand();
       say(pick(["Miss me? I was in the box.", "You rang?", "That box is smaller than it looks.", "Back on duty."]), 4200);
@@ -373,7 +399,7 @@
   crate.setAttribute("aria-label", "Bring the courier back");
   crate.title = "Bring the courier back";
   crate.append(draw(make("span", "lid"), "lid"), draw(make("span", "crate-box"), "crate"));
-  document.body.append(crate);
+  ($("footer") ?? document.body).append(crate);
   const label = () => { crate.hidden = !!pal; if (call) call.textContent = pal ? "Send the courier away" : "Bring the courier back"; };
   const back = () => { try { localStorage.removeItem("courier"); } catch {} hire(true); label(); onShift(); };
   crate.addEventListener("click", back);

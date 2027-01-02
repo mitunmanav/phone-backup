@@ -706,7 +706,15 @@ footer { position: relative; background: var(--hero); }
   .pal, .shell { --u: 3px; }
   .small { grid-template-columns: minmax(0, 1fr); padding-right: 0; }
   .legal { padding-bottom: 76px; }
-  .to-top { right: 6px; bottom: 68px; }
+  /* The courier stands in the empty strip at the end of a part, and his box waits at the end of the page. */
+  main > section, .sheets > section, .legal { position: relative; }
+  .pal { position: absolute; left: auto; top: auto; right: 12px; bottom: 0; }
+  .pal-body { cursor: pointer; touch-action: auto; }
+  .legal .pal { right: 0; }
+  .crate { position: absolute; }
+  /* The arrow to the top would sit on the words: it shows only while you turn back up. */
+  .to-top { right: 6px; bottom: 16px; }
+  .to-top:not(.wanted) { display: none; }
   .pair-up { height: 300px; }
   .pair-up { padding-inline: 0; }
   .pair-up .handset { font-size: 7px; }
