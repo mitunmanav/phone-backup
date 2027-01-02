@@ -980,7 +980,20 @@ pub(crate) fn confirm(
     can: bool,
     body: impl FnOnce(&mut egui::Ui),
 ) -> Option<bool> {
-    modal(ctx, title, yes, Some(no), can, body)
+    modal(ctx, title, yes, Some(no), can, "", body)
+}
+
+/// Like `confirm`, off while `missing` says what is still to be done: shown beside the button.
+pub(crate) fn confirm_once(
+    ctx: &egui::Context,
+    title: &str,
+    yes: &str,
+    no: &str,
+    (busy, missing): (bool, &str),
+    body: impl FnOnce(&mut egui::Ui),
+) -> Option<bool> {
+    let can = !busy && missing.is_empty();
+    modal(ctx, title, yes, Some(no), can, missing, body)
 }
 
 /// Like `confirm`, but with no way out except `yes`: Esc and a click outside do nothing. For
@@ -992,7 +1005,7 @@ pub(crate) fn must_confirm(
     can: bool,
     body: impl FnOnce(&mut egui::Ui),
 ) -> bool {
-    modal(ctx, title, yes, None, can, body) == Some(true)
+    modal(ctx, title, yes, None, can, "", body) == Some(true)
 }
 
 fn modal(
@@ -1001,6 +1014,7 @@ fn modal(
     yes: &str,
     no: Option<&str>,
     can: bool,
+    missing: &str,
     body: impl FnOnce(&mut egui::Ui),
 ) -> Option<bool> {
     let modal = egui::Modal::new(egui::Id::unique("confirm").with(title))
@@ -1013,7 +1027,14 @@ fn modal(
                 {
                     return Some(false);
                 }
-                primary(ui, &t, yes, can).then_some(true)
+                let pressed = primary(ui, &t, yes, can).then_some(true);
+                if !missing.is_empty() {
+                    ui.add_space(4.0);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                        ui.add(egui::Label::new(txt(missing, 12.0, 400.0, t.muted)).wrap());
+                    });
+                }
+                pressed
             })
         });
     let closed = no.is_some() && modal.should_close();

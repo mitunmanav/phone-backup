@@ -1913,14 +1913,9 @@ impl App {
     /// Acts on the password dialog's main button. Making a key from a password takes a second
     /// on purpose, so that runs off the window's thread while the dialog waits.
     fn password_step(&mut self, path: PathBuf, step: PwStep) {
-        let check = |pw: &str, again: &str| {
-            if pw.chars().count() < 8 {
-                Err("Use at least 8 characters.".to_string())
-            } else if pw != again {
-                Err("The two passwords are not the same.".to_string())
-            } else {
-                Ok(())
-            }
+        let check = |pw: &str, again: &str| match missing_password(pw, again) {
+            "" => Ok(()),
+            missing => Err(missing.to_string()),
         };
         match step {
             PwStep::New {
@@ -2447,6 +2442,21 @@ fn archive_dialog(
     .or((entered && ready).then_some(true))
 }
 
+/// What a new password still needs, or "" when it will do.
+fn missing_password(pw: &str, again: &str) -> &'static str {
+    if pw.is_empty() {
+        "Type a password first."
+    } else if pw.chars().count() < 8 {
+        "Use at least 8 characters."
+    } else if again.is_empty() {
+        "Type it again."
+    } else if pw != again {
+        "The two passwords are not the same."
+    } else {
+        ""
+    }
+}
+
 fn password_dialog(
     ctx: &egui::Context,
     t: &Tokens,
@@ -2483,9 +2493,13 @@ fn password_dialog(
             sure,
             err,
         } => {
-            let ready = *sure && !pw.is_empty() && !again.is_empty() && !busy;
+            let missing = match missing_password(pw, again) {
+                "" if !*sure => "Tick the box first.",
+                missing => missing,
+            };
+            let ready = missing.is_empty() && !busy;
             let title = format!("Protect {name} with a password");
-            confirm(ctx, &title, "Protect", "Cancel", ready, |ui| {
+            confirm_once(ctx, &title, "Protect", "Cancel", (busy, missing), |ui| {
                 typed(ui, "Password", pw);
                 typed(ui, "Type it again", again);
                 error(ui, err);
@@ -2508,13 +2522,14 @@ fn password_dialog(
             .or(enter(ready))
         }
         PwStep::Change { pw, again, err } => {
-            let ready = !pw.is_empty() && !again.is_empty() && !busy;
-            confirm(
+            let missing = missing_password(pw, again);
+            let ready = missing.is_empty() && !busy;
+            confirm_once(
                 ctx,
                 "New password",
                 "Change password",
                 "Cancel",
-                ready,
+                (busy, missing),
                 |ui| {
                     typed(ui, "New password", pw);
                     typed(ui, "Type it again", again);
@@ -3326,6 +3341,41 @@ mod tests {
         assert!(window.find("· Locked").is_some());
         assert!(window.find("· Unlocked").is_none());
         assert!(window.sees("Backup locked"));
+    }
+
+    #[test]
+    fn beside_protect_stands_what_is_still_missing() {
+        let typed = |s: &str| zeroize::Zeroizing::new(s.to_string());
+        for (pw, again, sure, missing) in [
+            ("", "", false, "Type a password first."),
+            ("short", "", false, "Use at least 8 characters."),
+            ("long enough", "", false, "Type it again."),
+            (
+                "long enough",
+                "another one",
+                true,
+                "The two passwords are not the same.",
+            ),
+            ("long enough", "long enough", false, "Tick the box first."),
+        ] {
+            let mut app = ready_to_restore();
+            let step = PwStep::New {
+                pw: typed(pw),
+                again: typed(again),
+                all: false,
+                sure,
+                err: None,
+            };
+            let root = app.chosen.clone().unwrap();
+            app.show_ask(Ask::Password(root, step));
+
+            for size in [NORMAL, SMALLEST] {
+                let window = Window::of(&mut app, size);
+
+                assert!(window.sees(missing), "{missing}");
+                assert!(window.control("Protect").is_some_and(|b| b.off));
+            }
+        }
     }
 
     #[test]
