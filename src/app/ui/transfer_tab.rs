@@ -414,7 +414,11 @@ impl App {
         {
             self.open_picker(ui.ctx(), folder, false);
         }
-        let label = "Back up the second phone first";
+        let label = match self.pair_name(&self.to).as_str() {
+            "" => "Back up the second phone first".to_string(),
+            to => format!("Back up {to} first"),
+        };
+        let label = label.as_str();
         plate(
             ui,
             t,
@@ -422,7 +426,7 @@ impl App {
             label,
             "A safety copy, before anything changes on it.",
             |ui| {
-                if !locked && switch(ui, t, self.safety, label) {
+                if switch_if(ui, t, self.safety, label, !locked) {
                     self.safety = !self.safety;
                 }
             },
@@ -503,6 +507,8 @@ mod tests {
             let window = Window::of(&mut app, size);
 
             assert!(window.sees("Copying to Galaxy S25…"));
+            // The safety copy's switch stays, to show whether it was on.
+            assert!(window.control("Back up Galaxy S25 first").unwrap().off);
             assert!(window.sees("Copying 1,093 of 4,140 files…"));
         }
     }

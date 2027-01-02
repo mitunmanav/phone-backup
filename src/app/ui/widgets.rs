@@ -238,29 +238,49 @@ pub(crate) fn chooser(
 
 /// On or off. Paints 20 tall, answers across 44.
 pub(crate) fn switch(ui: &mut egui::Ui, t: &Tokens, on: bool, label: &str) -> bool {
+    switch_if(ui, t, on, label, true)
+}
+
+/// Like `switch`, but while not `enabled` it only shows how it stands, and says why it waits.
+pub(crate) fn switch_if(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    on: bool,
+    label: &str,
+    enabled: bool,
+) -> bool {
     let (track, _) = ui.allocate_exact_size(vec2(36.0, 20.0), egui::Sense::hover());
     let r = ui.interact(
         track.expand(12.0),
         ui.scope_id().with(label),
-        egui::Sense::click(),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
     );
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, on, label));
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, label));
     let v = ui
         .ctx()
         .animate_bool_with_easing(r.id, on, egui::emath::easing::cubic_out);
     let p = ui.painter();
+    let lit = if enabled { t.accent } else { t.muted };
     p.rect(
         track,
         10,
-        mix(t.surface, t.accent, v),
-        Stroke::new(1.0, mix(t.border, t.accent, v)),
+        mix(t.surface, lit, v),
+        Stroke::new(1.0, mix(t.border, lit, v)),
         StrokeKind::Inside,
     );
     let x = track.left() + 10.0 + (track.width() - 20.0) * v;
     p.circle_filled(pos2(x, track.center().y), 6.0, mix(t.muted, t.on_accent, v));
     ring(ui, &r, track, 10, t);
     let clicked = r.clicked();
-    r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    if enabled {
+        r.on_hover_cursor(egui::CursorIcon::PointingHand);
+    } else {
+        r.on_hover_text(WAIT_FOR_JOB);
+    }
     clicked
 }
 
