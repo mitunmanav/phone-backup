@@ -627,10 +627,6 @@
     });
   }
 
-  // --- Download page: the right words for the device you are on ---
-  if ($("#release")) {
-    const os = navigator.userAgent;
-    if (/Android|iPhone|iPad/.test(os)) $(".on-phone").hidden = false;
-    else if (/Linux|X11/.test(os)) { $("#linux-install").open = true; $(".on-linux").hidden = false; }
-  }
+  // --- Download page: on Linux, how to install the package is open from the start ---
+  if (document.documentElement.dataset.on === "linux" && $("#linux-install")) $("#linux-install").open = true;
 })();

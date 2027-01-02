@@ -1,6 +1,10 @@
 // Applies the saved theme before the page paints; the header button cycles Auto, Light, Dark.
+// Also marks a phone or a Linux computer, so site.css shows the words for it from the first paint on.
 (() => {
   const root = document.documentElement;
+  const os = navigator.userAgent;
+  if (/Android|iPhone|iPad/.test(os)) root.dataset.on = "phone";
+  else if (/Linux|X11/.test(os)) root.dataset.on = "linux";
   const order = ["auto", "light", "dark"];
   const names = { auto: "Auto (follows your device)", light: "Light", dark: "Dark" };
   const bg = { light: "#FFC997", dark: "#151A21" };

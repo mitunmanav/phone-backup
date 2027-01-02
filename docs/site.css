@@ -593,7 +593,10 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 .big { display: flex; flex-wrap: wrap; align-items: center; gap: 14px 24px; margin-top: 28px; }
 .big .store-badge img { width: 270px; height: auto; }
 .big p { color: var(--ink); font-weight: 500; }
-:is(.on-phone, .on-linux) { width: fit-content; margin-top: 18px; padding: 12px 16px; border-radius: 8px; background: var(--page); color: var(--ink); }
+/* Words for one kind of device; theme.js says which one this is, before the page paints. */
+:is(.on-phone, .on-linux) { display: none; width: fit-content; margin-top: 18px; padding: 12px 16px; border-radius: 8px; background: var(--page); color: var(--ink); }
+[data-on="phone"] .on-phone, [data-on="linux"] .on-linux { display: block; }
+.on-phone strong { overflow-wrap: anywhere; }
 main > .other { padding-block: 36px; background: var(--tint); }
 .other .test { background: var(--page); }
 .other .actions .btn { justify-content: center; }
