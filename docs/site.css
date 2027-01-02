@@ -683,6 +683,9 @@ footer { position: relative; background: var(--hero); }
 .bubble p { color: var(--ink); font-size: .95rem; line-height: 1.4; }
 .bye { min-height: 24px; margin-top: 4px; padding: 0; border: 0; background: none; color: var(--soft); font-size: .82rem; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
 
+/* --- Windows high contrast takes the colour out of a button, so there it gets a line around it --- */
+@media (forced-colors: active) { :is(.btn, .top .get, .tries button, .send, .to-top, .handset button, .parcel > summary) { border: 1px solid; } }
+
 /* --- Small screens --- */
 @media (max-width: 900px) {
   .pitch, .start, .folder .wrap, .views, .honest, .asking > .wrap, .aside, .split, .after-film, .sheets .wrap, .sheets .wide .wrap, .sheets .tall .wrap { grid-template-columns: minmax(0, 1fr); }
