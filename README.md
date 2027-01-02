@@ -67,12 +67,12 @@ Beta parts have run on fewer phones. Back up first, and [tell us what breaks](ht
 | | Price | Free Android backup | Opens without the app | Open source |
 |---|---|---|---|---|
 | **Phone Backup** | Free | Yes | Yes, a plain folder | Yes |
-| MobileTrans | $39.99 a year | No, needs a paid license | Yes, open the `.bak` file as a ZIP archive | No |
-| Dr.Fone | $99.95 a year (Full Toolkit) | Free backup, paid restore | Not documented | No |
+| MobileTrans | $39.99 a year, or $39.99 once | No, needs a paid license | Yes, open the `.bak` file as a ZIP archive | No |
+| Dr.Fone | $39.95 a year, or $49.95 once (Dr.Fone Basic) | Free backup, paid restore | Not documented | No |
 | Swift Backup | Free, with a paid Premium | Yes, on the phone itself | Encrypted backups: no | No |
 | Open Android Backup | Free | Yes | Yes, with 7-Zip and the password | Yes |
 
-<sub>From each maker's own pages, checked November and December 2026. Some do more in other areas, such as iPhone transfer or app data on rooted phones. [Compare more apps, feature by feature](docs/feature-map.md#at-a-glance).</sub>
+<sub>From each maker's own pages. Prices checked on 2 January 2027, the rest from November 2026 on. Some do more in other areas, such as iPhone transfer or app data on rooted phones. [Compare more apps, feature by feature](docs/feature-map.md#at-a-glance).</sub>
 
 ## Get started
 

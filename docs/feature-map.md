@@ -62,14 +62,15 @@ paid tier.
 
 ## At a glance
 
-The apps people ask about most, from each maker's own pages, checked November and December 2026.
+The apps people ask about most, from each maker's own pages. Prices checked on 2 January 2027, the
+rest from November 2026 on.
 Sale prices change. "Not documented" means we did not find it on their pages.
 
 | | Price | Free Android backup | Opens without the app | Checksum for every file | Open source |
 |---|---|---|---|---|---|
 | **Phone Backup** | Free | Yes | Yes, a plain folder | Yes, SHA-256 | Yes |
-| [MobileTrans](https://mobiletrans.wondershare.com/buy/pricing-for-individuals-windows.html) | $39.99 a year | No, needs a paid license | Yes, open the `.bak` file as a ZIP archive | Not documented | No |
-| [Dr.Fone](https://drfone.wondershare.com/) | $99.95 a year (Full Toolkit) | Free backup, paid restore | Not documented | Not documented | No |
+| [MobileTrans](https://mobiletrans.wondershare.com/buy/pricing-for-individuals-windows.html) | $39.99 a year, or $39.99 once | No, needs a paid license | Yes, open the `.bak` file as a ZIP archive | Not documented | No |
+| [Dr.Fone](https://drfone.wondershare.com/buy/drfone-basic.html) | $39.95 a year, or $49.95 once (Dr.Fone Basic) | Free backup, paid restore | Not documented | Not documented | No |
 | [Droid Transfer](https://www.wideanglesoftware.com/droidtransfer/) | $30 | Trial, with limits | Messages, as PDF, HTML, CSV or text | Not documented | No |
 | [Syncios Ultimate](https://www.syncios.com/mobile-manager-ultimate/version-compare.html) | $44.95 | Not clear from their site | HTML and CSV exports | Not documented | No |
 | [MyPhoneExplorer](https://www.fjsoft.at/en/) | Free | Yes | Not documented | Not documented | No, freeware |
@@ -88,8 +89,8 @@ About 40 apps in ten groups. Codes are used in the catalog.
 
 | Code | App | Maker | Notes |
 |---|---|---|---|
-| MT | MobileTrans | Wondershare | Phone transfer, backup to PC, WhatsApp and chat apps, file transfer, iCloud transfer. $39.99/yr for all features, or $29.99/yr per feature (Windows, checked November 2026). The free trial cannot back up Android phones or restore to a phone. Backups are `.bak` files that can be opened as a ZIP archive. |
-| DF | Dr.Fone | Wondershare | Toolkit of separately sold modules: Phone Backup, Phone Manager, Phone Transfer, WhatsApp Transfer, Data Recovery, Data Eraser, Screen Unlock, System Repair, Virtual Location. Full Toolkit $99.95/yr (checked November 2026). |
+| MT | MobileTrans | Wondershare | Phone transfer, backup to PC, WhatsApp and chat apps, file transfer, iCloud transfer. $39.99/yr or $39.99 once for all features (Windows, checked January 2027), or $29.99/yr per feature (checked November 2026). The free trial cannot back up Android phones or restore to a phone. Backups are `.bak` files that can be opened as a ZIP archive. |
+| DF | Dr.Fone | Wondershare | Toolkit of separately sold modules: Phone Backup, Phone Manager, Phone Transfer, WhatsApp Transfer, Data Recovery, Data Eraser, Screen Unlock, System Repair, Virtual Location. Dr.Fone Basic, with Phone Backup, Phone Manager and Screen Mirror, $39.95/yr or $49.95 once; Full Toolkit $99.95/yr (checked January 2027). The free trial makes a backup; restoring one needs a paid license. |
 | CM | Coolmuster Android Assistant / Android Backup Manager | Coolmuster | Manager plus one-click backup. ~$30. |
 | MK | MobiKin Assistant for Android / Backup Manager | MobiKin | Manager plus one-click backup. |
 | AD | AnyDroid / AnyTrans for Android | iMobie | Manager, transfers, iTunes and iCloud to Android, media downloader. |
