@@ -116,14 +116,17 @@ fn cannot_save(dir: &Path, e: &std::io::Error) -> String {
     }
 }
 
-/// Why adb could not be downloaded and what to do, from what curl said. curl puts its error
-/// number in front, such as "curl: (6)": the words after it differ between versions.
-fn no_download(said: &str) -> String {
-    let number = said
-        .split_once("curl: (")
+/// The number in front of an error curl said, such as "curl: (6)": the words after it differ
+/// between versions. None when curl itself did not start.
+fn curl_error(said: &str) -> Option<u32> {
+    said.split_once("curl: (")
         .and_then(|(_, rest)| rest.split_once(')'))
-        .and_then(|(n, _)| n.parse::<u32>().ok());
-    let what_to_do = match number {
+        .and_then(|(n, _)| n.parse().ok())
+}
+
+/// Why adb could not be downloaded and what to do, from what curl said.
+fn no_download(said: &str) -> String {
+    let what_to_do = match curl_error(said) {
         // No name, no connection, or one that went quiet.
         Some(5..=7 | 28 | 52 | 55 | 56) => "Check the internet connection, then try again.",
         // The secure connection was refused or opened by something in between.
@@ -487,9 +490,6 @@ mod linux {
 /// Asks GitHub where its latest-release address points. Some(version) when that is newer than
 /// this app. Only ever called from a click.
 pub fn check_update() -> Result<Option<String>, String> {
-    let reach = |e: String| {
-        format!("Could not reach GitHub ({e}). Check the internet connection, then try again.")
-    };
     #[cfg(windows)]
     let (mut curl, nowhere) = (windows_tool("curl.exe"), "NUL");
     #[cfg(target_os = "linux")]
@@ -502,16 +502,26 @@ pub fn check_update() -> Result<Option<String>, String> {
         .args(["--write-out", "%{redirect_url}"])
         .arg(concat!(env!("CARGO_PKG_REPOSITORY"), "/releases/latest"))
         .output()
-        .map_err(|e| reach(e.to_string()))?;
+        .map_err(|e| no_answer(&e.to_string()))?;
     if !out.status.success() {
-        return Err(reach(
-            String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        ));
+        return Err(no_answer(&String::from_utf8_lossy(&out.stderr)));
     }
     newer_release(
         &String::from_utf8_lossy(&out.stdout),
         env!("CARGO_PKG_VERSION"),
     )
+}
+
+/// Why GitHub could not be asked for the newest version, from what curl said, in plain words.
+fn no_answer(said: &str) -> String {
+    match curl_error(said) {
+        // No such name, no connection, or no answer in time.
+        Some(5..=7 | 28 | 52 | 55 | 56) => "No internet, or GitHub does not answer. Check the connection, then try again.",
+        // The secure connection was refused or opened by something in between.
+        Some(35 | 53 | 54 | 58..=60 | 77 | 80 | 82 | 83 | 90 | 91) => "Something on this network or computer is in the way, often a company or school filter or an antivirus. Try another network.",
+        _ => "GitHub could not be asked. Try again later.",
+    }
+    .into()
 }
 
 /// The version in a ".../releases/tag/v1.2.3" address, when it is newer than `current`.
@@ -1409,6 +1419,16 @@ mod tests {
         #[ignore = "needs internet"]
         fn github_update_address_answers() {
             assert!(check_update().is_ok());
+        }
+    }
+
+    #[test]
+    fn an_update_check_without_internet_says_so_in_plain_words() {
+        let offline = no_answer("curl: (28) Connection timed out after 30002 milliseconds");
+
+        assert!(offline.starts_with("No internet"), "{offline}");
+        for code in ["curl", "28", "milliseconds"] {
+            assert!(!offline.contains(code), "{offline}");
         }
     }
 

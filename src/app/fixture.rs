@@ -484,7 +484,7 @@ impl App {
                     self.update = match &word[7..] {
                             "new" => Some(Ok(Some("12.34.56".into()))),
                             "same" => Some(Ok(None)),
-                            "failed" => Some(Err("Could not reach GitHub (curl: (28) Connection timed out after 30002 milliseconds). Check the internet connection, then try again.".into())),
+                            "failed" => Some(Err("No internet, or GitHub does not answer. Check the connection, then try again.".into())),
                             _ => None,
                         };
                 }
