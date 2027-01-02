@@ -397,7 +397,9 @@ impl App {
                     (_, true) => asleep,
                     _ => t.muted,
                 };
-                // The name and its tag, centred together.
+                // The name and its tag, centred together. Where the tag would cut the name, the
+                // page itself says it is a beta.
+                let beta = beta && rect.width() >= 90.0;
                 let tag = if beta { TAG_W + 4.0 } else { 0.0 };
                 let shown = put(
                     ui,
@@ -695,6 +697,29 @@ mod tests {
             window.rest_on(&mut app, "Restore");
 
             assert!(window.sees(WAIT_FOR_JOB));
+        }
+    }
+
+    #[test]
+    fn the_pages_own_words_are_never_cut() {
+        let pages = [Tab::Backup, Tab::Restore, Tab::Transfer, Tab::Settings];
+        let widths = [360.0, 640.0, 800.0, 960.0];
+        for (tab, width) in pages.iter().flat_map(|p| widths.map(|w| (*p, w))) {
+            for test_data in ["pixel", "empty"] {
+                let mut app = App::with(
+                    egui::Context::default(),
+                    crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+                );
+                let ctx = app.ctx.clone();
+                app.apply_fixture(&ctx, test_data);
+                app.tab = tab;
+
+                let window = Window::in_own_fonts(&mut app, vec2(width, 1400.0));
+
+                let cut: Vec<_> = window.words.iter().filter(|w| w.cut).collect();
+                let cut: Vec<_> = cut.iter().map(|w| &w.text).collect();
+                assert!(cut.is_empty(), "{width} {test_data}: {cut:?}");
+            }
         }
     }
 

@@ -16,7 +16,7 @@ const TILES: [(&str, &str, &str); 10] = [
     ("\u{E8A5}", KINDS[3], "PDFs, Office files"),
     ("\u{E8B7}", KINDS[4], "Everything else"),
     ("\u{E71D}", "Apps", "Without logins"),
-    ("\u{E77B}", "Contacts", "People, numbers"),
+    ("\u{E77B}", "Contacts", "Phone book"),
     ("\u{E717}", "Call history", "Calls in and out"),
     ("\u{E8BD}", "Messages", "Texts, pictures"),
     ("\u{E787}", "Calendar", "Events"),
@@ -3218,6 +3218,22 @@ mod tests {
         assert!(!out.shapes.is_empty());
         for drawn in &out.shapes {
             assert!(frame.intersect(page).contains_rect(drawn.clip_rect));
+        }
+    }
+
+    #[test]
+    fn the_ten_choices_stand_in_two_rows_of_five() {
+        let mut app = r58m_app();
+        app.tab = Tab::Backup;
+
+        let window = Window::in_own_fonts(&mut app, NORMAL);
+
+        let row = |name| window.control(name).unwrap().at.top();
+        for name in ["Videos", "Music", "Documents", "Other files"] {
+            assert_eq!(row(name), row("Photos"), "{name}");
+        }
+        for name in ["Contacts", "Call history", "Messages", "Calendar"] {
+            assert_eq!(row(name), row("Apps"), "{name}");
         }
     }
 

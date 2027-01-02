@@ -901,6 +901,52 @@ fn app_fonts(read: impl Fn(&str) -> Option<Vec<u8>>) -> egui::FontDefinitions {
     fonts
 }
 
+/// The app's own fonts: Windows' own there, and on Linux the ones that come with the app.
+fn load_fonts(ctx: &egui::Context) {
+    #[cfg(not(target_os = "linux"))]
+    {
+        let font_dir = PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
+            .join("Fonts");
+        ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
+    }
+    #[cfg(target_os = "linux")]
+    ctx.set_fonts(app_fonts(linux_font));
+}
+
+/// The app's own sizes, spacing and colours.
+fn dress(ctx: &egui::Context) {
+    ctx.all_styles_mut(|s| {
+        s.text_styles = [
+            // Windows 11 ramp: subtitle 20, body 14, caption 12.
+            (TextStyle::Heading, semibold(16.0)),
+            (TextStyle::Body, FontId::proportional(14.0)),
+            (TextStyle::Button, FontId::proportional(14.0)),
+            (TextStyle::Small, FontId::proportional(12.0)),
+            (TextStyle::Monospace, FontId::monospace(13.0)),
+        ]
+        .into();
+        // Desktop sizes: 32 px controls, not 44 px touch targets.
+        s.spacing.interact_size.y = 32.0;
+        if !motion_on() {
+            s.animation_time = 0.0;
+        }
+        s.spacing.button_padding = vec2(12.0, 5.0);
+        s.spacing.item_spacing = vec2(8.0, 8.0);
+        s.spacing.icon_width = 18.0;
+        s.spacing.icon_width_inner = 10.0;
+        s.spacing.icon_spacing = 8.0;
+        // The scroll bar gets its own strip; floating, it covered the right edge of full-width buttons.
+        // Its handle takes the text colour: by default it is the field colour, the same as its
+        // track, so nothing showed that a dialog or list scrolls.
+        s.spacing.scroll = egui::style::ScrollStyle {
+            foreground_color: true,
+            ..egui::style::ScrollStyle::solid()
+        };
+    });
+    ctx.set_visuals_of(egui::Theme::Light, visuals(false));
+    ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
+}
+
 impl App {
     /// Bigger windows get bigger everything, not just more empty space, up to 120%. Ctrl+plus
     /// or minus turns this off: the user's own zoom always wins. Ctrl+0, back to 100%, turns
@@ -945,46 +991,8 @@ impl App {
             });
         }
 
-        #[cfg(not(target_os = "linux"))]
-        {
-            let font_dir =
-                PathBuf::from(env::var("WINDIR").unwrap_or_else(|_| r"C:\Windows".into()))
-                    .join("Fonts");
-            ctx.set_fonts(app_fonts(|file| fs::read(font_dir.join(file)).ok()));
-        }
-        #[cfg(target_os = "linux")]
-        ctx.set_fonts(app_fonts(linux_font));
-
-        ctx.all_styles_mut(|s| {
-            s.text_styles = [
-                // Windows 11 ramp: subtitle 20, body 14, caption 12.
-                (TextStyle::Heading, semibold(16.0)),
-                (TextStyle::Body, FontId::proportional(14.0)),
-                (TextStyle::Button, FontId::proportional(14.0)),
-                (TextStyle::Small, FontId::proportional(12.0)),
-                (TextStyle::Monospace, FontId::monospace(13.0)),
-            ]
-            .into();
-            // Desktop sizes: 32 px controls, not 44 px touch targets.
-            s.spacing.interact_size.y = 32.0;
-            if !motion_on() {
-                s.animation_time = 0.0;
-            }
-            s.spacing.button_padding = vec2(12.0, 5.0);
-            s.spacing.item_spacing = vec2(8.0, 8.0);
-            s.spacing.icon_width = 18.0;
-            s.spacing.icon_width_inner = 10.0;
-            s.spacing.icon_spacing = 8.0;
-            // The scroll bar gets its own strip; floating, it covered the right edge of full-width buttons.
-            // Its handle takes the text colour: by default it is the field colour, the same as its
-            // track, so nothing showed that a dialog or list scrolls.
-            s.spacing.scroll = egui::style::ScrollStyle {
-                foreground_color: true,
-                ..egui::style::ScrollStyle::solid()
-            };
-        });
-        ctx.set_visuals_of(egui::Theme::Light, visuals(false));
-        ctx.set_visuals_of(egui::Theme::Dark, visuals(true));
+        load_fonts(ctx);
+        dress(ctx);
         let read = |key: &str| cc.storage.and_then(|s| s.get_string(key));
         let prefs = prefs::Prefs::from_kv(read, prefs::default_dest());
         GREY.store(prefs.grey, Ordering::Relaxed);

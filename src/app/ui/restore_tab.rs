@@ -610,7 +610,7 @@ impl App {
         let height = (self.room_below(ui, top.y) - 14.0).max(least);
         let area = Rect::from_min_size(top, vec2(ui.available_width(), height));
         ui.allocate_rect(area, egui::Sense::hover());
-        let gutter = (area.width() * 0.16).clamp(130.0, 280.0);
+        let gutter = (area.width() * 0.16).clamp(100.0, 280.0);
         let col = (area.width() - gutter) / 2.0;
         let list = Rect::from_min_size(area.min, vec2(col, height));
         let right = Rect::from_min_max(egui::pos2(area.right() - col, area.top()), area.max);

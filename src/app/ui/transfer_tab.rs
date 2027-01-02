@@ -286,11 +286,12 @@ impl App {
                     .as_ref()
                     .is_some_and(|p| p.contains(&Phone::Unauthorized));
                 let hint = if asking {
-                    "Tap Allow on each phone"
+                    ["Tap Allow on each phone", ""]
                 } else {
-                    "Plug both in with USB debugging on"
+                    ["Plug both in,", "with USB debugging on"]
                 };
-                small(egui::pos2(tx, top.y + 20.0), hint);
+                small(egui::pos2(tx, top.y + 20.0), hint[0]);
+                small(egui::pos2(tx, top.y + 36.0), hint[1]);
             } else {
                 small(
                     egui::pos2(tx, bot.y + 20.0),

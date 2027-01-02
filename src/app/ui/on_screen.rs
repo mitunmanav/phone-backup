@@ -51,6 +51,16 @@ impl Window {
         Window::opened(app, size)
     }
 
+    /// [`Window::of`] in the fonts people see, whose words are wider than the test ones: for what
+    /// must fit. Slower, as the fonts are large.
+    pub(crate) fn in_own_fonts(app: &mut App, size: egui::Vec2) -> Window {
+        load_fonts(&app.ctx);
+        // The fonts stand once a frame was drawn in them.
+        let mut out = app.ctx.run_ui(Default::default(), |_| {});
+        out.textures_delta.clear();
+        Window::of(app, size)
+    }
+
     /// Step `step` of the intro, as [`Window::of`] shows a page.
     pub(crate) fn intro(app: &mut App, step: usize, size: egui::Vec2) -> Window {
         app.intro = Some(step);
@@ -59,7 +69,10 @@ impl Window {
 
     fn opened(app: &mut App, size: egui::Vec2) -> Window {
         let ctx = app.ctx.clone();
-        crate::ui::test_fonts(&ctx);
+        if ctx.cumulative_pass_nr() == 0 {
+            crate::ui::test_fonts(&ctx);
+        }
+        dress(&ctx);
         ctx.enable_accesskit();
         app.motion = false;
         let mut window = Window {

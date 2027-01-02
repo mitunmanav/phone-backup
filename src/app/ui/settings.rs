@@ -129,6 +129,9 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = vec2(12.0, 12.0);
                 let now = ui.ctx().options(|o| o.theme_preference);
+                // All three side by side where that leaves them room to be read.
+                let third = ((ui.available_width() - 24.0) / 3.0).floor().min(148.0);
+                let each = if third < 120.0 { 148.0 } else { third };
                 for (value, name, kinds) in [
                     (
                         egui::ThemePreference::System,
@@ -138,7 +141,7 @@ impl App {
                     (egui::ThemePreference::Light, "Light", &[false][..]),
                     (egui::ThemePreference::Dark, "Dark", &[true][..]),
                 ] {
-                    if theme_card(ui, t, name, kinds, now == value) {
+                    if theme_card(ui, t, (name, each), kinds, now == value) {
                         // egui saves this with the window size, so it is remembered.
                         ui.ctx().set_theme(value);
                     }
@@ -447,17 +450,24 @@ fn side_row(ui: &mut egui::Ui, t: &Tokens, glyph: &str, label: &str) -> bool {
 /// The theme as one big shape in its own colours: a sun for light, a moon for dark, with "Aa" in
 /// its ink. `kinds` lists the themes it shows, each `true` being dark; two share the card along a
 /// slanted line, the sun on the left.
-fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bool) -> bool {
+fn theme_card(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    (label, width): (&str, f32),
+    kinds: &[bool],
+    on: bool,
+) -> bool {
     use egui::pos2;
-    let (all, r) = ui.allocate_exact_size(vec2(148.0, 118.0), egui::Sense::click());
+    let (all, r) = ui.allocate_exact_size(vec2(width, 118.0), egui::Sense::click());
     r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, true, on, label));
-    let card = Rect::from_min_size(all.min, vec2(148.0, 92.0));
+    let card = Rect::from_min_size(all.min, vec2(width, 92.0));
     let p = ui.painter();
     let at = |x: f32, y: f32| pos2(card.left() + x, card.top() + y);
     p.rect_filled(card, RADIUS, tokens(kinds[0]).bg);
     if let [first, second] = kinds {
         // The second theme from the slant rightwards; the slant runs inside the rounded corners.
-        let (top, bottom) = (92.0, 56.0);
+        let middle = width / 2.0;
+        let (top, bottom) = (middle + 18.0, middle - 18.0);
         let right = card.with_min_x(card.left() + bottom);
         p.with_clip_rect(right.intersect(ui.clip_rect()))
             .rect_filled(card, RADIUS, tokens(*second).bg);
@@ -511,7 +521,7 @@ fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bo
         pos2(card.left(), card.bottom() + 6.0),
         Align2::LEFT_TOP,
         txt(label, 12.0, weight, t.ink),
-        148.0,
+        width,
     );
     ring(ui, &r, card, RADIUS, t);
     r.clicked()
@@ -520,6 +530,22 @@ fn theme_card(ui: &mut egui::Ui, t: &Tokens, label: &str, kinds: &[bool], on: bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_three_looks_stand_side_by_side() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Settings;
+
+        let window = crate::on_screen::Window::of(&mut app, crate::on_screen::NORMAL);
+
+        let row = |name| window.control(name).unwrap().at.top();
+        let system = phone_backup::by_system!("Follow Windows", "Follow the system");
+        assert_eq!(row("Light"), row("Dark"));
+        assert_eq!(row("Light"), row(system));
+    }
 
     #[test]
     fn help_privacy_and_license_open_while_a_job_runs() {

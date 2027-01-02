@@ -844,7 +844,9 @@ pub(crate) fn tile_grid(width: f32, room: f32, n: usize) -> (usize, egui::Vec2) 
 
 /// [`tile_grid`] with at most `most` tiles across.
 pub(crate) fn tile_grid_most(width: f32, room: f32, n: usize, most: usize) -> (usize, egui::Vec2) {
-    let fit = ((width + TILE_GAP) / (140.0 + TILE_GAP)) as usize;
+    // Room for every tile's words.
+    const LEAST: f32 = 138.0;
+    let fit = ((width + TILE_GAP) / (LEAST + TILE_GAP)) as usize;
     let mut cols = fit.clamp(1, n.min(most).max(1));
     if cols > 2 && n % cols == 1 {
         cols -= 1;
@@ -940,12 +942,12 @@ pub(crate) fn tile(
     let glyph_ink = if dim { t.border } else { mix(t.muted, lit, v) };
     icon(
         ui,
-        pos2(rect.left() + 22.0, rect.center().y),
+        pos2(rect.left() + 20.0, rect.center().y),
         glyph,
         20.0,
         glyph_ink,
     );
-    let x = rect.left() + 42.0;
+    let x = rect.left() + 37.0;
     let name_ink = if dim { t.muted } else { t.ink };
     let line_ink = if mark == Mark::Warn { lit } else { t.muted };
     put(
@@ -953,7 +955,7 @@ pub(crate) fn tile(
         pos2(x, rect.center().y - 18.0),
         Align2::LEFT_TOP,
         txt(name, 13.0, 600.0, name_ink),
-        rect.right() - x - 24.0,
+        rect.right() - x - 22.0,
     );
     put(
         ui,
