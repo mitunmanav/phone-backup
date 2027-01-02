@@ -71,6 +71,16 @@ ICONS = {
 FAMILY = "Phone Backup Icons"
 
 
+def centre(font: TTFont) -> None:
+    """Puts every icon in the middle of its square. Fluent draws them there, but says each starts
+    at its left edge, and a program that goes by that, as the app does, moves it there."""
+    for name in font.getGlyphOrder():
+        glyph = font["glyf"][name]
+        if glyph.numberOfContours:
+            width, _ = font["hmtx"][name]
+            font["hmtx"][name] = (width, glyph.xMin)
+
+
 def main(font_path: str, map_path: str) -> None:
     named = json.loads(Path(map_path).read_text())
     font = TTFont(font_path)
@@ -99,6 +109,7 @@ def main(font_path: str, map_path: str) -> None:
         elif record.nameID in (3, 6):
             names.setName(FAMILY.replace(" ", ""), record.nameID, record.platformID, record.platEncID, record.langID)
 
+    centre(font)
     out = Path(__file__).with_name("linux-icons.ttf")
     font.save(out)
     print(f"Saved {out}: {len(glyphs)} icons.")

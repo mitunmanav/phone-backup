@@ -1627,6 +1627,21 @@ mod tests {
     }
 
     #[test]
+    fn a_linux_icon_is_drawn_in_the_middle_of_its_square() {
+        let face = ttf_parser::Face::parse(LINUX_ICON_FONT, 0).unwrap();
+        // The phone, narrow enough to show it, and a folder as wide as icons come.
+        for icon in ['\u{E8EA}', '\u{E8B7}'] {
+            let glyph = face.glyph_index(icon).unwrap();
+            let drawn = face.glyph_bounding_box(glyph).unwrap();
+            let start = i32::from(face.glyph_hor_side_bearing(glyph).unwrap());
+            let wide = i32::from(drawn.x_max) - i32::from(drawn.x_min);
+            let after = i32::from(face.glyph_hor_advance(glyph).unwrap()) - start - wide;
+
+            assert!((start - after).abs() <= 2, "{icon:?}: {start} and {after}");
+        }
+    }
+
+    #[test]
     fn the_linux_text_font_has_the_weights_and_size_the_app_asks_for() {
         let face = ttf_parser::Face::parse(LINUX_TEXT_FONT, 0).unwrap();
         let axis = |tag: &[u8; 4]| {
