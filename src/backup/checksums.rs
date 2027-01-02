@@ -344,24 +344,21 @@ pub const SUMS_CHANGED: &str = "The checksum file was changed since Phone Backup
 /// sums gets none, rather than whichever came last.
 fn parse_sums(text: &str) -> SumFile {
     let mut out = SumFile::default();
-    let mut conflicting = std::collections::BTreeSet::new();
-    for line in text.lines().map(|l| l.trim_end_matches('\r')) {
-        if line.is_empty() {
-            continue;
+    let mut lines: Vec<(BackupRel, String)> = Vec::new();
+    for line in sum_lines(text) {
+        match line.and_then(|(sum, path)| Some((BackupRel::new(path)?, sum.to_ascii_lowercase()))) {
+            Some(read) => lines.push(read),
+            None => out.bad_lines = out.bad_lines.saturating_add(1),
         }
-        let read = line.split_at_checked(64).and_then(|(sum, path)| {
-            let path = path
-                .strip_prefix("  ")
-                .or_else(|| path.strip_prefix(" *"))?;
-            let path = BackupRel::new(path)?;
-            sum.bytes()
-                .all(|b| b.is_ascii_hexdigit())
-                .then(|| (path, sum.to_ascii_lowercase()))
-        });
-        let Some((path, sum)) = read else {
-            out.bad_lines = out.bad_lines.saturating_add(1);
-            continue;
-        };
+    }
+    // As the app saves them, each path after the one before: none is there twice, and the map is
+    // made in one go, with no search for the place of each.
+    if lines.is_sorted_by(|(a, _), (b, _)| a < b) {
+        out.sums = lines.into_iter().collect();
+        return out;
+    }
+    let mut conflicting = std::collections::BTreeSet::new();
+    for (path, sum) in lines {
         match out.sums.get(&path) {
             Some(had) if *had != sum => {
                 conflicting.insert(path);
@@ -378,6 +375,37 @@ fn parse_sums(text: &str) -> SumFile {
     out
 }
 
+/// The sum and the path of each line of a checksum file, blank lines aside; None for a line that
+/// is not a sum and a path. Whether a backup can hold the path is not looked at.
+fn sum_lines(text: &str) -> impl Iterator<Item = Option<(&str, &str)>> {
+    text.lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .filter(|l| !l.is_empty())
+        .map(|line| {
+            let (sum, path) = line.split_at_checked(64)?;
+            let path = path
+                .strip_prefix("  ")
+                .or_else(|| path.strip_prefix(" *"))?;
+            // Every digit is looked at, with no way out at the first wrong one: that lets the
+            // compiler look at many at once.
+            sum.bytes()
+                .fold(true, |hex, b| hex & b.is_ascii_hexdigit())
+                .then_some((sum, path))
+        })
+}
+
+/// True when every line of a checksum file can be used and no path is there twice, as its paths
+/// come in rising order: a file as this app saves it. A file put in another order is not damaged
+/// for that; [`parse_sums`] then says what it holds.
+fn in_order(text: &str) -> bool {
+    let mut last = "";
+    sum_lines(text).all(|line| {
+        line.is_some_and(|(_, path)| {
+            BackupRel::checks(path) && std::mem::replace(&mut last, path) < path
+        })
+    })
+}
+
 /// `path` inside `root`, with `/` as `sha256sum` writes it.
 /// [`rel`] as a place inside the backup; None for a name that cannot be one.
 pub fn backup_rel(root: &Path, path: &Path) -> Option<BackupRel> {
@@ -385,10 +413,11 @@ pub fn backup_rel(root: &Path, path: &Path) -> Option<BackupRel> {
 }
 
 pub fn rel(root: &Path, path: &Path) -> String {
-    path.strip_prefix(root)
-        .unwrap_or(path)
-        .to_string_lossy()
-        .replace('\\', "/")
+    let below = path.strip_prefix(root).unwrap_or(path).to_string_lossy();
+    match below.contains('\\') {
+        true => below.replace('\\', "/"),
+        false => below.into_owned(),
+    }
 }
 
 pub fn sha256(path: &Path) -> io::Result<String> {
@@ -510,7 +539,7 @@ fn update_sums_by(
     stop: &(dyn Fn() -> bool + Sync),
     report: &dyn Fn(Msg),
 ) -> io::Result<(usize, BTreeMap<BackupRel, String>)> {
-    let (old, damaged, start, removed) = match before {
+    let (mut sums, damaged, start, removed) = match before {
         Some(b) => (b.sums, b.damaged, Some(b.disk), b.removed),
         None => {
             let file = load_sum_file(root)?;
@@ -519,7 +548,7 @@ fn update_sums_by(
             (file.sums, damaged, None, HashSet::new())
         }
     };
-    let mut sums = old.clone();
+    let listed = sums.len();
     // One walk of the folder says which files are there, by their exact name, so a file renamed
     // in letter case only loses its old line. A name is asked about alone only when a folder
     // could not be read. A run that walked the folder at its start asks only about the files it
@@ -568,10 +597,14 @@ fn update_sums_by(
         };
         if ask { found() } else { listed }
     };
-    sums.retain(|path, _| present(path));
-    for p in fresh {
-        sums.remove(rel(root, p).as_str());
-    }
+    // The lines taken out, to tell at the end whether anything changed without a copy of the
+    // whole list.
+    let mut out: Vec<(BackupRel, String)> = sums.extract_if(.., |path, _| !present(path)).collect();
+    out.extend(
+        fresh
+            .iter()
+            .filter_map(|p| sums.remove_entry(rel(root, p).as_str())),
+    );
     let mut todo: Vec<&PathBuf> = Vec::new();
     // A file can be known twice, such as a list both copied and kept; it is read once.
     let mut queued = std::collections::HashSet::new();
@@ -624,7 +657,9 @@ fn update_sums_by(
             None => {}
         }
     }
-    if sums != old || damaged {
+    // As it was: as many lines, and each one taken out is back with the same sum.
+    let same = sums.len() == listed && out.iter().all(|(path, sum)| sums.get(path) == Some(sum));
+    if !same || damaged {
         write_sums(root, &sums)?;
     }
     Ok((unread, sums))
@@ -650,12 +685,21 @@ pub fn unhashed(n: usize) -> String {
 pub fn write_sums(root: &Path, sums: &BTreeMap<BackupRel, String>) -> io::Result<()> {
     let path = root.at(&BackupRel::fixed(CHECKSUMS));
     if let Ok(old) = fs::read(&path) {
-        let read = parse_sums(&String::from_utf8_lossy(&old));
-        if read.bad_lines.saturating_add(read.twice) > 0 {
+        let text = String::from_utf8_lossy(&old);
+        let damaged = || {
+            let read = parse_sums(&text);
+            read.bad_lines.saturating_add(read.twice) > 0
+        };
+        if !in_order(&text) && damaged() {
             write_whole(&root.at(&BackupRel::fixed(DAMAGED_SUMS)), &old)?;
         }
     }
-    let text = sums_text(sums);
+    save_sums_text(root, &sums_text(sums))
+}
+
+/// Saves `text` as the backup's checksum file, whole and signed, as [`write_sums`] says.
+fn save_sums_text(root: &Path, text: &str) -> io::Result<()> {
+    let path = root.at(&BackupRel::fixed(CHECKSUMS));
     // `sha256sum -c` refuses a file with no line, so with no sum left there is no file: a
     // backup with no checksums yet, as before its first backup ended.
     crate::password::save_signed(root, CHECKSUMS, text.as_bytes(), || match text.is_empty() {
@@ -682,6 +726,20 @@ pub(crate) fn drop_sums(
     replacing: &[&Path],
     held: &mut Held,
 ) -> io::Result<bool> {
+    // What the file holds when it is as this run left it: then it has no damaged line to keep
+    // aside, and the sums taken out are cut from this text. A folder of a big backup would wait
+    // for the whole file to be read line by line otherwise.
+    let listed = |p: &Path| backup_rel(root, p).is_some_and(|k| sums.contains_key(&k));
+    if !replacing
+        .iter()
+        .any(|p| listed(p) || listed(&crate::store::plain_path(p)))
+    {
+        return Ok(false);
+    }
+    let file = root.at(&BackupRel::fixed(CHECKSUMS));
+    let known = sums_text(sums);
+    let as_left = fs::read(&file).is_ok_and(|now| now == known.as_bytes());
+
     let mut taken = Vec::new();
     for path in replacing {
         for p in [path.to_path_buf(), crate::store::plain_path(path)] {
@@ -690,10 +748,14 @@ pub(crate) fn drop_sums(
             }
         }
     }
-    if taken.is_empty() {
-        return Ok(false);
-    }
-    if let Err(e) = write_sums(root, sums) {
+    let saved = match as_left {
+        true => save_sums_text(
+            root,
+            &without_lines(known, taken.iter().map(|(_, k, _)| &**k)),
+        ),
+        false => write_sums(root, sums),
+    };
+    if let Err(e) = saved {
         sums.extend(taken.into_iter().map(|(_, key, sum)| (key, sum)));
         return Err(e);
     }
@@ -744,6 +806,47 @@ fn sums_text(sums: &BTreeMap<BackupRel, String>) -> String {
         text.push('\n');
     }
     text
+}
+
+/// `text`, as [`sums_text`] makes it, without the lines of the files at `paths`.
+fn without_lines<'a>(text: String, paths: impl Iterator<Item = &'a str>) -> String {
+    let mut cut: Vec<std::ops::Range<usize>> =
+        paths.filter_map(|path| line_of(&text, path)).collect();
+    cut.sort_by_key(|line| line.start);
+    let mut out = String::with_capacity(text.len());
+    let mut from = 0;
+    for line in cut {
+        out.push_str(text.get(from..line.start).unwrap_or_default());
+        from = line.end;
+    }
+    out.push_str(text.get(from..).unwrap_or_default());
+    out
+}
+
+/// Where the line of `path` is in `text`, as [`sums_text`] makes it, its line break included.
+/// The lines are in the order of their paths, so it is looked for by halves.
+fn line_of(text: &str, path: &str) -> Option<std::ops::Range<usize>> {
+    let bytes = text.as_bytes();
+    let (mut low, mut high) = (0, bytes.len());
+    while low < high {
+        // The line that holds the middle byte.
+        let middle = low.midpoint(high);
+        let start = bytes
+            .get(low..middle)?
+            .iter()
+            .rposition(|&b| b == b'\n')
+            .map_or(low, |at| low.saturating_add(at).saturating_add(1));
+        let length = bytes.get(middle..high)?.iter().position(|&b| b == b'\n')?;
+        let end = middle.saturating_add(length).saturating_add(1);
+        // "<64 digits>  <path>\n"
+        let here = bytes.get(start.saturating_add(66)..end.saturating_sub(1))?;
+        match here.cmp(path.as_bytes()) {
+            std::cmp::Ordering::Equal => return Some(start..end),
+            std::cmp::Ordering::Less => low = end,
+            std::cmp::Ordering::Greater => high = start,
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1285,6 +1388,62 @@ mod tests {
 
         assert_eq!(read.sums.len(), 1);
         assert_eq!(read.bad_lines, 3);
+    }
+
+    /// Each set of lines taken out of a checksum file leaves the file the other sums make.
+    #[test]
+    fn lines_cut_from_a_checksum_file_leave_the_others_as_they_were() {
+        let paths = [
+            "apps/a",
+            "files/a.jpg",
+            "files/a.jpg.x",
+            "files/é",
+            "files/ü/b",
+        ];
+        let sums: BTreeMap<BackupRel, String> = paths
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (BackupRel::new(p).unwrap(), format!("{i:064x}")))
+            .collect();
+        for gone in 0..1 << paths.len() {
+            let gone = |i: usize| gone >> i & 1 == 1;
+            let mut left = sums.clone();
+            left.retain(|p, _| !gone(paths.iter().position(|q| *p == *q).unwrap()));
+            // In any order, and with one that is not in the file.
+            let cut = (0..paths.len())
+                .rev()
+                .filter(|&i| gone(i))
+                .map(|i| paths[i]);
+
+            let text = without_lines(sums_text(&sums), cut.chain(["files/b.jpg"]));
+
+            assert_eq!(text, sums_text(&left));
+        }
+    }
+
+    /// A checksum file someone changed since the run read it is not written over unread: its
+    /// damaged line is kept aside, as for every other save.
+    #[test]
+    fn sums_dropped_from_a_file_changed_meanwhile_keep_its_damaged_lines_aside() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let (a, b) = (
+            BackupRel::fixed("files/a.jpg"),
+            BackupRel::fixed("files/b.jpg"),
+        );
+        let mut sums = BTreeMap::from([(a.clone(), ABC.into()), (b.clone(), ABC.into())]);
+        write_sums(root, &sums).unwrap();
+        let changed = format!("{ABC}  files/a.jpg\nnot a sum\n");
+        fs::write(root.join(CHECKSUMS), &changed).unwrap();
+
+        let wrote = drop_sums(root, &mut sums, &[&root.at(&a)], &mut Held::default()).unwrap();
+
+        assert!(wrote);
+        assert_eq!(
+            fs::read_to_string(root.join(DAMAGED_SUMS)).unwrap(),
+            changed
+        );
+        assert_eq!(load_sums(root).unwrap(), BTreeMap::from([(b, ABC.into())]));
     }
 
     #[test]

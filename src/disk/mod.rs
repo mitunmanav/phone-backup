@@ -477,6 +477,17 @@ pub fn read_threads(path: &Path) -> usize {
     }
 }
 
+/// How many folders to list at once on the drive holding `path`, as a walk of a backup does. An
+/// internal SSD lists several in the time of one (`cargo speed`, `walk` and `ready`); anything
+/// else gets one at a time, as before: several at once were not measured on those.
+pub(crate) fn walk_threads(path: &Path) -> usize {
+    if internal_ssd(path) {
+        read_threads(path)
+    } else {
+        1
+    }
+}
+
 /// The most files read at once on an internal SSD.
 const SSD_READS: usize = 16;
 
@@ -761,8 +772,13 @@ fn no_trailing_dot(name: String) -> String {
 /// dot.
 pub fn is_device_name(name: &str) -> bool {
     let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
-    // No device name is longer than 7 letters, and capitals are never fewer letters: most names
-    // are told apart here, without a copy in capitals.
+    // Most names are told apart here, without a copy in capitals, by their first letter: no
+    // letter outside ASCII has a capital that starts with one of these.
+    let may_be = |b: u8| !b.is_ascii() || matches!(b | 0x20, b'c' | b'p' | b'a' | b'n' | b'l');
+    if !stem.bytes().next().is_some_and(may_be) {
+        return false;
+    }
+    // No device name is longer than 7 letters, and capitals are never fewer letters.
     if stem.chars().count() > 7 {
         return false;
     }
@@ -887,6 +903,9 @@ pub struct Inside<'a> {
     /// True when the drive of `root` ignores letter case ([`ignores_case`]): the system may then
     /// give a path in the case it first met it in, not the one asked for.
     fold: bool,
+    /// `root` itself, held open for Linux to open files below it ([`open_beneath`]).
+    #[cfg(target_os = "linux")]
+    dir: Option<fs::File>,
     /// Folders below `root` already looked at, and whether each is free of links.
     folders: std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, bool>>,
 }
@@ -900,6 +919,8 @@ impl<'a> Inside<'a> {
                 .and_then(|dir| real_path(&dir))
                 .map(|p| as_compared(&p, fold)),
             fold,
+            #[cfg(target_os = "linux")]
+            dir: open_folder(root),
             folders: Default::default(),
         }
     }
@@ -917,6 +938,10 @@ impl<'a> Inside<'a> {
         let plain = below
             .components()
             .all(|c| matches!(c, Component::Normal(_)));
+        #[cfg(target_os = "linux")]
+        if plain && let Some(file) = self.dir.as_ref().and_then(|dir| open_beneath(dir, below)) {
+            return Ok(file);
+        }
         if !plain || !path.parent().is_some_and(|dir| self.folder_free(dir)) {
             return open_inside(self.root, path);
         }
@@ -956,6 +981,24 @@ impl<'a> Inside<'a> {
             })
         })
     }
+}
+
+/// The file at `below` in the folder `dir`, opened to read by one call in which Linux itself
+/// refuses any link on the way, so none can be swapped in between a look and the open. None
+/// when it did not open: the file is then opened the way that looks for links itself, which says
+/// why, and works on a Linux older than this call (5.6) or where a sandbox forbids it.
+#[cfg(target_os = "linux")]
+fn open_beneath(dir: &fs::File, below: &Path) -> Option<fs::File> {
+    use rustix::fs::{Mode, OFlags, ResolveFlags, openat2};
+    openat2(
+        dir,
+        below,
+        OFlags::RDONLY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .ok()
+    .map(fs::File::from)
 }
 
 /// `below` under `root`, a path [`real_path`] gave and [`as_compared`] made comparable, as

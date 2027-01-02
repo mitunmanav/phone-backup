@@ -6,6 +6,7 @@ use crate::store::{plain_path, plain_sha256, plain_size};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// The folder of a backup that holds contacts, calls, messages and the calendar.
@@ -117,6 +118,83 @@ pub(crate) struct Disk {
     walked: PathBuf,
 }
 
+/// What one folder of a backup holds itself, as [`Disk::walk`] reads it.
+#[derive(Default)]
+struct Folder {
+    files: Vec<(PathBuf, Stamp)>,
+    /// The folders in it to read next, each with whether it is in history.
+    folders: Vec<(PathBuf, bool)>,
+    /// Stale copies that could not be removed.
+    left: Vec<PathBuf>,
+    /// False when something in it could not be read.
+    complete: bool,
+}
+
+/// Reads the folder `dir`, in history when `old`, of a walk from `start`: removes stale copies
+/// when `cleans`, and adds each file it lists to `seen`.
+fn read_folder(
+    dir: &Path,
+    old: bool,
+    start: &Path,
+    history: &Path,
+    cleans: bool,
+    seen: &AtomicUsize,
+) -> Folder {
+    let mut out = Folder {
+        complete: true,
+        ..Folder::default()
+    };
+    // Stop may come in the middle of a level: its other folders are then not read.
+    if crate::job::stopped() {
+        out.complete = false;
+        return out;
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        // A backup that does not exist yet holds nothing; any other error hides files.
+        Err(e) => {
+            out.complete = old || e.kind() == std::io::ErrorKind::NotFound && dir == start;
+            return out;
+        }
+    };
+    for entry in entries {
+        let Ok(entry) = entry else {
+            out.complete &= old;
+            continue;
+        };
+        // DirEntry::file_type does not follow links, so a link is neither and is left alone.
+        match entry.file_type() {
+            Ok(t) if t.is_dir() => {
+                let path = entry.path();
+                let in_history = old || path == history;
+                if !is_staging(&entry.file_name().to_string_lossy()) && (!in_history || cleans) {
+                    out.folders.push((path, in_history));
+                }
+            }
+            Ok(t) if t.is_file() => {
+                let name = entry.file_name();
+                let name = name.to_string_lossy();
+                if cleans {
+                    out.left.extend(disk::remove_if_stale(&entry, &name));
+                }
+                if old || is_staging(&name) {
+                    continue;
+                }
+                match entry.metadata() {
+                    Ok(meta) => {
+                        out.files.push((entry.path(), stamp(&meta)));
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(_) => out.complete = false,
+                }
+            }
+            Ok(_) => {}
+            Err(_) => out.complete &= old,
+        }
+    }
+    out
+}
+
 impl Disk {
     pub(crate) fn read(root: &Path) -> Disk {
         Disk::walk(root, false, None, &|_| {})
@@ -177,59 +255,37 @@ impl Disk {
             walked: start.clone(),
         };
         let history = root.at(&BackupRel::fixed(HISTORY));
-        // Each folder to read, and whether it is in history: walked only for stale copies.
-        let mut todo = vec![(start.clone(), false)];
-        while let Some((dir, old)) = todo.pop() {
+        // Each folder to read, and whether it is in history: walked only for stale copies. A level
+        // of folders at a time, several folders at once where the drive gains from it.
+        let threads = disk::walk_threads(root);
+        let mut level = vec![(start.clone(), false)];
+        let (seen, mut told) = (AtomicUsize::new(0), 0);
+        while !level.is_empty() {
             // Stop ends a long walk; the files not yet seen are then asked about one by one.
             if crate::job::stopped() {
                 disk.complete = false;
                 break;
             }
-            let entries = match fs::read_dir(&dir) {
-                Ok(entries) => entries,
-                // A backup that does not exist yet holds nothing; any other error hides files.
-                Err(e) => {
-                    disk.complete &=
-                        old || e.kind() == std::io::ErrorKind::NotFound && dir == start;
-                    continue;
-                }
-            };
-            for entry in entries {
-                let Ok(entry) = entry else {
-                    disk.complete &= old;
-                    continue;
-                };
-                // DirEntry::file_type does not follow links, so a link is neither and is left alone.
-                match entry.file_type() {
-                    Ok(t) if t.is_dir() => {
-                        let path = entry.path();
-                        let in_history = old || path == history;
-                        if !is_staging(&entry.file_name().to_string_lossy())
-                            && (!in_history || clean.is_some())
-                        {
-                            todo.push((path, in_history));
-                        }
+            let cleans = clean.is_some();
+            let read = crate::job::par_map_on(
+                threads,
+                &level,
+                |(dir, old)| read_folder(dir, *old, &start, &history, cleans, &seen),
+                &mut |_| {
+                    let steps = seen.load(Ordering::Relaxed) / COUNT_EVERY;
+                    if steps > told {
+                        told = steps;
+                        on_files(steps.saturating_mul(COUNT_EVERY));
                     }
-                    Ok(t) if t.is_file() => {
-                        let name = entry.file_name().to_string_lossy().into_owned();
-                        if let Some(left) = clean.as_deref_mut() {
-                            left.extend(disk::remove_if_stale(&entry, &name));
-                        }
-                        if old || is_staging(&name) {
-                            continue;
-                        }
-                        match entry.metadata() {
-                            Ok(meta) => {
-                                disk.files.insert(entry.path(), stamp(&meta));
-                                if disk.files.len().is_multiple_of(COUNT_EVERY) {
-                                    on_files(disk.files.len());
-                                }
-                            }
-                            Err(_) => disk.complete = false,
-                        }
-                    }
-                    Ok(_) => {}
-                    Err(_) => disk.complete &= old,
+                },
+            );
+            level.clear();
+            for folder in read {
+                disk.files.extend(folder.files);
+                disk.complete &= folder.complete;
+                level.extend(folder.folders);
+                if let Some(left) = clean.as_deref_mut() {
+                    left.extend(folder.left);
                 }
             }
         }

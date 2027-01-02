@@ -35,60 +35,86 @@ pub struct Walk {
 
 /// Lists every file under `root`, sorted by `rel`. `skip_dir` gets each folder's path from
 /// `root` (e.g. `"history"`) and may leave it out with everything inside.
-pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool) -> Walk {
+pub fn walk(root: &Path, skip_dir: impl Fn(&str) -> bool + Sync) -> Walk {
     let mut out = Walk::default();
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
-        let entries = match fs::read_dir(&dir) {
-            Ok(entries) => entries,
+    let mut level = vec![(root.to_path_buf(), String::new())];
+    let read_one = |(dir, rel): &(PathBuf, String)| read_folder(dir, rel, &skip_dir);
+    let threads = std::cell::LazyCell::new(|| super::walk_threads(root));
+    // A level of folders at a time, several folders at once where the drive gains from it.
+    while !level.is_empty() {
+        let read = match level.as_slice() {
+            [one] => vec![read_one(one)],
+            all => crate::job::par_map_on(*threads, all, read_one, &mut |_| {}),
+        };
+        level.clear();
+        for (found, folders) in read {
+            out.files.extend(found.files);
+            out.errors.extend(found.errors);
+            out.links.extend(found.links);
+            level.extend(folders);
+        }
+    }
+    out.files.sort_unstable_by(|a, b| a.rel.cmp(&b.rel));
+    out
+}
+
+/// What [`walk`] finds in the folder `dir` itself, whose path from the walked folder is `rel`,
+/// and the folders in it to read next, each with its path from the walked folder.
+fn read_folder(
+    dir: &Path,
+    rel: &str,
+    skip_dir: &impl Fn(&str) -> bool,
+) -> (Walk, Vec<(PathBuf, String)>) {
+    let mut out = Walk::default();
+    let mut folders = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            out.errors.push((dir.to_path_buf(), e));
+            return (out, folders);
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
             Err(e) => {
-                out.errors.push((dir, e));
+                out.errors.push((dir.to_path_buf(), e));
                 continue;
             }
         };
-        for entry in entries {
-            let entry = match entry {
-                Ok(entry) => entry,
-                Err(e) => {
-                    out.errors.push((dir.clone(), e));
-                    continue;
-                }
-            };
-            let name = entry.file_name().to_string_lossy().into_owned();
-            let child = if rel.is_empty() {
-                name.clone()
-            } else {
-                format!("{rel}/{name}")
-            };
-            // DirEntry::file_type does not follow links; on Windows a junction reads as a link.
-            let kind = match entry.file_type() {
-                Ok(kind) => kind,
-                Err(e) => {
-                    out.errors.push((entry.path(), e));
-                    continue;
-                }
-            };
-            if kind.is_symlink() {
-                out.links.push(entry.path());
-            } else if kind.is_dir() {
-                if !is_staging(&name) && !skip_dir(&child) {
-                    stack.push((entry.path(), child));
-                }
-            } else if !is_staging(&name) {
-                match entry.metadata() {
-                    Ok(meta) => out.files.push(Found {
-                        path: entry.path(),
-                        rel: child,
-                        len: meta.len(),
-                        mtime: seconds(&meta),
-                    }),
-                    Err(e) => out.errors.push((entry.path(), e)),
-                }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child = if rel.is_empty() {
+            name.clone()
+        } else {
+            format!("{rel}/{name}")
+        };
+        // DirEntry::file_type does not follow links; on Windows a junction reads as a link.
+        let kind = match entry.file_type() {
+            Ok(kind) => kind,
+            Err(e) => {
+                out.errors.push((entry.path(), e));
+                continue;
+            }
+        };
+        if kind.is_symlink() {
+            out.links.push(entry.path());
+        } else if kind.is_dir() {
+            if !is_staging(&name) && !skip_dir(&child) {
+                folders.push((entry.path(), child));
+            }
+        } else if !is_staging(&name) {
+            match entry.metadata() {
+                Ok(meta) => out.files.push(Found {
+                    path: entry.path(),
+                    rel: child,
+                    len: meta.len(),
+                    mtime: seconds(&meta),
+                }),
+                Err(e) => out.errors.push((entry.path(), e)),
             }
         }
     }
-    out.files.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out
+    (out, folders)
 }
 
 /// Seconds since 1970 of the last change `meta` gives, or 0 when unknown.

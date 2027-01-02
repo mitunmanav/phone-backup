@@ -39,12 +39,21 @@ pub fn refused(c: char) -> bool {
 /// refused character, no trailing dot or space (Windows drops them, so `a.` and `a` would be
 /// one file), and no device name such as `CON` or `nul.txt`.
 pub fn fit_part(part: &str) -> bool {
-    !part.is_empty()
-        && part != "."
-        && part != ".."
-        && !part.chars().any(refused)
-        && !part.ends_with(['.', ' '])
+    // By its bytes, as paths are checked by the hundred thousand: every refused character is
+    // ASCII, and no byte of any other letter is an ASCII one. A last dot rules out `.` and `..`.
+    part.bytes()
+        .next_back()
+        .is_some_and(|b| !matches!(b, b'.' | b' '))
+        && !part.bytes().fold(false, |found, b| found | refused_byte(b))
         && !super::is_device_name(part)
+}
+
+/// [`refused`] for one byte of a name.
+fn refused_byte(b: u8) -> bool {
+    matches!(
+        b,
+        0..b' ' | b'<' | b'>' | b':' | b'"' | b'/' | b'\\' | b'|' | b'?' | b'*'
+    )
 }
 
 /// `name` with letter case taken out, so two names Windows takes for one file read the same.
@@ -101,7 +110,7 @@ impl BackupRel {
     }
 
     /// True when `text` may be a place inside a backup, as [`BackupRel::new`] says.
-    fn checks(text: &str) -> bool {
+    pub(crate) fn checks(text: &str) -> bool {
         text.split('/')
             .all(|part| fit_part(part) && !super::is_staging(part))
     }
@@ -323,6 +332,15 @@ mod tests {
                 accepted_paths_stay_inside(&text, n)?;
                 accepted_phone_paths_stay_in_storage(&text)?;
             }
+        }
+    }
+
+    /// Names are checked byte by byte; [`refused`] is the one list, letter by letter.
+    #[test]
+    fn the_bytes_refused_in_a_name_are_the_characters_refused() {
+        for c in (0..0x3000).filter_map(char::from_u32) {
+            let by_bytes = c.encode_utf8(&mut [0; 4]).bytes().any(refused_byte);
+            assert_eq!(by_bytes, refused(c), "{c:?}");
         }
     }
 

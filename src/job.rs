@@ -7,6 +7,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc;
 use std::time::Duration;
 
 /// One job's Stop and Pause buttons. The window makes a new one for each job and keeps it to
@@ -176,6 +177,9 @@ pub fn par_map<T: Sync, R: Send>(
     par_map_on(threads, items, work, tick)
 }
 
+/// How often [`par_map`] says how far it got.
+const TICK: Duration = Duration::from_millis(50);
+
 /// [`par_map`] on `threads` threads, for a drive known to gain from more than four
 /// ([`crate::disk::read_threads`]).
 pub fn par_map_on<T: Sync, R: Send>(
@@ -194,10 +198,16 @@ pub fn par_map_on<T: Sync, R: Send>(
     // The workers work for the same job, so they see its Stop.
     let cancel = Cancel::current();
     let mut out: Vec<Option<R>> = std::iter::repeat_with(|| None).take(items.len()).collect();
+    // Closed once every worker is done, or has panicked: the wait below then ends at once, not at
+    // its next look at a clock.
+    let (working, ended) = mpsc::channel::<()>();
     std::thread::scope(|s| {
         let workers: Vec<_> = (0..threads)
             .map(|_| {
-                s.spawn(|| {
+                let working = working.clone();
+                let (cancel, next, done, work) = (&cancel, &next, &done, &work);
+                s.spawn(move || {
+                    let _working = working;
                     let _job = cancel.enter();
                     let mut mine = Vec::new();
                     loop {
@@ -210,11 +220,13 @@ pub fn par_map_on<T: Sync, R: Send>(
                 })
             })
             .collect();
-        let mut nap = Duration::from_millis(1);
-        while !workers.iter().all(|w| w.is_finished()) {
+        drop(working);
+        loop {
             tick(done.load(Ordering::Relaxed));
-            std::thread::sleep(nap);
-            nap = (nap * 2).min(Duration::from_millis(50));
+            match ended.recv_timeout(TICK) {
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                _ => break,
+            }
         }
         for w in workers {
             // A panic in `work` is passed on, as it would be without threads.
