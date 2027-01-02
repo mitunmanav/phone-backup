@@ -142,7 +142,7 @@ impl App {
         if self.adb_checking {
             checking_adb(ui);
         } else if quiet(ui, t, "Check again", !self.lookout.is_busy())
-            .on_disabled_hover_text("Wait for the job to finish.")
+            .on_disabled_hover_text(WAIT_FOR_JOB)
             .clicked()
         {
             self.check_adb_again();
@@ -260,7 +260,7 @@ impl App {
                 self.check_adb_button(ui, t);
             }
             if quiet(ui, t, "Connect over Wi-Fi…", !busy)
-                .on_disabled_hover_text("Wait for the job to finish.")
+                .on_disabled_hover_text(WAIT_FOR_JOB)
                 .clicked()
             {
                 self.wifi_open = true;
@@ -297,7 +297,7 @@ impl App {
             };
             if quiet(ui, t, &label, !busy && !self.report_working)
                 .on_disabled_hover_text(if busy {
-                    "Wait for the job to finish."
+                    WAIT_FOR_JOB
                 } else {
                     "Reading the phone…"
                 })

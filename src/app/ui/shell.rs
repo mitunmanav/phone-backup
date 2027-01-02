@@ -311,8 +311,12 @@ impl App {
                     .rect_filled(rect, 6, t.hover.gamma_multiply(hover));
             }
             ring(ui, &r, rect, 6, t);
+            // A page that waits for the job looks it.
+            let asleep = mix(t.bg, t.muted, 0.45);
             let ink = if on {
                 t.accent
+            } else if shut {
+                asleep
             } else {
                 mix(t.muted, t.ink, hover)
             };
@@ -354,6 +358,8 @@ impl App {
             if rail {
                 let text = if on {
                     t.ink
+                } else if shut {
+                    asleep
                 } else {
                     mix(t.muted, t.ink, hover)
                 };
@@ -375,7 +381,11 @@ impl App {
                     Stroke::new(1.0, t.border),
                 );
             } else {
-                let text = if on { t.ink } else { t.muted };
+                let text = match (on, shut) {
+                    (true, _) => t.ink,
+                    (_, true) => asleep,
+                    _ => t.muted,
+                };
                 // The name and its tag, centred together.
                 let tag = if beta { TAG_W + 4.0 } else { 0.0 };
                 let shown = put(
@@ -392,7 +402,9 @@ impl App {
             if r.clicked() && self.tab != *tab {
                 self.go(*tab);
             }
-            if !shut {
+            if shut {
+                r.on_hover_text(WAIT_FOR_JOB);
+            } else {
                 r.on_hover_cursor(egui::CursorIcon::PointingHand);
             }
         }
@@ -601,6 +613,9 @@ fn beta_line(ui: &mut egui::Ui, t: &Tokens) {
     });
 }
 
+/// Why something cannot be pressed while a job runs.
+pub(crate) const WAIT_FOR_JOB: &str = "Wait for the job to finish.";
+
 /// Help, Settings and the pages opened from Settings: they hold no result of their own.
 pub(crate) fn side_page(tab: Tab) -> bool {
     matches!(tab, Tab::Help | Tab::Settings | Tab::Privacy | Tab::License)
@@ -622,6 +637,7 @@ fn nav_open(from: Tab, to: Tab, job_page: Tab) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
 
     #[test]
     fn settings_and_the_jobs_own_page_can_be_clicked_while_a_job_runs() {
@@ -642,6 +658,25 @@ mod tests {
         // Settings links to Help, and Help leads back to it.
         assert!(open(Tab::Settings, Tab::Help) && open(Tab::Help, Tab::Settings));
         assert!(!open(Tab::Backup, Tab::Tools) && !open(Tab::Settings, Tab::Restore));
+    }
+
+    #[test]
+    fn pages_that_wait_for_a_job_look_it_and_say_why() {
+        for size in [NORMAL, SMALLEST] {
+            let mut app = App::with(
+                egui::Context::default(),
+                crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+            );
+            app.tab = Tab::Backup;
+            app.busy.store(true, Ordering::Relaxed);
+            let mut window = Window::of(&mut app, size);
+            let color = |w: &Window, name| w.find(name).unwrap().color;
+            assert_ne!(color(&window, "Restore"), color(&window, "Settings"));
+
+            window.rest_on(&mut app, "Restore");
+
+            assert!(window.sees(WAIT_FOR_JOB));
+        }
     }
 
     #[test]

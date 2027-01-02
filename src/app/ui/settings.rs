@@ -47,7 +47,7 @@ impl App {
         let busy = self.running();
         if ui
             .add_enabled(!busy, egui::Button::new("Change…"))
-            .on_disabled_hover_text("Wait for the job to finish")
+            .on_disabled_hover_text(WAIT_FOR_JOB)
             .clicked()
         {
             self.change_folder();
@@ -116,7 +116,7 @@ impl App {
         let mut change = false;
         plate(ui, t, "\u{E8B7}", &title, &free, |ui| {
             change = quiet(ui, t, "Change…", !busy)
-                .on_disabled_hover_text("Wait for the job to finish.")
+                .on_disabled_hover_text(WAIT_FOR_JOB)
                 .clicked();
         });
         if change {

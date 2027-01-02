@@ -102,7 +102,7 @@ fn holds_words(b: &library::Saved) -> &'static str {
 /// Why Choose files is off, or what to do first when it is.
 fn files_why(locked: bool, has_files: bool, older_only: bool) -> &'static str {
     if locked {
-        "Wait for the job to finish."
+        WAIT_FOR_JOB
     } else if !has_files {
         if older_only {
             "This backup's files are in its older versions. Open Version to see them."
@@ -765,7 +765,7 @@ impl App {
             };
             if quiet(ui, t, &words, !locked)
                 .on_hover_text("Restore or read the backup as it was after an earlier backup.")
-                .on_disabled_hover_text("Wait for the job to finish.")
+                .on_disabled_hover_text(WAIT_FOR_JOB)
                 .clicked()
             {
                 self.ask_version(b.clone(), version);
@@ -942,7 +942,7 @@ impl App {
             ui.label(txt(heading, 13.0, 600.0, t.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 find = quiet(ui, t, "Find another…", !locked)
-                    .on_disabled_hover_text("Wait for the job to finish.")
+                    .on_disabled_hover_text(WAIT_FOR_JOB)
                     .clicked();
             });
         });

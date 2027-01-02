@@ -380,14 +380,12 @@ impl App {
                         .max_rect(end)
                         .layout(Layout::right_to_left(Align::Center)),
                     |ui| {
-                        quiet(ui, t, "Find another…", !running)
-                            .on_disabled_hover_text("Wait for the job to finish.")
+                        quiet(ui, t, "Find another…", !running).on_disabled_hover_text(WAIT_FOR_JOB)
                     },
                 )
                 .inner
             } else {
-                quiet(ui, t, "Find another…", !running)
-                    .on_disabled_hover_text("Wait for the job to finish.")
+                quiet(ui, t, "Find another…", !running).on_disabled_hover_text(WAIT_FOR_JOB)
             };
             if find.clicked() {
                 self.find_another();
