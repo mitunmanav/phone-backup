@@ -471,7 +471,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let key = |word: &str| egui::Id::unique((word, id));
         // The coil can be pulled over the tiles, so it paints above them.
-        let above = ctx.layer_painter(egui::LayerId::new(egui::Order::Middle, key("layer")));
+        // Kept in its frame, and out of what the page scrolls under.
+        let inside = coil.map_or(Rect::EVERYTHING, |frame| frame.intersect(ui.clip_rect()));
+        let layer = egui::LayerId::new(egui::Order::Middle, key("layer"));
+        let above = ctx.layer_painter(layer).with_clip_rect(inside);
         let p = if vertical { &above } else { ui.painter() };
         let secs = |s: f32| if self.motion { s } else { 0.0 };
         let running = phase == Phase::Running;
@@ -3186,6 +3189,36 @@ mod tests {
             assert!(window.sees(name), "{name}");
         }
         assert!(app.bar_h < SMALLEST.y / 5.0, "{}", app.bar_h);
+    }
+
+    #[test]
+    fn the_transfer_cable_stays_in_its_frame_and_on_the_page() {
+        let app = r58m_app();
+        let frame = Rect::from_min_max(pos2(20.0, 20.0), pos2(200.0, 400.0));
+        let page = Rect::from_min_max(pos2(0.0, 100.0), pos2(300.0, 300.0));
+        let ctx = egui::Context::default();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.set_clip_rect(page);
+            let cord = Cord {
+                id: "transfer",
+                a: pos2(40.0, 40.0),
+                b: pos2(40.0, 380.0),
+                loose: pos2(60.0, 200.0),
+                sag: 14.0,
+                phase: Phase::Idle,
+                connected: true,
+                phone_at_b: false,
+                coil: Some(frame),
+            };
+            app.cable(ui, &tokens(false), cord);
+        });
+        out.textures_delta.clear();
+
+        assert!(!out.shapes.is_empty());
+        for drawn in &out.shapes {
+            assert!(frame.intersect(page).contains_rect(drawn.clip_rect));
+        }
     }
 
     #[test]
