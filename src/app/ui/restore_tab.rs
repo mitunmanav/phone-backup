@@ -607,7 +607,7 @@ impl App {
 
     fn restore_columns(&mut self, ui: &mut egui::Ui, t: &Tokens, least: f32) {
         let top = ui.cursor().min;
-        let height = (ui.clip_rect().bottom() - top.y - 14.0).max(least);
+        let height = (self.room_below(ui, top.y) - 14.0).max(least);
         let area = Rect::from_min_size(top, vec2(ui.available_width(), height));
         ui.allocate_rect(area, egui::Sense::hover());
         let gutter = (area.width() * 0.16).clamp(130.0, 280.0);
@@ -695,8 +695,8 @@ impl App {
         let narrow = w < 560.0;
         let (cols, each) = tile_grid(w, 0.0, 4);
         let block = 6usize.div_ceil(cols) as f32 * (each.y + TILE_GAP);
-        let rest = ui.clip_rect().bottom() - ui.cursor().top() - 14.0 - 8.0 - HIT;
-        let hero = (rest - block).clamp(if narrow { 136.0 } else { 148.0 }, 300.0);
+        let rest = self.room_below(ui, ui.cursor().top()) - 14.0 - 8.0 - HIT;
+        let hero = picture_height(rest - block, narrow);
         let (rect, _) = ui.allocate_exact_size(vec2(w, hero), egui::Sense::hover());
         let (lx, rx) = (rect.left(), rect.right());
         let by = rect.bottom() - if narrow { 42.0 } else { 46.0 };
@@ -708,26 +708,28 @@ impl App {
         let phase = self.restore_phase();
         let connected = self.adb_phone().is_some();
         let sag = if narrow { 16.0 } else { 30.0 };
-        let (plug, seal) = self.cable(
-            ui,
-            t,
-            Cord {
-                id: "restore",
-                a,
-                b,
-                loose,
-                sag,
-                phase,
-                connected,
-                phone_at_b: true,
-                coil: None,
-            },
-        );
-        icon(ui, folder, ICON_FOLDER, 36.0, t.ink);
-        let ink = mix(mix(t.muted, t.ink, plug), t.accent, seal);
-        let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 36.0);
-        icon(ui, phone, glyph, size, ink);
-        badge(ui, t, phone + vec2(8.0, 17.0), seal);
+        if hero > WORDS_ONLY {
+            let (plug, seal) = self.cable(
+                ui,
+                t,
+                Cord {
+                    id: "restore",
+                    a,
+                    b,
+                    loose,
+                    sag,
+                    phase,
+                    connected,
+                    phone_at_b: true,
+                    coil: None,
+                },
+            );
+            icon(ui, folder, ICON_FOLDER, 36.0, t.ink);
+            let ink = mix(mix(t.muted, t.ink, plug), t.accent, seal);
+            let (glyph, size) = self.device_icon(self.adb_phone().map(|p| p.0), 36.0);
+            icon(ui, phone, glyph, size, ink);
+            badge(ui, t, phone + vec2(8.0, 17.0), seal);
+        }
 
         let chosen = self
             .backups
@@ -797,16 +799,10 @@ impl App {
             self.mid_words(ui, t, words, 18.0, phase, "Restored", !connected);
         }
         ui.add_space(8.0);
-        // What to restore comes first so it shows at once, unless a backup must be chosen first.
-        if chosen.is_none() {
-            self.backup_list(ui, t);
-            ui.add_space(18.0);
-            self.restore_rows(ui, t, 0.0);
-        } else {
-            self.restore_rows(ui, t, 0.0);
-            ui.add_space(18.0);
-            self.backup_list(ui, t);
-        }
+        // As beside each other in a wide window: which backup, then what of it.
+        self.backup_list(ui, t);
+        ui.add_space(18.0);
+        self.restore_rows(ui, t, 0.0);
         self.test_due_line(ui, t);
     }
 
@@ -3664,6 +3660,23 @@ mod tests {
             let boxes = window.boxes();
             assert_eq!(boxes, names);
         }
+    }
+
+    #[test]
+    fn a_short_window_shows_the_backups_first() {
+        let mut app = ready_to_restore();
+
+        let mut window = Window::of(&mut app, SMALLEST);
+        assert!(window.sees("Your backups"));
+        assert!(!window.sees("Apps"));
+
+        // Scrolled, the page moves by as much and nothing on it grows.
+        let apart = |w: &Window| {
+            w.find("Apps").unwrap().at.top() - w.find("Your backups").unwrap().at.top()
+        };
+        let before = apart(&window);
+        window.scroll(&mut app, 60.0);
+        assert!((apart(&window) - before).abs() < 1.0);
     }
 
     #[test]

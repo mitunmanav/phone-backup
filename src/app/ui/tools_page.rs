@@ -198,7 +198,7 @@ impl App {
         });
         ui.add_space(16.0);
         let top = ui.cursor().min;
-        let height = (ui.clip_rect().bottom() - top.y - 14.0).max(240.0);
+        let height = (self.room_below(ui, top.y) - 14.0).max(240.0);
         let area = Rect::from_min_size(top, vec2(width, height));
         ui.allocate_rect(area, egui::Sense::hover());
         let (stage, detail) = if width >= 640.0 {

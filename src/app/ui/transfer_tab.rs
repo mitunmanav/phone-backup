@@ -104,7 +104,7 @@ impl App {
         // What the last check or transfer found comes first, in sight without scrolling.
         self.restore_result(ui, t, plan.as_ref());
         let top = ui.cursor().min;
-        let height = (ui.clip_rect().bottom() - top.y - 14.0).max(300.0);
+        let height = (self.room_below(ui, top.y) - 14.0).max(300.0);
         let area = Rect::from_min_size(top, vec2(ui.available_width(), height));
         ui.allocate_rect(area, egui::Sense::hover());
         let (rail, list) = if area.width() >= 640.0 {

@@ -102,6 +102,8 @@ const NOTHING_TO_COPY: &str =
 /// The window that picks folders, single files, a size limit and checking, and its button.
 const CHOOSE_TITLE: &str = "Choose folders and files";
 const CHOOSE_BUTTON: &str = "Choose folders and files…";
+/// The same where that does not fit beside the heading.
+const CHOOSE_SHORT: &str = "Choose files…";
 
 /// Under the tiles while "Check file contents" is on, as it makes a backup slower.
 const CHECKING_EVERY_FILE: &str = "Checking every file: slower.";
@@ -762,7 +764,10 @@ impl App {
         let connected = !adb.is_empty() || mtp.is_some();
         // The courier waits by a plugged-in phone and carries the backup; with no phone, the
         // cable's loose plug asks for one.
-        if (self.job == Job::Backup && phase != Phase::Idle) || (phase == Phase::Idle && connected)
+        if height <= WORDS_ONLY {
+            // No room for the picture: the words below say it all.
+        } else if (self.job == Job::Backup && phase != Phase::Idle)
+            || (phase == Phase::Idle && connected)
         {
             let area = Rect::from_min_max(rect.min, pos2(rx, by - 8.0));
             self.courier(ui, t, area, phase);
@@ -1054,8 +1059,7 @@ impl App {
         let auto_rows = 2.0 * f32::from(u8::from(auto_folder.is_some()))
             + f32::from(u8::from(self.auto_said.is_some()));
         // The body starts below the page heading, which this leaves out.
-        let rest = ui.clip_rect().bottom()
-            - ui.cursor().top()
+        let rest = self.room_below(ui, ui.cursor().top())
             - 14.0
             - 8.0
             - HIT
@@ -1063,8 +1067,7 @@ impl App {
             - low * 28.0
             - limits_row
             - auto_rows * 24.0;
-        let min = if width < 560.0 { 136.0 } else { 148.0 };
-        let hero = (rest - block).clamp(min, 300.0);
+        let hero = picture_height(rest - block, width < 560.0);
         self.hero(ui, t, hero);
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
@@ -1122,7 +1125,12 @@ impl App {
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase != Phase::Running && quiet(ui, t, CHOOSE_BUTTON, true).clicked() {
+                    let choose = if width < 400.0 {
+                        CHOOSE_SHORT
+                    } else {
+                        CHOOSE_BUTTON
+                    };
+                    if phase != Phase::Running && quiet(ui, t, choose, true).clicked() {
                         self.clear_backup_result();
                         self.choosing = true;
                     }
@@ -1293,15 +1301,18 @@ impl App {
             Some(line) => Some(format!("{line} Also {}", words::and_list(&kinds))),
             None => what_goes(bytes, &kinds),
         };
-        let needs = what.map(|what| match personal_on {
-            true => format!(
-                "{what}. {}",
-                if self.pick.keep_helper {
-                    HELPER_KEPT_NOTE
-                } else {
-                    HELPER_NOTE
-                }
-            ),
+        let helper = if self.pick.keep_helper {
+            HELPER_KEPT_NOTE
+        } else {
+            HELPER_NOTE
+        };
+        // In a narrow window so many words at the foot would leave no room for the page.
+        let on_page = width < 560.0;
+        if personal_on && on_page && phase == Phase::Idle {
+            ui.add(egui::Label::new(txt(helper, 12.0, 400.0, t.muted)).wrap());
+        }
+        let needs = what.map(|what| match personal_on && !on_page {
+            true => format!("{what}. {helper}"),
             false => what,
         });
         // A phone that failed has no report: its reason is on screen.
@@ -2994,7 +3005,7 @@ fn speed_key(way: estimate::Way, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::on_screen::{NORMAL, Window};
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
 
     #[test]
     fn the_usb_rule_shown_is_the_one_the_package_installs() {
@@ -3162,6 +3173,19 @@ mod tests {
         app.result = Some(Ok(vec![backed_up(true)]));
         let window = Window::of(&mut app, NORMAL);
         assert!(window.reads_out("Backup finished"));
+    }
+
+    #[test]
+    fn a_short_window_shows_what_to_back_up_and_not_the_picture() {
+        let mut app = r58m_app();
+        app.tab = Tab::Backup;
+
+        let window = Window::of(&mut app, SMALLEST);
+
+        for name in ["Photos", "Videos", "Music", "Documents"] {
+            assert!(window.sees(name), "{name}");
+        }
+        assert!(app.bar_h < SMALLEST.y / 5.0, "{}", app.bar_h);
     }
 
     #[test]

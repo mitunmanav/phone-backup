@@ -782,6 +782,19 @@ pub(crate) fn info_cards(ui: &mut egui::Ui, t: &Tokens, parts: &[(&str, &str, &s
     }
 }
 
+/// The height of the two lines of words under a page's picture, which stay when the picture goes.
+pub(crate) const WORDS_ONLY: f32 = 50.0;
+
+/// How tall a page's picture is where `spare` is left beside what must be in sight: gone, its
+/// words alone kept, where it would push that down.
+pub(crate) fn picture_height(spare: f32, narrow: bool) -> f32 {
+    if spare < if narrow { 136.0 } else { 148.0 } {
+        WORDS_ONLY
+    } else {
+        spare.min(300.0)
+    }
+}
+
 /// How many tiles fit across, and how big each is. Three or more across never leave one tile
 /// alone on the last row.
 pub(crate) fn tile_grid(width: f32, room: f32, n: usize) -> (usize, egui::Vec2) {

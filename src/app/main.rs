@@ -678,6 +678,8 @@ struct App {
     side_from: Tab,
     /// Height of the command bar last frame; its text wraps on narrow windows.
     bar_h: f32,
+    /// Where the page's top is now: above its place in the window by as much as it is scrolled.
+    page_top: Option<f32>,
     /// Asking whether to stop a running backup before closing.
     confirm_close: bool,
     /// Asking whether to close while a recovery key is on screen or a password is being set.
@@ -1170,6 +1172,7 @@ impl App {
             help_from: Tab::Backup,
             job_page: Tab::Backup,
             side_from: Tab::Backup,
+            page_top: None,
             bar_h: 64.0,
             confirm_close: false,
             confirm_key_close: false,

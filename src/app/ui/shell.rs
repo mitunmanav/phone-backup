@@ -156,7 +156,8 @@ impl App {
                     area = area.vertical_scroll_offset(y);
                 }
                 area.show(ui, |ui| {
-                    egui::Frame::new()
+                    self.page_top = Some(ui.min_rect().top());
+                    let cmd = egui::Frame::new()
                         .inner_margin(egui::Margin::symmetric(pad, 14))
                         .show(ui, |ui| {
                             // Says the job in plain words, so nobody has to guess the page.
@@ -189,7 +190,8 @@ impl App {
                                 None => self.content(ui, t),
                             }
                         })
-                        .inner
+                        .inner;
+                    cmd
                 })
                 .inner
             })
@@ -200,6 +202,14 @@ impl App {
                 self.command_bar(ui, t, cmd, pad)
             });
         }
+    }
+
+    /// The height from `y` on the page to the foot of the window while the page is at its top, as
+    /// what fills that height must not grow when the page is scrolled.
+    pub(crate) fn room_below(&self, ui: &egui::Ui, y: f32) -> f32 {
+        let seen = ui.clip_rect();
+        let scrolled = self.page_top.map_or(0.0, |top| seen.top() - top);
+        seen.bottom() - y - scrolled.max(0.0)
     }
 
     /// The pages: a side rail when `rail`, a strip across the top when not. The page marker is the
