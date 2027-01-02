@@ -744,6 +744,10 @@ footer { position: relative; background: var(--hero); }
   .stop { padding-block: 28px; }
   .stop .handset { margin-top: 24px; font-size: 10px; }
   .stop .handset:has(.tap) { font-size: 13px; }
+  /* One with nothing to press stands behind a line, cut off below its message. */
+  .stop:not(:has(.tap, .walkway)) { padding-bottom: 0; border-bottom: 4px solid var(--orange); }
+  .stop:not(:has(.tap, .walkway)) .handset { margin-bottom: -17em; clip-path: inset(-2em -2em 17em); }
+  .stop .end.empty { align-content: start; padding-top: 5em; }
   .pair-up { height: 300px; padding-inline: 0; }
   .pair-up .handset { font-size: 7px; }
   .road [data-px] { width: 30px; height: 48px; }
