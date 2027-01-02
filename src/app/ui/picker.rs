@@ -2053,6 +2053,7 @@ mod tests {
             age_days: None,
             bytes: None,
             password: false,
+            open: false,
             unfinished: false,
         }
     }

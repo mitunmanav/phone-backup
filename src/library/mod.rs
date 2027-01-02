@@ -71,6 +71,8 @@ pub struct Saved {
     pub bytes: Option<u64>,
     /// It has a password.
     pub password: bool,
+    /// Its password was typed in this session and not locked again since.
+    pub open: bool,
     /// A change to what its password protects was stopped, so some files do not match it yet.
     pub unfinished: bool,
 }
@@ -253,6 +255,7 @@ fn try_saved(path: &Path, top: bool) -> std::io::Result<Option<Saved>> {
             .map(|d| d.as_secs() / 86_400),
         bytes: None,
         password: has_password(path),
+        open: crate::password::key(path).is_some(),
         unfinished: lock_of(path).is_ok_and(|l| l.is_some_and(|l| l.pending.is_some())),
     }))
 }

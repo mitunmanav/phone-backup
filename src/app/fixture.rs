@@ -41,6 +41,7 @@ impl App {
             // A size not added up yet, on the backup of unknown date.
             bytes: age.map(|a| 2_147_483_648 + a * 937_000_123),
             password: false,
+            open: false,
             unfinished: false,
         };
         let adb = |model: &str, wifi: bool, battery: Option<u8>| Phone::Adb {
@@ -88,6 +89,9 @@ impl App {
                     ),
                     saved("Jo", false, true, Some(1)),
                 ];
+                // One with its password typed, one still locked.
+                (self.backups[0].password, self.backups[0].open) = (true, true);
+                self.backups[1].password = true;
                 self.verified = Some((
                     self.backups[0].path.clone(),
                     Err("1,284 files are changed, for example files/Android/media/com.whatsapp/WhatsApp/Media/WhatsApp Video/VID-20240817-WA0007.mp4, files/DCIM/Camera/PXL_20240817_183455123.NIGHT.jpg, files/Download/bartholomew.fitzgerald@northwind-industries-holdings.example.com_invoice.pdf.\n3 files are missing, for example data/sms.txt, apps/com.whatsapp/base.apk, files/ünïcødé 日本.txt.\nBack up again to copy them from the phone, if it still has them.".into()),

@@ -751,6 +751,8 @@ struct App {
     ask: Option<Ask>,
     /// What the last copy between backups or delete said.
     tidy_msg: Option<Result<String, String>>,
+    /// The title above it after a change to a backup's password.
+    protect_title: &'static str,
     /// A job just ended: its page scrolls up once, to the result.
     to_result: bool,
     /// "Get adb in Settings" was pressed: Settings scrolls once to the box about adb.
@@ -1210,6 +1212,7 @@ impl App {
             source: None,
             ask: None,
             tidy_msg: None,
+            protect_title: "",
             to_result: false,
             to_adb: false,
             tool_tx,

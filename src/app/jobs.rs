@@ -545,6 +545,11 @@ impl App {
             return;
         }
         self.forget_transfer_check();
+        self.protect_title = if remove {
+            "Password removed"
+        } else {
+            "Password set"
+        };
         let fail = |e| End::Msg(Msg::Tidied(Err(e)));
         self.spawn_job(fail, move |report| {
             let _only_run = match disk::lock_backup(&folder) {

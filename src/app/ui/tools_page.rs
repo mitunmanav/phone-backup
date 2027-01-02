@@ -1449,6 +1449,7 @@ mod tests {
                 age_days: Some(0),
                 bytes: Some(1),
                 password: false,
+                open: false,
                 unfinished: false,
             })
             .collect();

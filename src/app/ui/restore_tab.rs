@@ -239,11 +239,17 @@ fn backup_card(
         shown.left() - tx - 10.0,
     );
     let holds = holds_words(b);
-    let lock = match (b.password, b.unfinished) {
-        (true, true) => " · Password, not finished",
-        (true, false) => " · Password",
-        (false, _) => "",
+    let lock = match (b.password, b.unfinished, b.open) {
+        (true, true, _) => " · Password, not finished",
+        (true, false, true) => " · Unlocked",
+        (true, false, false) => " · Locked",
+        (false, ..) => "",
     };
+    if b.password {
+        let at = egui::pos2(rect.left() + 35.0, top.center().y + 8.0);
+        ui.painter().circle_filled(at, 9.0, t.surface);
+        padlock(ui.painter(), at, b.open, t.ink);
+    }
     let test = tested.map_or(String::new(), |(when, passed)| {
         let ago = days_since(when);
         match (passed, ago) {
@@ -323,6 +329,23 @@ const ICON_FOLDER: &str = "\u{E8B7}";
 /// Under the list: which of the buttons of a backup answers what.
 const IS_IT_GOOD: &str =
     "Is this backup good? Verify: are its files still the same? Test: does it come back?";
+
+/// A small padlock with its middle at `at`. Open, its bow is swung out to the side.
+fn padlock(p: &egui::Painter, at: egui::Pos2, open: bool, ink: Color32) {
+    let body = Rect::from_center_size(at + vec2(0.0, 2.5), vec2(10.0, 7.0));
+    p.rect_filled(body, 1.5, ink);
+    let left = body.left() + if open { 5.0 } else { 2.0 };
+    let (top, foot) = (body.top() - 2.5, body.top());
+    let arc = (0..=8).map(|i| {
+        let turn = std::f32::consts::PI * (1.0 + i as f32 / 8.0);
+        egui::pos2(left + 3.0 + 3.0 * turn.cos(), top + 3.0 * turn.sin())
+    });
+    let mut bow = vec![egui::pos2(left, foot)];
+    bow.extend(arc);
+    // The free end of an open bow hangs in the air.
+    bow.push(egui::pos2(left + 6.0, if open { top + 1.0 } else { foot }));
+    p.add(egui::Shape::line(bow, Stroke::new(1.5, ink)));
+}
 
 /// What [`backup_card`] answers when "Finish now" was pressed: no place in its row of actions.
 const FINISH: usize = usize::MAX;
@@ -1276,7 +1299,7 @@ impl App {
         if let Some(r) = &self.tidy_msg {
             let (text, bad) = said(r);
             let title = match (bad, self.job) {
-                (false, Job::Protect) => "Password changed",
+                (false, Job::Protect) => self.protect_title,
                 (true, Job::Protect) => "Not finished",
                 (false, Job::Delete) => "Backup deleted",
                 (true, Job::Delete) => "Backup not deleted",
@@ -1834,6 +1857,13 @@ impl App {
         }
     }
 
+    /// Notes on the listed backup in `path` whether it is unlocked now.
+    fn opened(&mut self, path: &Path, open: bool) {
+        for b in self.backups.iter_mut().filter(|b| b.path == path) {
+            b.open = open;
+        }
+    }
+
     /// Checks a typed password or recovery key off the window's thread (it takes a second on
     /// purpose) while the dialog waits, then runs what the question on screen holds to run.
     fn check_password(&mut self, ask: Ask) {
@@ -1858,6 +1888,7 @@ impl App {
                         let Some(Ask::Unlock(root, _, _, rerun, ..)) = app.ask.take() else {
                             return;
                         };
+                        app.opened(&root, true);
                         app.unlocked(rerun);
                         // The password was forgotten, so a new one is asked for.
                         if recovery {
@@ -1966,6 +1997,7 @@ impl App {
                             Ok(()) => {
                                 app.ask = None;
                                 app.job = Job::Protect;
+                                app.protect_title = "Password changed";
                                 app.answer_with(Ok(
                                     "The password is changed. Use the new one from now on.".into(),
                                 ));
@@ -2046,7 +2078,15 @@ impl App {
                 );
             }
             PwStep::Narrow => self.password_step(path, PwStep::Scope(password::Scope::Data)),
-            PwStep::Lock => password::forget(&path),
+            PwStep::Lock => {
+                password::forget(&path);
+                self.opened(&path, false);
+                self.job = Job::Protect;
+                self.protect_title = "Backup locked";
+                self.answer_with(Ok(
+                    "Its password is asked for again before it is read or added to.".into(),
+                ));
+            }
             PwStep::Rekey | PwStep::NewRecovery => {
                 let root = path.clone();
                 // Until the key is made, the password dialog stays with its buttons waiting: a
@@ -3000,6 +3040,7 @@ mod tests {
             age_days: Some(1),
             bytes: None,
             password: false,
+            open: false,
             unfinished: false,
         }
     }
@@ -3263,6 +3304,28 @@ mod tests {
 
         assert!(window.find("Not in backup").is_none());
         assert!(window.find("Choose a backup").is_some());
+    }
+
+    #[test]
+    fn the_list_tells_a_locked_backup_from_an_open_one_and_lock_now_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_abc");
+        fs::create_dir_all(root.join("files")).unwrap();
+        password::set_password(&root, "password", password::Scope::Data).unwrap();
+        password::protect(&root, &|_| {}).unwrap();
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.backups = library::saved_backups(dir.path());
+        app.chosen = Some(root.clone());
+        let mut window = Window::of(&mut app, NORMAL);
+        assert!(window.find("· Unlocked").is_some());
+
+        app.password_step(root, PwStep::Lock);
+        window.settle(&mut app);
+
+        assert!(window.find("· Locked").is_some());
+        assert!(window.find("· Unlocked").is_none());
+        assert!(window.sees("Backup locked"));
     }
 
     #[test]
