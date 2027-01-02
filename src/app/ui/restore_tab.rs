@@ -931,12 +931,17 @@ impl App {
         locked: bool,
         phase: Phase,
     ) {
-        const NOT_IN: &str = "Not in backup";
+        // Nothing is known of a backup not chosen yet.
+        let not_in = match (self.tab, &self.chosen) {
+            (Tab::Restore, None) if self.backups.is_empty() => "No backup yet",
+            (Tab::Restore, None) => "Choose a backup",
+            _ => "Not in backup",
+        };
         const NOT_YET: &str = "Not yet";
         let item = |part: restore::Part, glyph, name, has: bool, chosen: bool, line| {
             let on = chosen && has;
             match self.back_outcome(part, phase).filter(|_| on) {
-                _ if !has => (glyph, name, NOT_IN, Mark::Off, true),
+                _ if !has => (glyph, name, not_in, Mark::Off, true),
                 Some((said, true)) => (glyph, name, said, Mark::Tick, false),
                 Some((said, false)) => (glyph, name, said, Mark::Warn, false),
                 None => (glyph, name, line, Mark::of(on), false),
@@ -3247,6 +3252,17 @@ mod tests {
                 assert!(words.is_some_and(|w| !w.cut), "{name}");
             }
         }
+    }
+
+    #[test]
+    fn before_a_backup_is_chosen_no_box_says_what_is_in_it() {
+        let mut app = ready_to_restore();
+        app.chosen = None;
+
+        let window = Window::of(&mut app, vec2(960.0, 1600.0));
+
+        assert!(window.find("Not in backup").is_none());
+        assert!(window.find("Choose a backup").is_some());
     }
 
     #[test]
