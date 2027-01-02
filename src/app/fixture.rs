@@ -115,10 +115,11 @@ impl App {
                         ("Call history", Kept::Refused),
                         ("Messages", Kept::Refused),
                     ],
-                    notes: vec![
+                    gaps: vec![
                         "The phone refused the helper app. On some phones, turn on \"Install via USB\" in Developer options, then try again.".into(),
                         "Some messages may be missing. Android can hide messages from backups, such as recent one-time codes, without saying so.".into(),
                     ],
+                    notes: vec![],
                     problems: vec![
                         "The SD card 1234-ABCD could not be read, so its files were not backed up this time.".into(),
                     ],
@@ -466,6 +467,8 @@ impl App {
                     ];
                     let done = [19_200_000_000, 0, 0, 0, 0, 0];
                     self.tiles = Some((done, total));
+                    self.moved = self.tiles;
+                    self.settled = settled([Kept::Saved; 4]);
                     self.pace.clear();
                     self.pace.see(
                         Some(([0; 6], total)),
@@ -498,6 +501,7 @@ impl App {
                     self.stopped_at = Some(0.62);
                 }
                 "done" => {
+                    self.settled = settled([Kept::Saved; 4]);
                     self.result = Some(Ok(vec![Summary {
                         name: "Phone".into(),
                         root: self.dest.clone(),
@@ -505,6 +509,7 @@ impl App {
                         copied: 1_093,
                         errors: vec![],
                         data: vec![("Contacts", Kept::Saved), ("Messages", Kept::Saved)],
+                        gaps: vec![],
                         notes: vec![],
                         problems: vec![],
                         full: true,
@@ -515,7 +520,8 @@ impl App {
                 "stopped" => {
                     self.result = Some(Err(job::JobError::Stopped.into()));
                     self.stopped_at = Some(0.62);
-                    self.tiles = Some((
+                    self.settled = settled([Kept::Saved; 4]);
+                    self.moved = Some((
                         [31_400_000_000, 2_100_000_000, 0, 0, 0, 0],
                         [
                             31_400_000_000,
@@ -564,6 +570,17 @@ impl App {
         }
         unknown
     }
+}
+
+/// Every kind of personal data as a backup is done with it.
+fn settled(kept: [Kept; 4]) -> Vec<backup::Settled> {
+    let all = kept.into_iter().enumerate();
+    all.map(|(kind, kept)| backup::Settled {
+        kind,
+        kept,
+        gap: false,
+    })
+    .collect()
 }
 
 #[cfg(test)]

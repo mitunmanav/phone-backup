@@ -7,9 +7,9 @@ use crate::common::{
 };
 use phone_backup::backup::{
     CHECKSUMS, FolderAnswer, Kept, NOT_ON_PHONE, ON_PHONE, PHONE_ID, PHONE_TAG, Pick, REPORT,
-    SAVED_ON_PHONE, Summary, adb_backup, adb_backup_answers, load_renamed, load_sums, mtp_backup,
-    mtp_backup_answers, mtp_shows_no_storage, read_folders, read_sizes, sha256, update_sums,
-    verify, write_sums,
+    SAVED_ON_PHONE, Settled, Summary, adb_backup, adb_backup_answers, load_renamed, load_sums,
+    mtp_backup, mtp_backup_answers, mtp_shows_no_storage, read_folders, read_sizes, sha256,
+    update_sums, verify, write_sums,
 };
 use phone_backup::disk::{FAT32_MOST, ignores_case, is_staging, walk};
 use phone_backup::job::{Cancel, FolderQuestion, JobError, Msg};
@@ -1751,10 +1751,10 @@ fn a_backup_says_when_the_phone_has_a_work_profile() {
     let s = adb_backup(&phone, "Pixel", dest.path(), files_only(), &quiet).unwrap();
 
     assert!(
-        s.notes.iter().any(|n| n
+        s.gaps.iter().any(|n| n
             == "Apps and files in a work profile, Secure Folder, dual apps or another user were not backed up."),
         "{:?}",
-        s.notes
+        s.gaps
     );
 }
 
@@ -3609,4 +3609,39 @@ fn a_renamed_file_keeps_its_name_through_three_backups_in_both_modes() {
         root = check_renamed_photo(&s, contents);
     }
     assert_one_renamed_photo(&root);
+}
+
+/// What each kind of personal data came to, as a backup of `phone` tells it, and how it ended.
+fn settled(phone: &FakePhone, pick: Pick) -> (Vec<Settled>, Result<Summary, String>) {
+    let dest = folder();
+    let told = std::cell::RefCell::new(Vec::new());
+    let ended = adb_backup(phone, "Pixel", dest.path(), pick, &|m| {
+        if let Msg::Settled(s) = m {
+            told.borrow_mut().push(s);
+        }
+    });
+    (told.into_inner(), ended)
+}
+
+#[test]
+fn a_backup_stopped_among_its_files_has_told_what_it_saved_before_them() {
+    let phone = phone_with_personal_data();
+    phone.put("/sdcard/DCIM/a.jpg", "photo");
+    phone.stop_after_pulls(0);
+
+    let (told, ended) = settled(&phone, all_but_apps());
+
+    assert!(ended.is_err());
+    let kinds: Vec<usize> = told.iter().map(|s| s.kind).collect();
+    assert_eq!(kinds, [0, 1, 2, 3], "Messages are told once");
+    assert!(told.iter().all(|s| s.kept == Kept::Saved), "{told:?}");
+}
+
+#[test]
+fn personal_data_the_phone_refused_is_never_told_as_saved() {
+    let (told, ended) = settled(&FakePhone::new(), personal_only());
+
+    assert!(ended.is_ok());
+    assert!(!told.is_empty());
+    assert!(told.iter().all(|s| s.kept == Kept::Refused), "{told:?}");
 }

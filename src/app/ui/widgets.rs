@@ -765,18 +765,40 @@ pub(crate) fn tile_grid_most(width: f32, room: f32, n: usize, most: usize) -> (u
     )
 }
 
-/// A choice shown as a picture: glyph, name and a line of words, with a glowing edge and a corner
-/// tick when chosen. `locked` cannot be changed for now; `dim` cannot be chosen at all.
+/// How a tile is marked in its corner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Off,
+    /// Chosen, or done.
+    Tick,
+    /// Chosen, but not all of it was done.
+    Warn,
+}
+
+impl Mark {
+    pub(crate) fn of(on: bool) -> Mark {
+        if on { Mark::Tick } else { Mark::Off }
+    }
+}
+
+/// A choice shown as a picture: glyph, name and a line of words, with a glowing edge and its
+/// `mark` in the corner. `locked` cannot be changed for now; `dim` cannot be chosen at all.
 pub(crate) fn tile(
     ui: &mut egui::Ui,
     t: &Tokens,
     (glyph, name, line): (&str, &str, &str),
-    on: bool,
+    mark: Mark,
     locked: bool,
     dim: bool,
     size: egui::Vec2,
 ) -> bool {
     let locked = locked || dim;
+    let on = mark != Mark::Off;
+    let lit = if mark == Mark::Warn {
+        t.warning
+    } else {
+        t.accent
+    };
     let sense = if locked {
         egui::Sense::hover()
     } else {
@@ -789,7 +811,7 @@ pub(crate) fn tile(
     let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered() && !locked, quick(ui, 0.1));
     let p = ui.painter();
     let edge = if on {
-        Stroke::new(2.0, t.accent)
+        Stroke::new(2.0, lit)
     } else {
         Stroke::new(1.0, mix(t.line, t.border, hover))
     };
@@ -803,17 +825,23 @@ pub(crate) fn tile(
     ring(ui, &r, rect, RADIUS, t);
     let tick = rect.right_top() + vec2(-14.0, 14.0);
     if !dim {
-        p.circle_stroke(tick, 6.5, Stroke::new(1.0, mix(t.border, t.accent, v)));
+        p.circle_stroke(tick, 6.5, Stroke::new(1.0, mix(t.border, lit, v)));
     }
     if v > 0.01 {
-        p.circle_filled(tick, 6.5 * v, t.accent);
-        icon(ui, tick, "\u{E73E}", 8.0 * v, t.on_accent);
+        p.circle_filled(tick, 6.5 * v, lit);
+        if mark == Mark::Warn {
+            put(
+                ui,
+                tick,
+                Align2::CENTER_CENTER,
+                txt("!", 11.0, 600.0, t.surface),
+                13.0,
+            );
+        } else {
+            icon(ui, tick, "\u{E73E}", 8.0 * v, t.on_accent);
+        }
     }
-    let glyph_ink = if dim {
-        t.border
-    } else {
-        mix(t.muted, t.accent, v)
-    };
+    let glyph_ink = if dim { t.border } else { mix(t.muted, lit, v) };
     icon(
         ui,
         pos2(rect.left() + 22.0, rect.center().y),
@@ -823,6 +851,7 @@ pub(crate) fn tile(
     );
     let x = rect.left() + 42.0;
     let name_ink = if dim { t.muted } else { t.ink };
+    let line_ink = if mark == Mark::Warn { lit } else { t.muted };
     put(
         ui,
         pos2(x, rect.center().y - 18.0),
@@ -834,7 +863,7 @@ pub(crate) fn tile(
         ui,
         pos2(x, rect.center().y + 1.0),
         Align2::LEFT_TOP,
-        txt(line, 12.0, 400.0, t.muted),
+        txt(line, 12.0, 400.0, line_ink),
         rect.right() - x - 8.0,
     );
     let clicked = r.clicked();

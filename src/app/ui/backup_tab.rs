@@ -1,4 +1,7 @@
-use super::progress::{done_note, finished_with, running_words, sizes_reading, tile_progress};
+use super::progress::{
+    done_note, file_outcome, finished_with, has_gaps, running_words, settled_outcome,
+    sizes_reading, tile_progress,
+};
 use crate::*;
 use egui::{Pos2, pos2};
 use std::sync::Weak;
@@ -706,8 +709,17 @@ impl App {
                     note("Phone unplugged");
                 }
             }
-            Phase::Done(_) => {
+            Phase::Done(0) => {
                 put(ui, mid, align, txt(done_word, size, 600.0, t.accent), 150.0);
+            }
+            Phase::Done(_) => {
+                put(
+                    ui,
+                    mid,
+                    align,
+                    txt("Finished", size, 600.0, t.warning),
+                    150.0,
+                );
             }
         }
     }
@@ -810,9 +822,9 @@ impl App {
             Phase::Running => (percent, t.ink, self.time_left_now().unwrap_or_default()),
             Phase::Stopped => (Some("Stopped".to_string()), t.ink, String::new()),
             Phase::Done(n) => {
-                let copied: usize = match &self.result {
-                    Some(Ok(done)) => done.iter().map(|s| s.copied).sum(),
-                    _ => 0,
+                let (copied, gaps) = match &self.result {
+                    Some(Ok(done)) => (done.iter().map(|s| s.copied).sum(), has_gaps(done)),
+                    _ => (0, false),
                 };
                 let personal = match &self.result {
                     Some(Ok(done)) => personal_saved_note(done),
@@ -823,7 +835,7 @@ impl App {
                     None if copied == 0 && n == 0 => "Nothing new to copy".to_string(),
                     None => format!("{} copied", files(copied)),
                 };
-                if n == 0 {
+                if n == 0 && !gaps {
                     (Some("Backed up".to_string()), t.accent, note)
                 } else {
                     (Some("Finished".to_string()), t.warning, note)
@@ -1091,6 +1103,9 @@ impl App {
             ui.add(egui::Label::new(muted(said)).wrap());
         }
 
+        // What went wrong comes before the tiles, in sight without scrolling.
+        self.backup_result(ui, t);
+
         let phase = self.phase();
         if ready {
             ui.horizontal(|ui| {
@@ -1287,6 +1302,10 @@ impl App {
                 "The unlocked backup runs when this one ends.".into(),
             ),
             Phase::Running => running_words(&self.status, &self.now),
+            Phase::Done(0) if matches!(&self.result, Some(Ok(done)) if has_gaps(done)) => (
+                "Finished, but read this".into(),
+                "Something may be missing. The top of the page says what.".into(),
+            ),
             Phase::Done(0) => ("Backup finished".into(), done_note(0, report_saved).into()),
             Phase::Done(n) => (finished_with(n), done_note(n, report_saved).into()),
             Phase::Stopped => (
@@ -1373,10 +1392,11 @@ impl App {
             0 => "None found".to_string(),
             n => size(n),
         };
-        let stopped = phase == Phase::Stopped;
-        let progress = self
-            .tiles
-            .filter(|_| self.job == Job::Backup && (phase == Phase::Running || stopped));
+        // A backup that ran shows what it was asked for, which a backup by itself chose earlier.
+        let pick = match (phase, &self.ran) {
+            (Phase::Idle, _) | (_, None) => self.pick.clone(),
+            (_, Some(ran)) => ran.clone(),
+        };
         for (row, chunk) in TILES.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = TILE_GAP;
@@ -1384,28 +1404,29 @@ impl App {
                     let i = row * cols + k;
                     let dim = i >= KINDS.len() && mtp_only;
                     let on = match i {
-                        5 => !dim && self.pick.apps,
+                        5 => !dim && pick.apps,
                         FIRST_PERSONAL.. => {
-                            !dim && self.pick.data
-                                && self.pick.personal[PERSONAL_TILES[i - FIRST_PERSONAL]]
+                            !dim && pick.data && pick.personal[PERSONAL_TILES[i - FIRST_PERSONAL]]
                         }
-                        k => self.pick.files && self.pick.kinds[k],
+                        k => pick.files && pick.kinds[k],
                     };
-                    let line = match (i, measured, progress) {
-                        _ if dim => "Not in this mode".to_string(),
-                        _ if on && phase == Phase::Done(0) => "Copied".to_string(),
-                        (0..6, _, Some((done, total))) if on => {
-                            tile_progress(done[i], total[i], stopped)
-                        }
-                        // Personal data is saved once the files are in.
-                        (FIRST_PERSONAL.., _, Some((done, total))) if on => match stopped {
-                            true => "Not copied".to_string(),
-                            false if done == total => "Saving".to_string(),
-                            false => "Waiting".to_string(),
-                        },
-                        (0..5, Some((_, Some(kinds), _)), _) => sized(kinds[i]),
-                        (5, Some((apps, ..)), _) => sized(apps),
-                        _ => (*note).to_string(),
+                    let on_phone = match (i, measured) {
+                        (0..5, Some((_, Some(kinds), _))) => Some(kinds[i]),
+                        (5, Some((apps, ..))) => Some(apps),
+                        _ => None,
+                    };
+                    let outcome = if on && phase != Phase::Idle {
+                        self.tile_outcome(i, &pick, phase, on_phone)
+                    } else {
+                        None
+                    };
+                    let (line, mark) = match outcome {
+                        _ if dim => ("Not in this mode".to_string(), Mark::Off),
+                        Some((line, whole)) => (line, if whole { Mark::Tick } else { Mark::Warn }),
+                        None => (
+                            on_phone.map_or_else(|| (*note).to_string(), sized),
+                            Mark::of(on),
+                        ),
                     };
                     // A lone tile on the last row takes the whole row.
                     let this = if chunk.len() == 1 {
@@ -1414,7 +1435,7 @@ impl App {
                         each
                     };
                     let item = (*glyph, *name, line.as_str());
-                    if tile(ui, t, item, on, phase != Phase::Idle, dim, this) {
+                    if tile(ui, t, item, mark, phase != Phase::Idle, dim, this) {
                         match i {
                             5 => self.pick.apps = !self.pick.apps,
                             FIRST_PERSONAL.. => {
@@ -1428,6 +1449,56 @@ impl App {
             if (row + 1) * cols < TILES.len() {
                 ui.add_space(TILE_GAP - ui.spacing().item_spacing.y);
             }
+        }
+    }
+
+    /// What tile `i` of what was asked for says while a backup runs or after it, and whether it
+    /// keeps its tick: only what is in the backup, or may still get there, does. None when there
+    /// is nothing to say of it yet.
+    fn tile_outcome(
+        &self,
+        i: usize,
+        pick: &Pick,
+        phase: Phase,
+        on_phone: Option<u64>,
+    ) -> Option<(String, bool)> {
+        let running = phase == Phase::Running;
+        if let Some(p) = i.checked_sub(FIRST_PERSONAL) {
+            let kind = PERSONAL_TILES[p];
+            let settled = |k: usize| self.settled.iter().find(|s| s.kind == k);
+            if let Some(s) = settled(kind) {
+                let (line, whole) = settled_outcome(*s);
+                return Some((line.into(), whole));
+            }
+            if !running {
+                return Some(("Not saved".into(), false));
+            }
+            // They are saved one after the other, before the files.
+            let next = (0..4).find(|&k| pick.personal[k] && settled(k).is_none());
+            let words = if next == Some(kind) {
+                "Saving"
+            } else {
+                "Waiting"
+            };
+            return Some((words.into(), true));
+        }
+        let moved = self.moved.map(|(done, total)| (done[i], total[i]));
+        match (phase, &self.result) {
+            (Phase::Done(_), Some(Ok(done))) => {
+                let failed = done.iter().any(|s| !s.errors.is_empty());
+                let copied = done.iter().any(|s| s.copied > 0);
+                // Only the last of several phones told its bytes.
+                let moved = moved.filter(|_| done.len() == 1);
+                Some(file_outcome(moved, on_phone, failed, copied))
+            }
+            _ => match moved {
+                Some((done, total)) => Some((
+                    tile_progress(done, total, !running),
+                    running || done >= total,
+                )),
+                None if running => None,
+                None => Some(("Not copied".into(), false)),
+            },
         }
     }
 
@@ -2603,7 +2674,66 @@ impl App {
     }
 
     /// What the last backup did.
-    pub(crate) fn backup_result(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    /// What the backup `s` could not save, and what may be missing from it, one line each.
+    fn backup_troubles(&self, ui: &mut egui::Ui, t: &Tokens, s: &Summary) {
+        let said = |ui: &mut egui::Ui, text: &str, ink: Color32| {
+            ui.add(egui::Label::new(RichText::new(text).color(ink)).wrap());
+        };
+        if !s.errors.is_empty() {
+            let them = if s.errors.len() == 1 { "it" } else { "them" };
+            let list = if s.report_saved {
+                " The list is in report.txt."
+            } else {
+                ""
+            };
+            let n = files(s.errors.len());
+            said(
+                ui,
+                &format!("{n} could not be copied. Back up again to try {them} again.{list}"),
+                t.error,
+            );
+        }
+        // With no report saved, the screen is the only list of what failed.
+        if !s.report_saved {
+            for e in s.errors.iter().take(SHOWN_ERRORS) {
+                said(ui, e, t.error);
+            }
+            if let Some(more) = s.errors.len().checked_sub(SHOWN_ERRORS + 1) {
+                let more = count(more + 1);
+                said(
+                    ui,
+                    &format!("…and {more} more. Copy problem list copies them all."),
+                    t.muted,
+                );
+            }
+        }
+        let of = |kept: Kept| {
+            let data = s.data.iter().filter(move |d| d.1 == kept);
+            data.map(|d| d.0.to_lowercase()).collect::<Vec<_>>()
+        };
+        let refused = of(Kept::Refused);
+        if !refused.is_empty() {
+            said(
+                ui,
+                &format!("Your phone did not allow reading {}.", or_list(&refused)),
+                t.error,
+            );
+        }
+        // Data this computer could not save has its own line among the gaps.
+        if !of(Kept::Partly).is_empty() {
+            said(
+                ui,
+                "Some pictures in picture messages could not be saved. Back up again to try them again.",
+                t.warning,
+            );
+        }
+        for line in s.problems.iter().chain(&s.gaps) {
+            said(ui, line, t.warning);
+        }
+    }
+
+    /// What the last backup left to say, if anything: a clean one says it all in the bar below.
+    fn backup_result(&self, ui: &mut egui::Ui, t: &Tokens) {
         let muted = |s: &str| RichText::new(s).color(t.muted);
         match &self.result {
             Some(Err(e)) => {
@@ -2639,6 +2769,7 @@ impl App {
                     // A clean backup has said all it needs in the command bar.
                     let clean = s.errors.is_empty()
                         && s.data.iter().all(|d| d.1 == Kept::Saved)
+                        && s.gaps.is_empty()
                         && s.notes.is_empty()
                         && s.problems.is_empty()
                         && s.full
@@ -2650,14 +2781,20 @@ impl App {
                     result_box(t).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         let clean = problems(std::slice::from_ref(s)) == 0;
-                        let title = match (clean, summaries.len() > 1) {
-                            (true, false) => "Backup finished".to_string(),
-                            (false, false) => "Backup finished with problems".to_string(),
-                            (true, true) => format!("{}: backup finished", s.name),
-                            (false, true) => format!("{}: backup finished with problems", s.name),
+                        let how = match (clean, s.gaps.is_empty()) {
+                            (true, true) => "",
+                            (true, false) => ", but read this",
+                            (false, _) => " with problems",
                         };
-                        let ink = if clean { t.ink } else { t.warning };
+                        let title = if summaries.len() > 1 {
+                            format!("{}: backup finished{how}", s.name)
+                        } else {
+                            format!("Backup finished{how}")
+                        };
+                        let ink = if how.is_empty() { t.ink } else { t.warning };
                         ui.label(RichText::new(title).font(semibold(16.0)).color(ink));
+                        // What may be lost comes first; what went well, after it.
+                        self.backup_troubles(ui, t, s);
                         let in_backup = files(s.files - s.errors.len().min(s.files));
                         if s.pick.files || s.pick.apps {
                             ui.label(if s.files == 0 {
@@ -2672,41 +2809,14 @@ impl App {
                                 format!("Copied {} that {} new or changed. The backup now holds {in_backup}.", files(s.copied), words::were(s.copied))
                             });
                         }
-                        if !s.errors.is_empty() {
-                            let list = if s.report_saved { " The list is in report.txt." } else { "" };
-                            ui.label(
-                                RichText::new(format!("{} could not be copied. Back up again to retry them.{list}", files(s.errors.len())))
-                                    .color(t.error),
-                            );
-                        }
-                        // With no report saved, the screen is the only list of what failed.
-                        if !s.report_saved {
-                            for e in s.errors.iter().take(SHOWN_ERRORS) {
-                                ui.label(RichText::new(e).color(t.error));
-                            }
-                            if s.errors.len() > SHOWN_ERRORS {
-                                ui.label(muted(&format!("…and {} more. Copy problem list copies them all.", count(s.errors.len() - SHOWN_ERRORS))));
-                            }
-                        }
-                        for problem in &s.problems {
-                            ui.label(RichText::new(problem).color(t.warning));
-                        }
                         if s.full {
                             let mut saved: Vec<_> = s.pick.apps.then(|| "installed apps".to_string()).into_iter().collect();
                             saved.extend(s.data.iter().filter(|d| matches!(d.1, Kept::Saved | Kept::Partly)).map(|d| d.0.to_lowercase()));
-                            let refused: Vec<_> = s.data.iter().filter(|d| d.1 == Kept::Refused).map(|d| d.0.to_lowercase()).collect();
                             if !saved.is_empty() {
                                 ui.label(format!("Also saved: {}.", saved.join(", ")));
                                 if saved.iter().any(|d| d == "contacts") {
                                     ui.label(muted(&contacts_note()));
                                 }
-                            }
-                            if !refused.is_empty() {
-                                ui.label(format!("Your phone did not allow reading {}.", or_list(&refused)));
-                            }
-                            // Data this computer could not save has its own note, below.
-                            if s.data.iter().any(|d| d.1 == Kept::Partly) {
-                                ui.label("Some pictures in picture messages could not be saved. Back up again to try them again.");
                             }
                         } else {
                             ui.label("Apps, contacts and messages were not saved. Turn on USB debugging to include them.");
@@ -2810,6 +2920,7 @@ fn speed_key(way: estimate::Way, model: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, Window};
 
     #[test]
     fn the_usb_rule_shown_is_the_one_the_package_installs() {
@@ -2832,6 +2943,69 @@ mod tests {
         assert!(check_contents_note(false).ends_with("every file is read again."));
     }
 
+    fn settled(kind: usize, kept: Kept, gap: bool) -> backup::Settled {
+        backup::Settled { kind, kept, gap }
+    }
+
+    #[test]
+    fn a_refused_kind_loses_its_tick_and_reads_not_saved() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.settled = vec![
+            settled(0, Kept::Saved, false),
+            settled(3, Kept::Refused, false),
+        ];
+        app.result = Some(Ok(vec![backed_up(true)]));
+
+        let said = |app: &App, kind| {
+            let tile = PERSONAL_TILES.iter().position(|k| *k == kind).unwrap();
+            app.tile_outcome(FIRST_PERSONAL + tile, &app.pick, app.phase(), None)
+        };
+
+        assert_eq!(said(&app, 0), Some(("Copied".into(), true)));
+        assert_eq!(said(&app, 3), Some(("Not saved".into(), false)));
+    }
+
+    #[test]
+    fn what_was_saved_before_stop_reads_copied_and_the_rest_loses_its_tick() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.settled = (0..4).map(|k| settled(k, Kept::Saved, false)).collect();
+        app.moved = Some(([5_000, 2_000, 0, 0, 0, 0], [5_000, 8_000, 0, 9_000, 0, 0]));
+        app.result = Some(Err(job::JobError::Stopped.into()));
+
+        let outcome = |i| {
+            app.tile_outcome(i, &app.pick, Phase::Stopped, None)
+                .unwrap()
+        };
+
+        assert_eq!(outcome(FIRST_PERSONAL), ("Copied".into(), true));
+        assert_eq!(outcome(0), ("Copied".into(), true));
+        assert_eq!(outcome(1), ("2 KB of 8 KB".into(), false));
+        assert_eq!(outcome(3), ("Not copied".into(), false));
+    }
+
+    #[test]
+    fn messages_the_phone_may_have_hidden_are_said_in_the_bar_and_first_on_the_page() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        app.settled = vec![settled(3, Kept::Saved, true)];
+        let mut s = backed_up(true);
+        s.gaps = vec!["Some messages may be missing.".into()];
+        s.data = vec![("Messages", Kept::Saved)];
+        app.result = Some(Ok(vec![s]));
+
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees("Finished, but read this"));
+        assert!(window.sees("Some messages may be missing."));
+        assert!(window.find("May miss some").is_some());
+        for claim in ["Backed up", "No errors"] {
+            assert!(window.find(claim).is_none(), "{claim}");
+        }
+    }
+
     /// A backup of 9 files that went well.
     fn backed_up(full: bool) -> Summary {
         Summary {
@@ -2841,6 +3015,7 @@ mod tests {
             copied: 9,
             errors: vec![],
             data: vec![],
+            gaps: vec![],
             notes: vec![],
             problems: vec![],
             full,
@@ -4495,7 +4670,7 @@ mod tests {
         assert!(!text.contains("Backup stopped"), "{text}");
         assert!(text.contains("1 phone was not backed up"), "{text}");
         // Its reason is on screen, in no report.
-        assert_eq!(note, "The list is below.");
+        assert_eq!(note, "The top of the page says which.");
     }
 
     #[test]

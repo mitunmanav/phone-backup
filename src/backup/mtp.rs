@@ -442,6 +442,7 @@ async fn backup_mtp(
         copied: w.copied.len(),
         errors: w.errors,
         data: Vec::new(),
+        gaps: Vec::new(),
         notes,
         problems,
         full: false,

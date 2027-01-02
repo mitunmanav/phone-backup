@@ -5,6 +5,7 @@ use crate::backup::checksums::holds_phone_files;
 use crate::backup::{Kept, Summary};
 use crate::disk::{BackupRel, BackupRoot, Bytes, write_whole};
 use crate::phone::{QUICK, adb, adb_path, logged_for, windows_tool};
+use crate::restore::PERSONAL;
 use crate::words::{count, files, size};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,16 @@ use std::process::Output;
 
 /// Rewritten by every backup; also tells the Restore tab when the last backup ran.
 pub const REPORT: &str = "report.txt";
+
+/// What the report says of a kind of personal data the phone kept to itself.
+const REFUSED: &str = "the phone did not allow reading it";
+
+/// Which of `restore::PERSONAL` the last backup into `root` was refused by the phone, as its
+/// report says: a backup without them is then not the same as a phone without them.
+pub(crate) fn refused_last(root: &Path) -> [bool; 4] {
+    let report = std::fs::read_to_string(root.at(&BackupRel::fixed(REPORT))).unwrap_or_default();
+    PERSONAL.map(|kind| report.lines().any(|l| l == format!("{kind}: {REFUSED}")))
+}
 
 /// Written by every restore, next to the backup's own report.
 pub const RESTORE_REPORT: &str = "restore-report.txt";
@@ -130,7 +141,7 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
             Kept::Partly => {
                 "saved, but some of their pictures could not be; back up again to try them again"
             }
-            Kept::Refused => "the phone did not allow reading it",
+            Kept::Refused => REFUSED,
             Kept::NotSaved => "could not be saved on this computer",
         };
         body += &format!("{what}: {state}\n");
@@ -138,7 +149,7 @@ pub(crate) fn write_report(s: &mut Summary, copied: &[PathBuf], held: Option<usi
             body += &format!("{CONTACT_PHOTOS}\n");
         }
     }
-    for note in &s.notes {
+    for note in s.gaps.iter().chain(&s.notes) {
         body += &format!("{note}\n");
     }
     let limits = s.pick.limits();
@@ -331,7 +342,8 @@ mod tests {
             copied: 1,
             errors: vec![r"/sdcard/b.jpg -> C:\b.jpg".into()],
             data: vec![("Contacts", Kept::Saved), ("Messages", Kept::Refused)],
-            notes: vec!["Some messages may be missing.".into()],
+            gaps: vec!["Some messages may be missing.".into()],
+            notes: vec![],
             problems: vec![],
             full: true,
             pick: Pick {
@@ -360,6 +372,18 @@ mod tests {
         )));
     }
 
+    #[test]
+    fn the_report_tells_which_personal_data_the_phone_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = blank_report(dir.path());
+        s.data = vec![("Contacts", Kept::Saved), ("Calendar", Kept::Refused)];
+
+        write_report(&mut s, &[], None);
+
+        assert_eq!(refused_last(dir.path()), [false, false, true, false]);
+        assert_eq!(refused_last(&dir.path().join("none")), [false; 4]);
+    }
+
     /// A backup report for the tests, with one file already held and nothing wrong yet.
     fn blank_report(root: &Path) -> Summary {
         Summary {
@@ -369,6 +393,7 @@ mod tests {
             copied: 0,
             errors: vec![],
             data: vec![],
+            gaps: vec![],
             notes: vec![],
             problems: vec![],
             full: false,

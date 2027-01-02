@@ -5,8 +5,11 @@ use super::format::{call_rows, contact_rows, who};
 use super::read_data;
 use super::text::{Message, calls, messages, mms_tables, names, number_key, people};
 use super::time::{hold_zone, utc, when, when_ms};
+use crate::backup::refused_last;
 use crate::job::JobError;
 use crate::library;
+use crate::restore::PERSONAL;
+use crate::words::or_list;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
@@ -37,6 +40,8 @@ pub struct Book {
     pub contacts: Vec<[String; 2]>,
     pub calls: Vec<[String; 2]>,
     pub events: Vec<[String; 2]>,
+    /// Which of `restore::PERSONAL` the phone did not let the last backup read.
+    pub refused: [bool; 4],
     /// Why a part is left out, such as a damaged calendar.json; None when nothing is.
     pub note: Option<String>,
 }
@@ -137,10 +142,21 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
     events.sort_by_cached_key(|e| std::cmp::Reverse(e.start.parse::<i64>().unwrap_or(0)));
     let events: Vec<[String; 2]> = events.iter().map(event_row).collect();
 
+    // An older version is not what that report tells of.
+    let refused = match version {
+        None => refused_last(root),
+        Some(_) => [false; 4],
+    };
     if threads.is_empty() && contacts.is_empty() && calls.is_empty() && events.is_empty() {
-        let why = note.as_deref();
-        let why =
-            why.unwrap_or("This backup has no messages, contacts, calls or calendar to read.");
+        let kinds = PERSONAL.iter().zip(refused).filter(|(_, refused)| *refused);
+        let kinds: Vec<String> = kinds.map(|(kind, _)| kind.to_lowercase()).collect();
+        let why = note.unwrap_or_else(|| match kinds.is_empty() {
+            true => "This backup has no messages, contacts, calls or calendar to read.".into(),
+            false => format!(
+                "This backup has nothing to read: the phone did not allow reading {}.",
+                or_list(&kinds)
+            ),
+        });
         return Err(why.into());
     }
     Ok(Book {
@@ -148,6 +164,7 @@ pub fn book_as_of(root: &Path, version: Option<&str>) -> Result<Book, JobError> 
         contacts,
         calls,
         events,
+        refused,
         note,
     })
 }

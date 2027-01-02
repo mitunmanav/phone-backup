@@ -4820,3 +4820,35 @@ fn swapping_one_phone_in_a_job_still_puts_stay_awake_back_on_the_other() {
     );
     assert!(!marks.path().join(untouched.id()).exists());
 }
+
+#[test]
+fn a_restore_tells_which_of_its_parts_are_all_on_the_phone() {
+    let dest = folder();
+    let (_, root) = personal_backed_up(dest.path());
+    let new = FakePhone::with_helper();
+    new.messages_app("Messages");
+    new.user_when_asked(Asked::Refuses);
+    let told = std::cell::RefCell::new(Vec::new());
+
+    let ended = restore_version(
+        &new,
+        "Pixel",
+        &root,
+        personal_only(),
+        None,
+        None,
+        false,
+        &|m| {
+            if let Msg::Back(part, whole) = m {
+                told.borrow_mut().push((part, whole));
+            }
+        },
+    );
+
+    assert!(ended.is_err(), "{ended:?}");
+    let told = told.into_inner();
+    for kind in 0..3 {
+        assert!(told.contains(&(Part::Personal(kind), true)), "{told:?}");
+    }
+    assert!(!told.contains(&(Part::Personal(3), true)), "{told:?}");
+}

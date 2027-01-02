@@ -39,14 +39,12 @@ pub(crate) fn finished_with(n: usize) -> String {
     format!("Finished with {n} {}", plural(n, "problem"))
 }
 
-/// The line under a finished backup's title: where its `problems` are listed. A report that
-/// could not be saved is never pointed to: the one there is from an earlier backup.
+/// The line under a finished backup's title. A report that could not be saved is never claimed.
 pub(super) fn done_note(problems: usize, report_saved: bool) -> &'static str {
     match (problems, report_saved) {
         (0, true) => "No errors. Report saved.",
         (0, false) => "No errors.",
-        (_, true) => "The list is in the report.",
-        (_, false) => "The list is below.",
+        _ => "The top of the page says which.",
     }
 }
 
@@ -78,6 +76,45 @@ pub(super) fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     } else {
         "Waiting".into()
     }
+}
+
+/// What a tile of files or apps says once its backup ended, and whether all of it is in the
+/// backup. `moved` is the bytes copied and to copy, when the backup told them; `on_phone` what the
+/// phone holds, when known; `failed`, whether any file failed; `copied`, whether any was copied.
+pub(super) fn file_outcome(
+    moved: Option<(u64, u64)>,
+    on_phone: Option<u64>,
+    failed: bool,
+    copied: bool,
+) -> (String, bool) {
+    let nothing_new = match on_phone {
+        Some(0) => "None found",
+        Some(_) => "Up to date",
+        None => "Nothing new",
+    };
+    match moved {
+        Some((_, 0)) => (nothing_new.into(), true),
+        Some((done, total)) => (tile_progress(done, total, true), done >= total),
+        None if failed => ("Some not copied".into(), false),
+        None if !copied => (nothing_new.into(), true),
+        None => ("Copied".into(), true),
+    }
+}
+
+/// What a tile of personal data says once the backup is done with it, and whether all of it is
+/// in the backup.
+pub(super) fn settled_outcome(settled: backup::Settled) -> (&'static str, bool) {
+    match settled.kept {
+        Kept::Saved if settled.gap => ("May miss some", false),
+        Kept::Saved => ("Copied", true),
+        Kept::Partly => ("Partly saved", false),
+        Kept::Refused | Kept::NotSaved => ("Not saved", false),
+    }
+}
+
+/// True when something may be missing from a backup in which nothing failed.
+pub(super) fn has_gaps(done: &[Summary]) -> bool {
+    done.iter().any(|s| !s.gaps.is_empty())
 }
 
 /// Whether the share of a job is counted in bytes or in files.
@@ -237,7 +274,7 @@ mod tests {
     fn finished_backup_does_not_claim_the_report_was_saved_when_it_was_not() {
         let notes = [done_note(0, false), done_note(2, false)];
 
-        assert_eq!(notes, ["No errors.", "The list is below."]);
+        assert_eq!(notes, ["No errors.", "The top of the page says which."]);
     }
 
     #[test]
@@ -249,6 +286,7 @@ mod tests {
             copied: 9,
             errors: vec!["x".into(); errors],
             data,
+            gaps: vec![],
             notes: vec![],
             problems: vec![],
             full: true,

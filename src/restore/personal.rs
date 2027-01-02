@@ -39,6 +39,12 @@ const KINDS: [(&str, &str, usize); 5] = [
     ("mms", "Picture messages", 3),
 ];
 
+/// The place in `PERSONAL` of the helper's `kind`.
+fn part_of(kind: &str) -> usize {
+    let found = KINDS.iter().find(|(k, ..)| *k == kind);
+    found.map_or(0, |(.., part)| *part)
+}
+
 /// Which of `PERSONAL` the backup in `folder` holds. A sealed copy counts while the backup is
 /// locked: the password opens it.
 pub fn has_personal(folder: &Path) -> [bool; 4] {
@@ -235,6 +241,19 @@ pub(crate) fn restore_personal(
             said.push(format!("{name}: none saved in this backup."));
         }
     }
+    // Which kinds did not come back whole. Messages are two lists, told as one.
+    let mut broken = [false; PERSONAL.len()];
+    for (k, name) in PERSONAL.iter().enumerate() {
+        broken[k] = unreadable.contains(name);
+    }
+    broken[3] |= unreadable.contains(&"Picture messages");
+    let held = |k: usize| items.iter().any(|(kind, ..)| part_of(kind) == k);
+    let told = |broken: &[bool; 4], of: &dyn Fn(usize) -> bool| {
+        for k in (0..broken.len()).filter(|k| which[*k] && of(*k) && !check) {
+            report(Msg::Back(Part::Personal(k), !broken[k]));
+        }
+    };
+    told(&broken, &|k| broken[k] && !held(k));
     if items.is_empty() {
         return Ok((said.join("\n"), failed_all));
     }
@@ -262,6 +281,7 @@ pub(crate) fn restore_personal(
             said.push(format!(
                 "Contacts, calls, calendar and messages were not restored: {e}"
             ));
+            told(&[true; 4], &held);
             return Ok((said.join("\n"), failed_all + 1));
         }
     };
@@ -285,6 +305,7 @@ pub(crate) fn restore_personal(
                 }
                 said.push(line);
                 failed_all += usize::from(!check);
+                broken[part_of(kind)] = true;
                 continue;
             }
         };
@@ -302,13 +323,9 @@ pub(crate) fn restore_personal(
     }
     if check {
         for (kind, name, saved, new, lost) in &todo {
-            let part = KINDS
-                .iter()
-                .find(|(k, ..)| k == kind)
-                .map_or(0, |(.., i)| *i);
             report(Msg::Preview(Row {
                 kind: name,
-                part: Part::Personal(part),
+                part: Part::Personal(part_of(kind)),
                 in_backup: *saved,
                 already: saved.saturating_sub(new.len() + lost),
                 add: new.len(),
@@ -335,6 +352,8 @@ pub(crate) fn restore_personal(
         return Ok((said.join("\n"), 0));
     }
 
+    let asked = |k: usize| todo.iter().any(|(kind, ..)| part_of(kind) == k);
+    told(&broken, &|k| held(k) && !asked(k));
     let total: usize = todo.iter().map(|(.., new, _)| new.len()).sum();
     let mut done = 0;
     let mut loan = SmsRoleLoan {
@@ -345,13 +364,17 @@ pub(crate) fn restore_personal(
         previous: None,
     };
     let mut result = Ok(());
-    for (kind, name, saved, new, lost) in &todo {
+    for (at, (kind, name, saved, new, lost)) in todo.iter().enumerate() {
+        let part = part_of(kind);
+        let last = !todo.iter().skip(at + 1).any(|(k, ..)| part_of(k) == part);
         if new.is_empty() {
             said.push(line(name, *saved, *lost, 0, *lost, Said::Done));
             if *kind == "contacts" {
                 said.extend(fewer_details(fewer, false));
             }
             failed_all += lost;
+            broken[part] |= *lost > 0;
+            told(&broken, &|k| last && k == part);
             continue;
         }
         if matches!(*kind, "sms" | "mms")
@@ -391,6 +414,7 @@ pub(crate) fn restore_personal(
         if *kind == "contacts" {
             said.extend(fewer_details(fewer, false));
         }
+        broken[part] |= added < new.len() || failed + lost > 0;
         match end {
             Some(Ok(note)) => said.push(note),
             Some(Err(e)) => {
@@ -399,6 +423,7 @@ pub(crate) fn restore_personal(
             }
             None => {}
         }
+        told(&broken, &|k| last && k == part);
     }
     report(Msg::Progress {
         done,

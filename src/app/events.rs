@@ -221,10 +221,20 @@ impl App {
             }
             Msg::Tiles(done, total) => {
                 self.tiles = Some((done, total));
+                self.moved = self.tiles;
                 if self.timed {
                     self.pace.see(self.tiles, self.fraction, Instant::now());
                 }
             }
+            // A transfer backs up its first phone too; its page shows no such tiles.
+            Msg::Settled(s) if self.job == Job::Backup => {
+                match self.settled.iter_mut().find(|old| old.kind == s.kind) {
+                    Some(old) => *old = old.with(s),
+                    None => self.settled.push(s),
+                }
+            }
+            Msg::Settled(_) => {}
+            Msg::Back(part, whole) => self.back.push((part, whole)),
             Msg::Warning(w) => self.take_warning(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
             Msg::Checking { done, total, now } => {
@@ -795,6 +805,7 @@ mod tests {
             copied: 3,
             errors: Vec::new(),
             data: Vec::new(),
+            gaps: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
             full: true,

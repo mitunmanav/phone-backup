@@ -2488,15 +2488,24 @@ pub(crate) fn restore_in(
     };
     let version = found.ok().flatten();
     let version = version.as_ref();
+    // The parts are told apart as they end, so a restore stopped later shows what came back.
+    let back = |part: Part, done: (String, usize)| {
+        if !check {
+            report(Msg::Back(part, done.1 == 0));
+        }
+        done
+    };
     if pick.files && result.is_ok() {
         result = restore_files_as(device, folder, only, version, check, &pick, report)
             .or_else(|e| none_saved("Files", e))
+            .map(|done| back(Part::Files, done))
             .map(&mut keep);
     }
     if pick.apps && result.is_ok() {
         let apps_only = only.filter(|_| apps_too);
         result = restore_apps(device, root, apps_only, check, report)
             .or_else(|e| none_saved("Apps", e))
+            .map(|done| back(Part::Apps, done))
             .map(&mut keep);
     }
     if pick.data && result.is_ok() {

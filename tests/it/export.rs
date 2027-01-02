@@ -1,6 +1,7 @@
 //! Exports and the Read page on whole backups: data files, sealed files and photos together.
 
-use crate::common::{folder, put};
+use crate::common::{FakePhone, folder, personal_only, put};
+use phone_backup::backup::adb_backup;
 use phone_backup::export::{EXPORTS, book_as_of, export};
 use phone_backup::job::JobError;
 use phone_backup::{password, store};
@@ -620,4 +621,18 @@ fn a_backup_with_only_a_damaged_calendar_says_why_it_shows_nothing() {
     let said = book_as_of(root, None).err().unwrap().to_string();
 
     assert!(said.contains("calendar.json is damaged"), "{said}");
+}
+
+#[test]
+fn reading_a_backup_the_phone_refused_everything_says_so_not_that_there_was_nothing() {
+    let dest = folder();
+    let phone = FakePhone::new();
+    let s = adb_backup(&phone, "Pixel", dest.path(), personal_only(), &|_| {}).unwrap();
+
+    let why = book_as_of(&s.root, None).err().unwrap().to_string();
+
+    assert!(
+        why.contains("the phone did not allow reading contacts"),
+        "{why}"
+    );
 }

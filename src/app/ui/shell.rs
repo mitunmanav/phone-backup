@@ -46,11 +46,7 @@ impl App {
             return None;
         }
         let cmd = match self.tab {
-            Tab::Backup => {
-                let cmd = self.backup_tab(ui, t);
-                self.backup_result(ui, t);
-                cmd
-            }
+            Tab::Backup => self.backup_tab(ui, t),
             Tab::Restore => self.restore_tab(ui, t),
             _ => self.transfer_tab(ui, t),
         };

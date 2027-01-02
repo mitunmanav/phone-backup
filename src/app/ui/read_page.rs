@@ -717,12 +717,23 @@ impl App {
             // The worker making the lower-case copy cannot wake the window: look again soon.
             ui.ctx().request_repaint_after(Duration::from_millis(30));
         }
+        let [contacts, calls, calendar, messages] = r.book.refused;
         let empty = match r.part {
+            Part::Messages if r.book.threads.is_empty() && messages => {
+                "The phone refused the messages, so this backup has none."
+            }
             Part::Messages if r.book.threads.is_empty() => "This backup has no messages.",
+            Part::Contacts if r.book.contacts.is_empty() && contacts => {
+                "The phone refused the contacts, so this backup has none."
+            }
             Part::Contacts if r.book.contacts.is_empty() => "This backup has no contacts.",
+            Part::Calls if r.book.calls.is_empty() && calls => {
+                "The phone refused the call history, so this backup has none."
+            }
             Part::Calls if r.book.calls.is_empty() => "This backup has no call history.",
             Part::Calendar if r.book.events.is_empty() => match &r.book.note {
                 Some(note) => note.as_str(),
+                None if calendar => "The phone refused the calendar, so this backup has none.",
                 None => "This backup has no calendar.",
             },
             _ if r.searching() => "Searching…",
@@ -766,6 +777,7 @@ mod tests {
             contacts: Vec::new(),
             calls: Vec::new(),
             events: Vec::new(),
+            refused: [false; 4],
             note: None,
         };
         let mut r = Reading::new(String::new(), book);
@@ -781,6 +793,7 @@ mod tests {
             contacts: vec![row("Ann Lee", "+1 555"), row("Bob", "bob@MAIL.example")],
             calls: Vec::new(),
             events: Vec::new(),
+            refused: [false; 4],
             note: None,
         };
         let mut r = Reading::new(String::new(), book);
@@ -803,6 +816,7 @@ mod tests {
             contacts: vec![row("Ann Lee", "+1 555"), row("Bob", "bob@MAIL.example")],
             calls: Vec::new(),
             events: Vec::new(),
+            refused: [false; 4],
             note: None,
         };
         let mut r = Reading::new(String::new(), book);
@@ -963,6 +977,7 @@ mod tests {
                 contacts: vec![["Ann".into(), "555".into()], ["Bob".into(), "777".into()]],
                 calls: Vec::new(),
                 events: Vec::new(),
+                refused: [false; 4],
                 note: None,
             },
         );

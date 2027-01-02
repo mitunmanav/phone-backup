@@ -49,6 +49,7 @@ pub(crate) use local::{Disk, phone_sums};
 pub use mtp::{mtp_backup, mtp_backup_answers, mtp_folders};
 #[doc(hidden)]
 pub use mtp::{mtp_lists_only, mtp_shows_no_storage};
+pub(crate) use report::refused_last;
 pub use report::{
     CONTACT_PHOTOS, REPORT, RESTORE_REPORT, diagnostics, names_lost_report, phone_report,
     report_lost, save_report,
@@ -83,6 +84,33 @@ pub enum Kept {
     NotSaved,
 }
 
+/// How one kind of personal data came out, told as soon as it is settled: before the files are
+/// copied, so a backup stopped later still shows what it saved.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Settled {
+    /// Its place in `restore::PERSONAL`.
+    pub kind: usize,
+    pub kept: Kept,
+    /// Saved, but a line of `Summary::gaps` says what may be missing from it.
+    pub gap: bool,
+}
+
+impl Settled {
+    /// This and `other`, of the same kind on another phone of the same backup, as one.
+    pub fn with(self, other: Settled) -> Settled {
+        let kept = if self.kept == other.kept {
+            self.kept
+        } else {
+            Kept::Partly
+        };
+        Settled {
+            kept,
+            gap: self.gap || other.gap,
+            ..self
+        }
+    }
+}
+
 pub struct Summary {
     pub name: String,
     pub root: PathBuf,
@@ -91,8 +119,10 @@ pub struct Summary {
     pub errors: Vec<String>,
     /// What became of contacts, call history, messages and the calendar. Empty for MTP.
     pub data: Vec<(&'static str, Kept)>,
-    /// What the user must know beyond saved or not: about contacts, calls, messages and calendar,
-    /// or about a part of the phone that was not backed up.
+    /// What may be missing from the backup though nothing failed, one line each, such as
+    /// messages the phone may have hidden. Shown before anything else.
+    pub gaps: Vec<String>,
+    /// What is good to know and changes nothing in the backup.
     pub notes: Vec<String>,
     /// What went wrong besides the copies, one sentence each: a list the backup could not save,
     /// or a part of the phone it could not read. Each counts as a problem, is shown for every

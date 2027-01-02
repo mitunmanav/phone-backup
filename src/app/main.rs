@@ -591,6 +591,15 @@ struct App {
     stopped_at: Option<f32>,
     /// The running or last backup's bytes copied and to copy, per tile (`Msg::Tiles`).
     tiles: Option<([u64; 6], [u64; 6])>,
+    /// What the running or last backup, or its last phone, had copied of what it had to copy, as
+    /// `tiles`, kept after it ended for the tiles to show.
+    moved: Option<([u64; 6], [u64; 6])>,
+    /// The choices the running or last backup was started with.
+    ran: Option<Pick>,
+    /// What became of each kind of personal data in the running or last backup.
+    settled: Vec<backup::Settled>,
+    /// The parts the running or last restore is done with, and whether each is all on the phone.
+    back: Vec<(restore::Part, bool)>,
     /// The folder last asked about, the room left on it (None while it is read, or unknown),
     /// when it was asked or last read, and whether it is being read now; None after a backup
     /// changes that.
@@ -1105,6 +1114,10 @@ impl App {
             fraction: None,
             stopped_at: None,
             tiles: None,
+            moved: None,
+            ran: None,
+            settled: Vec::new(),
+            back: Vec::new(),
             free: None,
             free_asked: 0,
             drive_size: None,

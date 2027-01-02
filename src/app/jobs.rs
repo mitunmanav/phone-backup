@@ -250,6 +250,7 @@ impl App {
         }
         self.backup_answers = answers.clone();
         self.backup_id = self.job_id;
+        self.ran = Some(pick.clone());
         self.forget_transfer_check();
         self.result = None;
         self.phones_failed.clear();
@@ -584,6 +585,10 @@ impl App {
         self.counted = (0, 0);
         self.pace.clear();
         self.tiles = None;
+        self.moved = None;
+        self.ran = None;
+        self.settled.clear();
+        self.back.clear();
         self.tidying = None;
         self.transfer_run = None;
         // An old copy or delete result would otherwise read as this job's.
@@ -3737,6 +3742,7 @@ mod tests {
             copied: 1,
             errors: Vec::new(),
             data: Vec::new(),
+            gaps: Vec::new(),
             notes: Vec::new(),
             problems: Vec::new(),
             full: true,

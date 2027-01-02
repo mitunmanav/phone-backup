@@ -18,7 +18,7 @@ use crate::backup::pull::{Arrived, Keep, pull};
 use crate::backup::report::{held_files, write_report};
 use crate::backup::tag::PHONE_TAG;
 use crate::backup::{
-    FolderList, FolderPhone, Kept, Pick, Summary, choose_folder, kind, lock_folder, tag,
+    FolderList, FolderPhone, Kept, Pick, Settled, Summary, choose_folder, kind, lock_folder, tag,
 };
 use crate::disk::{
     BackupRel, BackupRoot, Bytes, FAT32_MOST, fits, fold_case, free_on, name_count, safe_name,
@@ -806,7 +806,7 @@ pub fn adb_backup_prepared(
     // saves what it moved.
     let mut rec = Recorder::start_with_sums(&root, "USB or Wi-Fi", sums_before.clone())
         .map_err(|e| cannot(&format!("{CHECKSUMS} or history"), e))?;
-    let mut notes = Vec::new();
+    let (mut gaps, mut notes) = (Vec::new(), Vec::new());
     if unmarked && BackupRel::new(&name).is_none_or(|own| root != dest.at(&own)) {
         notes.push(tag::another_phone(&name, &root));
     }
@@ -935,7 +935,7 @@ pub fn adb_backup_prepared(
     // Another Android user, such as a work profile or a dual-app copy, is not read: say so.
     // A failed check is ignored, never an error.
     if (pick.files || pick.apps) && has_other_users(&phone.shell(USERS).unwrap_or_default()) {
-        notes.push(OTHER_USERS_NOTE.into());
+        gaps.push(OTHER_USERS_NOTE.into());
     }
     // Names changed for Windows go back to the phone under their real names; see saved_files.
     save_renamed(&root, &names.renamed()).map_err(|e| with_unread(cannot(RENAMED, e)))?;
@@ -1056,7 +1056,7 @@ pub fn adb_backup_prepared(
         .cloned()
         .collect();
 
-    notes.extend(data.notes);
+    gaps.extend(data.gaps);
     let written = lists.clone();
     copy.give_back_sums(held, &written);
     ran.extend(data.written.iter().cloned());
@@ -1102,6 +1102,7 @@ pub fn adb_backup_prepared(
         copied: copied.len(),
         errors: copy.errors,
         data: data.saved,
+        gaps,
         notes,
         problems,
         full: true,
@@ -1701,7 +1702,7 @@ fn copy_files(
 struct Personal {
     /// What became of each kind of data.
     saved: Vec<(&'static str, Kept)>,
-    notes: Vec<String>,
+    gaps: Vec<String>,
     /// Files written this time.
     written: Vec<PathBuf>,
     /// Picture message attachments the backup holds, new or old.
@@ -2006,7 +2007,9 @@ fn save_personal(
         .iter()
         .filter(|(label, ..)| kinds.get(kind_of(label)).copied().unwrap_or(false));
     let total = kinds.iter().filter(|on| **on).count();
-    for &(label, file, query) in picked {
+    let mut picked = picked.peekable();
+    let mut gaps_before = 0;
+    while let Some(&(label, file, query)) = picked.next() {
         if let Some(e) = phone.interrupted() {
             out.stop = Some(e);
             break;
@@ -2045,12 +2048,12 @@ fn save_personal(
         }
         let ok = listed(&text);
         if let Some(note) = helper::note(file, &old, &text, ok, why.as_deref())
-            && !out.notes.contains(&note)
+            && !out.gaps.contains(&note)
         {
-            out.notes.push(note);
+            out.gaps.push(note);
         }
         if ok && let Some(note) = helper::plain_note(label, fuller.plain) {
-            out.notes.push(note);
+            out.gaps.push(note);
         }
         let mut kept = if ok { Kept::Saved } else { Kept::Refused };
         if ok {
@@ -2080,12 +2083,28 @@ fn save_personal(
             }
             if let Err(e) = write_kind(rec, &dir, file, &text, json.as_deref(), &mut out.written) {
                 kept = Kept::NotSaved;
-                out.notes.push(format!(
+                out.gaps.push(format!(
                     "{label} could not be saved on this computer ({e}). Free up space or check the drive, then back up again."
                 ));
             }
         }
         out.saved.push((label, kept));
+        // Messages are settled with their picture messages, the next list.
+        let kind = kind_of(label);
+        if picked.peek().is_none_or(|(next, ..)| kind_of(next) != kind) {
+            let gap = out.gaps.len() > gaps_before;
+            gaps_before = out.gaps.len();
+            let lists = out.saved.iter().filter(|(list, _)| kind_of(list) == kind);
+            let kept = lists
+                .map(|(_, kept)| *kept)
+                .reduce(|texts, pictures| match (texts, pictures) {
+                    (Kept::Saved, Kept::Saved) => Kept::Saved,
+                    (Kept::Saved, _) => Kept::Partly,
+                    _ => texts,
+                })
+                .unwrap_or(kept);
+            report(Msg::Settled(Settled { kind, kept, gap }));
+        }
     }
     out.helper = helper;
     out

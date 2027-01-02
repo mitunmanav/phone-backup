@@ -641,6 +641,10 @@ pub enum Msg {
         total: usize,
         line: String,
     },
+    /// A backup is done with one kind of personal data.
+    Settled(crate::backup::Settled),
+    /// A restore is done with one of its parts, and whether all of it is on the phone now.
+    Back(crate::restore::Part, bool),
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.
     Tiles([u64; 6], [u64; 6]),
     /// The phones connected.

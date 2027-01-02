@@ -88,7 +88,8 @@ pub fn transfer_check_answers(
     }
     let (pick, scoped) = transfer_scope(&s, pick, from.1);
     remember_check(&s.root, &s, &ran);
-    for line in scoped.iter().chain(&s.problems).chain(&s.notes) {
+    let more = s.problems.iter().chain(&s.gaps).chain(&s.notes);
+    for line in scoped.iter().chain(more) {
         said += "\n";
         said += line;
     }
@@ -273,7 +274,7 @@ fn safety_said(s: &Summary) -> (String, usize) {
             unsaved.join(", ")
         ),
     };
-    for line in s.problems.iter().chain(&s.notes) {
+    for line in s.problems.iter().chain(&s.gaps).chain(&s.notes) {
         said += " ";
         said += line;
     }
@@ -414,6 +415,7 @@ mod tests {
             copied: 0,
             errors: errors.iter().map(|e| e.to_string()).collect(),
             data: data.to_vec(),
+            gaps: Vec::new(),
             notes: notes.iter().map(|n| n.to_string()).collect(),
             problems: Vec::new(),
             full: true,

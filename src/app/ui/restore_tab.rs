@@ -780,6 +780,18 @@ impl App {
         }
     }
 
+    /// What the tile of `part` says while a restore or transfer runs or after it, and whether all
+    /// of it is on the phone. None while it is not known yet.
+    fn back_outcome(&self, part: restore::Part, phase: Phase) -> Option<(&'static str, bool)> {
+        let done = self.back.iter().find(|(p, _)| *p == part);
+        match (phase, done) {
+            (Phase::Idle, _) | (Phase::Running, None) => None,
+            (_, Some((_, true))) | (Phase::Done(0), None) => Some(("Copied", true)),
+            (_, Some((_, false))) => Some(("Not all copied", false)),
+            (_, None) => Some(("Not copied", false)),
+        }
+    }
+
     /// What can go onto a phone, as tiles. `has` says if there are (files, apps) to copy at all;
     /// `personal`, which of `restore::PERSONAL` there are, or None where they cannot go yet.
     #[allow(clippy::too_many_arguments)]
@@ -796,40 +808,37 @@ impl App {
     ) {
         const NOT_IN: &str = "Not in backup";
         const NOT_YET: &str = "Not yet";
-        let line = |has: bool, on: bool, line: &'static str| match (has, phase) {
-            (false, _) => NOT_IN,
-            (_, Phase::Done(0)) if on => "Copied",
-            _ => line,
+        let item = |part: restore::Part, glyph, name, has: bool, chosen: bool, line| {
+            let on = chosen && has;
+            match self.back_outcome(part, phase).filter(|_| on) {
+                _ if !has => (glyph, name, NOT_IN, Mark::Off, true),
+                Some((said, true)) => (glyph, name, said, Mark::Tick, false),
+                Some((said, false)) => (glyph, name, said, Mark::Warn, false),
+                None => (glyph, name, line, Mark::of(on), false),
+            }
         };
-        let (files_on, apps_on) = (
-            self.restore_files && has_files,
-            self.restore_apps && has_apps,
-        );
-        let copied = line(has_files, files_on, "");
         let mut items = vec![
-            (
+            item(
+                restore::Part::Files,
                 "\u{E91B}",
                 "Photos, files",
-                if copied.is_empty() {
-                    files_line
-                } else {
-                    copied
-                },
-                files_on,
-                !has_files,
+                has_files,
+                self.restore_files,
+                files_line,
             ),
-            (
+            item(
+                restore::Part::Apps,
                 "\u{E71D}",
                 "Apps",
-                line(has_apps, apps_on, "Without logins"),
-                apps_on,
-                !has_apps,
+                has_apps,
+                self.restore_apps,
+                "Without logins",
             ),
         ];
         match personal {
             None => items.extend([
-                ("\u{E77B}", "Contacts", NOT_YET, false, true),
-                ("\u{E8BD}", "Messages", NOT_YET, false, true),
+                ("\u{E77B}", "Contacts", NOT_YET, Mark::Off, true),
+                ("\u{E8BD}", "Messages", NOT_YET, Mark::Off, true),
             ]),
             Some(has) => {
                 const GLYPHS: [&str; 4] = ["\u{E77B}", "\u{E717}", "\u{E787}", "\u{E8BD}"];
@@ -840,9 +849,14 @@ impl App {
                     "Asks on phone",
                 ];
                 for k in 0..4 {
-                    let on = self.restore_personal[k] && has[k];
-                    let said = line(has[k], on, LINES[k]);
-                    items.push((GLYPHS[k], restore::PERSONAL[k], said, on, !has[k]));
+                    items.push(item(
+                        restore::Part::Personal(k),
+                        GLYPHS[k],
+                        restore::PERSONAL[k],
+                        has[k],
+                        self.restore_personal[k],
+                        LINES[k],
+                    ));
                 }
             }
         }
@@ -850,8 +864,8 @@ impl App {
         for (row, chunk) in items.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = TILE_GAP;
-                for (k, (glyph, name, line, on, dim)) in chunk.iter().enumerate() {
-                    if tile(ui, t, (glyph, name, line), *on, locked, *dim, each) {
+                for (k, (glyph, name, line, mark, dim)) in chunk.iter().enumerate() {
+                    if tile(ui, t, (glyph, name, line), *mark, locked, *dim, each) {
                         match row * cols + k {
                             0 => self.restore_files = !self.restore_files,
                             1 => self.restore_apps = !self.restore_apps,
@@ -1208,18 +1222,22 @@ impl App {
             });
         }
         match &self.restore_msg {
-            Some(Ok((m, _))) => {
+            Some(Ok((m, failed))) => {
                 ui.add_space(16.0);
                 result_box(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    ui.label(
-                        RichText::new(if self.tab == Tab::Transfer {
-                            "Transfer finished"
-                        } else {
-                            "Restore finished"
-                        })
-                        .font(semibold(16.0)),
-                    );
+                    let what = if self.tab == Tab::Transfer {
+                        "Transfer"
+                    } else {
+                        "Restore"
+                    };
+                    let (how, ink) = if *failed == 0 {
+                        ("finished", t.ink)
+                    } else {
+                        ("finished with problems", t.warning)
+                    };
+                    let title = RichText::new(format!("{what} {how}"));
+                    ui.label(title.font(semibold(16.0)).color(ink));
                     ui.label(m);
                 });
             }
@@ -2809,6 +2827,26 @@ mod tests {
 
         assert!(window.find("Password, not finished").is_some());
         assert!(window.control("Finish now").is_some_and(|b| !b.off));
+    }
+
+    #[test]
+    fn a_restore_with_a_problem_never_reads_restored() {
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.backups = vec![saved("Pixel 8_abc", "Pixel 8")];
+        app.chosen = Some(app.backups[0].path.clone());
+        app.back = vec![
+            (restore::Part::Files, true),
+            (restore::Part::Personal(3), false),
+        ];
+        app.restore_msg = Some(Ok(("Messages: added 2 of 3.".into(), 1)));
+
+        let window = Window::of(&mut app, vec2(960.0, 1600.0));
+
+        assert!(window.find("Restored").is_none());
+        assert!(window.find("Finished").is_some());
+        assert!(window.find("Restore finished with problems").is_some());
+        assert!(window.find("Not all copied").is_some());
     }
 
     #[test]
