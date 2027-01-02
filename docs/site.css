@@ -395,7 +395,9 @@ pre code { display: block; padding: 6px 16px 14px; overflow-wrap: normal; }
   .run:not(.rigged) .stop:last-child { min-height: calc(100vh - 20px); }
   .run:not(.rigged) .handset { position: absolute; visibility: hidden; }
   .along:has(.run) { padding-bottom: 0; }
+  .each { display: none; }
 }
+@media not ((min-width: 1000px) and (min-height: 680px) and (scripting: enabled)) { .follows { display: none; } }
 .rigged .num { background: var(--tint); box-shadow: none; color: var(--ink); padding-bottom: 0; }
 .rigged .now .num { background: var(--orange); box-shadow: inset 0 -12px 0 var(--deep); color: #1A1006; padding-bottom: 12px; }
 .rig { position: sticky; top: 61px; height: calc(100vh - 61px); overflow: clip; overflow-clip-margin: 40px; }
