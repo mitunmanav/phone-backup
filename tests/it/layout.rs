@@ -1285,20 +1285,25 @@ fn linux_runs_the_slow_and_download_tests_windows_runs() {
 #[test]
 fn main_waits_for_the_windows_tests_and_lint() {
     // Branch protection on main asks for one check, "Windows checks". Without it, or without one
-    // of the jobs it waits for, a merge would go ahead past a failed test or lint.
+    // of the jobs it waits for, a merge would go ahead past a failed test, build or lint. The
+    // build job runs the phone helper's own tests.
     let ci = read(".github/workflows/ci.yml");
     let gate = job(&ci, "windows");
     let (needs, cond) = needs_and_if(&gate);
     assert!(
         gate.iter().any(|l| l.trim() == "name: Windows checks")
-            && needs == ["checks", "windows-lint"]
+            && needs == ["checks", "test-build", "windows-lint"]
             && cond.starts_with("if: always() && (github.event_name != 'pull_request' ||"),
-        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks` and `windows-lint` do, also when one failed, and wait for both."
+        "ci.yml: the `windows` job, \"Windows checks\", must run whenever `checks`, `test-build` and `windows-lint` do, also when one failed, and wait for all three."
     );
-    for result in ["test \"$TESTS\" = success", "test \"$LINT\" = success"] {
+    for result in [
+        "test \"$TESTS\" = success",
+        "test \"$BUILD\" = success",
+        "test \"$LINT\" = success",
+    ] {
         assert!(
             gate.iter().any(|l| l.trim() == result),
-            "ci.yml: \"Windows checks\" must fail unless both jobs passed: `{result}`."
+            "ci.yml: \"Windows checks\" must fail unless all three jobs passed: `{result}`."
         );
     }
 }
