@@ -658,6 +658,7 @@ impl App {
 }
 
 /// Every kind of personal data as a backup is done with it.
+#[cfg(any(debug_assertions, test))]
 fn settled(kept: [Kept; 4]) -> Vec<backup::Settled> {
     let all = kept.into_iter().enumerate();
     all.map(|(kind, kept)| backup::Settled {
