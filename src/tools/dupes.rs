@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Identical files in the backup's photos and files: same size first, then the same SHA-256.
+/// Each group starts with the copy to keep: the camera's own, where there is one.
 /// Also what could not be read, so was not looked at. Stops when the Tools page's Stop button is
 /// pressed.
 pub fn duplicates(folder: &Path, say: &dyn Fn(String)) -> Result<Dupes, String> {
@@ -100,13 +101,26 @@ fn duplicates_until(
         .into_iter()
         .filter(|(_, g)| g.len() > 1)
         .map(|((n, _), mut g)| {
-            g.sort();
+            g.sort_by_cached_key(|path| (keep_place(folder, path), path.clone()));
             g.into_iter().map(|p| (p, n)).collect()
         })
         .collect();
     let waste = |g: &Vec<(PathBuf, u64)>| g[0].1 * (g.len() as u64 - 1);
     groups.sort_by(|a, b| waste(b).cmp(&waste(a)).then_with(|| a[0].0.cmp(&b[0].0)));
     Ok((groups, (!unread.is_empty()).then(|| unread.join(" "))))
+}
+
+/// Where a copy stands among its twins, the one to keep first: a photo in the camera's folder,
+/// then any other folder, then an app's own folder, where chat apps save what was sent in them.
+fn keep_place(root: &Path, path: &Path) -> u8 {
+    let inside = path.strip_prefix(root).unwrap_or(path);
+    // The first folder is the phone's storage or its memory card.
+    let top = inside.components().nth(1).map(|c| c.as_os_str());
+    match top.and_then(|name| name.to_str()) {
+        Some("DCIM") => 0,
+        Some("Android") => 2,
+        _ => 1,
+    }
 }
 
 /// Bytes read at each end of a big file before it is read whole.
@@ -469,6 +483,24 @@ mod tests {
             ]]
         );
         assert_eq!(groups[0][0].1, 4);
+    }
+
+    #[test]
+    fn the_cameras_own_copy_is_the_one_to_keep() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let chat = put(
+            root,
+            "files/Android/media/com.whatsapp/WhatsApp/Media/IMG-1.jpg",
+            "same",
+        );
+        let camera = put(root, "files/DCIM/Camera/IMG_1.jpg", "same");
+        let album = put(root, "files/Album/one.jpg", "same");
+
+        let (groups, _) = duplicates_until(root, &|_| {}, &|| false).unwrap();
+
+        let order: Vec<_> = groups[0].iter().map(|(path, _)| path.clone()).collect();
+        assert_eq!(order, [camera, album, chat]);
     }
 
     #[test]
