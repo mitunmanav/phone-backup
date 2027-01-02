@@ -15,7 +15,7 @@ mod survey;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use archive::fuzz_zip;
-pub use archive::{Opened, archive_has_password, open_archive, remove_stale_unpacks, save_archive};
+pub use archive::{Opened, archive_has_password, archive_password_fits, open_archive, remove_stale_unpacks, save_archive};
 #[cfg(test)]
 pub(crate) use history::backup;
 #[cfg(feature = "fuzzing")]

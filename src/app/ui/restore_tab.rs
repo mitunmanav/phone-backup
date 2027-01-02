@@ -1375,8 +1375,8 @@ impl App {
                 let (name, _) = label_of(path);
                 archive_dialog(ctx, t, &name, (pw, again), err.as_deref(), *must)
             }
-            Ask::OpenArchive(_, pw) => {
-                let ready = !pw.is_empty();
+            Ask::OpenArchive(_, pw, err) => {
+                let ready = !pw.is_empty() && !busy;
                 let mut entered = false;
                 confirm(
                     ctx,
@@ -1388,8 +1388,12 @@ impl App {
                         let edit = egui::TextEdit::singleline(&mut **pw)
                             .password(true)
                             .desired_width(f32::INFINITY);
-                        let r = ui.add(edit);
+                        let r = ui.add_enabled(!busy, edit);
                         entered = typed_in(ui, &r);
+                        if let Some(e) = err {
+                            ui.label(RichText::new(e.as_str()).color(t.error));
+                        }
+                        checking(ui, t, busy);
                         ui.label(muted("It is unpacked into your backup folder as a new backup. If it came from a backup with a password, it gets this password."));
                     },
                 )
@@ -1556,7 +1560,7 @@ impl App {
                         self.save_zip(path, Some(pw));
                     }
                 }
-                Some(Ask::OpenArchive(zip, pw)) => self.open_zip(zip, Some(pw)),
+                Some(Ask::OpenArchive(zip, pw, _)) => self.check_zip_password(zip, pw),
                 Some(Ask::Rename(path, name, _)) => self.rename(path, name),
                 Some(Ask::Folder(folder, yes)) => self.answer_folder(folder, yes),
                 None => {}
@@ -2119,6 +2123,10 @@ fn archive_dialog(
             if let Some(e) = err {
                 ui.label(RichText::new(e).color(t.error));
             }
+            ui.label(
+                RichText::new("If you lose this password, nobody can open the file. It has no recovery key.")
+                    .color(t.warning),
+            );
             ui.label(RichText::new(concat!("With a password, 7-Zip opens the archive and asks for it; ", phone_backup::by_system!("Windows' own zip folders cannot", "some file managers cannot"), ". Photos and videos are stored as they are, so the file is about as big as the backup.")).color(t.muted));
         },
     )
@@ -2637,6 +2645,25 @@ mod tests {
         for button in [FOLDER_YES, FOLDER_NO, FOLDER_CANCEL] {
             assert!(buttons.iter().any(|b| b == button), "{button}: {buttons:?}");
         }
+    }
+
+    #[test]
+    fn saving_one_file_says_a_lost_password_cannot_be_helped() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.ask = Some(Ask::Archive(
+            PathBuf::from("Pixel"),
+            Default::default(),
+            Default::default(),
+            None,
+            false,
+        ));
+
+        let (text, _) = ask_drawn(&mut app);
+
+        assert!(text.contains("nobody can open the file"), "{text}");
     }
 
     #[test]

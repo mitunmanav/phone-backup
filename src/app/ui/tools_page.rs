@@ -855,7 +855,7 @@ impl App {
         self.later(
             move || library::archive_has_password(&asked),
             move |app, r| match r.and_then(|r| r) {
-                Ok(true) => app.show_ask(Ask::OpenArchive(zip, Default::default())),
+                Ok(true) => app.show_ask(Ask::OpenArchive(zip, Default::default(), None)),
                 Ok(false) => app.open_zip(zip, None),
                 Err(e) => app.tool_msg = Some(("zip", Err(e))),
             },
@@ -909,6 +909,33 @@ impl App {
             },
         );
         None
+    }
+
+    /// Tries the password typed for a zip, off the window's thread, while its dialog waits. A
+    /// wrong one is said there, so the file need not be chosen again.
+    pub(crate) fn check_zip_password(&mut self, zip: PathBuf, pw: zeroize::Zeroizing<String>) {
+        let (file, typed) = (zip.clone(), pw.clone());
+        self.show_ask(Ask::OpenArchive(zip, pw, None));
+        self.ask_busy = true;
+        self.later(
+            move || library::archive_password_fits(&file, &typed),
+            move |app, r| {
+                app.ask_busy = false;
+                let why = match r.and_then(|r| r) {
+                    Ok(true) => {
+                        if let Some(Ask::OpenArchive(zip, pw, _)) = app.ask.take() {
+                            app.open_zip(zip, Some(pw));
+                        }
+                        return;
+                    }
+                    Ok(false) => "That password does not open this file.".to_string(),
+                    Err(e) => e,
+                };
+                if let Some(Ask::OpenArchive(_, _, err)) = &mut app.ask {
+                    *err = Some(why);
+                }
+            },
+        );
     }
 
     /// Unpacks a zip into the backup folder as a new backup.
@@ -1273,6 +1300,34 @@ mod tests {
         app.on_event(done);
 
         assert!(matches!(app.tool_msg, Some(("zip", Err(_)))));
+    }
+
+    #[test]
+    fn a_wrong_zip_password_keeps_its_question_open_and_says_so() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files/a.txt"), "a").unwrap();
+        let zip = dir.path().join("Pixel.zip");
+        library::save_archive(&root, &zip, Some("right one"), &|_| {}, &|| false).unwrap();
+        let mut app = crate::App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+
+        app.check_zip_password(zip.clone(), String::from("wrong one").into());
+        let done = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(done);
+
+        assert!(!app.running(), "nothing is unpacked");
+        assert!(!app.ask_busy);
+        match &app.ask {
+            Some(Ask::OpenArchive(asked, typed, Some(why))) => {
+                assert_eq!((asked, typed.as_str()), (&zip, "wrong one"));
+                assert_eq!(why, "That password does not open this file.");
+            }
+            _ => panic!("the question is gone"),
+        }
     }
 
     #[test]

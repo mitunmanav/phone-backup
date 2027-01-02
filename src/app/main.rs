@@ -402,7 +402,7 @@ enum Ask {
         bool,
     ),
     /// Opening a zip that has a password: the file, the password, why the last try failed.
-    OpenArchive(PathBuf, zeroize::Zeroizing<String>),
+    OpenArchive(PathBuf, zeroize::Zeroizing<String>, Option<String>),
     /// The password dialog of a backup.
     Password(PathBuf, PwStep),
     /// Something went wrong that the user must hear of: a title and what to do.

@@ -441,6 +441,20 @@ pub fn archive_has_password(zip_file: &Path) -> Result<bool, String> {
     Ok((0..a.len()).any(|i| a.by_index_data(i).is_ok_and(|f| f.encrypted())))
 }
 
+/// Whether `password` opens the zip file, asked of its first file with a password. Quick, so a
+/// wrong password is told before anything is unpacked.
+pub fn archive_password_fits(zip_file: &Path, password: &str) -> Result<bool, String> {
+    let mut a = open_zip(zip_file)?;
+    let Some(i) = (0..a.len()).find(|&i| a.by_index_data(i).is_ok_and(|f| f.encrypted())) else {
+        return Ok(true);
+    };
+    match a.by_index_decrypt(i, password.as_bytes()) {
+        Ok(_) => Ok(true),
+        Err(zip::result::ZipError::InvalidPassword) => Ok(false),
+        Err(_) => Err(DAMAGED_OR_UNKNOWN.to_string()),
+    }
+}
+
 fn open_zip(zip_file: &Path) -> Result<zip::ZipArchive<BufReader<fs::File>>, String> {
     let mut f =
         fs::File::open(zip_file).map_err(|e| format!("Cannot open {}: {e}", zip_file.display()))?;
@@ -1563,6 +1577,19 @@ mod tests {
         assert!(checked.contains("sms.txt"), "{checked}");
         forget(&opened.folder);
         forget(root);
+    }
+
+    #[test]
+    fn a_wrong_archive_password_is_told_before_anything_is_unpacked() {
+        let (root, out) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        backup(root.path());
+        let (sealed, open) = (out.path().join("sealed.zip"), out.path().join("open.zip"));
+        save_archive(root.path(), &sealed, Some("zip pw"), &|_| {}, &|| false).unwrap();
+        save_archive(root.path(), &open, None, &|_| {}, &|| false).unwrap();
+
+        assert_eq!(archive_password_fits(&sealed, "zip pw"), Ok(true));
+        assert_eq!(archive_password_fits(&sealed, "other pw"), Ok(false));
+        assert_eq!(archive_password_fits(&open, "any"), Ok(true));
     }
 
     #[test]
