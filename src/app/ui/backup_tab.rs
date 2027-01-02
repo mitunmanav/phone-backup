@@ -2897,15 +2897,11 @@ impl App {
                             if s.report_saved && quiet(ui, t, "Open report", true).clicked() {
                                 let _ = phone::start_alone(phone::explorer().arg(s.root.join(backup::REPORT)));
                             }
-                            // Copying shows nothing by itself, so the button says it worked for 2 s.
-                            let id = egui::Id::unique("copied").with(&s.root);
-                            let now = ui.input(|i| i.time);
-                            let copied = ui.ctx().data(|d| d.get_temp::<f64>(id)).is_some_and(|at| now - at < 2.0);
-                            let label = if copied { "Copied" } else { "Copy problem list" };
-                            if !s.errors.is_empty() && quiet(ui, t, label, true).clicked() {
-                                ui.ctx().copy_text(s.errors.join("\n"));
-                                ui.ctx().data_mut(|d| d.insert_temp(id, now));
-                                ui.ctx().request_repaint_after(Duration::from_secs(2));
+                            if !s.errors.is_empty() {
+                                copy_button(ui, t, "Copy problem list", |ctx| {
+                                    ctx.copy_text(s.errors.join("\n"));
+                                    true
+                                });
                             }
                         });
                     });
@@ -2958,9 +2954,10 @@ fn no_usb_access(ui: &mut egui::Ui, t: &Tokens) {
                 .selectable(true)
                 .wrap(),
         );
-        if quiet(ui, t, "Copy command", true).clicked() {
-            ui.ctx().copy_text(command);
-        }
+        copy_button(ui, t, "Copy command", |ctx| {
+            ctx.copy_text(command);
+            true
+        });
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -3134,6 +3131,25 @@ mod tests {
 
         assert!(window.find("Press Check again").is_some());
         assert!(window.control("Check again").is_some_and(|b| !b.off));
+    }
+
+    #[test]
+    fn a_button_that_copies_says_copied() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        let mut s = backed_up(true);
+        s.errors = vec!["DCIM/a.jpg".into()];
+        app.result = Some(Ok(vec![s]));
+        let mut window = Window::of(&mut app, NORMAL);
+
+        window.press(&mut app, "Copy problem list");
+        assert!(window.control("Copied").is_some());
+
+        // Two seconds later it can be pressed again.
+        window.settle(&mut app);
+        window.settle(&mut app);
+        assert!(window.control("Copy problem list").is_some());
     }
 
     /// A backup of 9 files that went well.

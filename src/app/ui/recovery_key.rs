@@ -21,15 +21,17 @@ pub(super) fn recovery_dialog(
         ui.label(RichText::new(key).monospace().size(18.0).color(t.ink));
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if quiet(ui, t, "Copy", true).clicked() {
-                if crate::clip::copy_secret(ui.ctx(), key) {
-                    ui.data_mut(|d| d.remove::<String>(failed));
-                } else {
-                    // Never copied the ordinary way: Windows would keep it in its history.
-                    let why = COPY_FAILED.to_string();
-                    ui.data_mut(|d| d.insert_temp(failed, why));
-                }
-            }
+            copy_button(ui, t, "Copy", |ctx| {
+                let copied = crate::clip::copy_secret(ctx, key);
+                ctx.data_mut(|d| {
+                    d.remove::<String>(failed);
+                    if !copied {
+                        // Never copied the ordinary way: Windows would keep it in its history.
+                        d.insert_temp(failed, COPY_FAILED.to_string());
+                    }
+                });
+                copied
+            });
             if quiet(ui, t, "Save printable page…", true).clicked() {
                 let file_name = format!("Phone Backup recovery key - {name}.html");
                 let page = zeroize::Zeroizing::new(recovery_page(name, key));

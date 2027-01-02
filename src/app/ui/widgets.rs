@@ -637,6 +637,28 @@ pub(crate) fn quiet(ui: &mut egui::Ui, t: &Tokens, label: &str, enabled: bool) -
     r
 }
 
+/// A button that copies. Copying shows nothing by itself, so for two seconds after `copy` worked
+/// the button says so.
+pub(crate) fn copy_button(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    label: &str,
+    copy: impl FnOnce(&egui::Context) -> bool,
+) {
+    let id = ui.scope_id().with(("copied", label));
+    let now = ui.input(|i| i.time);
+    let at = ui.data(|d| d.get_temp::<f64>(id));
+    let copied = at.is_some_and(|at| now - at < 2.0);
+    let shown = if copied { "Copied" } else { label };
+    if quiet(ui, t, shown, true).clicked() {
+        let worked = copy(ui.ctx());
+        if worked {
+            ui.data_mut(|d| d.insert_temp(id, now));
+        }
+        ui.ctx().request_repaint_after(Duration::from_secs(2));
+    }
+}
+
 /// Words that act: for ways back and ways out, where a button would shout.
 pub(crate) fn link(ui: &mut egui::Ui, t: &Tokens, label: &str) -> bool {
     let g = galley(
