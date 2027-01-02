@@ -1595,7 +1595,7 @@ mod tests {
     use super::*;
     use crate::backup::keep_data;
     use crate::disk::{After, cut_off};
-    use crate::library::prune::{prune_at, to_prune};
+    use crate::library::prune::{over_count, prune_at, to_prune};
     use crate::library::{HistoryCheck, prune, verify_history};
     use crate::password::{forget, key, set_password};
     use crate::store::read_text;
@@ -1675,9 +1675,10 @@ mod tests {
             );
         }
         if let Some(k) = keep {
-            prop_assert!(left.len() <= k || runs.iter().any(|r| r.damaged));
+            let with_older_copies = left.iter().filter(|r| !r.replaced.is_empty()).count();
+            prop_assert!(with_older_copies <= k || runs.iter().any(|r| r.damaged));
         }
-        let over = keep.map_or(0, |k| runs.len().saturating_sub(k));
+        let over = keep.map_or(0, |k| over_count(&runs, k));
         let age = |run: &Run| i128::from(now) - i128::from(run.when);
         let most = i128::from(months.unwrap_or(0)) * 30 * i128::from(DAY);
         for run in &runs[over..gone.max(over)] {
@@ -2633,6 +2634,11 @@ mod tests {
             when,
             seq,
             damaged,
+            replaced: vec![Replaced {
+                path: BackupRel::fixed("files/a.txt"),
+                size: 1,
+                sum: None,
+            }],
             ..Run::default()
         };
         let mut runs = [
@@ -2652,11 +2658,30 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
         three_runs(root);
-        assert_eq!(prune(root, Some(2), None), Ok(1));
-        assert_eq!(names(root), ["r2", "r3"]);
+        assert_eq!(prune(root, Some(1), None), Ok(2));
+        assert_eq!(names(root), ["r3"]);
         assert_eq!(
             fs::read_to_string(root.join("files/a.txt")).unwrap(),
             "three"
+        );
+    }
+
+    #[test]
+    fn backups_that_replaced_nothing_never_push_out_an_older_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        backup(root, "r1", 1, &[("files/a.txt", "one")]);
+        backup(root, "r2", 2, &[("files/a.txt", "two")]);
+        for (n, name) in ["r3", "r4", "r5"].into_iter().enumerate() {
+            let same: [(&str, &str); 0] = [];
+            backup(root, name, 3 + n as i64, &same);
+        }
+
+        assert_eq!(prune(root, Some(1), None), Ok(0));
+
+        assert_eq!(
+            fs::read_to_string(root.join("history/r2/files/a.txt")).unwrap(),
+            "one"
         );
     }
 
@@ -2736,10 +2761,10 @@ mod tests {
         let sigs = || fs::read_to_string(root.join(crate::password::SIGNED_LISTS)).unwrap();
         assert!(sigs().contains("  history/r1/run.json\n"));
 
-        assert_eq!(prune(root, Some(2), None), Ok(1));
+        assert_eq!(prune(root, Some(1), None), Ok(2));
 
         assert!(!sigs().contains("history/r1/"), "{}", sigs());
-        assert!(sigs().contains("  history/r2/run.json\n"));
+        assert!(sigs().contains("  history/r3/run.json\n"));
     }
 
     #[test]
@@ -2757,7 +2782,7 @@ mod tests {
         let _reset = Reset;
         crate::disk::fail_writes_at(Some(crate::disk::WriteStep::Write));
 
-        let said = prune(root, Some(2), None).unwrap_err();
+        let said = prune(root, Some(1), None).unwrap_err();
 
         assert!(said.contains("older version r1 was removed"), "{said}");
         assert!(said.contains("could not be updated"), "{said}");
@@ -2829,13 +2854,15 @@ mod tests {
         let root = dir.path();
         let day = 86_400;
         backup(root, "r1", 0, &[("files/a.txt", "one")]);
-        backup(root, "r2", 100 * day, &[("files/a.txt", "two")]);
-        backup(root, "r3", 200 * day, &[("files/a.txt", "three")]);
-        backup(root, "r4", 201 * day, &[("files/a.txt", "four")]);
+        backup(root, "r2", day, &[("files/a.txt", "two")]);
+        backup(root, "r3", 100 * day, &[("files/a.txt", "three")]);
+        backup(root, "r4", 200 * day, &[("files/a.txt", "four")]);
+        backup(root, "r5", 201 * day, &[("files/a.txt", "five")]);
 
-        // Count leaves three (drops r1); age drops r2, over a month older than day 202.
-        assert_eq!(prune_at(root, Some(3), Some(1), 202 * day), Ok(2));
-        assert_eq!(names(root), ["r3", "r4"]);
+        // Count leaves three that replaced a file (drops r1 and r2); age drops r3, over a month
+        // older than day 202.
+        assert_eq!(prune_at(root, Some(3), Some(1), 202 * day), Ok(3));
+        assert_eq!(names(root), ["r4", "r5"]);
     }
 
     #[test]

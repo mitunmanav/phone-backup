@@ -28,8 +28,10 @@ fn remove_run_folder(dir: &Path) -> std::io::Result<()> {
     first
 }
 
-/// Deletes the oldest runs' folders so that at most `keep` runs, or only runs newer than
-/// `months` months, stay. Nothing in the latest folder is touched. Returns how many went.
+/// Deletes the oldest runs' folders so that at most `keep` runs that replaced a file, or only
+/// runs newer than `months` months, stay. Nothing in the latest folder is touched. Returns how
+/// many went. A run that replaced nothing holds no older copy, so it does not count towards
+/// `keep`: backups with nothing new never push out the last copy of an older file.
 /// Age never removes the newest run, nor a run after one that is not old, and nothing goes by
 /// age while the clock reads earlier than the newest run's start: the clock is then wrong, and
 /// ages read from it would be too. Fewer go when a damaged record would change places.
@@ -100,9 +102,19 @@ pub(super) fn prune_at(
 /// What the staging name of a run folder being deleted starts with, after [`PREFIX`].
 const PRUNING: &str = "pruning-";
 
+/// How many of `runs`, oldest first, go so that at most `keep` of those left replaced a file.
+pub(super) fn over_count(runs: &[Run], keep: usize) -> usize {
+    runs.iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, run)| !run.replaced.is_empty())
+        .nth(keep)
+        .map_or(0, |(oldest_over, _)| oldest_over + 1)
+}
+
 /// How many of `runs`, oldest first, [`prune`] removes.
 pub(super) fn to_prune(runs: &[Run], keep: Option<usize>, months: Option<u32>, now: i64) -> usize {
-    let too_many = keep.map_or(0, |k| runs.len().saturating_sub(k));
+    let too_many = keep.map_or(0, |k| over_count(runs, k));
     let newest = runs.iter().map(|r| r.when).max().unwrap_or(0);
     let by_age = months.filter(|_| now >= newest);
     // Runs go by age oldest first, only up to the first one that is not old: a middle run that

@@ -2407,8 +2407,10 @@ fn prune_old_backup_and_estimate_what_it_holds() {
         let (_dir, _parent, root) = copy_sample(release, "plain");
         let before = runs(&root).len();
         assert_eq!(before, 3, "{at}: runs before prune");
-        assert_eq!(prune(&root, Some(2), None).unwrap(), 1, "{at}: prune");
-        assert_eq!(runs(&root).len(), 2, "{at}: runs after prune");
+        // Only the second of them replaced a file.
+        assert_eq!(prune(&root, Some(1), None).unwrap(), 0, "{at}: keep one");
+        assert_eq!(prune(&root, Some(0), None).unwrap(), 2, "{at}: keep none");
+        assert_eq!(runs(&root).len(), 1, "{at}: runs after prune");
         assert_verify_clean(&root, &at);
 
         let held = held_files(&root).unwrap();

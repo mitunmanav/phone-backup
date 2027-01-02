@@ -184,7 +184,7 @@ impl App {
             });
             ui.add(
                 egui::Label::new(txt(
-                    "Each backup keeps the copies it replaces, so you can go back to an earlier backup. Fewer versions use less space. The latest copy of every file always stays.",
+                    "Each backup keeps the copies it replaces, so you can go back to an earlier backup. Fewer versions use less space. Only backups that changed a file count. The latest copy of every file always stays.",
                     12.0,
                     400.0,
                     t.muted,

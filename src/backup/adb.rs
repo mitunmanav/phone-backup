@@ -4239,7 +4239,7 @@ mod tests {
             let sum_save = started.elapsed();
             assert!(rec.finish().is_none());
             let started = Instant::now();
-            let pruned = prune(root, Some(41), None).unwrap();
+            let pruned = prune(root, Some(40), None).unwrap();
             let prune = started.elapsed();
 
             assert!(disk.files.len() > 100_000);
