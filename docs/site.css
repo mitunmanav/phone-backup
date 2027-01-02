@@ -488,7 +488,7 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 .parcel > summary::after { width: 20px; height: 20px; margin: 0; background: linear-gradient(currentColor, currentColor) 50% / 100% 4px no-repeat, linear-gradient(currentColor, currentColor) 50% / 4px 100% no-repeat; box-shadow: none; }
 .parcel[open] > summary::after { background: linear-gradient(currentColor, currentColor) 50% / 100% 4px no-repeat; box-shadow: none; }
 .tag { min-width: 4.4em; padding: 8px 12px; background: #FFF1E4; color: #202731; font-weight: 700; font-size: 1.3rem; line-height: 1.2; text-align: center; }
-.when { font-weight: 500; font-size: .95rem; }
+.when { font-weight: 500; font-size: .95rem; white-space: nowrap; }
 .inside { padding: 32px 28px 0; border: 3px solid var(--orange); border-top: 0; }
 .parcel > .inside { margin: 0; }
 .inside .every { margin-top: 28px; border: 0; border-top: 1px solid var(--line); }
@@ -759,6 +759,8 @@ footer { position: relative; background: var(--hero); }
 @media (max-width: 560px) { .line-up { grid-template-columns: minmax(0, 1fr); row-gap: 32px; } .line-up li { padding-right: 0; } .line-up h3::before { right: 0; } }
 @media (max-width: 480px) { .page-head .scene { display: none; } .live .log { height: 380px; } .big .store-badge img { width: 230px; } .find input { min-height: 58px; font-size: 1.1rem; } }
 @media (max-width: 380px) { .top .wrap { gap: 0 10px; } .brand { gap: 7px; font-size: 1rem; } .brand img { width: 30px; height: 30px; } .top .get { padding-inline: 10px; } }
+@media (max-width: 380px) { .parcel > summary { gap: 12px 10px; } .tag { min-width: 0; padding-inline: 8px; font-size: 1.15rem; } .when { font-size: .88rem; } }
+@media (max-width: 350px) { .pair-up { height: 240px; } .pair-up .handset { font-size: 5.6px; } .find input { padding-inline: 18px; font-size: 1rem; } }
 /* On the smallest phones the menu needs the whole row. The source code is linked at the bottom of every page. */
 @media (max-width: 350px) { .top nav { gap: 0 8px; width: 100%; } .top .gh { display: none; } }
 
