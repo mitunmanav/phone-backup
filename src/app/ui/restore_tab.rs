@@ -443,6 +443,38 @@ impl App {
         }
     }
 
+    /// How far a restore that stopped got with its files. None when it stopped before them or
+    /// after: a percent would then claim more or less than is there.
+    pub(crate) fn copied_back(&self) -> Option<f32> {
+        let files = restore::Part::Files;
+        let among_files = self.onto
+            && self.counted.1 > 0
+            && self.asked_back.contains(&files)
+            && !self.back.iter().any(|(part, _)| *part == files);
+        self.fraction.filter(|_| among_files)
+    }
+
+    /// What a restore or transfer to `phone` that stopped left to do.
+    pub(crate) fn stopped_note(&self, phone: &str) -> String {
+        if !self.onto {
+            return format!("Nothing was sent to {phone}.");
+        }
+        let left: Vec<String> = self
+            .asked_back
+            .iter()
+            .filter(|part| !self.back.contains(&(**part, true)))
+            .map(|part| match part {
+                restore::Part::Files => "photos and files".into(),
+                restore::Part::Apps => "apps".into(),
+                restore::Part::Personal(k) => restore::PERSONAL[*k].to_lowercase(),
+            })
+            .collect();
+        if left.is_empty() {
+            return "Copied files are safe.".into();
+        }
+        format!("Not copied yet: {}.", words::and_list(&left))
+    }
+
     /// What the main button would restore, while there is something to restore.
     fn restore_plan(&self) -> Option<Plan> {
         // Never one of several phones by guesswork.
@@ -1092,10 +1124,12 @@ impl App {
                 self.stopped_at.map_or("Restore stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
                 }),
-                if phone {
-                    "Copied files are safe.".into()
-                } else {
-                    "Connect a phone to try again.".into()
+                match phone {
+                    true => self.stopped_note("the phone"),
+                    false => {
+                        let left = self.stopped_note("the phone");
+                        format!("{left} Connect a phone to try again.")
+                    }
                 },
             ),
             Phase::Idle if !phone => (

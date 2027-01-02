@@ -643,6 +643,9 @@ pub enum Msg {
     },
     /// A backup is done with one kind of personal data.
     Settled(crate::backup::Settled),
+    /// A restore or transfer begins to put things on the phone: what ran before, such as a
+    /// safety backup, only read it.
+    Onto,
     /// A restore is done with one of its parts, and whether all of it is on the phone now.
     Back(crate::restore::Part, bool),
     /// A backup's bytes copied and to copy, for each of `KINDS` and then apps.

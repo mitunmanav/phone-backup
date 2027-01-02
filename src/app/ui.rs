@@ -28,7 +28,7 @@ pub(crate) use device::NOT_FOUND_YET;
 pub(crate) use picker::*;
 pub(crate) use progress::{Pace, problems};
 pub(crate) use read_page::*;
-pub(crate) use restore_preview::{lines_kept, narrows};
+pub(crate) use restore_preview::{lines_kept, narrows, parts_of};
 pub(crate) use shell::{WAIT_FOR_JOB, side_page};
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};

@@ -601,6 +601,10 @@ struct App {
     settled: Vec<backup::Settled>,
     /// The parts the running or last restore is done with, and whether each is all on the phone.
     back: Vec<(restore::Part, bool)>,
+    /// The parts that restore was asked for.
+    asked_back: Vec<restore::Part>,
+    /// Whether that restore got as far as putting things on the phone.
+    onto: bool,
     /// The folder last asked about, the room left on it (None while it is read, or unknown),
     /// when it was asked or last read, and whether it is being read now; None after a backup
     /// changes that.
@@ -1129,6 +1133,8 @@ impl App {
             ran: None,
             settled: Vec::new(),
             back: Vec::new(),
+            asked_back: Vec::new(),
+            onto: false,
             free: None,
             free_asked: 0,
             drive_size: None,

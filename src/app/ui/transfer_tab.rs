@@ -148,10 +148,9 @@ impl App {
                 self.stopped_at.map_or("Transfer stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
                 }),
-                if ready {
-                    "Copied files are safe.".into()
-                } else {
-                    "Connect two phones to try again.".into()
+                match (self.stopped_note(&to_name), ready) {
+                    (left, true) => left,
+                    (left, false) => format!("{left} Connect two phones to try again."),
                 },
             ),
             Phase::Idle if !ready => ("Connect two phones to start".into(), String::new()),

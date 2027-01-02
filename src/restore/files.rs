@@ -2495,6 +2495,9 @@ pub(crate) fn restore_in(
         }
         done
     };
+    if !check && result.is_ok() {
+        report(Msg::Onto);
+    }
     if pick.files && result.is_ok() {
         result = restore_files_as(device, folder, only, version, check, &pick, report)
             .or_else(|e| none_saved("Files", e))

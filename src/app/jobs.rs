@@ -573,6 +573,8 @@ impl App {
     pub(crate) fn clear_restore_result(&mut self) {
         self.restore_msg = None;
         self.back.clear();
+        self.asked_back.clear();
+        self.onto = false;
     }
 
     /// Marks a job as running, before its worker starts. False when another job is running, or
@@ -782,6 +784,9 @@ impl App {
         if check {
             self.rows = Some((plan.clone(), Vec::new()));
         }
+        if !check {
+            self.asked_back = parts_of(&plan);
+        }
         let (serial, folder, files, apps, only, personal) = plan;
         let phone = self.model_of(&serial);
         let version = self.version_of(&folder);
@@ -990,6 +995,14 @@ impl App {
                     None => ran,
                 };
                 self.checking = None;
+                self.asked_back = parts_of(&(
+                    to.clone(),
+                    PathBuf::new(),
+                    pick.files,
+                    pick.apps,
+                    None,
+                    personal,
+                ));
                 self.restore_report = Some(folder.join(backup::RESTORE_REPORT));
                 let fail = |e| End::Msg(Msg::Restored(Err(e)));
                 let answers = answers.clone();

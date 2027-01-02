@@ -517,7 +517,13 @@ impl App {
         // How far the copy has really gone.
         let (target, known) = match phase {
             Phase::Running => (self.fraction.unwrap_or(0.0), self.fraction.is_some()),
-            Phase::Stopped => (self.stopped_at.unwrap_or(0.0), false),
+            // Stopped past its files, a restore got as far as the parts it finished.
+            Phase::Stopped => (
+                self.stopped_at.unwrap_or_else(|| {
+                    self.back.len() as f32 / self.asked_back.len().max(1) as f32
+                }),
+                false,
+            ),
             Phase::Done(_) => (1.0, false),
             Phase::Idle => (0.0, false),
         };

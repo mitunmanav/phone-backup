@@ -578,6 +578,8 @@ impl App {
                         "You stopped the restore. Files copied so far stay on the phone.".into(),
                     ));
                     self.stopped_at = Some(0.62);
+                    self.onto = true;
+                    self.asked_back = vec![restore::Part::Files, restore::Part::Personal(0)];
                 }
                 "done" => {
                     self.settled = settled([Kept::Saved; 4]);

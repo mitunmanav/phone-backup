@@ -26,6 +26,13 @@ pub(crate) fn takes(plan: &Plan, part: Part) -> bool {
     }
 }
 
+/// Every part `plan` restores.
+pub(crate) fn parts_of(plan: &Plan) -> Vec<Part> {
+    let personal = (0..restore::PERSONAL.len()).map(Part::Personal);
+    let all = [Part::Files, Part::Apps].into_iter().chain(personal);
+    all.filter(|part| takes(plan, *part)).collect()
+}
+
 /// The check's lines without those about the kinds `plan` leaves out: each such line starts
 /// with the kind's name and a colon.
 pub(crate) fn lines_kept(said: &str, rows: &[Row], plan: &Plan) -> String {

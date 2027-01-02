@@ -4838,10 +4838,10 @@ fn a_restore_tells_which_of_its_parts_are_all_on_the_phone() {
         None,
         None,
         false,
-        &|m| {
-            if let Msg::Back(part, whole) = m {
-                told.borrow_mut().push((part, whole));
-            }
+        &|m| match m {
+            Msg::Onto => assert!(told.borrow().is_empty(), "said before any part is done"),
+            Msg::Back(part, whole) => told.borrow_mut().push((part, whole)),
+            _ => {}
         },
     );
 

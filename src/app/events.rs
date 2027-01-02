@@ -238,6 +238,12 @@ impl App {
                 }
             }
             Msg::Settled(_) => {}
+            Msg::Onto => {
+                self.onto = true;
+                // How far a safety backup or a check got says nothing about this copy.
+                self.fraction = None;
+                self.counted = (0, 0);
+            }
             Msg::Back(part, whole) => self.back.push((part, whole)),
             Msg::Warning(w) => self.take_warning(w),
             // Not a copy: no time left shows, and the copy's clock starts with its own first count.
@@ -323,7 +329,7 @@ impl App {
                 self.restore_msg = Some(Err(match r {
                     Ok(m) | Err(m) => m,
                 }));
-                self.stopped_at = self.fraction;
+                self.stopped_at = self.copied_back();
             }
             Msg::Tidied(r) => {
                 self.finished(r.is_ok());
@@ -435,7 +441,7 @@ impl App {
                     // Some files or apps not restored is a problem too.
                     self.finished(matches!(r, Ok((_, 0))));
                     self.restore_msg = Some(r);
-                    self.stopped_at = self.fraction;
+                    self.stopped_at = self.copied_back();
                 }
             },
             // Sizes for a phone that was swapped for another while they were read are dropped.
@@ -959,8 +965,66 @@ mod tests {
             End::Msg(Msg::Transferred(None, Err("unplugged".into()))),
         ));
         assert_eq!(app.restore_msg, Some(Err("unplugged".into())));
-        assert_eq!(app.stopped_at, Some(0.25));
+        assert_eq!(app.stopped_at, None, "nothing went to the other phone");
         assert!(app.checking.is_none());
+    }
+
+    /// A restore of files, messages and calls that copied `done` of 100 files.
+    fn restoring(app: &mut App, done: usize) {
+        running(app, Job::Restore, 1);
+        let kinds = [restore::Part::Files, restore::Part::Personal(1)];
+        app.asked_back = [&kinds[..], &[restore::Part::Personal(3)]].concat();
+        app.on_event(Event::Msg(1, Msg::Onto));
+        let now = String::new();
+        let total = 100;
+        app.on_event(Event::Msg(1, Msg::Progress { done, total, now }));
+    }
+
+    fn stopped(app: &mut App) {
+        let said = Err("You stopped the restore.".into());
+        app.on_event(Event::End(1, End::Msg(Msg::Restored(said))));
+    }
+
+    #[test]
+    fn a_restore_stopped_after_its_files_gives_no_percent_and_names_what_is_left() {
+        let mut app = app();
+        restoring(&mut app, 100);
+        app.on_event(Event::Msg(1, Msg::Back(restore::Part::Files, true)));
+
+        stopped(&mut app);
+
+        assert_eq!(app.stopped_at, None);
+        assert_eq!(
+            app.stopped_note("the phone"),
+            "Not copied yet: call history and messages."
+        );
+    }
+
+    #[test]
+    fn a_restore_stopped_among_its_files_says_how_far_they_got() {
+        let mut app = app();
+        restoring(&mut app, 62);
+
+        stopped(&mut app);
+
+        assert_eq!(app.stopped_at, Some(0.62));
+    }
+
+    #[test]
+    fn a_transfer_stopped_in_its_safety_backup_says_nothing_was_sent() {
+        let mut app = app();
+        running(&mut app, Job::Restore, 1);
+        app.asked_back = vec![restore::Part::Files];
+        let (done, total, now) = (93, 100, String::new());
+        app.on_event(Event::Msg(1, Msg::Progress { done, total, now }));
+
+        stopped(&mut app);
+
+        assert_eq!(app.stopped_at, None);
+        assert_eq!(
+            app.stopped_note("Galaxy S25"),
+            "Nothing was sent to Galaxy S25."
+        );
     }
 
     #[test]
