@@ -599,6 +599,9 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 .on-phone strong { overflow-wrap: anywhere; }
 .send { display: flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 0 16px; border: 0; border-radius: 6px; background: var(--btn); color: var(--btn-ink); font-weight: 600; cursor: pointer; }
 .last .on-phone { flex-basis: 100%; margin-top: 4px; }
+.last .fine { flex-basis: 100%; color: var(--hero-soft); }
+/* On a phone, neither button is the next step: the line about the PC is. */
+[data-on="phone"] .fine[data-store] { display: none; }
 main > .other { padding-block: 36px; background: var(--tint); }
 .other .test { background: var(--page); }
 .other .actions .btn { justify-content: center; }
