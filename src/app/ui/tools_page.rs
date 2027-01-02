@@ -672,7 +672,7 @@ impl App {
         wrapped(
             ui,
             txt(
-                &format!("{} files saved more than once", count(groups.len())),
+                &format!("{} saved more than once", files(groups.len())),
                 18.0,
                 600.0,
                 t.accent,
@@ -1025,10 +1025,7 @@ impl App {
                     )
                 );
                 if *left > 0 {
-                    body += &format!(
-                        " {} chosen are left alone: they are not on the phone or differ from the backup.",
-                        files(*left)
-                    );
+                    body += &format!(" {}", left_alone(*left));
                 }
                 (
                     format!("Delete {} from the phone?", files(list.len())),
@@ -1075,6 +1072,18 @@ impl App {
             _ => {}
         }
     }
+}
+
+/// That `n` of the files chosen to delete from the phone stay there, and why.
+fn left_alone(n: usize) -> String {
+    let (are, they) = match n {
+        1 => ("is", "it is not on the phone or differs"),
+        _ => ("are", "they are not on the phone or differ"),
+    };
+    format!(
+        "{} chosen {are} left alone: {they} from the backup.",
+        files(n)
+    )
 }
 
 /// What the ticks on the duplicate list come to.
@@ -1239,6 +1248,12 @@ mod tests {
         let (head, rest) = news(m);
         assert_eq!(head, "Deleted 3 files from the phone, freeing 4.5 MB");
         assert!(rest.starts_with("1 file stayed") && rest.ends_with("could not be deleted."));
+    }
+
+    #[test]
+    fn one_file_left_alone_is_said_as_one() {
+        assert!(left_alone(1).starts_with("1 file chosen is left alone: it is not"));
+        assert!(left_alone(2).starts_with("2 files chosen are left alone: they are not"));
     }
 
     #[test]

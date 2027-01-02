@@ -82,8 +82,9 @@ pub fn transfer_check_answers(
     let mut said = format!("{} is backed up.", from.1);
     if !s.errors.is_empty() {
         said += &format!(
-            " {} could not be copied from it, so they will not move.",
-            files(s.errors.len())
+            " {} could not be copied from it, so {} will not move.",
+            files(s.errors.len()),
+            if s.errors.len() == 1 { "it" } else { "they" }
         );
     }
     let (pick, scoped) = transfer_scope(&s, pick, from.1);

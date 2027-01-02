@@ -1,10 +1,12 @@
 //! Plain-English sizes, counts and lists for messages shown to the user, and the words for the
 //! parts of the computer that Windows and Linux call by different names.
 
-/// 1_500_000_000 -> "1.5 GB", 350_000_000 -> "350 MB", 1_500 -> "2 KB"
+/// 1_200_000_000_000 -> "1.2 TB", 1_500_000_000 -> "1.5 GB", 350_000_000 -> "350 MB", 1_500 -> "2 KB"
 pub fn size(bytes: u64) -> String {
     if bytes <= 999_000 {
         format!("{} KB", bytes.div_ceil(1_000))
+    } else if bytes >= 999_950_000_000 {
+        format!("{:.1} TB", bytes as f64 / 1e12)
     } else if bytes >= 1_000_000_000 {
         format!("{:.1} GB", bytes as f64 / 1e9)
     } else {
@@ -174,6 +176,9 @@ mod tests {
     #[test]
     fn writes_sizes_in_kb_mb_and_gb() {
         assert_eq!(size(1_500_000_000), "1.5 GB");
+        assert_eq!(size(999_900_000_000), "999.9 GB");
+        assert_eq!(size(999_950_000_000), "1.0 TB");
+        assert_eq!(size(1_205_300_000_000), "1.2 TB");
         assert_eq!(size(350_000_000), "350 MB");
         assert_eq!(size(0), "0 KB");
         assert_eq!(size(1), "1 KB");

@@ -1577,11 +1577,10 @@ impl App {
                         ));
                         ui.label(RichText::new(full).font(semibold(14.0)));
                         if older > 0 {
-                            ui.label(format!(
-                                "Its {} older {} go with it.",
-                                count(older),
-                                if older == 1 { "version" } else { "versions" }
-                            ));
+                            ui.label(match older {
+                                1 => "Its older version goes with it.".to_string(),
+                                n => format!("Its {} older versions go with it.", count(n)),
+                            });
                         }
                         ui.label(muted(phone_backup::by_system!(
                             "You can bring it back from the Recycle Bin. If the folder is too big for it, Windows asks before deleting it for good.",
