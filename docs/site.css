@@ -730,8 +730,11 @@ footer { position: relative; background: var(--hero); }
   /* The arrow to the top would sit on the words: it shows only while you turn back up. */
   .to-top { right: 6px; bottom: 16px; }
   .to-top:not(.wanted) { display: none; }
-  .pair-up { height: 300px; }
-  .pair-up { padding-inline: 0; }
+  /* A phone to look at is small, so the next step is never far. One to practise on stays big enough to press. */
+  .stop { padding-block: 28px; }
+  .stop .handset { margin-top: 24px; font-size: 10px; }
+  .stop .handset:has(.tap) { font-size: 13px; }
+  .pair-up { height: 300px; padding-inline: 0; }
   .pair-up .handset { font-size: 7px; }
   .road [data-px] { width: 30px; height: 48px; }
   .screening { --side: 20px; padding-inline: 0; }
