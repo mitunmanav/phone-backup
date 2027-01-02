@@ -386,6 +386,7 @@ pre code { display: block; padding: 6px 16px 14px; overflow-wrap: normal; }
 
 /* One phone beside the steps, plugged into a cable that comes and goes. */
 .rigged { display: grid; grid-template-columns: minmax(0, 1fr) 420px; gap: 0 56px; }
+.follows { display: none; }
 .rigged .stop { display: grid; align-content: center; min-height: 74vh; padding-block: 0; }
 /* The last step is a whole window high, so the phone stays put until it has been read. */
 .rigged .stop:last-child { min-height: calc(100vh - 20px); }
@@ -398,8 +399,8 @@ pre code { display: block; padding: 6px 16px 14px; overflow-wrap: normal; }
   .run:not(.rigged) .handset { position: absolute; visibility: hidden; }
   .along:has(.run) { padding-bottom: 0; }
   .each { display: none; }
+  .follows { display: inline; }
 }
-@media not ((min-width: 1000px) and (min-height: 680px) and (scripting: enabled)) { .follows { display: none; } }
 .rigged .num { background: var(--tint); box-shadow: none; color: var(--ink); padding-bottom: 0; }
 .rigged .now .num { background: var(--orange); box-shadow: inset 0 -12px 0 var(--deep); color: #1A1006; padding-bottom: 12px; }
 .rig { position: sticky; top: 61px; height: calc(100vh - 61px); overflow: clip; overflow-clip-margin: 40px; }
