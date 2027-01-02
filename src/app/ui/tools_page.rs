@@ -88,10 +88,7 @@ const TOOLS: [Tool; 7] = [
         glyph: "\u{E7F4}",
         safe: "",
         input: (ICON_PHONE, "The phone's screen"),
-        output: (
-            "\u{E7F4}",
-            concat!("A window on ", phone_backup::this_pc!()),
-        ),
+        output: ("\u{E7F4}", "A window here"),
     },
 ];
 
@@ -1604,6 +1601,22 @@ mod tests {
             "{text}"
         );
         assert_eq!(contact_merge_is_off(&mut app), Some(true));
+    }
+
+    #[test]
+    fn the_words_of_a_tool_are_never_cut() {
+        let dir = tempfile::tempdir().unwrap();
+        for (i, tool) in TOOLS.iter().enumerate() {
+            let mut app = contacts_app(dir.path(), &[dir.path()]);
+            app.tab = Tab::Tools;
+            app.tool = i;
+
+            let window = Window::in_own_fonts(&mut app, NORMAL);
+
+            let words = [tool.name, tool.input.1, tool.output.1];
+            let cut = words.map(|w| window.find(w).is_none_or(|w| w.cut));
+            assert_eq!(cut, [false; 3], "{words:?}");
+        }
     }
 
     #[test]
