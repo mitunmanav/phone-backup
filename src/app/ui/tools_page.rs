@@ -4,7 +4,7 @@ use egui::pos2;
 struct Tool {
     /// What the tool's jobs and results are filed under.
     id: &'static str,
-    short: &'static str,
+    /// On its box, above its page and on the button that starts it.
     name: &'static str,
     note: &'static str,
     glyph: &'static str,
@@ -22,18 +22,16 @@ pub(crate) const TOOL_COUNT: usize = TOOLS.len();
 const TOOLS: [Tool; 7] = [
     Tool {
         id: "read",
-        short: "Read",
-        name: "Read this backup",
+        name: "Read backup",
         note: "See its messages, contacts, call history and calendar here, without a phone.",
         glyph: "\u{E736}",
         safe: "",
         input: ("\u{E8B7}", "Your backup"),
-        output: ("\u{E736}", "Read it here"),
+        output: ("\u{E736}", "On this screen"),
     },
     Tool {
         id: "dupes",
-        short: "Find copies",
-        name: "Duplicate files",
+        name: "Find copies",
         note: "Finds photos and files saved more than once in a backup, such as pictures shared in several chats.",
         glyph: "\u{E8C8}",
         safe: "Nothing is deleted until you confirm.",
@@ -42,8 +40,7 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         id: "heic",
-        short: "HEIC to JPG",
-        name: "HEIC photos to JPG",
+        name: "HEIC to JPG",
         note: phone_backup::by_system!(
             "Makes a JPG copy of each photo, with its date and location, for Windows apps that cannot open HEIC.",
             "Makes a JPG copy of each photo, with its date and location, for apps that cannot open HEIC."
@@ -55,8 +52,7 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         id: "contacts",
-        short: "Fix contacts",
-        name: "Duplicate contacts",
+        name: "Fix contacts",
         note: "Merges contacts with the same name that share a number or email into a new file.",
         glyph: "\u{E77B}",
         safe: "contacts.vcf stays as it is.",
@@ -65,8 +61,7 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         id: "phone",
-        short: "Free up space",
-        name: "Free up space on the phone",
+        name: "Free up space",
         note: "Deletes files from the phone that are safe in a backup: only those whose backup copy has exactly the same contents.",
         glyph: ICON_PHONE,
         safe: "This changes the phone. Nothing goes until you confirm.",
@@ -75,8 +70,7 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         id: "zip",
-        short: "One file",
-        name: "Save as one file",
+        name: "Save as .zip",
         note: "Puts the whole backup in one .zip file, to move it to another drive or give it to someone. Open such a file here to make it a backup again.",
         glyph: "\u{E7B8}",
         safe: "The backup itself is not changed.",
@@ -85,8 +79,7 @@ const TOOLS: [Tool; 7] = [
     },
     Tool {
         id: "scrcpy",
-        short: "See screen",
-        name: "See the phone's screen",
+        name: "See screen",
         note: concat!(
             "Shows and controls the phone from ",
             phone_backup::this_pc!(),
@@ -499,7 +492,7 @@ impl App {
             }
             match k.id {
                 "read" => {
-                    if primary(ui, t, "Open", can)
+                    if primary(ui, t, k.name, can)
                         && let Some(f) = folder.clone()
                         && !self.ask_password(&f, false)
                     {
@@ -540,9 +533,9 @@ impl App {
                         let _ = phone::start_alone(phone::explorer().arg(jpg));
                     }
                     let start = if done {
-                        quiet(ui, t, "Convert to JPG", can).clicked()
+                        quiet(ui, t, k.name, can).clicked()
                     } else {
-                        primary(ui, t, "Convert to JPG", can)
+                        primary(ui, t, k.name, can)
                     };
                     if start
                         && let Some(f) = folder.clone()
@@ -556,7 +549,7 @@ impl App {
                 }
                 "contacts" => {
                     // Right after a merge the buttons stay as today; a merged file from before
-                    // also offers Merge duplicates, quieter, as the contacts may be newer.
+                    // also offers Fix contacts, quieter, as the contacts may be newer.
                     let just_merged = matches!(
                         self.tool_result("contacts"),
                         Some(Ok(m)) if !m.starts_with("Removed")
@@ -576,10 +569,10 @@ impl App {
                             let _ = phone::start_alone(phone::explorer().arg(&data));
                         }
                         if !just_merged {
-                            merge = quiet(ui, t, "Merge duplicates", can).clicked();
+                            merge = quiet(ui, t, k.name, can).clicked();
                         }
                     } else {
-                        merge = primary(ui, t, "Merge duplicates", can);
+                        merge = primary(ui, t, k.name, can);
                     }
                     if merge
                         && let Some(f) = folder.clone()
@@ -618,7 +611,7 @@ impl App {
                 }
                 _ => match &self.scrcpy {
                     Some(exe) => {
-                        if primary(ui, t, "Open scrcpy", serial.is_some()) {
+                        if primary(ui, t, k.name, serial.is_some()) {
                             let mut c = Command::new(exe);
                             c.args(["-s", serial.as_deref().unwrap_or_default()]);
                             // One adb for both apps: two different versions stop each other's server.
@@ -666,7 +659,7 @@ impl App {
             wrapped(ui, txt(unread, 12.0, 400.0, t.error));
         }
         if groups.is_empty() {
-            wrapped(ui, txt("No duplicates found", 18.0, 600.0, t.accent));
+            wrapped(ui, txt("No copies found", 18.0, 600.0, t.accent));
             return sum;
         }
         wrapped(
@@ -791,7 +784,7 @@ impl App {
             }
             quiet(ui, t, "Find again", can).clicked()
         } else {
-            primary(ui, t, "Find duplicates", can)
+            primary(ui, t, "Find copies", can)
         };
         if start
             && let Some(f) = folder
@@ -865,7 +858,7 @@ impl App {
         );
     }
 
-    /// The "jpg" folder Convert to JPG made in the backup `folder`, if it is there. Looked for
+    /// The "jpg" folder HEIC to JPG made in the backup `folder`, if it is there. Looked for
     /// once after the tool ended, off the window's thread, not on every frame: the drive may be
     /// slow. None while it is looked for.
     fn jpg_folder(&mut self, folder: &Path) -> Option<PathBuf> {
@@ -1149,7 +1142,7 @@ fn tool_tile(ui: &mut egui::Ui, t: &Tokens, k: &Tool, on: bool, w: f32, locked: 
         ui,
         pos2(rect.center().x, rect.top() + 40.0),
         Align2::CENTER_TOP,
-        txt(k.short, 12.0, weight, t.ink),
+        txt(k.name, 12.0, weight, t.ink),
         w - 8.0,
     );
     ring(ui, &r, rect, RADIUS, t);
@@ -1575,10 +1568,10 @@ mod tests {
         }
     }
 
-    /// Whether "Merge duplicates" is off, or None when it is not drawn.
+    /// Whether "Fix contacts" is off, or None when it is not drawn.
     fn contact_merge_is_off(app: &mut crate::App) -> Option<bool> {
         let mut nodes = contact_nodes(app).into_iter();
-        nodes.find(|(l, _)| l == "Merge duplicates").map(|n| n.1)
+        nodes.find(|(l, _)| l == "Fix contacts").map(|n| n.1)
     }
 
     /// The buttons the Tools page draws for Fix contacts: each label, and whether it is off.
@@ -1631,7 +1624,7 @@ mod tests {
                 "{sealed}: {buttons:?}"
             );
             assert!(
-                buttons.iter().any(|b| b == "Merge duplicates"),
+                buttons.iter().any(|b| b == "Fix contacts"),
                 "{sealed}: {buttons:?}"
             );
 
@@ -1650,10 +1643,7 @@ mod tests {
 
         assert!(!merged_file(&mut app, dir.path()));
         let buttons = contact_buttons(&mut app);
-        assert!(
-            buttons.iter().any(|b| b == "Merge duplicates"),
-            "{buttons:?}"
-        );
+        assert!(buttons.iter().any(|b| b == "Fix contacts"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
     }
@@ -1677,10 +1667,7 @@ mod tests {
         app.on_event(ev);
         assert_eq!(app.merged_file(&without), Some(false));
         let buttons = contact_buttons(&mut app);
-        assert!(
-            buttons.iter().any(|b| b == "Merge duplicates"),
-            "{buttons:?}"
-        );
+        assert!(buttons.iter().any(|b| b == "Fix contacts"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
 
         app.choose(Some(with.clone()));
@@ -1762,10 +1749,7 @@ mod tests {
         assert!(!merged_file(&mut app, folder));
 
         let buttons = contact_buttons(&mut app);
-        assert!(
-            buttons.iter().any(|b| b == "Merge duplicates"),
-            "{buttons:?}"
-        );
+        assert!(buttons.iter().any(|b| b == "Fix contacts"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
     }
@@ -1794,10 +1778,7 @@ mod tests {
         );
         assert!(!merged_file(&mut app, folder));
         let buttons = contact_buttons(&mut app);
-        assert!(
-            buttons.iter().any(|b| b == "Merge duplicates"),
-            "{buttons:?}"
-        );
+        assert!(buttons.iter().any(|b| b == "Fix contacts"), "{buttons:?}");
         assert!(!buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
     }
 
@@ -1811,7 +1792,7 @@ mod tests {
         assert!(
             contact_buttons(&mut app)
                 .iter()
-                .any(|b| b == "Merge duplicates")
+                .any(|b| b == "Fix contacts")
         );
 
         let f = folder.to_path_buf();
@@ -1829,9 +1810,6 @@ mod tests {
         let buttons = contact_buttons(&mut app);
         assert!(buttons.iter().any(|b| b == "Undo"), "{buttons:?}");
         assert!(buttons.iter().any(|b| b == "Open folder"), "{buttons:?}");
-        assert!(
-            !buttons.iter().any(|b| b == "Merge duplicates"),
-            "{buttons:?}"
-        );
+        assert!(!buttons.iter().any(|b| b == "Fix contacts"), "{buttons:?}");
     }
 }

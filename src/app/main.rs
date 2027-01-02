@@ -775,7 +775,7 @@ struct App {
     tool_status: String,
     /// What the last tool said, and in which panel.
     tool_msg: Option<(&'static str, Result<String, String>)>,
-    /// The backup whose "jpg" folder was looked for after Convert to JPG ended, and whether it
+    /// The backup whose "jpg" folder was looked for after HEIC to JPG ended, and whether it
     /// is there (None while it is looked for): looked for once, off the window's thread.
     jpg_seen: Option<(PathBuf, Option<bool>)>,
     /// The backup whose merged contacts file was looked for, and whether it is there (None
