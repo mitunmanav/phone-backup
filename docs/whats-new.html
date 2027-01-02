@@ -6,13 +6,13 @@
 <link rel="icon" href="favicon.ico" sizes="any">
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <title>What's new in Phone Backup: version history</title>
-<meta name="description" content="What changed in each version of Phone Backup, newest first. Version 2.1.2 makes the Backup page say what will be saved and adds a setting to keep the helper app on the phone.">
+<meta name="description" content="What changed in each version of Phone Backup, newest first. Version 2.2.0 backs up a phone by itself when you plug it in, and tests that a backup can be restored.">
 <link rel="canonical" href="https://phonebackup.oddlybuilt.in/whats-new">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <meta property="og:type" content="website">
 <meta property="og:site_name" content="Phone Backup">
 <meta property="og:title" content="What's new in Phone Backup: version history">
-<meta property="og:description" content="What changed in each version of Phone Backup, newest first. Version 2.1.2 makes the Backup page say what will be saved and adds a setting to keep the helper app on the phone.">
+<meta property="og:description" content="What changed in each version of Phone Backup, newest first. Version 2.2.0 backs up a phone by itself when you plug it in, and tests that a backup can be restored.">
 <meta property="og:url" content="https://phonebackup.oddlybuilt.in/whats-new">
 <meta property="og:image" content="https://phonebackup.oddlybuilt.in/share.png">
 <meta property="og:image:width" content="1200">
@@ -58,51 +58,64 @@
     </div>
   </div>
 
-  <section id="v2-1-2" data-say="Four tiles where there was one. I needed the exercise.">
+  <!-- The day goes into the stamp when 2.2.0 is released. -->
+  <section id="v2-2-0" data-say="Plug in the phone and I start on my own. I am growing up.">
     <div class="wrap fresh">
       <div class="fresh-top">
-        <p class="stamp">Newest, 21 December 2026</p>
-        <h2>Version 2.1.2</h2>
-        <p class="lead">You see what will be saved before you start, and what the app is doing while you wait.</p>
+        <p class="stamp">Newest</p>
+        <h2>Version 2.2.0</h2>
+        <p class="lead">Your phone can back itself up, and you can test that a backup works before you need it.</p>
       </div>
-      <picture class="shot tiles">
-        <source srcset="pictures/hero-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
-        <img src="pictures/hero-light.webp" width="1920" height="737" alt="The Back up page. Contacts, Call history, Messages and Calendar each have their own tile.">
-      </picture>
       <ul class="goods">
-          <li><strong>Pick exactly what to save</strong><span>Contacts, calls, messages and calendar are now four tiles, not one.</span></li>
-          <li><strong>Less waiting in the dark</strong><span>The app counts the files as it checks them. Your personal data is saved first.</span></li>
-          <li><strong>The helper can stay</strong><span>A new setting keeps the helper app on your phone between backups. It is off by default.</span></li>
-          <li><strong>Hello, Linux</strong><span>The first version for Linux is here, as a test version. <a href="download#linux">Get it for Linux</a></span></li>
+          <li><strong>It starts by itself</strong><span>Plug in the phone and it backs up, once a day, while the app is open. You choose which phones.</span></li>
+          <li><strong>Test your backup</strong><span>A practice restore on the PC, so you know it works. No phone needed.</span></li>
+          <li><strong>No surprises</strong><span>See the size and the time before a backup, and every kind in a table before a restore.</span></li>
+          <li><strong>Faces come back too</strong><span>Contact photos, groups and calendar reminders are saved and restored.</span></li>
       </ul>
       <details class="every">
-          <summary><h3>All 7 changes in 2.1.2</h3></summary>
+          <summary><h3>All 23 changes in 2.2.0</h3></summary>
           <div class="qa">
         <div>
-          <h4>Pick exactly what to back up</h4>
+          <h4>New</h4>
           <ul class="ticks">
-            <li><strong>Contacts, Call history, Messages and Calendar are four tiles.</strong> Before, the Contacts tile also saved calls, texts, picture messages and calendar. Pick only the kinds you want; a kind you leave out keeps its last copy in the backup.</li>
-            <li><strong>The bottom bar says what will happen</strong>, with the size and the kinds of personal data, for example "About 12.4 GB and contacts." With nothing picked, Back up now is off and the bar says why.</li>
+            <li><strong>A phone can back itself up when you plug it in.</strong> Tick the box on Back up, for each phone you want. It runs once a day, while the app is open, with USB debugging on. It uses the folder and the choices of the last backup. If it does not start, the page says why.</li>
+            <li><strong>Test</strong> on a backup does a practice restore on the PC. It reads some of your files and your personal data back, and checks each one. No phone is needed, and nothing on a phone changes.</li>
+            <li><strong>You see the size, the time and the room left before you start.</strong> The app learns how fast each of your phones is.</li>
+            <li><strong>A restore shows a table first.</strong> For each kind: what the backup holds, what the phone already has and what will be added. Leave out any kind you like.</li>
+            <li><strong>Contact photos and groups come back with a restore.</strong> So do the reminders of calendar events. Photos are saved small. Back up once more to get them into your backup.</li>
           </ul>
         </div>
         <div>
-          <h4>Less waiting</h4>
+          <h4>Faster</h4>
           <ul class="ticks">
-            <li><strong>Getting ready shows counts</strong> of the files it checks and reads, instead of a long "Starting…".</li>
-            <li><strong>Personal data is saved first</strong>, so contacts, calls, messages and calendar are safe even if the file part stalls or the phone locks.</li>
-            <li><strong>The Backup page warns when your phone may lock</strong> during a backup, in File transfer mode or when it is not charging.</li>
+            <li>Folders with only a few files are copied together, in a backup and in a restore.</li>
+            <li>The pictures in the file picker show up much sooner.</li>
+            <li>Picture messages, long lists of texts and the list of apps are read faster.</li>
+            <li>Stop in a restore acts at once, even with big videos.</li>
+            <li>A backup of only your contacts no longer looks at your files first.</li>
+            <li>The package for Fedora is smaller.</li>
           </ul>
         </div>
         <div>
-          <h4>New setting</h4>
+          <h4>Clearer when something is in the way</h4>
           <ul class="ticks">
-            <li><strong>Keep the helper app on the phone between backups.</strong> Off by default: the helper is installed for each backup and removed after. Turned on, it stays, and the next backup installs it only when this version of Phone Backup carries a newer helper. Restore and phone to phone still install it fresh and remove it after.</li>
+            <li>The app says when a locked phone or Samsung's Auto Blocker keeps the cable from working, and which switch to turn.</li>
+            <li>It says why Android may warn about the helper app, and what to tap.</li>
+            <li>It says when Get adb cannot download, and how to add the tool by hand.</li>
+            <li>It says when the cable or the port is slow, and when the drive for your backups may fail.</li>
+            <li>A button opens the phone's display settings when the phone may lock too soon.</li>
+            <li>You can choose folders while their sizes are still being read, and untick them all at once.</li>
           </ul>
         </div>
         <div>
-          <h4>First version for Linux</h4>
+          <h4>Fixed</h4>
           <ul class="ticks">
-            <li><strong>Phone Backup runs on Linux, as a <span class="test">Test version</span>.</strong> There is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the <a href="download#linux">download page</a>. It passes the automatic tests, but has not yet been tried on many real computers and phones. <a href="faq#test-version">What test version means</a></li>
+            <li><strong>Newer Android phones accept the helper as the messages app</strong>, so your texts can go back.</li>
+            <li>Backups made with 2.0 and every version since still open, check and restore. We test this with real ones.</li>
+            <li>Files from an SD card go back under their real names.</li>
+            <li>The app checks that it is still the same phone after a pause.</li>
+            <li>On Android 6, no files are left out when a folder's name changes from small to capital letters.</li>
+            <li>Many smaller problems found in a full review of the app are fixed.</li>
           </ul>
         </div>
           </div>
@@ -115,6 +128,55 @@
       <h2>Earlier versions</h2>
       <p>Press a box to open it.</p>
       <div class="parcels">
+      <details class="parcel" id="v2-1-2" data-say="Four tiles where there was one. I needed the exercise.">
+        <summary><span class="tag">2.1.2</span><h3>See what will be saved</h3><span class="when">21 December 2026</span></summary>
+        <div class="inside">
+        <picture class="shot tiles">
+            <source srcset="pictures/tiles-small-dark.webp" media="(prefers-color-scheme: dark) and (max-width: 640px)" width="683" height="486" data-dark>
+            <source srcset="pictures/tiles-small-light.webp" media="(max-width: 640px)" width="683" height="486">
+          <source srcset="pictures/hero-dark.webp" media="(prefers-color-scheme: dark)" data-dark>
+          <img loading="lazy" src="pictures/hero-light.webp" width="1920" height="737" alt="The Back up page. Contacts, Call history, Messages and Calendar each have their own tile.">
+        </picture>
+        <ul class="goods">
+          <li><strong>Pick exactly what to save</strong><span>Contacts, calls, messages and calendar are now four tiles, not one.</span></li>
+          <li><strong>Less waiting in the dark</strong><span>The app counts the files as it checks them. Your personal data is saved first.</span></li>
+          <li><strong>The helper can stay</strong><span>A new setting keeps the helper app on your phone between backups. It is off by default.</span></li>
+          <li><strong>Hello, Linux</strong><span>The first version for Linux is here, as a test version. <a href="download#linux">Get it for Linux</a></span></li>
+        </ul>
+        <details class="every">
+            <summary><h3>All 7 changes in 2.1.2</h3></summary>
+            <div class="qa">
+          <div>
+            <h4>Pick exactly what to back up</h4>
+            <ul class="ticks">
+              <li><strong>Contacts, Call history, Messages and Calendar are four tiles.</strong> Before, the Contacts tile also saved calls, texts, picture messages and calendar. Pick only the kinds you want; a kind you leave out keeps its last copy in the backup.</li>
+              <li><strong>The bottom bar says what will happen</strong>, with the size and the kinds of personal data, for example "About 12.4 GB and contacts." With nothing picked, Back up now is off and the bar says why.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>Less waiting</h4>
+            <ul class="ticks">
+              <li><strong>Getting ready shows counts</strong> of the files it checks and reads, instead of a long "Starting…".</li>
+              <li><strong>Personal data is saved first</strong>, so contacts, calls, messages and calendar are safe even if the file part stalls or the phone locks.</li>
+              <li><strong>The Backup page warns when your phone may lock</strong> during a backup, in File transfer mode or when it is not charging.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>New setting</h4>
+            <ul class="ticks">
+              <li><strong>Keep the helper app on the phone between backups.</strong> Off by default: the helper is installed for each backup and removed after. Turned on, it stays, and the next backup installs it only when this version of Phone Backup carries a newer helper. Restore and phone to phone still install it fresh and remove it after.</li>
+            </ul>
+          </div>
+          <div>
+            <h4>First version for Linux</h4>
+            <ul class="ticks">
+              <li><strong>Phone Backup runs on Linux, as a <span class="test">Test version</span>.</strong> There is a package for Ubuntu, Debian and Linux Mint, and one for Fedora, on the <a href="download#linux">download page</a>. It passes the automatic tests, but has not yet been tried on many real computers and phones. <a href="faq#test-version">What test version means</a></li>
+            </ul>
+          </div>
+            </div>
+          </details>
+        </div>
+      </details>
       <details class="parcel" id="v2-1-1" data-say="Small files, eight times faster. My feet hurt.">
         <summary><span class="tag">2.1.1</span><h3>Much faster with small files</h3><span class="when">19 December 2026</span></summary>
         <div class="inside">

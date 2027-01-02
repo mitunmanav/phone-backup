@@ -467,7 +467,9 @@ details .btn { margin-block: 4px; }
 .fresh h2 { font-size: clamp(2.2rem, 4.4vw, 3.6rem); letter-spacing: -.035em; }
 .fresh .lead { margin-top: 14px; }
 .stamp { width: fit-content; margin-bottom: 18px; padding: 5px 12px 10px; background: var(--orange); box-shadow: inset 0 -5px 0 var(--deep); color: #1A1006; font-size: .95rem; font-weight: 600; }
-.fresh .shot { margin: 0; }
+:is(.fresh, .inside) .shot { margin: 0; }
+.shot + .goods { margin-top: 28px; }
+.fresh .shot + .goods { margin-top: 0; }
 /* Only the tiles, out of the picture of the whole window. */
 .tiles img { width: 112%; max-width: none; margin-left: -12%; aspect-ratio: 1920 / 272; object-fit: cover; object-position: 50% 94.6%; }
 .goods { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr)); gap: 28px 40px; margin: 0; padding: 0; list-style: none; }
@@ -494,7 +496,7 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 .inside .every { margin-top: 28px; border: 0; border-top: 1px solid var(--line); }
 @media (min-width: 900px) { .parcel:nth-child(4n+2) { margin-inline: 3% 1%; } .parcel:nth-child(4n+3) { margin-inline: 1% 4%; } .parcel:nth-child(4n+4) { margin-inline: 2.5% 2%; } }
 @media (max-width: 640px) {
-  .tiles img { width: 188%; margin-left: -88%; }
+  .tiles img { width: 100%; margin-left: 0; aspect-ratio: 683 / 486; }
   .parcel > summary { display: grid; grid-template-columns: auto 1fr auto; }
   .parcel > summary h3 { grid-column: 1 / -1; grid-row: 2; }
   .inside { padding-inline: 18px; }
