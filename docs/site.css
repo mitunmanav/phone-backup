@@ -234,6 +234,8 @@ table + .fine { margin-top: 18px; max-width: 90ch; }
 .sheets .tall .wrap { grid-template-columns: 1.1fr 1fr; }
 .sheets .tall .shot { width: 100%; max-width: 620px; justify-self: end; }
 .sheets .tall .shot img { max-height: 74vh; object-fit: cover; object-position: top; }
+/* A phone held sideways is too low for that: there the whole picture shows. */
+@media (max-height: 500px) { .sheets .tall .shot img { max-height: none; } }
 @media (min-width: 1000px) and (min-height: 700px) {
   .sheets .wide .shot { width: min(100%, calc((100vh - 440px) * 2.3)); }
   .sheets > section { position: sticky; top: 0; min-height: 100vh; padding-block: 48px; border-radius: 28px 28px 0 0; box-shadow: 0 -1px 0 var(--line); }
