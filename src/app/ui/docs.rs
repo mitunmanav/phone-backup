@@ -1,4 +1,4 @@
-use super::device::{BRANDS, checking_adb};
+use super::device::{BRANDS, GET_ADB, checking_adb};
 use crate::*;
 
 impl App {
@@ -318,7 +318,11 @@ impl App {
                     if let Some(words) = self.adb_trouble() {
                         ui.add(egui::Label::new(words).wrap());
                     }
-                    self.adb_missing(ui, t);
+                    self.adb_missing(ui);
+                    if !self.adb_working && !self.adb_agreed {
+                        ui.add(egui::Label::new(muted(AGREE_FIRST)).wrap());
+                    }
+                    self.adb_failed(ui, t);
                     if !self.adb_working {
                         self.check_adb_button(ui, t);
                     }
@@ -363,9 +367,21 @@ impl App {
                 self.tab_at = Instant::now();
             }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                // Without adb most of what people expect is missing, so getting it is the main
+                // button here, and leaving it for later the small one.
+                if step == 1 && !self.adb_ok() && !self.adb_working {
+                    if primary(ui, t, GET_ADB, self.can_get_adb()) {
+                        self.get_adb();
+                    }
+                    ui.add_space(8.0);
+                    if link(ui, t, "Set up adb later") {
+                        self.intro = Some(step + 1);
+                        self.tab_at = Instant::now();
+                    }
+                    return;
+                }
                 let label = match step {
                     0 => "Get started",
-                    1 if !self.adb_ok() => "Set up adb later",
                     LAST => "Start using Phone Backup",
                     _ => "Next",
                 };
@@ -383,6 +399,8 @@ impl App {
     }
 }
 
+const AGREE_FIRST: &str = "Tick the box, then press Get adb. Later works too: it is in Settings.";
+
 /// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
 /// home folder that uninstalling does not touch: the window's settings (eframe names their
 /// folder after the app id), adb and scrcpy (`disk::tools_dir`) and the notes on what a job
@@ -394,6 +412,59 @@ const REMOVING_YOUR_DATA: &str = phone_backup::by_system!(
 
 #[cfg(test)]
 mod tests {
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
+    use crate::*;
+
+    fn without_adb() -> App {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.adb = phone::AdbState::Missing;
+        app
+    }
+
+    #[test]
+    fn the_intro_makes_getting_adb_the_main_button_and_later_a_small_one() {
+        let mut app = without_adb();
+        for size in [NORMAL, SMALLEST] {
+            let mut window = Window::intro(&mut app, 1, size);
+            let t = tokens(app.ctx.global_style().visuals.dark_mode);
+
+            assert!(window.control(super::GET_ADB).is_some_and(|b| b.off));
+            assert!(window.find("Tick the box").is_some());
+            let later = window.find("Set up adb later").unwrap();
+            assert_eq!(later.color, t.accent, "words alone, not a filled button");
+
+            app.adb_agreed = true;
+            window.settle(&mut app);
+            assert!(window.control(super::GET_ADB).is_some_and(|b| !b.off));
+            app.adb_agreed = false;
+        }
+    }
+
+    #[test]
+    fn get_adb_in_settings_brings_its_box_into_sight() {
+        for size in [NORMAL, SMALLEST] {
+            let mut app = without_adb();
+            app.tab = Tab::Backup;
+            app.phones = Some(Vec::new());
+            let mut window = Window::of(&mut app, size);
+            for _ in 0..10 {
+                if window.sees("Get adb in Settings") {
+                    break;
+                }
+                window.scroll(&mut app, 60.0);
+            }
+
+            window.press(&mut app, "Get adb in Settings");
+
+            assert!(app.tab == Tab::Settings);
+            assert!(window.sees("Phone connection tool (adb)"), "{size:?}");
+            assert!(window.sees(super::GET_ADB), "{size:?}");
+        }
+    }
+
     #[cfg(target_os = "linux")]
     #[test]
     fn removing_your_data_names_every_folder_the_app_leaves_on_linux() {

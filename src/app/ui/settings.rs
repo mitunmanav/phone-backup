@@ -252,7 +252,7 @@ impl App {
         });
         ui.add_space(6.0);
 
-        plate_frame(t).show(ui, |ui| {
+        let adb = plate_frame(t).show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.label(txt("Phone connection tool (adb)", 13.0, 600.0, t.ink));
             if self.adb_ok() && self.adb_checking {
@@ -270,11 +270,16 @@ impl App {
             }
             ui.add_space(8.0);
             if !self.adb_ok() {
-                self.adb_missing(ui, t);
+                self.adb_missing(ui);
+                self.get_adb_button(ui, t);
+                self.adb_failed(ui, t);
                 ui.add_space(4.0);
             }
             self.phone_actions(ui, t);
         });
+        if std::mem::take(&mut self.to_adb) {
+            adb.response.scroll_to_me(Some(Align::Center));
+        }
     }
 
     /// The app itself, then where to get help.

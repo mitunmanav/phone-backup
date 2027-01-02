@@ -40,12 +40,22 @@ pub(crate) struct Window {
 }
 
 impl Window {
-    /// Draws `app` in a window of `size` until its measured sizes have settled.
+    /// The page `app` is on, in a window of `size`, once its measured sizes have settled.
     pub(crate) fn of(app: &mut App, size: egui::Vec2) -> Window {
+        app.intro = None;
+        Window::opened(app, size)
+    }
+
+    /// Step `step` of the intro, as [`Window::of`] shows a page.
+    pub(crate) fn intro(app: &mut App, step: usize, size: egui::Vec2) -> Window {
+        app.intro = Some(step);
+        Window::opened(app, size)
+    }
+
+    fn opened(app: &mut App, size: egui::Vec2) -> Window {
         let ctx = app.ctx.clone();
         crate::ui::test_fonts(&ctx);
         ctx.enable_accesskit();
-        app.intro = None;
         app.motion = false;
         let mut window = Window {
             size,

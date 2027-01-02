@@ -1379,6 +1379,7 @@ impl App {
         ui.horizontal_wrapped(|ui| {
             if !self.adb_ok() && quiet(ui, t, "Get adb in Settings", true).clicked() {
                 self.go(Tab::Settings);
+                self.to_adb = self.tab == Tab::Settings;
             }
             if quiet(ui, t, "How to turn on USB debugging", true).clicked() {
                 self.help_from = self.tab;

@@ -42,6 +42,8 @@ pub(crate) const BRANDS: [(&str, &[&str]); 5] = [
 /// After "Check again" with no usable adb in the folders looked in.
 pub(crate) const NOT_FOUND_YET: &str = "adb is not there yet. Copy the whole platform-tools folder, not only the adb program: adb needs the files beside it.";
 
+pub(crate) const GET_ADB: &str = phone_backup::by_system!("Get adb (8 MB)", "Get adb (10 MB)");
+
 /// Says a check of adb is under way, in place of "Check again".
 pub(crate) const CHECKING_ADB: &str = "Checking adb…";
 
@@ -111,7 +113,7 @@ impl App {
     }
 
     /// "Get adb": downloads it off the window's thread. The look then answers about adb.
-    fn get_adb(&mut self) {
+    pub(crate) fn get_adb(&mut self) {
         self.get_adb_with(phone::get_adb);
     }
 
@@ -332,7 +334,7 @@ impl App {
 
     /// USB debugging only helps once adb is on this computer. Google's terms come before its
     /// download, and the manual route stays for when the download does not work.
-    pub(crate) fn adb_missing(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+    pub(crate) fn adb_missing(&mut self, ui: &mut egui::Ui) {
         if self.adb_working {
             ui.horizontal(|ui| {
                 ui.add(egui::Spinner::new().size(16.0));
@@ -347,21 +349,34 @@ impl App {
                 "https://developer.android.com/studio/terms",
             );
         });
-        let get = ui
-            .add_enabled(
-                self.adb_agreed && !self.adb_checking,
-                egui::Button::new(phone_backup::by_system!(
-                    "Get adb (8 MB)",
-                    "Get adb (10 MB)"
-                )),
-            )
-            .on_disabled_hover_text(if self.adb_checking {
-                CHECKING_ADB
-            } else {
-                "Agree to Google's terms first"
-            });
-        if get.clicked() {
+    }
+
+    /// The button that gets adb, once Google's terms are agreed to.
+    pub(crate) fn get_adb_button(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        if self.adb_working {
+            return;
+        }
+        let why = if self.adb_checking {
+            CHECKING_ADB
+        } else {
+            "Agree to Google's terms first"
+        };
+        if quiet(ui, t, GET_ADB, self.can_get_adb())
+            .on_disabled_hover_text(why)
+            .clicked()
+        {
             self.get_adb();
+        }
+    }
+
+    pub(crate) fn can_get_adb(&self) -> bool {
+        self.adb_agreed && !self.adb_checking && !self.adb_working
+    }
+
+    /// Why getting adb failed, and how to add it by hand.
+    pub(crate) fn adb_failed(&mut self, ui: &mut egui::Ui, t: &Tokens) {
+        if self.adb_working {
+            return;
         }
         if let Some(e) = &self.adb_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());

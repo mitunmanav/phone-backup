@@ -749,6 +749,8 @@ struct App {
     tidy_msg: Option<Result<String, String>>,
     /// A job just ended: its page scrolls up once, to the result.
     to_result: bool,
+    /// "Get adb in Settings" was pressed: Settings scrolls once to the box about adb.
+    to_adb: bool,
     tool_tx: mpsc::Sender<tools::Done>,
     tool_rx: mpsc::Receiver<tools::Done>,
     /// The Tools panel whose job is running, and what it says.
@@ -1203,6 +1205,7 @@ impl App {
             ask: None,
             tidy_msg: None,
             to_result: false,
+            to_adb: false,
             tool_tx,
             tool_rx,
             tool: 0,
