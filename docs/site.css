@@ -729,6 +729,8 @@ footer { position: relative; background: var(--hero); }
   .pal { position: absolute; left: auto; top: auto; right: 12px; bottom: 0; }
   .pal-body { cursor: pointer; touch-action: auto; }
   .legal .pal { right: 0; }
+  /* He can stand in a part of any colour; what he says always reads the same. */
+  :is(#main, footer) .pal .bubble p { max-width: none; margin: 0; color: var(--ink); font-size: .95rem; line-height: 1.4; }
   .crate { position: absolute; }
   /* The arrow to the top would sit on the words: it shows only while you turn back up. */
   .to-top { right: 6px; bottom: 16px; }
