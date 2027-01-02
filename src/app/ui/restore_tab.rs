@@ -657,6 +657,8 @@ impl App {
         let tx = right.left() + 36.0;
         // Leaves room for the percent or outcome at the right edge, when there is one.
         let max = right.width() - if phase == Phase::Idle { 36.0 } else { 136.0 };
+        // Without a phone its note says what to do, which needs the whole line.
+        let note_max = if connected { max } else { right.width() - 36.0 };
         let (name, note) = self.restore_phone_words();
         let at = |dy: f32| egui::pos2(tx, area.top() + dy);
         put(
@@ -671,11 +673,11 @@ impl App {
             at(25.0),
             Align2::LEFT_TOP,
             txt(&note, 12.0, 400.0, t.muted),
-            max,
+            note_max,
         );
         let words = (
             egui::pos2(right.right(), area.top() + 2.0),
-            Some(egui::pos2(right.right(), area.top() + 25.0)),
+            connected.then(|| egui::pos2(right.right(), area.top() + 25.0)),
             Align2::RIGHT_TOP,
         );
         self.mid_words(ui, t, words, 18.0, phase, "Restored", !connected);
@@ -3689,6 +3691,20 @@ mod tests {
             .find("Saves contacts, calls")
             .expect("the hint shows");
         assert!(window.whole(hint.at), "{:?}", hint.at);
+    }
+
+    #[test]
+    fn with_the_phone_unplugged_its_note_has_the_line_to_itself() {
+        let mut app = ready_to_restore();
+        app.job = Job::Restore;
+        app.restore_msg = Some(Err("You stopped the restore.".into()));
+        app.phones = Some(Vec::new());
+
+        let window = Window::in_own_fonts(&mut app, NORMAL);
+
+        let note = window.find("Plug it in with USB debugging on").unwrap();
+        assert!(!note.cut);
+        assert!(window.find("Phone unplugged").is_none());
     }
 
     #[test]

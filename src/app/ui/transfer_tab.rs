@@ -168,7 +168,7 @@ impl App {
                 self.stopped_at.map_or("Transfer stopped".into(), |f| {
                     format!("Stopped at {:.0}%", (f * 100.0).floor())
                 }),
-                match (self.stopped_note(&to_name), ready) {
+                match (self.stopped_note(to_or(&to_name)), ready) {
                     (left, true) => left,
                     (left, false) => format!("{left} Connect two phones to try again."),
                 },
@@ -439,6 +439,15 @@ impl App {
         ] {
             ui.add(egui::Label::new(txt(fact, 12.0, 400.0, t.muted)).wrap());
         }
+    }
+}
+
+/// The second phone's name, or what it is while none is known.
+fn to_or(name: &str) -> &str {
+    if name.is_empty() {
+        "the second phone"
+    } else {
+        name
     }
 }
 

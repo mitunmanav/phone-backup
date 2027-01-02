@@ -1075,20 +1075,29 @@ impl App {
         ui.add_space(8.0);
         self.battery_warnings(ui, t);
         if let Some(w) = &lock_warning {
-            ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(w.words.as_deref().unwrap_or_default()).color(t.warning),
-                    )
-                    .wrap(),
-                );
-                if self.settings_target(w).is_some()
-                    && quiet(ui, t, OPEN_DISPLAY_SETTINGS, !self.settings_press.running).clicked()
-                    && self.fixture == Fixture::Real
-                {
-                    self.open_settings_on(w, phone::open_display_settings);
-                }
-            });
+            let words = RichText::new(w.words.as_deref().unwrap_or_default()).color(t.warning);
+            let words = egui::Label::new(words).wrap();
+            let target = self.settings_target(w).is_some();
+            let button = |ui: &mut egui::Ui| {
+                quiet(ui, t, OPEN_DISPLAY_SETTINGS, !self.settings_press.running).clicked()
+            };
+            let pressed = if target && width >= 560.0 {
+                // Beside the words, which wrap in what is left.
+                let line = vec2(width, HIT);
+                let row = Layout::right_to_left(Align::Center);
+                ui.allocate_ui_with_layout(line, row, |ui| {
+                    let pressed = button(ui);
+                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| ui.add(words));
+                    pressed
+                })
+                .inner
+            } else {
+                ui.add(words);
+                target && button(ui)
+            };
+            if pressed && self.fixture == Fixture::Real {
+                self.open_settings_on(w, phone::open_display_settings);
+            }
             if let Some(said) = self.settings_said(w) {
                 ui.add(egui::Label::new(RichText::new(said).color(t.warning)).wrap());
             }
@@ -5140,6 +5149,13 @@ mod tests {
 
         assert!(text.contains(phone::MAY_LOCK), "{text}");
         assert!(text.contains(OPEN_DISPLAY_SETTINGS), "{text}");
+
+        // In a wide window it stands beside the words, not under them.
+        app.tab = Tab::Backup;
+        let window = Window::in_own_fonts(&mut app, NORMAL);
+        let words = window.find(&phone::MAY_LOCK[..12]).unwrap().at;
+        let button = window.control(OPEN_DISPLAY_SETTINGS).unwrap().at;
+        assert!(words.right() <= button.left() && words.top() < button.bottom());
 
         // Paused, nobody would notice another phone in its place.
         app.paused_at = Some(Instant::now());
