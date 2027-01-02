@@ -176,7 +176,9 @@ impl App {
                             for (i, (name, ..)) in KEEP.iter().enumerate() {
                                 ui.selectable_value(&mut self.keep, i, *name);
                             }
-                        });
+                        })
+                        .response
+                        .accessible_name("Older versions to keep");
                     ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
                         ui.label(txt("Older versions to keep", 13.0, 600.0, t.ink));
                     });

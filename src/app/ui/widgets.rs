@@ -70,8 +70,29 @@ pub(crate) fn own_scroll(
                 egui::Frame::new()
                     .inner_margin(egui::Margin::symmetric(10, 0))
                     .show(ui, add);
+                follow_focus(ui);
             });
     });
+}
+
+/// Scrolls the list or page `ui` is in to what Tab just moved to: egui leaves it out of sight.
+/// Called after all of it was drawn.
+pub(crate) fn follow_focus(ui: &egui::Ui) {
+    let Some(id) = ui.memory(|m| m.focused()) else {
+        return;
+    };
+    // What a press gave the focus to is under the pointer, and must stay there.
+    if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) {
+        return;
+    }
+    if let Some(r) = ui.ctx().read_response(id)
+        && r.gained_focus()
+        && r.layer_id == ui.layer_id()
+        // Shown whole, it is in sight here or beside this page.
+        && r.interact_rect != r.rect
+    {
+        ui.scroll_to_rect(r.rect.expand(8.0), None);
+    }
 }
 
 /// Cuts the middle out of a long name, so both of its ends still show.
@@ -971,7 +992,10 @@ fn dialog_layout<T>(
     egui::ScrollArea::vertical()
         .max_height((room.height() - 160.0).max(0.0))
         .auto_shrink([false, true])
-        .show(ui, body);
+        .show(ui, |ui| {
+            body(ui);
+            follow_focus(ui);
+        });
     ui.add_space(12.0);
     ui.with_layout(Layout::right_to_left(Align::Min), actions)
         .inner

@@ -191,6 +191,7 @@ impl App {
                             }
                         })
                         .inner;
+                    follow_focus(ui);
                     cmd
                 })
                 .inner
@@ -694,6 +695,37 @@ mod tests {
             window.rest_on(&mut app, "Restore");
 
             assert!(window.sees(WAIT_FOR_JOB));
+        }
+    }
+
+    #[test]
+    fn tab_never_leaves_the_keyboards_place_out_of_sight() {
+        for tab in [Tab::Settings, Tab::Backup, Tab::Restore, Tab::Help] {
+            let mut app = App::with(
+                egui::Context::default(),
+                crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+            );
+            app.tab = tab;
+            let mut window = Window::of(&mut app, SMALLEST);
+            let mut met = HashSet::new();
+            // Round the page once: until something has the focus a second time.
+            loop {
+                window.tab(&mut app);
+                let Some(now) = window.focused() else {
+                    continue;
+                };
+                assert!(
+                    window.whole(now.at),
+                    "{} is out of sight: {:?}",
+                    now.label,
+                    now.at
+                );
+                if !met.insert((now.label.clone(), now.at.left() as i32)) {
+                    break;
+                }
+            }
+            let has = |name: &str| met.iter().any(|(label, _)| label == name);
+            assert!(tab != Tab::Settings || has("Check for updates"));
         }
     }
 

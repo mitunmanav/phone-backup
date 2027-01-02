@@ -32,6 +32,7 @@ pub(crate) struct Heard {
     pub(crate) role: Role,
     /// Said as soon as it comes up.
     pub(crate) read_out: bool,
+    pub(crate) focused: bool,
     pub(crate) off: bool,
     pub(crate) at: Rect,
 }
@@ -96,7 +97,11 @@ impl Window {
             self.add_words(&clipped.shape, clipped.clip_rect);
         }
         if let Some(update) = out.platform_output.accesskit_update {
-            self.heard = update.nodes.iter().filter_map(|(_, n)| heard(n)).collect();
+            self.heard = update
+                .nodes
+                .iter()
+                .filter_map(|(id, n)| heard(n, *id == update.focus))
+                .collect();
         }
     }
 
@@ -178,6 +183,32 @@ impl Window {
         self.settle(app);
     }
 
+    /// Presses Tab, which moves the keyboard's place on.
+    pub(crate) fn tab(&mut self, app: &mut App) {
+        let key = |pressed| egui::Event::Key {
+            key: egui::Key::Tab,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.frame(app, vec![key(true)]);
+        self.frame(app, vec![key(false)]);
+        self.settle(app);
+    }
+
+    /// What the keyboard acts on, if anything.
+    pub(crate) fn focused(&self) -> Option<&Heard> {
+        self.heard
+            .iter()
+            .find(|h| h.focused && h.role != Role::Window)
+    }
+
+    /// Whether all of `at` is inside the window.
+    pub(crate) fn whole(&self, at: Rect) -> bool {
+        Rect::from_min_size(egui::Pos2::ZERO, self.size).contains_rect(at)
+    }
+
     /// Rests the pointer on what is named `label` until its hint would show.
     pub(crate) fn rest_on(&mut self, app: &mut App, label: &str) {
         let at = self.middle_of(label);
@@ -208,13 +239,14 @@ impl Window {
     }
 }
 
-fn heard(n: &egui::accesskit::Node) -> Option<Heard> {
+fn heard(n: &egui::accesskit::Node, focused: bool) -> Option<Heard> {
     let b = n.bounds()?;
     let at = |x: f64, y: f64| egui::pos2(x as f32, y as f32);
     Some(Heard {
         label: n.label().unwrap_or_default().to_string(),
         value: n.value().unwrap_or_default().to_string(),
         role: n.role(),
+        focused,
         read_out: n.live() == Some(egui::accesskit::Live::Polite),
         off: n.is_disabled(),
         at: Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)),
