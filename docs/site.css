@@ -29,10 +29,8 @@
 /* --- Basics --- */
 * { box-sizing: border-box; }
 [hidden] { display: none !important; }
-/* No scroll bar: the orange line at the top shows how far down you are. The wheel, touch and the keys scroll as always. */
 html { -webkit-text-size-adjust: 100%; -webkit-tap-highlight-color: transparent; }
-html, .live .log { scrollbar-width: none; }
-html::-webkit-scrollbar, .live .log::-webkit-scrollbar { display: none; }
+html, .live .log { scrollbar-width: thin; }
 html.switching *, html.switching *::before, html.switching *::after { transition: none !important; }
 body { display: flex; flex-direction: column; min-height: 100vh; margin: 0; background: var(--page); color: var(--ink); font: 400 1.0625rem/1.6 "Inter", "Segoe UI", system-ui, sans-serif; }
 h1, h2, h3, p, ul, ol, dl, dd, figure { margin: 0; }
