@@ -138,7 +138,7 @@ impl App {
 
     pub(crate) fn wifi(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let muted = |s: &str| RichText::new(s).color(t.muted);
-        ui.label(muted("The phone and this computer must be on the same Wi-Fi. On the phone, open Settings, Developer options, Wireless debugging."));
+        ui.label(muted("Needs Android 11 or newer, and the phone and this computer on the same Wi-Fi. On an older phone, use the cable. On the phone, open Settings, Developer options, Wireless debugging."));
         ui.add_space(12.0);
         ui.label(RichText::new("1. Pair (first time only)").font(semibold(14.0)));
         let working = self.wifi_working;
