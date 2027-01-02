@@ -934,8 +934,15 @@ impl App {
         let locked = self.running();
         let w = ui.available_width();
         let mut find = false;
+        // A folder opened with "Find another…" is not where this app keeps its backups.
+        let elsewhere = !self.scanned.as_os_str().is_empty() && self.scanned != self.dest;
+        let heading = if elsewhere {
+            "Backups in this folder"
+        } else {
+            "Your backups"
+        };
         ui.allocate_ui_with_layout(vec2(w, HIT), Layout::left_to_right(Align::Center), |ui| {
-            ui.label(txt("Your backups", 13.0, 600.0, t.ink));
+            ui.label(txt(heading, 13.0, 600.0, t.ink));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 find = quiet(ui, t, "Find another…", !locked)
                     .on_disabled_hover_text("Wait for the job to finish.")
@@ -964,6 +971,10 @@ impl App {
         );
         ui.interact(shown, ui.scope_id().with("scanned"), egui::Sense::hover())
             .on_hover_text(&full);
+        if elsewhere && !locked && link(ui, t, "Back to my backups") {
+            let mine = self.dest.clone();
+            self.scan(&mine);
+        }
         ui.add_space(4.0);
         if let Some(e) = &self.scan_err {
             ui.add(egui::Label::new(RichText::new(e).color(t.error)).wrap());
@@ -2909,6 +2920,42 @@ mod tests {
 
         assert!(window.find("Password, not finished").is_some());
         assert!(window.control("Finish now").is_some_and(|b| !b.off));
+    }
+
+    /// Waits for the listing of backups asked for.
+    fn wait_for_list(app: &mut App) {
+        while app.scanning {
+            next_result(app);
+        }
+    }
+
+    #[test]
+    fn another_folder_is_not_called_yours_and_a_link_leads_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mine, other) = (dir.path().join("mine"), dir.path().join("other"));
+        fs::create_dir_all(mine.join("Pixel 8_abc/files")).unwrap();
+        fs::create_dir_all(other.join("Jo_def/files")).unwrap();
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.dest = mine.clone();
+        app.scan(&mine);
+        wait_for_list(&mut app);
+        assert!(Window::of(&mut app, NORMAL).sees("Your backups"));
+
+        app.scan_another(&other);
+        wait_for_list(&mut app);
+        let mut window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees("Backups in this folder"));
+        assert!(!window.sees("Your backups"));
+
+        window.press(&mut app, "Back to my backups");
+        wait_for_list(&mut app);
+        window.settle(&mut app);
+
+        assert_eq!(app.scanned, mine);
+        assert!(window.sees("Your backups") && window.sees("Pixel 8"));
+        assert!(window.control("Back to my backups").is_none());
     }
 
     #[test]
