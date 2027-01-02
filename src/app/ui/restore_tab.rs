@@ -3680,6 +3680,19 @@ mod tests {
     }
 
     #[test]
+    fn a_long_hint_fits_in_the_smallest_window() {
+        let mut app = ready_to_restore();
+        let mut window = Window::of(&mut app, SMALLEST);
+
+        window.rest_on(&mut app, "Export");
+
+        let hint = window
+            .find("Saves contacts, calls")
+            .expect("the hint shows");
+        assert!(window.whole(hint.at), "{:?}", hint.at);
+    }
+
+    #[test]
     fn a_restore_that_asks_for_the_password_waits_and_did_not_stop() {
         let mut app = ready_to_restore();
         app.job = Job::Restore;

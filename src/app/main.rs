@@ -1299,6 +1299,14 @@ impl App {
     }
 }
 
+/// Keeps the words shown on pointing at something inside a narrow window.
+fn fit_hints(ctx: &egui::Context) {
+    let width = (ctx.content_rect().width() - 32.0).min(500.0);
+    if ctx.global_style().spacing.tooltip_width != width {
+        ctx.all_styles_mut(|s| s.spacing.tooltip_width = width);
+    }
+}
+
 impl eframe::App for App {
     /// Job news is read here, not in `ui`: eframe calls only this while the window is
     /// minimized, so a job that ends then still plays its sound and flashes the taskbar.
@@ -1317,6 +1325,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.auto_zoom(ui.ctx());
+        fit_hints(ui.ctx());
         // About a second first, so measured sizes and fading scroll bars have settled.
         if let Some(path) = &self.shot
             && ui.ctx().cumulative_frame_nr() == 60

@@ -610,23 +610,34 @@ fn big_view(
     let mut back = false;
     let unshown = matches!(read, Some(None));
     let bar = vec2(ui.available_width(), HIT);
-    ui.allocate_ui_with_layout(bar, Layout::left_to_right(Align::Center), |ui| {
-        back = ui.button("Back to the files").clicked();
-        ui.add_space(8.0);
+    let row = Layout::left_to_right(Align::Center);
+    let name = here.and_then(|at| p.names.get(p.rows[at]));
+    let name = name.cloned().unwrap_or_default();
+    let mut tick = |ui: &mut egui::Ui| {
         let mut on = p.chosen.contains(&path);
-        let name = here.and_then(|at| p.names.get(p.rows[at]));
-        let name = name.cloned().unwrap_or_default();
-        if ui.checkbox(&mut on, name).changed() {
+        if ui.checkbox(&mut on, name.as_str()).changed() {
             if on {
                 p.chosen.insert(path.clone());
             } else {
                 p.chosen.remove(&path);
             }
         }
+    };
+    // A narrow window gives the photo's name a line of its own.
+    let narrow = bar.x < 560.0;
+    ui.allocate_ui_with_layout(bar, row, |ui| {
+        back = ui.button("Back to the files").clicked();
+        if !narrow {
+            ui.add_space(8.0);
+            tick(ui);
+        }
         if unshown && ui.button("Open in Photos").clicked() {
             seen.outside = Some(path.clone());
         }
     });
+    if narrow {
+        ui.allocate_ui_with_layout(vec2(bar.x, 24.0), row, tick);
+    }
     ui.add_space(8.0);
     let room = ui.available_rect_before_wrap();
     ui.allocate_rect(room, egui::Sense::hover());
@@ -1888,7 +1899,7 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::on_screen::{NORMAL, Window};
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
 
     /// A folder as this system writes it.
     fn on_screen(folder: &str) -> String {
@@ -2963,6 +2974,32 @@ mod tests {
         out.textures_delta.clear();
         let p = app.picker.as_mut().unwrap();
         std::mem::take(&mut p.chosen).into_set()
+    }
+
+    #[test]
+    fn a_photo_looked_at_closer_keeps_its_buttons_in_the_smallest_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        let photo = root.join("files/DCIM/Camera/PXL_20240817_183455123.NIGHT.jpg");
+        write_at(
+            &root,
+            "files/DCIM/Camera/PXL_20240817_183455123.NIGHT.jpg",
+            "no photo",
+        );
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        ticked_once_listed(&mut app, &root, false);
+        app.picker.as_mut().unwrap().big = Some((photo, Some(None)));
+
+        let window = Window::of(&mut app, SMALLEST);
+
+        for name in ["Back to the files", "Open in Photos"] {
+            assert!(window.whole(window.control(name).unwrap().at), "{name}");
+            assert!(!window.find(name).unwrap().cut, "{name}");
+        }
+        assert!(window.sees("PXL_2024"));
     }
 
     #[test]
