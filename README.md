@@ -52,9 +52,11 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 ## What it does
 
 - **Back up** photos, videos, files, apps, contacts, call history, messages and the calendar, over USB or Wi-Fi. Later backups copy only what changed and keep the earlier copies.
+- **Back up by itself** when you plug in a phone you chose, once a day, while the app is open. It needs USB debugging.
 - **Restore** to any Android phone. Nothing the phone already has is replaced or added twice.
 - **Phone to phone (beta):** copy one phone straight to another.
 - **Read (beta) and export** messages, contacts, calls and calendar, without the phone.
+- **Test** a backup without a phone: the app reads a sample of it back on the PC and checks every file.
 - **Lock** a backup with a password (AES-256), with a recovery key in case you forget it.
 - **Tools (beta):** find duplicates, turn HEIC photos into JPG, free up space on the phone.
 
@@ -117,8 +119,6 @@ Read the full [privacy policy](https://phonebackup.oddlybuilt.in/privacy).
 
 | Version | What it brings | Status |
 |---|---|---|
-| [![2.1.3](https://img.shields.io/badge/2.1.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/1) | **It works on real phones.** Fixes for what testers find in 2.1.2 | ![Next](https://img.shields.io/badge/next-2EA043) |
-| [![2.2](https://img.shields.io/badge/2.2-202731)](https://github.com/mitunmanav/phone-backup/milestone/2) | **Backs up by itself, and proves it works.** Backup when you plug in, test restore, restore preview, size and time estimate, contact photos and groups | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) |
 | [![2.3](https://img.shields.io/badge/2.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/3) | **Keep your WhatsApp.** Read your chats on the PC with your own key, and move them to a new Android phone | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) |
 
 [**See the full roadmap**](docs/ROADMAP.md), up to iPhone to Android in 3.0, and what is not planned.

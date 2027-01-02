@@ -3,10 +3,12 @@
 What comes next, version by version. The order can change, and there are no promised dates. Each
 version links to its open issues.
 
+Version 2.2.0 brought backup when you plug in the phone, the test restore, the restore preview, the
+size and time estimate, and contact photos and groups. [What's new](https://phonebackup.oddlybuilt.in/whats-new)
+has the rest.
+
 | Version | What it brings | Status | Issues |
 |---|---|---|---|
-| [![2.1.3](https://img.shields.io/badge/2.1.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/1) | **It works on real phones.** Fixes for what testers find in 2.1.2 | ![Next](https://img.shields.io/badge/next-2EA043) | |
-| [![2.2](https://img.shields.io/badge/2.2-202731)](https://github.com/mitunmanav/phone-backup/milestone/2) | **Backs up by itself, and proves it works.** Backup when you plug in, test restore, restore preview, size and time estimate, contact photos and groups | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#114](https://github.com/mitunmanav/phone-backup/issues/114), [#167](https://github.com/mitunmanav/phone-backup/issues/167), [#168](https://github.com/mitunmanav/phone-backup/issues/168), [#169](https://github.com/mitunmanav/phone-backup/issues/169), [#170](https://github.com/mitunmanav/phone-backup/issues/170) |
 | [![2.3](https://img.shields.io/badge/2.3-202731)](https://github.com/mitunmanav/phone-backup/milestone/3) | **Keep your WhatsApp.** Read your chats on the PC with your own key, and move them to a new Android phone | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#120](https://github.com/mitunmanav/phone-backup/issues/120) |
 | [![2.4](https://img.shields.io/badge/2.4-202731)](https://github.com/mitunmanav/phone-backup/milestone/4) | **Manage your phone from the PC.** Browse and copy files, install and remove apps | ![Planned](https://img.shields.io/badge/planned-8A94A0) | [#121](https://github.com/mitunmanav/phone-backup/issues/121), [#122](https://github.com/mitunmanav/phone-backup/issues/122) |
 | [![2.5](https://img.shields.io/badge/2.5-202731)](https://github.com/mitunmanav/phone-backup/milestone/5) | **Your own cloud, locked.** An optional second copy in your own Google Drive, OneDrive or Dropbox | ![Built, in testing](https://img.shields.io/badge/built,_in_testing-FF741C) | [#171](https://github.com/mitunmanav/phone-backup/issues/171) |

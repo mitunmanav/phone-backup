@@ -237,7 +237,7 @@ table + .fine { margin-top: 18px; max-width: 90ch; }
 /* Coming next: boxes on the cable. A full box is built and in testing, an outline is only planned. */
 .sheets > .next { scroll-margin-top: 0; background: var(--tint); }
 .sheets .next .wrap { display: block; }
-.line-up { display: grid; grid-template-columns: repeat(4, 1fr); margin: 44px 0 0; padding: 0; list-style: none; }
+.line-up { display: grid; grid-template-columns: repeat(3, 1fr); margin: 44px 0 0; padding: 0; list-style: none; }
 .line-up li { display: flex; flex-direction: column; align-items: flex-start; padding-right: 32px; }
 .line-up li:last-child { padding-right: 0; }
 .pack { width: 96px; height: 80px; background: linear-gradient(var(--peach), var(--peach)) 50% 0 / 20px 28px no-repeat, linear-gradient(var(--orange) 70%, var(--deep) 0); }
