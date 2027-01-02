@@ -309,6 +309,8 @@ pre code { display: block; padding: 6px 16px 14px; overflow-wrap: normal; }
 .handset::before { content: ""; position: absolute; right: -.52em; top: 9em; width: .28em; height: 3.4em; border-radius: 0 .2em .2em 0; background: #2A313B; box-shadow: 0 5em 0 #2A313B; }
 .handset::after { content: ""; position: absolute; left: 50%; top: 1.45em; width: .95em; height: .95em; margin-left: -.47em; border-radius: 50%; background: #05070A; box-shadow: inset 0 0 0 .22em #161C25; }
 .screen { position: relative; display: flex; flex-direction: column; gap: .7em; height: 100%; padding: 3.1em .95em 1.9em; overflow: hidden; border-radius: 2.75em; background: #EEF0F4; }
+/* Without site.js there is nothing to go on to, so only the first screen shows. */
+.handset:not(.live) .screen ~ .screen { display: none; }
 .screen::after { content: ""; position: absolute; left: 50%; bottom: .6em; width: 7.5em; height: .28em; margin-left: -3.75em; border-radius: 1em; background: #1B2027; }
 .handset .screen p { margin: 0; max-width: none; font-size: 1em; line-height: 1.4; color: #47515E; letter-spacing: 0; }
 .bar { position: absolute; inset: .85em 1.6em auto; display: flex; justify-content: space-between; align-items: center; font-weight: 600; font-size: .95em; }
