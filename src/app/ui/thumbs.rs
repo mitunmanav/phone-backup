@@ -306,12 +306,15 @@ fn picture(
 ) -> Option<egui::ColorImage> {
     // Only pictures are opened: a video would be read whole for nothing. A picture is read
     // whole, opened when sealed, so one past 64 MiB has no preview.
-    let picture = store::plain_path(path).extension().is_some_and(|e| {
-        ["jpg", "jpeg", "png", "webp", "gif"]
-            .iter()
-            .any(|p| e.eq_ignore_ascii_case(p))
-    });
-    if !picture || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20) {
+    let named = |kinds: &[&str]| {
+        store::plain_path(path)
+            .extension()
+            .is_some_and(|e| kinds.iter().any(|k| e.eq_ignore_ascii_case(k)))
+    };
+    let heic = named(&["heic", "heif"]);
+    if !(heic || named(&["jpg", "jpeg", "png", "webp", "gif"]))
+        || !fs::metadata(path).is_ok_and(|m| m.len() < 64 << 20)
+    {
         return None;
     }
     let turn = match room {
@@ -319,6 +322,19 @@ fn picture(
         None => None,
     };
     let bytes = store::read_file(path).ok()?;
+    if heic {
+        // Read as the HEIC to JPG tool reads it, which turns it upright.
+        let (w, h) = tools::heic_size(&bytes)?;
+        let pixels = w.saturating_mul(h);
+        if pixels > MAX_PREVIEW_PIXELS {
+            return None;
+        }
+        let _place = match turn {
+            Some(turn) => Some(turn.place(pixels)?),
+            None => None,
+        };
+        return Some(color_image(shape(tools::heic_picture(&bytes).ok()?)));
+    }
     let reader = image::ImageReader::new(std::io::Cursor::new(bytes));
     small_pictured(reader, shape, MAX_PREVIEW_PIXELS, preview_min_side, turn)
 }
@@ -485,6 +501,16 @@ fn read_u32(bytes: &[u8], at: usize, little: bool) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_heic_photo_has_a_tile_and_can_be_looked_at_closer() {
+        let photo = Path::new("tests/it/data/two-colors.heic");
+
+        let tile = tile_picture(photo, &Room::default()).expect("a tile");
+        assert_eq!(tile.size, [128, 128]);
+        assert!(large(photo).is_some());
+        assert!(large(Path::new("tests/it/data/damaged-rows.heic")).is_none());
+    }
 
     /// A picture of made-up colours, the same ones every time.
     fn made_up(w: u32, h: u32) -> image::RgbaImage {
