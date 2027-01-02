@@ -2153,7 +2153,20 @@ mod tests {
             let helper = start(&serial, Put::Fresh, &|_| {}).unwrap();
             shell(&serial, &format!("pm disable-user --user 0 {calendar}"));
 
-            let listed = helper.items("calendar");
+            // Android ends the calendar's process a moment after `pm` returns, and until then it
+            // still gives its events: only that answer is asked past. An empty list ends the wait
+            // and fails below, as it must.
+            let mut listed = Ok(Vec::new());
+            poll_until(
+                Clock::Real,
+                Duration::from_secs(10),
+                Duration::from_millis(200),
+                || false,
+                || {
+                    listed = helper.items("calendar");
+                    (!listed.as_ref().is_ok_and(|events| !events.is_empty())).then_some(())
+                },
+            );
 
             shell(&serial, &format!("pm enable {calendar}"));
             assert_eq!(listed, Err(Failure::Failed("query_failed".into())));
