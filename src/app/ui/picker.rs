@@ -1469,6 +1469,8 @@ impl App {
         {
             if p.delete {
                 self.free_pick = Some((p.folder, Arc::new(p.chosen.into_set())));
+                // The last result is about other files: the page shows this choice instead.
+                self.tool_msg.take_if(|(tool, _)| *tool == "phone");
                 return;
             }
             // All or none ticked: the backup goes by type, folder and size again.
@@ -1882,6 +1884,7 @@ fn copy_path(dir: &Path, key: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, Window};
 
     /// A folder as this system writes it.
     fn on_screen(folder: &str) -> String {
@@ -2956,6 +2959,26 @@ mod tests {
         out.textures_delta.clear();
         let p = app.picker.as_mut().unwrap();
         std::mem::take(&mut p.chosen).into_set()
+    }
+
+    #[test]
+    fn choosing_files_to_delete_takes_away_the_last_results_words() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_A");
+        write_at(&root, "files/b.jpg", "b");
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Tools;
+        app.tool_msg = Some(("phone", Ok("Deleted 108 files from the phone.".into())));
+        ticked_once_listed(&mut app, &root, true);
+        let mut window = Window::of(&mut app, NORMAL);
+
+        window.press(&mut app, "Done");
+
+        assert!(app.picker.is_none());
+        assert!(app.tool_msg.is_none());
     }
 
     #[test]

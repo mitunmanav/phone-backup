@@ -456,16 +456,21 @@ impl App {
                 }
                 "scrcpy" => hint(ui, "Opens in its own window", ""),
                 _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
+                "phone" if chosen.is_empty() && serial.is_none() => hint(
+                    ui,
+                    "Connect one phone",
+                    "With USB debugging on. Then choose what to delete.",
+                ),
                 "phone" if chosen.is_empty() => hint(ui, "Choose what to delete", ""),
                 "phone" if serial.is_none() => hint(
                     ui,
                     &format!("{} chosen", files(chosen.len())),
-                    "Connect the phone with USB debugging on.",
+                    "Connect one phone, with USB debugging on.",
                 ),
                 "phone" if many => hint(
                     ui,
                     &format!("{} chosen", files(chosen.len())),
-                    "Unplug the other phones first, so only the phone to free is connected.",
+                    "Connect one phone: unplug the others first.",
                 ),
                 "phone" => hint(
                     ui,
@@ -1192,6 +1197,7 @@ fn same_folder_above(_: &Path, _: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, Window};
 
     #[test]
     fn a_zip_saved_in_the_backup_folder_spelled_with_other_capitals_is_refused() {
@@ -1536,6 +1542,37 @@ mod tests {
             "{text}"
         );
         assert_eq!(contact_merge_is_off(&mut app), Some(true));
+    }
+
+    #[test]
+    fn free_up_space_asks_for_one_phone() {
+        let backup = Path::new("Pixel_1");
+        let mut app = contacts_app(backup, &[backup]);
+        app.tab = Tab::Tools;
+        app.tool = TOOLS.iter().position(|k| k.id == "phone").unwrap();
+        let phone = |serial: &str| Phone::Adb {
+            serial: serial.into(),
+            model: "Pixel 8".into(),
+            wifi: false,
+            battery: None,
+            level: None,
+            charging: None,
+            form: Default::default(),
+        };
+        let picked = HashSet::from([backup.join("files/a.jpg")]);
+
+        for (phones, picked, asked) in [
+            (vec![], HashSet::new(), "Connect one phone"),
+            (vec![], picked.clone(), "Connect one phone, with"),
+            (vec![phone("A"), phone("B")], picked, "Connect one phone:"),
+        ] {
+            app.phones = Some(phones);
+            app.free_pick = Some((backup.to_path_buf(), Arc::new(picked)));
+            let window = Window::of(&mut app, NORMAL);
+
+            assert!(window.find(asked).is_some(), "{asked}");
+            assert!(window.control("Delete from phone…").unwrap().off);
+        }
     }
 
     /// Whether "Merge duplicates" is off, or None when it is not drawn.
