@@ -173,6 +173,7 @@ thead th { padding-block: 10px; color: var(--soft); font-weight: 500; font-size:
 tbody th { font-weight: 600; }
 td { color: var(--soft); }
 .us th, .us td { padding-block: 20px; border: 0; background: var(--hero); color: var(--ink); font-weight: 600; }
+.us a { color: inherit; }
 .us th { padding-left: 20px; border-radius: 8px 0 0 8px; }
 .us td:last-child { border-radius: 0 8px 8px 0; }
 tbody tr:not(.us) th, thead th:first-child { padding-left: 20px; }
