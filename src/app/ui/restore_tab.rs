@@ -1786,24 +1786,21 @@ impl App {
             }
             Ask::TakeOver(plan, transfer, _) => {
                 let wifi = phone::is_wifi(&plan.0);
-                let (title, go, what) = match transfer {
-                    true => (
-                        "Leave the phone alone during the transfer",
-                        "Transfer",
-                        "transfer",
-                    ),
-                    false => (
-                        "Leave the phone alone during the restore",
-                        "Restore",
-                        "restore",
-                    ),
+                let (go, what) = match transfer {
+                    true => ("Transfer", "transfer"),
+                    false => ("Restore", "restore"),
                 };
-                confirm(ctx, title, go, "Cancel", true, |ui| {
-                    ui.add(egui::Label::new(take_over_words(what, wifi)).wrap());
+                // Of a transfer's two phones, the one copied to is taken over.
+                let named = self.pair_names.get(&plan.0).filter(|_| *transfer);
+                let phone = named.map_or("the phone", |name| name.as_str());
+                let title = format!("Leave {phone} alone during the {what}");
+                confirm(ctx, &title, go, "Cancel", true, |ui| {
+                    ui.add(egui::Label::new(take_over_words(what, phone, wifi)).wrap());
+                    let phone = named.map_or("The phone", |name| name.as_str());
                     ui.label(muted(&if wifi {
-                        format!("The phone shows a notice until the {what} ends.")
+                        format!("{phone} shows a notice until the {what} ends.")
                     } else {
-                        format!("The phone shows a notice until the {what} ends, then airplane mode goes off again.")
+                        format!("{phone} shows a notice until the {what} ends, then airplane mode goes off again.")
                     }));
                 })
             }
@@ -2383,13 +2380,13 @@ fn backup_label(backups: &[library::Saved], path: &Path) -> (String, Option<u64>
 
 /// What the dialog before a restore or transfer (`what`) says. Airplane mode is left out for a
 /// phone on Wi-Fi, which never gets it (see `restore::take_over`).
-fn take_over_words(what: &str, wifi: bool) -> String {
-    let lost = "Don't use the phone: files saved on it at the same time could be lost.";
+fn take_over_words(what: &str, phone: &str, wifi: bool) -> String {
+    let lost = "Don't use it: files saved on it at the same time could be lost.";
     if wifi {
-        format!("During the {what}, Phone Backup takes over your phone. {lost}")
+        format!("During the {what}, Phone Backup takes over {phone}. {lost}")
     } else {
         format!(
-            "During the {what}, Phone Backup takes over your phone and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes. {lost}"
+            "During the {what}, Phone Backup takes over {phone} and turns on airplane mode, if the phone allows it. Calls and texts won't arrive until it finishes. {lost}"
         )
     }
 }
@@ -3064,14 +3061,27 @@ mod tests {
     }
 
     #[test]
+    fn before_a_transfer_the_phone_to_leave_alone_is_named() {
+        let mut app = app();
+        app.pair_names.insert("B".into(), "Galaxy S25".into());
+        let plan: Plan = ("B".into(), "b".into(), true, false, None, [false; 4]);
+        app.show_ask(Ask::TakeOver(plan, true, false));
+
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.sees("Leave Galaxy S25 alone during the transfer"));
+    }
+
+    #[test]
     fn the_take_over_words_name_airplane_mode_only_over_usb() {
-        let usb = take_over_words("restore", false);
+        let usb = take_over_words("restore", "the phone", false);
         assert!(usb.contains("turns on airplane mode"), "{usb}");
         assert!(
             usb.contains("files saved on it at the same time could be lost"),
             "{usb}"
         );
-        let wifi = take_over_words("transfer", true);
+        let wifi = take_over_words("transfer", "Galaxy S25", true);
+        assert!(wifi.contains("takes over Galaxy S25"), "{wifi}");
         assert!(!wifi.contains("airplane"), "{wifi}");
         assert!(wifi.starts_with("During the transfer,"), "{wifi}");
     }
