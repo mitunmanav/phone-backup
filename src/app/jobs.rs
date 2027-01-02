@@ -1345,6 +1345,16 @@ pub(crate) enum Picked {
 #[cfg(any(target_os = "linux", test))]
 const NO_DIALOG_WITHIN: Duration = Duration::from_millis(500);
 
+/// Where a dialog asking for a path opens: `folder`, or the nearest folder above it that exists.
+/// A Linux dialog does not open at all in one that does not, as the backup folder before the
+/// first backup.
+pub(crate) fn dialog_folder(folder: &Path) -> &Path {
+    folder
+        .ancestors()
+        .find(|above| above.is_dir())
+        .unwrap_or(folder)
+}
+
 /// What the user is told when no file dialog could open (Linux).
 #[cfg(any(target_os = "linux", test))]
 pub(crate) const NO_FILE_DIALOG: &str = "No file dialog could open on this computer. Install zenity, or your desktop's file dialog service (xdg-desktop-portal-gtk on most desktops), then try again.";
@@ -1432,6 +1442,16 @@ impl Paced {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dialog_opens_in_the_nearest_folder_that_exists() {
+        let home = tempfile::tempdir().unwrap();
+        let backups = home.path().join("Documents/Phone backups");
+        assert_eq!(dialog_folder(&backups), home.path());
+
+        fs::create_dir_all(&backups).unwrap();
+        assert_eq!(dialog_folder(&backups), backups);
+    }
 
     /// The window with one phone plugged in by USB, whose backup folder is `root`, chosen to
     /// back itself up and last backed up by itself at `last` (0 for never).

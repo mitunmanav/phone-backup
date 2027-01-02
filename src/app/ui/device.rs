@@ -325,7 +325,7 @@ impl App {
                 self.choose_path(
                     move || {
                         rfd::FileDialog::new()
-                            .set_directory(start)
+                            .set_directory(jobs::dialog_folder(&start))
                             .set_file_name("phone-report.txt")
                             .save_file()
                     },

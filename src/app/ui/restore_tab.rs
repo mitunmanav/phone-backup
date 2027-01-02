@@ -1036,7 +1036,11 @@ impl App {
     pub(crate) fn find_another(&mut self) {
         let start = self.dest.clone();
         self.choose_path(
-            move || rfd::FileDialog::new().set_directory(start).pick_folder(),
+            move || {
+                rfd::FileDialog::new()
+                    .set_directory(jobs::dialog_folder(&start))
+                    .pick_folder()
+            },
             |app, dir| app.scan_another(&dir),
         );
     }
