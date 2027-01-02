@@ -15,7 +15,10 @@ mod survey;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub use archive::fuzz_zip;
-pub use archive::{Opened, archive_has_password, archive_password_fits, open_archive, remove_stale_unpacks, save_archive};
+pub use archive::{
+    Opened, archive_has_password, archive_password_fits, open_archive, remove_stale_unpacks,
+    save_archive,
+};
 #[cfg(test)]
 pub(crate) use history::backup;
 #[cfg(feature = "fuzzing")]
@@ -33,7 +36,7 @@ pub use prune::prune;
 use crate::backup::tag::tag_of;
 use crate::backup::{CHECKSUMS, PHONE_ID, PHONE_TAG, RENAMED, REPORT, load_sums};
 use crate::disk::{self, BackupRel, BackupRoot, is_staging};
-use crate::password::{LOCK, has_password};
+use crate::password::{LOCK, has_password, lock_of};
 use crate::restore::has_personal;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,6 +71,8 @@ pub struct Saved {
     pub bytes: Option<u64>,
     /// It has a password.
     pub password: bool,
+    /// A change to what its password protects was stopped, so some files do not match it yet.
+    pub unfinished: bool,
 }
 
 /// The folder itself when it is a backup, else the backups inside it, newest first.
@@ -248,6 +253,7 @@ fn try_saved(path: &Path, top: bool) -> std::io::Result<Option<Saved>> {
             .map(|d| d.as_secs() / 86_400),
         bytes: None,
         password: has_password(path),
+        unfinished: lock_of(path).is_ok_and(|l| l.is_some_and(|l| l.pending.is_some())),
     }))
 }
 

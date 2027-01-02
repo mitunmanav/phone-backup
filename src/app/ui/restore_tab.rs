@@ -187,7 +187,11 @@ fn backup_card(
         shown.left() - tx - 10.0,
     );
     let holds = holds_words(b);
-    let lock = if b.password { " · Password" } else { "" };
+    let lock = match (b.password, b.unfinished) {
+        (true, true) => " · Password, not finished",
+        (true, false) => " · Password",
+        (false, _) => "",
+    };
     let test = tested.map_or(String::new(), |(when, passed)| {
         let ago = days_since(when);
         match (passed, ago) {
@@ -200,14 +204,26 @@ fn backup_card(
     });
     let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
     let line_at = egui::pos2(tx, top.top() + 30.0);
+    let mut line_room = rect.right() - tx - 14.0;
+    let mut action = None;
+    if b.unfinished {
+        let corner = Rect::from_min_max(
+            egui::pos2(tx, top.center().y),
+            egui::pos2(rect.right() - 14.0, top.bottom()),
+        );
+        let finish = finish_link(ui, t, corner, id.with("finish"), !locked);
+        line_room -= finish.rect.width() + 10.0;
+        if finish.clicked() {
+            action = Some(FINISH);
+        }
+    }
     put(
         ui,
         line_at,
         Align2::LEFT_TOP,
         txt(&line, 12.0, 400.0, t.muted),
-        rect.right() - tx - 14.0,
+        line_room,
     );
-    let mut action = None;
     if open > 0.5 {
         let fade = (open - 0.5) * 2.0;
         let cell_w = (w - 12.0) / ACTIONS.len() as f32;
@@ -250,9 +266,51 @@ fn backup_card(
 
 const ICON_FOLDER: &str = "\u{E8B7}";
 
+/// What [`backup_card`] answers when "Finish now" was pressed: no place in its row of actions.
+const FINISH: usize = usize::MAX;
+
+/// "Finish now" at the right of `corner`, for a backup whose password change was stopped.
+fn finish_link(
+    ui: &mut egui::Ui,
+    t: &Tokens,
+    corner: Rect,
+    id: egui::Id,
+    live: bool,
+) -> egui::Response {
+    let ink = if live { t.accent } else { t.muted };
+    let g = galley(
+        ui,
+        txt("Finish now", 12.0, 600.0, ink),
+        egui::TextWrapMode::Extend,
+        f32::INFINITY,
+    );
+    let rect = Rect::from_min_max(
+        egui::pos2(corner.right() - g.size().x, corner.top()),
+        corner.right_bottom(),
+    );
+    let sense = if live {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let r = ui
+        .interact(rect, id, sense)
+        .on_hover_text("Some files do not match the password yet. This changes the rest.");
+    r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, live, "Finish now"));
+    let at = egui::pos2(rect.left(), corner.top() + 2.0);
+    if r.hovered() && live {
+        let under = at.y + g.size().y;
+        ui.painter()
+            .hline(rect.x_range(), under, Stroke::new(1.0, ink));
+    }
+    ui.painter().galley(at, g, ink);
+    ring(ui, &r, rect, 2, t);
+    r
+}
+
 /// Said when a change to what a password protects cannot change the files now: another job
 /// is running. The password file says the change is not finished, so the menu offers it.
-const PROTECT_WAITS: &str = "Another job is running, so the backup's files were not changed to match its password yet. When it ends, choose Lock on the backup, then Finish now.";
+const PROTECT_WAITS: &str = "Another job is running, so the backup's files were not changed to match its password yet. When it ends, press Finish now on the backup.";
 
 /// Said when what a password protects is to change while another job runs: nothing changed.
 const SCOPE_WAITS: &str = "Another job is running, so what the password protects was not changed. Change it again once the job ends.";
@@ -917,6 +975,7 @@ impl App {
                     self.open_password_menu(&path);
                 }
             }
+            Some((FINISH, path)) => self.finish_protecting(path),
             Some((_, path)) => self.ask_delete(path),
             None => {}
         }
@@ -1811,6 +1870,16 @@ impl App {
         }
     }
 
+    /// Goes on with the stopped password change of `path`, asking for its password first when it
+    /// was not typed yet.
+    fn finish_protecting(&mut self, path: PathBuf) {
+        if password::locked(&path) {
+            self.show_ask(Ask::unlock(path.clone(), Some(Rerun::Finish(path))));
+        } else {
+            self.password_step(path, PwStep::Finish);
+        }
+    }
+
     /// Shows the password menu of `path`, or why its lock file could not be read.
     fn open_password_menu(&mut self, path: &Path) {
         match PwStep::menu(path) {
@@ -1864,13 +1933,16 @@ impl App {
     /// `again` for that job to end.
     pub(crate) fn unlocked(&mut self, job: Option<Rerun>) {
         let Some(job) = job else { return };
+        if let Rerun::Finish(path) = job {
+            return self.finish_protecting(path);
+        }
         match &job {
             Rerun::Job(Job::Backup) | Rerun::Backup(_) | Rerun::Transfer(_) => {}
             Rerun::ByItself(by) => {
                 // The user is here now: the folder's used-up tries do not hold this backup back.
                 self.auto_tries.remove(&by.look.root);
             }
-            Rerun::Job(_) => return,
+            Rerun::Job(_) | Rerun::Finish(_) => return,
         }
         if self.busy.load(Ordering::Relaxed) {
             match (self.again.as_mut(), job) {
@@ -1908,7 +1980,7 @@ impl App {
                     self.back_up_by_itself(&by.serial, &by.model, None, &by.look);
                 }
             }
-            Rerun::Job(_) => {}
+            Rerun::Job(_) | Rerun::Finish(_) => {}
         }
     }
 
@@ -2258,7 +2330,7 @@ fn password_dialog(
                         ui.label(
                             RichText::new(match p {
                                 password::Pending::Protect => {
-                                    "Protecting the files was stopped part way."
+                                    "Changing which files are protected was stopped part way."
                                 }
                                 password::Pending::Remove => {
                                     "Removing the password was stopped part way."
@@ -2359,6 +2431,7 @@ fn password_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, Window};
 
     #[test]
     fn a_backup_is_offered_a_test_restore_when_never_tested_failed_or_tested_long_ago() {
@@ -2709,6 +2782,7 @@ mod tests {
             age_days: Some(1),
             bytes: None,
             password: false,
+            unfinished: false,
         }
     }
 
@@ -2719,6 +2793,58 @@ mod tests {
             personal: [false; 4],
             ..saved(path, "Pixel 8")
         }
+    }
+
+    #[test]
+    fn a_half_protected_backup_says_so_in_the_list_and_offers_to_finish() {
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.backups = vec![library::Saved {
+            password: true,
+            unfinished: true,
+            ..saved("Pixel 8_abc", "Pixel 8")
+        }];
+
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.find("Password, not finished").is_some());
+        assert!(window.control("Finish now").is_some_and(|b| !b.off));
+    }
+
+    #[test]
+    fn finish_now_asks_for_the_password_then_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("Pixel 8_abc");
+        fs::create_dir_all(root.join("files")).unwrap();
+        fs::write(root.join("files/a.txt"), "a").unwrap();
+        password::set_password(&root, "password", password::Scope::All).unwrap();
+        assert!(library::saved_backups(dir.path())[0].unfinished);
+        password::forget(&root);
+        let mut app = app();
+
+        app.finish_protecting(root.clone());
+        let Some(ask @ Ask::Unlock(..)) = app.ask.take() else {
+            panic!("the password is asked for");
+        };
+        let Ask::Unlock(path, _, err, rerun, recovery, can) = ask else {
+            return;
+        };
+        app.check_password(Ask::Unlock(
+            path,
+            String::from("password").into(),
+            err,
+            rerun,
+            recovery,
+            can,
+        ));
+        while app.ask_busy || app.running() {
+            next_result(&mut app);
+        }
+
+        assert!(matches!(&app.tidy_msg, Some(Ok(_))), "{:?}", app.tidy_msg);
+        assert!(!library::saved_backups(dir.path())[0].unfinished);
+        assert!(!root.join("files/a.txt").exists(), "sealed now");
+        password::forget(&root);
     }
 
     fn restore_rows_nodes(app: &mut App) -> Vec<(String, bool)> {

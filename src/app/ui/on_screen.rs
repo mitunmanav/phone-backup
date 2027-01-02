@@ -1,0 +1,156 @@
+//! The whole window drawn for a test, as a person meets it: the words painted, where they stand
+//! and whether they can be seen, what a screen reader is told, and presses on both.
+
+use crate::*;
+use egui::accesskit::Role;
+
+/// The window the app opens with, and the smallest one it allows.
+pub(crate) const NORMAL: egui::Vec2 = vec2(960.0, 700.0);
+pub(crate) const SMALLEST: egui::Vec2 = vec2(360.0, 540.0);
+
+/// Words painted in one piece.
+pub(crate) struct Words {
+    pub(crate) text: String,
+    pub(crate) at: Rect,
+    pub(crate) color: Color32,
+    /// The part of the window they may be painted in.
+    clip: Rect,
+}
+
+/// One thing a screen reader is told of.
+pub(crate) struct Heard {
+    pub(crate) label: String,
+    pub(crate) value: String,
+    pub(crate) role: Role,
+    pub(crate) off: bool,
+    pub(crate) at: Rect,
+}
+
+pub(crate) struct Window {
+    size: egui::Vec2,
+    time: f64,
+    pub(crate) words: Vec<Words>,
+    pub(crate) heard: Vec<Heard>,
+}
+
+impl Window {
+    /// Draws `app` in a window of `size` until its measured sizes have settled.
+    pub(crate) fn of(app: &mut App, size: egui::Vec2) -> Window {
+        let ctx = app.ctx.clone();
+        crate::ui::test_fonts(&ctx);
+        ctx.enable_accesskit();
+        app.intro = None;
+        app.motion = false;
+        let mut window = Window {
+            size,
+            time: 0.0,
+            words: Vec::new(),
+            heard: Vec::new(),
+        };
+        window.settle(app);
+        window
+    }
+
+    /// Draws a few more frames, so what the last press changed is on screen.
+    pub(crate) fn settle(&mut self, app: &mut App) {
+        for _ in 0..4 {
+            self.frame(app, Vec::new());
+        }
+    }
+
+    pub(crate) fn frame(&mut self, app: &mut App, events: Vec<egui::Event>) {
+        self.time += 0.1;
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, self.size)),
+            time: Some(self.time),
+            events,
+            ..Default::default()
+        };
+        let ctx = app.ctx.clone();
+        let mut out = ctx.run_ui(input, |ui| {
+            eframe::App::ui(app, ui, &mut eframe::Frame::_new_kittest());
+        });
+        out.textures_delta.clear();
+        self.words.clear();
+        for clipped in &out.shapes {
+            self.add_words(&clipped.shape, clipped.clip_rect);
+        }
+        if let Some(update) = out.platform_output.accesskit_update {
+            self.heard = update.nodes.iter().filter_map(|(_, n)| heard(n)).collect();
+        }
+    }
+
+    fn add_words(&mut self, shape: &egui::Shape, clip: Rect) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let painted = t.galley.job.sections.first().map(|s| s.format.color);
+                self.words.push(Words {
+                    text: t.galley.text().to_string(),
+                    at: t.visual_bounding_rect(),
+                    color: t
+                        .override_text_color
+                        .or(painted)
+                        .unwrap_or(t.fallback_color),
+                    clip,
+                });
+            }
+            egui::Shape::Vec(all) => all.iter().for_each(|s| self.add_words(s, clip)),
+            _ => {}
+        }
+    }
+
+    /// The first words holding `text`, in sight or not.
+    pub(crate) fn find(&self, text: &str) -> Option<&Words> {
+        self.words.iter().find(|w| w.text.contains(text))
+    }
+
+    /// Whether words holding `text` can be seen without scrolling.
+    pub(crate) fn sees(&self, text: &str) -> bool {
+        self.words
+            .iter()
+            .any(|w| w.text.contains(text) && w.clip.contains_rect(w.at.shrink(1.0)))
+    }
+
+    /// What can be pressed or typed in under the name `label`.
+    pub(crate) fn control(&self, label: &str) -> Option<&Heard> {
+        self.heard
+            .iter()
+            .find(|h| h.label == label && h.role != Role::Label)
+    }
+
+    /// Presses the middle of what is named `label`, then draws what came of it.
+    pub(crate) fn press(&mut self, app: &mut App, label: &str) {
+        let Some(at) = self.control(label).map(|h| h.at.center()) else {
+            panic!("nothing named {label:?} among {:?}", self.names());
+        };
+        let button = |pressed| egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        for event in [egui::Event::PointerMoved(at), button(true), button(false)] {
+            self.frame(app, vec![event]);
+        }
+        self.settle(app);
+    }
+
+    /// The names of everything that can be pressed or typed in, for a failed test's words.
+    fn names(&self) -> Vec<&str> {
+        let named = |h: &&Heard| h.role != Role::Label && !h.label.is_empty();
+        let all = self.heard.iter().filter(named);
+        all.map(|h| h.label.as_str()).collect()
+    }
+}
+
+fn heard(n: &egui::accesskit::Node) -> Option<Heard> {
+    let b = n.bounds()?;
+    let at = |x: f64, y: f64| egui::pos2(x as f32, y as f32);
+    Some(Heard {
+        label: n.label().unwrap_or_default().to_string(),
+        value: n.value().unwrap_or_default().to_string(),
+        role: n.role(),
+        off: n.is_disabled(),
+        at: Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)),
+    })
+}

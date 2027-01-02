@@ -323,6 +323,8 @@ enum Rerun {
     Transfer(Box<TransferRerun>),
     /// The backup by itself that stopped for its folder's password.
     ByItself(Box<ByItself>),
+    /// Finishing the stopped password change of this backup.
+    Finish(PathBuf),
 }
 
 /// A backup by hand that asked about a folder and starts again with these answers.

@@ -421,7 +421,7 @@ impl App {
             ),
             Job::Protect => (
                 "Stop changing the backup?",
-                "Files changed so far are kept. Choose Lock on the backup again to finish.",
+                "Files changed so far are kept. Press Finish now on the backup to change the rest.",
                 stop,
                 "Keep going",
             ),

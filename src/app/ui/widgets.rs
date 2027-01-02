@@ -374,7 +374,7 @@ pub(crate) fn txt(s: &str, size: f32, wght: f32, c: Color32) -> RichText {
         .variation("opsz", size.clamp(8.0, 36.0))
 }
 
-fn galley(
+pub(crate) fn galley(
     ui: &egui::Ui,
     text: RichText,
     wrap: egui::TextWrapMode,

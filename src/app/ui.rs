@@ -5,6 +5,8 @@ mod backup_tab;
 mod courier;
 mod device;
 mod docs;
+#[cfg(test)]
+pub(crate) mod on_screen;
 mod picker;
 mod previews;
 mod progress;

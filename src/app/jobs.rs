@@ -2331,7 +2331,7 @@ mod tests {
                     expect_by_itself && by.serial == "OLD" && by.look == old,
                     "the question keeps exactly the variant it started with"
                 ),
-                Rerun::Job(_) | Rerun::Backup(_) | Rerun::Transfer(_) => {
+                Rerun::Job(_) | Rerun::Backup(_) | Rerun::Transfer(_) | Rerun::Finish(_) => {
                     panic!("the question keeps exactly the variant it started with")
                 }
             }

@@ -384,7 +384,8 @@ pub fn lock_of(root: &Path) -> Result<Option<Lock>, String> {
 
 /// Said when a change to a backup's password was stopped part way: its files are partly in
 /// the old form and partly in the new, so nothing may copy them until it is finished.
-pub const UNFINISHED: &str = "A change to this backup's password was not finished. Choose Lock on the backup to finish it first.";
+pub const UNFINISHED: &str =
+    "A change to this backup's password was not finished. Press Finish now on the backup first.";
 
 /// [`lock_of`], or Err with [`UNFINISHED`] when a change to the password was not finished.
 pub fn finished_lock_of(root: &Path) -> Result<Option<Lock>, String> {

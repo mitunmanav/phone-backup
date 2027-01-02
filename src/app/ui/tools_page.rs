@@ -1451,6 +1451,7 @@ mod tests {
                 age_days: Some(0),
                 bytes: Some(1),
                 password: false,
+                unfinished: false,
             })
             .collect();
         app.chosen = Some(chosen.to_path_buf());

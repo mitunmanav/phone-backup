@@ -197,14 +197,14 @@ fn convert(
     out.damaged.extend(damaged);
     if stopped() {
         return Err(format!(
-            "You stopped it after {} of {}. Nothing is lost; choose Lock on the backup again to finish.",
+            "You stopped it after {} of {}. Nothing is lost; press Finish now on the backup to change the rest.",
             count(out.done),
             files(out.total)
         ));
     }
     if !out.failed.is_empty() {
         return Err(format!(
-            "{} could not be changed, for example {}. Nothing is lost; choose Lock on the backup again to try them again.",
+            "{} could not be changed, for example {}. Nothing is lost; press Finish now on the backup to try them again.",
             files(out.failed.len()),
             out.failed
                 .iter()
@@ -565,7 +565,7 @@ pub fn unprotect(root: &Path, report: &dyn Fn(Msg)) -> Result<String, String> {
         .count();
     if left > 0 {
         return Err(format!(
-            "{} {} still protected, so the password was kept. Choose Lock on the backup again to finish.",
+            "{} {} still protected, so the password was kept. Press Finish now on the backup to try again.",
             files(left),
             if left == 1 { "is" } else { "are" }
         ));
