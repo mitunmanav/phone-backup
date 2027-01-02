@@ -28,7 +28,7 @@ pub const PERSONAL: [&str; 4] = ["Contacts", "Call history", "Calendar", "Messag
 
 /// What a messages restore warns of first: while the helper is the phone's messages app, Android
 /// hands it the picture messages that arrive, and it cannot keep them.
-pub const PICTURE_MESSAGES: &str = "Picture messages sent to you in those minutes may not arrive: if one is missing, ask the sender to send it again.";
+pub const PICTURE_MESSAGES: &str = "Picture messages sent to you while messages are put back may not arrive: if one is missing, ask the sender to send it again.";
 
 /// The helper's kinds, each with its line's name and which of `PERSONAL` it belongs to.
 const KINDS: [(&str, &str, usize); 5] = [
