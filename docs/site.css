@@ -727,11 +727,13 @@ footer { position: relative; background: var(--hero); }
   .pal, .shell { --u: 3px; }
   .small { grid-template-columns: minmax(0, 1fr); padding-right: 0; }
   .legal { padding-bottom: 76px; }
-  /* The courier stands in the empty strip at the end of a part, and his box waits at the end of the page. */
+  /* The courier stands in the empty strip at the end of a part, and his box waits at the end of the page.
+     The corner itself is the arrow's. */
   main > section, .sheets > section, .legal { position: relative; }
-  .pal { position: absolute; left: auto; top: auto; right: 12px; bottom: 0; }
+  .pal { position: absolute; left: auto; top: auto; right: 62px; bottom: 0; }
+  .bubble { max-width: min(250px, 62vw); }
   .pal-body { cursor: pointer; touch-action: auto; }
-  .legal .pal { right: 0; }
+  .legal .pal { right: 42px; }
   /* He can stand in a part of any colour; what he says always reads the same. */
   :is(#main, footer) .pal .bubble p { max-width: none; margin: 0; color: var(--ink); font-size: .95rem; line-height: 1.4; }
   .crate { position: absolute; }
