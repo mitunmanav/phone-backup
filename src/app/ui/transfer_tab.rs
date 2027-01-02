@@ -42,23 +42,8 @@ impl App {
     /// Phone to phone: which phone to copy from and to, and what to copy.
     pub(crate) fn transfer_tab(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Cmd {
         let busy = self.running();
-        let adb: Vec<(String, String)> = self
-            .phones
-            .iter()
-            .flatten()
-            .filter_map(|p| match p {
-                Phone::Adb { serial, model, .. } => Some((serial.clone(), model.clone())),
-                _ => None,
-            })
-            .collect();
-        // Two phones of the same model: their serials tell them apart.
-        let names: Vec<String> = adb
-            .iter()
-            .map(|(s, m)| match adb.iter().filter(|p| p.1 == *m).count() {
-                1 => m.clone(),
-                _ => format!("{m} ({s})"),
-            })
-            .collect();
+        let adb = self.adb_phones();
+        let names: Vec<String> = adb.iter().map(|p| p.1.clone()).collect();
         for ((serial, _), name) in adb.iter().zip(&names) {
             self.pair_names.insert(serial.clone(), name.clone());
         }

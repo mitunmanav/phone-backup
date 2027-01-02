@@ -108,6 +108,30 @@ impl App {
             > 1
     }
 
+    /// The phones in with USB debugging on: each one's serial and its name, told apart by the
+    /// serial where two go by the same one.
+    pub(crate) fn adb_phones(&self) -> Vec<(String, String)> {
+        let adb: Vec<(&String, &String)> = self
+            .phones
+            .iter()
+            .flatten()
+            .filter_map(|p| match p {
+                Phone::Adb { serial, model, .. } => Some((serial, model)),
+                _ => None,
+            })
+            .collect();
+        adb.iter()
+            .map(|(serial, model)| {
+                let twin = adb.iter().filter(|p| p.1 == *model).count() > 1;
+                let name = match twin {
+                    true => format!("{model} ({serial})"),
+                    false => (*model).clone(),
+                };
+                ((*serial).clone(), name)
+            })
+            .collect()
+    }
+
     /// Runs a tool on a worker thread and keeps the computer awake until it ends; `which` is
     /// the panel that shows its progress and result. Nothing runs while another job does, or on
     /// test data, where it would act on made-up folders.
@@ -313,6 +337,14 @@ impl App {
         ui.add_space(14.0);
 
         let serial = self.adb_phone().map(|p| p.0.to_string());
+        // The phone to see: the only one in, or the one chosen of several.
+        let screen = match self.adb_phones().as_slice() {
+            [(only, _)] => Some(only.clone()),
+            several => several
+                .iter()
+                .find(|p| Some(&p.0) == self.screen_phone.as_ref())
+                .map(|p| p.0.clone()),
+        };
         let (row, _) = ui.allocate_exact_size(vec2(full, HIT), egui::Sense::hover());
         let y = row.center().y;
         let word = if k.id == "scrcpy" { "Phone" } else { "Backup" };
@@ -325,14 +357,28 @@ impl App {
         );
         let at = pos2(row.left() + 64.0, y - 10.0);
         if k.id == "scrcpy" {
-            let name = self.adb_phone().map_or("No phone yet", |p| p.1);
-            put(
+            let phones = self.adb_phones();
+            // One of several is never picked by guesswork.
+            let name = match &screen {
+                Some(serial) => phones.iter().find(|p| &p.0 == serial).map(|p| p.1.clone()),
+                None if phones.is_empty() => Some("No phone yet".to_string()),
+                None => None,
+            };
+            let name = name.unwrap_or_else(|| "Choose a phone".to_string());
+            let names: Vec<String> = phones.iter().map(|p| p.1.clone()).collect();
+            let size = (14.0, full - 64.0);
+            if let Some(n) = chooser(
                 ui,
+                t,
                 at,
-                Align2::LEFT_TOP,
-                txt(name, 13.0, 600.0, t.ink),
-                full - 64.0,
-            );
+                &name,
+                size,
+                phones.len() > 1,
+                "screen-phone",
+                &names,
+            ) {
+                self.screen_phone = Some(phones[n].0.clone());
+            }
         } else {
             let options: Vec<String> = self
                 .backups
@@ -454,6 +500,7 @@ impl App {
                 "scrcpy" if serial.is_none() => {
                     hint(ui, "Connect the phone with USB debugging on", "")
                 }
+                "scrcpy" if screen.is_none() => hint(ui, "Choose which phone to see", ""),
                 "scrcpy" => hint(ui, "Opens in its own window", ""),
                 _ if folder.is_none() => hint(ui, "Choose a backup first", ""),
                 "phone" if chosen.is_empty() && serial.is_none() => hint(
@@ -618,9 +665,9 @@ impl App {
                 }
                 _ => match &self.scrcpy {
                     Some(exe) => {
-                        if primary(ui, t, k.name, serial.is_some()) {
+                        if primary(ui, t, k.name, screen.is_some()) {
                             let mut c = Command::new(exe);
-                            c.args(["-s", serial.as_deref().unwrap_or_default()]);
+                            c.args(["-s", screen.as_deref().unwrap_or_default()]);
                             // One adb for both apps: two different versions stop each other's server.
                             if let Some(adb) = phone::adb_path() {
                                 c.env("ADB", adb);
@@ -1560,20 +1607,52 @@ mod tests {
     }
 
     #[test]
-    fn free_up_space_asks_for_one_phone() {
+    fn with_two_phones_see_screen_asks_which() {
         let backup = Path::new("Pixel_1");
         let mut app = contacts_app(backup, &[backup]);
         app.tab = Tab::Tools;
-        app.tool = TOOLS.iter().position(|k| k.id == "phone").unwrap();
-        let phone = |serial: &str| Phone::Adb {
+        app.tool = TOOLS.iter().position(|k| k.id == "scrcpy").unwrap();
+        app.scrcpy = Some("scrcpy".into());
+        let (a, b) = (adb_phone("A", "Pixel 8"), adb_phone("B", "Galaxy S25"));
+        let button = |w: &Window| {
+            let named = |h: &&crate::on_screen::Heard| {
+                h.label == "See screen" && h.role == egui::accesskit::Role::Button
+            };
+            w.heard.iter().find(named).unwrap().off
+        };
+
+        app.phones = Some(vec![a.clone()]);
+        let window = Window::of(&mut app, NORMAL);
+        assert!(!button(&window), "the only phone needs no choice");
+
+        app.phones = Some(vec![a, b]);
+        let mut window = Window::of(&mut app, NORMAL);
+        assert!(button(&window));
+        window.press(&mut app, "Choose a phone");
+        window.press(&mut app, "Galaxy S25");
+        assert!(!button(&window));
+        assert_eq!(app.screen_phone.as_deref(), Some("B"));
+    }
+
+    fn adb_phone(serial: &str, model: &str) -> Phone {
+        Phone::Adb {
             serial: serial.into(),
-            model: "Pixel 8".into(),
+            model: model.into(),
             wifi: false,
             battery: None,
             level: None,
             charging: None,
             form: Default::default(),
-        };
+        }
+    }
+
+    #[test]
+    fn free_up_space_asks_for_one_phone() {
+        let backup = Path::new("Pixel_1");
+        let mut app = contacts_app(backup, &[backup]);
+        app.tab = Tab::Tools;
+        app.tool = TOOLS.iter().position(|k| k.id == "phone").unwrap();
+        let phone = |serial: &str| adb_phone(serial, "Pixel 8");
         let picked = HashSet::from([backup.join("files/a.jpg")]);
 
         for (phones, picked, asked) in [

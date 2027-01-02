@@ -797,6 +797,8 @@ struct App {
     /// A delete waiting for the user's yes.
     confirm: Option<Confirm>,
     scrcpy: Option<PathBuf>,
+    /// The phone chosen to see the screen of, when several are in.
+    screen_phone: Option<String>,
     /// The backup open on the Read page.
     reading: Option<Reading>,
     /// Debug builds only: which test data is shown instead of the real phones and backups.
@@ -1246,6 +1248,7 @@ impl App {
             free_pick: None,
             confirm: None,
             scrcpy: None,
+            screen_phone: None,
             reading: None,
             fixture: Fixture::Real,
             scroll: None,
