@@ -716,19 +716,9 @@ footer { position: relative; background: var(--hero); }
   .maps { position: static; }
   [id] { scroll-margin-top: 24px; }
 }
-@media (max-width: 760px) {
-  .wrap { width: calc(100% - 40px); }
-  .top .wrap { flex-wrap: wrap; gap: 0 20px; padding-top: 10px; }
-  .top .gh { order: 4; margin: 0 -10px 0 0; }
-  .top nav { order: 3; width: calc(100% - 54px); justify-content: space-between; gap: 0 10px; font-size: .97rem; }
-  .top .get { padding-inline: 13px; font-size: .95rem; }
-  .lead { font-size: 1.1rem; }
-  .page-head { gap: 12px; padding-top: 28px; }
-  .page-head > div:first-child { padding-bottom: 36px; }
-  .scene { --u: 4px; gap: 8px; padding-right: 0; }
-  .ledge { --u: 4px; margin-inline: 8px; }
+/* No free margin beside the words here, on a phone or a tablet, so he does not fly over them. */
+@media (max-width: 999px) {
   .pal, .shell { --u: 3px; }
-  .small { grid-template-columns: minmax(0, 1fr); padding-right: 0; }
   .legal { padding-bottom: 76px; }
   /* The courier stands in the empty strip at the end of a part, and his box waits at the end of the page.
      The corner itself is the arrow's. */
@@ -745,6 +735,19 @@ footer { position: relative; background: var(--hero); }
   /* The arrow to the top would sit on the words: it shows only while you turn back up. */
   .to-top { right: 6px; bottom: 16px; }
   .to-top:not(.wanted) { display: none; }
+}
+@media (max-width: 760px) {
+  .wrap { width: calc(100% - 40px); }
+  .top .wrap { flex-wrap: wrap; gap: 0 20px; padding-top: 10px; }
+  .top .gh { order: 4; margin: 0 -10px 0 0; }
+  .top nav { order: 3; width: calc(100% - 54px); justify-content: space-between; gap: 0 10px; font-size: .97rem; }
+  .top .get { padding-inline: 13px; font-size: .95rem; }
+  .lead { font-size: 1.1rem; }
+  .page-head { gap: 12px; padding-top: 28px; }
+  .page-head > div:first-child { padding-bottom: 36px; }
+  .scene { --u: 4px; gap: 8px; padding-right: 0; }
+  .ledge { --u: 4px; margin-inline: 8px; }
+  .small { grid-template-columns: minmax(0, 1fr); padding-right: 0; }
   /* A phone to look at is small, so the next step is never far. One to practise on stays big enough to press. */
   .stop { padding-block: 28px; }
   .stop .handset { margin-top: 24px; font-size: 10px; }

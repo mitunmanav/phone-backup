@@ -227,7 +227,7 @@
     const home = () => { const free = (wide - 1200) / 2; return wide - W - (free > 90 ? (free - W) / 2 : Math.max(12, 3 * u + 2)); };
     const reach = () => W * .44;
     // The same width as in site.css, "Small screens".
-    const small = matchMedia("(max-width: 760px)"), strips = $$("main > section, .sheets > section, .legal");
+    const small = matchMedia("(max-width: 999px)"), strips = $$("main > section, .sheets > section, .legal");
     // His height there: 16 dots of 3px.
     const TALL = 48;
     let settling;
