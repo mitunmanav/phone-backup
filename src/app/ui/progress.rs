@@ -106,7 +106,8 @@ pub(super) fn file_outcome(
 pub(super) fn settled_outcome(settled: backup::Settled) -> (&'static str, bool) {
     match settled.kept {
         Kept::Saved if settled.gap => ("May miss some", false),
-        Kept::Saved => ("Copied", true),
+        // Read whole each time, so it is saved also when nothing in it is new.
+        Kept::Saved => ("Saved", true),
         Kept::Partly => ("Partly saved", false),
         Kept::Refused | Kept::NotSaved => ("Not saved", false),
     }

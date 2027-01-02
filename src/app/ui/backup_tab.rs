@@ -3027,7 +3027,7 @@ mod tests {
             app.tile_outcome(FIRST_PERSONAL + tile, &app.pick, app.phase(), None)
         };
 
-        assert_eq!(said(&app, 0), Some(("Copied".into(), true)));
+        assert_eq!(said(&app, 0), Some(("Saved".into(), true)));
         assert_eq!(said(&app, 3), Some(("Not saved".into(), false)));
     }
 
@@ -3044,7 +3044,7 @@ mod tests {
                 .unwrap()
         };
 
-        assert_eq!(outcome(FIRST_PERSONAL), ("Copied".into(), true));
+        assert_eq!(outcome(FIRST_PERSONAL), ("Saved".into(), true));
         assert_eq!(outcome(0), ("Copied".into(), true));
         assert_eq!(outcome(1), ("2 KB of 8 KB".into(), false));
         assert_eq!(outcome(3), ("Not copied".into(), false));
