@@ -1,5 +1,5 @@
 use super::backup_tab::{Cord, Phase};
-use super::progress::finished_with;
+use super::progress::{finished_with, running_words};
 use super::restore_tab::{answer_note, restore_done_note};
 use crate::*;
 use egui::Pos2;
@@ -13,6 +13,20 @@ impl App {
             Phase::Running
         } else {
             self.restore_phase()
+        }
+    }
+
+    /// How far a running transfer got: its step or count of files, and the time left.
+    fn transfer_progress(&self) -> String {
+        if self.fraction.is_none() && !self.timed {
+            return format!("{} Keep both phones plugged in and unlocked.", self.status);
+        }
+        match self.time_left_now() {
+            Some(left) => {
+                let step = self.status.trim_end_matches('…');
+                format!("{step}, {}", left.to_lowercase())
+            }
+            None => self.status.clone(),
         }
     }
 
@@ -127,14 +141,13 @@ impl App {
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let cannot = matches!(self.preview_for(plan.as_ref()), Some(Err(_)));
         let (title, note): (String, String) = match phase {
+            // A step that needs something on a phone has words of its own for both lines.
+            Phase::Running if self.status.contains('\n') => running_words(&self.status, &self.now),
             Phase::Running if self.checking.is_some() => (
                 format!("Backing up {from_name} and checking…"),
-                "Keep both phones plugged in and unlocked.".into(),
+                self.transfer_progress(),
             ),
-            Phase::Running => (
-                format!("Copying to {to_name}…"),
-                "Keep both phones plugged in and unlocked.".into(),
-            ),
+            Phase::Running => (format!("Copying to {to_name}…"), self.transfer_progress()),
             _ if busy => self.other_job_words(),
             Phase::Done(n) if n > 0 => (
                 finished_with(n),
@@ -420,6 +433,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
 
     fn adb(serial: &str, model: &str) -> Phone {
         Phone::Adb {
@@ -462,6 +476,28 @@ mod tests {
         assert_eq!(app.from.as_deref(), Some("1"));
         assert_eq!(app.to.as_deref(), Some("2"));
         assert_eq!(app.pair_name(&app.from), "Pixel 9");
+    }
+
+    #[test]
+    fn a_running_transfer_says_how_many_files_are_copied() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Transfer;
+        app.phones = Some(vec![adb("1", "Pixel 9"), adb("2", "Galaxy S25")]);
+        (app.from, app.to) = (Some("1".into()), Some("2".into()));
+        app.job = Job::Restore;
+        app.busy.store(true, Ordering::Relaxed);
+        let (done, total, now) = (1_093, 4_140, String::new());
+        app.on_event(Event::Msg(0, Msg::Progress { done, total, now }));
+
+        for size in [NORMAL, SMALLEST] {
+            let window = Window::of(&mut app, size);
+
+            assert!(window.sees("Copying to Galaxy S25…"));
+            assert!(window.sees("Copying 1,093 of 4,140 files…"));
+        }
     }
 
     #[test]
