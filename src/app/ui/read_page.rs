@@ -532,7 +532,7 @@ fn attachment(
         ui.add(egui::Label::new(name).wrap());
         return;
     };
-    let mut clicked: Option<fn(&Path) -> Result<(), String>> = None;
+    let mut clicked: Option<Show> = None;
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
             .corner_radius(4)
@@ -582,11 +582,14 @@ fn attachment(
     }
 }
 
+/// Shows an attachment in one way or another; Err says why not, in words for the user.
+type Show = fn(&Path) -> Result<(), String>;
+
 const IN_FOLDER: &str = "Show in folder";
 
 /// What a click on a picture's preview does, and its hint: opens it when its name says it is a
 /// picture. Any other is only shown in its folder: opening a file named "photo.bat" would run it.
-fn on_picture(path: &Path) -> (&'static str, fn(&Path) -> Result<(), String>) {
+fn on_picture(path: &Path) -> (&'static str, Show) {
     match super::picker::media(path) {
         Some(super::picker::Media::Photo) => ("Open the picture", open_picture),
         _ => (IN_FOLDER, show_copy),

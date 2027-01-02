@@ -452,8 +452,7 @@ mod tests {
             app.result = done.then(|| Ok(Vec::new()));
             app.restore_msg = done.then(|| Ok(("Copied 3 files.".into(), 0)));
             let window = Window::of(&mut app, vec2(960.0, 1600.0));
-            let warning = window.find("not charging").map(|w| w.text.clone());
-            warning
+            window.find("not charging").map(|w| w.text.clone())
         };
 
         for (tab, job) in [
