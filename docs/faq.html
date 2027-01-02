@@ -154,7 +154,7 @@
       "name": "Can it back up by itself?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes, when you plug the phone in. On Back up, tick \"Back up this phone by itself when it is plugged in\". You choose this for each phone, and it needs USB debugging. It runs once a day, and only while Phone Backup is open. It copies the same things as that phone's last backup, into the same folder. If that backup has a password, you may have to type it first. There are no backups at set times."
+        "text": "Yes, when you plug the phone in. On Back up, tick \"Back up this phone by itself when it is plugged in\". You choose this for each phone, and it needs USB debugging. It runs once a day, and only while Phone Backup is open. It copies the same things as that phone's last backup, into the same folder. If that backup has a password, type it once each time you open the app, or the backup waits. There are no backups at set times."
       }
     },
     {
@@ -170,7 +170,7 @@
       "name": "Can I go back to an older backup?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Yes. On Restore, press Version to use the backup as it was after any earlier backup. When a file or your messages change, the old copy moves into the backup's history folder instead of being lost. Settings says how many older versions to keep. The latest copy of every file always stays."
+        "text": "Yes. On Restore, press Version and pick an earlier backup. When a file or your messages change, the old copy moves into the backup's history folder instead of being lost. The app keeps them all, unless you choose fewer in Settings. Then the oldest go first, and only backups that changed a file count. The latest copy of every file always stays."
       }
     },
     {
@@ -226,7 +226,7 @@
       "name": "Is my backup encrypted?",
       "acceptedAnswer": {
         "@type": "Answer",
-        "text": "Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them. On Restore, Lock encrypts a backup's contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id."
+        "text": "Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them. On Restore, Password encrypts a backup's contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id."
       }
     },
     {
@@ -463,7 +463,7 @@
         <details data-also="automatic automatically automation auto schedule scheduled daily weekly regular plug in alone">
           <summary><h3>Can it back up by itself?</h3></summary>
           <p>Yes, when you plug the phone in. On Back up, tick "Back up this phone by itself when it is plugged in". You choose this for each phone, and it needs USB debugging.</p>
-          <p>It runs once a day, and only while Phone Backup is open. It copies the same things as that phone's last backup, into the same folder. If that backup has a password, you may have to type it first. There are no backups at set times.</p>
+          <p>It runs once a day, and only while Phone Backup is open. It copies the same things as that phone's last backup, into the same folder. If that backup has a password, type it once each time you open the app, or the backup waits. There are no backups at set times.</p>
         </details>
         <details open data-also="restore new another change switch move transfer upgrade replace old lost stolen broken">
           <summary><h3>Can I put a backup on a different phone?</h3></summary>
@@ -472,8 +472,9 @@
         </details>
         <details data-also="version versions previous earlier undo deleted recover recovery accident date">
           <summary><h3>Can I go back to an older backup?</h3></summary>
-          <p>Yes. On Restore, press Version to use the backup as it was after any earlier backup.</p>
-          <p>When a file or your messages change, the old copy moves into the backup's <code>history</code> folder instead of being lost. Settings says how many older versions to keep. The latest copy of every file always stays.</p>
+          <p>Yes. On Restore, press Version and pick an earlier backup.</p>
+          <p>When a file or your messages change, the old copy moves into the backup's <code>history</code> folder instead of being lost.</p>
+          <p>The app keeps them all, unless you choose fewer in Settings. Then the oldest go first, and only backups that changed a file count. The latest copy of every file always stays.</p>
         </details>
         <details open data-also="view read see look pictures images explorer excel csv pdf print vcf where saved location find files zip">
           <summary><h3>Can I open a backup without the app?</h3></summary>
@@ -535,7 +536,7 @@
         <details open data-also="encryption encrypt secure security lock locked protect protected safe private password hacker">
           <summary><h3>Is my backup encrypted?</h3></summary>
           <p>Only if you give it a password. Without one, backups are ordinary files, so anyone who can open the folder can read them.</p>
-          <p>On Restore, <strong>Lock</strong> encrypts a backup's contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id.</p>
+          <p>On Restore, <strong>Password</strong> encrypts a backup's contacts, calls, messages and calendar, or everything from the phone. Later backups into it are encrypted too. For the curious: each file uses AES-256-GCM, with a key made from your password by Argon2id.</p>
         </details>
         <details data-also="forgot forgotten lost reset recover recovery key change unlock">
           <summary><h3>What if I forget the password?</h3></summary>

@@ -57,8 +57,8 @@ I wanted to back up my phone without paying a subscription or trusting a cloud I
 - **Phone to phone (beta):** copy one phone straight to another.
 - **Read (beta) and export** messages, contacts, calls and calendar, without the phone.
 - **Test** a backup without a phone: the app reads a sample of it back on the PC and checks every file.
-- **Lock** a backup with a password (AES-256), with a recovery key in case you forget it.
-- **Tools (beta):** find duplicates, turn HEIC photos into JPG, free up space on the phone.
+- **Password:** lock a backup (AES-256), with a recovery key in case you forget it.
+- **Tools (beta):** find copies, turn HEIC photos into JPG, free up space on the phone.
 
 Beta parts have run on fewer phones. Back up first, and [tell us what breaks](https://github.com/mitunmanav/phone-backup/issues/new?template=bug_report.yml).
 
