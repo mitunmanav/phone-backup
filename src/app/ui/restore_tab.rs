@@ -201,7 +201,6 @@ fn backup_card(
         egui::Sense::click()
     };
     let r = ui.interact(top, id, sense);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, on, label));
     let edge = if on {
         Stroke::new(2.0, t.accent)
     } else if r.hovered() && !locked {
@@ -261,6 +260,8 @@ fn backup_card(
         }
     });
     let line = format!("{}: {holds}{lock}{test}", saved_when(b.age_days));
+    let said = with_line(&with_line(label, &bytes), &line);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, !locked, on, &said));
     let line_at = egui::pos2(tx, top.top() + 30.0);
     let mut line_room = rect.right() - tx - 14.0;
     let mut action = None;
@@ -1381,8 +1382,9 @@ impl App {
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let ink = if answer.bad { t.error } else { t.ink };
-                ui.label(RichText::new(answer.title).font(semibold(16.0)).color(ink));
-                ui.label(answer.text);
+                let title = RichText::new(answer.title).font(semibold(16.0)).color(ink);
+                read_out(&ui.label(title));
+                read_out(&ui.label(answer.text));
                 if let Some(folder) = answer.open {
                     ui.add_space(4.0);
                     if quiet(ui, t, "Open folder", true).clicked() {
@@ -1611,7 +1613,9 @@ impl App {
             Ask::Rename(_, name, err) => {
                 let mut entered = false;
                 confirm(ctx, "Rename backup", "Rename", "Cancel", true, |ui| {
-                    let r = ui.add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY));
+                    let r = ui
+                        .add(egui::TextEdit::singleline(name).desired_width(f32::INFINITY))
+                        .accessible_name("New name");
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1641,7 +1645,12 @@ impl App {
                     let edit = egui::TextEdit::singleline(&mut **password)
                         .password(!*recovery)
                         .desired_width(f32::INFINITY);
-                    let r = ui.add_enabled(!busy, edit);
+                    let what = if *recovery {
+                        "Recovery key"
+                    } else {
+                        "Password"
+                    };
+                    let r = ui.add_enabled(!busy, edit).accessible_name(what);
                     entered = typed_in(ui, &r);
                     if let Some(e) = err {
                         ui.label(RichText::new(e.as_str()).color(t.error));
@@ -1690,7 +1699,7 @@ impl App {
                         let edit = egui::TextEdit::singleline(&mut **pw)
                             .password(true)
                             .desired_width(f32::INFINITY);
-                        let r = ui.add_enabled(!busy, edit);
+                        let r = ui.add_enabled(!busy, edit).accessible_name("Password");
                         entered = typed_in(ui, &r);
                         if let Some(e) = err {
                             ui.label(RichText::new(e.as_str()).color(t.error));
@@ -2447,11 +2456,10 @@ fn archive_dialog(
             });
             for (label, text) in [("Password", pw), ("Type it again", again)] {
                 ui.label(label);
-                let r = ui.add(
-                    egui::TextEdit::singleline(&mut **text)
-                        .password(true)
-                        .desired_width(f32::INFINITY),
-                );
+                let edit = egui::TextEdit::singleline(&mut **text)
+                    .password(true)
+                    .desired_width(f32::INFINITY);
+                let r = ui.add(edit).accessible_name(label);
                 entered |= typed_in(ui, &r);
             }
             if let Some(e) = err {
@@ -2494,12 +2502,14 @@ fn password_dialog(
     let entered = std::cell::Cell::new(false);
     let typed = |ui: &mut egui::Ui, label: &str, text: &mut String| {
         ui.label(label);
-        let r = ui.add_enabled(
-            !busy,
-            egui::TextEdit::singleline(text)
-                .password(true)
-                .desired_width(f32::INFINITY),
-        );
+        let r = ui
+            .add_enabled(
+                !busy,
+                egui::TextEdit::singleline(text)
+                    .password(true)
+                    .desired_width(f32::INFINITY),
+            )
+            .accessible_name(label);
         if typed_in(ui, &r) {
             entered.set(true);
         }
@@ -3622,6 +3632,38 @@ mod tests {
 
         assert!(app.ask.is_none());
         assert!(!app.renaming, "nothing to rename");
+    }
+
+    #[test]
+    fn every_box_to_type_in_has_a_name() {
+        let root = ready_to_restore().chosen.unwrap();
+        let empty = zeroize::Zeroizing::<String>::default;
+        for (ask, names) in [
+            (
+                Ask::Rename(root.clone(), "Mum".into(), None),
+                vec!["New name"],
+            ),
+            (Ask::unlock(root.clone(), None), vec!["Password"]),
+            (
+                Ask::Password(root.clone(), PwStep::new()),
+                vec!["Password", "Type it again"],
+            ),
+            (
+                Ask::Archive(root.clone(), empty(), empty(), None, false),
+                vec!["Password", "Type it again"],
+            ),
+            (
+                Ask::OpenArchive(root.clone(), empty(), None),
+                vec!["Password"],
+            ),
+        ] {
+            let mut app = ready_to_restore();
+            app.show_ask(ask);
+            let window = Window::of(&mut app, NORMAL);
+
+            let boxes = window.boxes();
+            assert_eq!(boxes, names);
+        }
     }
 
     #[test]

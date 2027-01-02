@@ -524,9 +524,17 @@ impl App {
                             let label = egui::Label::new(text);
                             if busy { label.truncate() } else { label.wrap() }
                         };
-                        ui.add(line(txt(&cmd.title, 13.0, 600.0, t.ink)));
+                        // How a job ended is read out; its many words on the way there are not.
+                        let ended = !busy && cmd.again;
+                        let title = ui.add(line(txt(&cmd.title, 13.0, 600.0, t.ink)));
+                        if ended {
+                            read_out(&title);
+                        }
                         if !cmd.note.is_empty() {
-                            ui.add(line(txt(&cmd.note, 12.0, 400.0, t.muted)));
+                            let note = ui.add(line(txt(&cmd.note, 12.0, 400.0, t.muted)));
+                            if ended {
+                                read_out(&note);
+                            }
                         }
                     });
                 });

@@ -30,6 +30,8 @@ pub(crate) struct Heard {
     pub(crate) label: String,
     pub(crate) value: String,
     pub(crate) role: Role,
+    /// Said as soon as it comes up.
+    pub(crate) read_out: bool,
     pub(crate) off: bool,
     pub(crate) at: Rect,
 }
@@ -130,11 +132,29 @@ impl Window {
             .any(|w| w.text.contains(text) && w.in_sight())
     }
 
-    /// What can be pressed or typed in under the name `label`.
+    /// What can be pressed or typed in under the name `label`, alone or with its small line.
     pub(crate) fn control(&self, label: &str) -> Option<&Heard> {
+        let named = |h: &Heard| match h.label.strip_prefix(label) {
+            Some(rest) => rest.is_empty() || rest.starts_with(". "),
+            None => false,
+        };
         self.heard
             .iter()
-            .find(|h| h.label == label && h.role != Role::Label)
+            .find(|h| h.role != Role::Label && named(h))
+    }
+
+    /// The names of the boxes to type in.
+    pub(crate) fn boxes(&self) -> Vec<&str> {
+        let typed = [Role::TextInput, Role::PasswordInput];
+        let boxes = self.heard.iter().filter(|h| typed.contains(&h.role));
+        boxes.map(|h| h.label.as_str()).collect()
+    }
+
+    /// Whether a screen reader says `text` by itself when it comes up.
+    pub(crate) fn reads_out(&self, text: &str) -> bool {
+        self.heard
+            .iter()
+            .any(|h| h.read_out && h.value.contains(text))
     }
 
     fn middle_of(&self, label: &str) -> egui::Pos2 {
@@ -195,6 +215,7 @@ fn heard(n: &egui::accesskit::Node) -> Option<Heard> {
         label: n.label().unwrap_or_default().to_string(),
         value: n.value().unwrap_or_default().to_string(),
         role: n.role(),
+        read_out: n.live() == Some(egui::accesskit::Live::Polite),
         off: n.is_disabled(),
         at: Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)),
     })

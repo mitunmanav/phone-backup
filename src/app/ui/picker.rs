@@ -431,7 +431,11 @@ fn tile(
                 Media::Music => (PLAY, "Play it"),
             };
             let c = img.max - vec2(18.0, 18.0);
-            open_button(ui, t, resp.id, c, glyph, hint)
+            let open = open_button(ui, t, resp.id, c, glyph, hint);
+            // Every file has this button: a screen reader says whose it is.
+            let said = format!("{hint}: {name}");
+            open.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &said));
+            open
         })
         .is_some_and(|r| r.clicked());
     put(

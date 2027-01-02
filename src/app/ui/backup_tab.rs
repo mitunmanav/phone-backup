@@ -3146,6 +3146,25 @@ mod tests {
     }
 
     #[test]
+    fn a_screen_reader_hears_each_choices_small_line_and_how_the_backup_ended() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        let window = Window::of(&mut app, NORMAL);
+        let messages = window.control("Messages").unwrap();
+        assert!(
+            messages.label.len() > "Messages. ".len(),
+            "{}",
+            messages.label
+        );
+        assert!(!window.reads_out("Ready"));
+
+        app.result = Some(Ok(vec![backed_up(true)]));
+        let window = Window::of(&mut app, NORMAL);
+        assert!(window.reads_out("Backup finished"));
+    }
+
+    #[test]
     fn a_button_that_copies_says_copied() {
         let mut app = r58m_app();
         app.job = Job::Backup;

@@ -154,7 +154,7 @@ impl App {
                     let slider = egui::Slider::new(&mut grey, 0..=GREY_MAX)
                         .show_value(false)
                         .trailing_fill(true);
-                    if ui.add(slider).changed() {
+                    if ui.add(slider).accessible_name("Darkness").changed() {
                         GREY.store(grey, Ordering::Relaxed);
                         ui.ctx().set_visuals_of(egui::Theme::Dark, visuals(true));
                     }

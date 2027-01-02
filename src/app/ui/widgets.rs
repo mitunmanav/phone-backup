@@ -540,6 +540,21 @@ pub(crate) fn logo_pixels(small: bool) -> (Vec<u8>, usize) {
     (img.into_raw(), n)
 }
 
+/// A name as a screen reader says it, with the small line drawn under it.
+pub(crate) fn with_line(name: &str, line: &str) -> String {
+    match line {
+        "" => name.into(),
+        line => format!("{name}. {line}"),
+    }
+}
+
+/// Has a screen reader say these words when they come up, without moving to them.
+pub(crate) fn read_out(words: &egui::Response) {
+    words.ctx.accesskit_node_builder(words.id, |node| {
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+}
+
 /// egui draws no focus for a hand-made widget.
 pub(crate) fn ring(ui: &egui::Ui, r: &egui::Response, rect: Rect, radius: u8, t: &Tokens) {
     if r.has_focus() {
@@ -831,7 +846,8 @@ pub(crate) fn tile(
         egui::Sense::click()
     };
     let (rect, r) = ui.allocate_exact_size(size, sense);
-    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, !locked, on, name));
+    let said = with_line(name, line);
+    r.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, !locked, on, &said));
     let ctx = ui.ctx();
     let v = ctx.animate_bool_with_easing(r.id.with("on"), on, egui::emath::easing::cubic_out);
     let hover = ctx.animate_bool_with_time(r.id.with("h"), r.hovered() && !locked, quick(ui, 0.1));

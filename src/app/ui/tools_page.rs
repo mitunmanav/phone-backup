@@ -429,10 +429,17 @@ impl App {
             match r {
                 Ok(m) => {
                     let (head, rest) = news(m);
-                    wrapped(ui, txt(head, 18.0, 600.0, t.accent));
-                    wrapped(ui, txt(rest, 13.0, 400.0, t.ink));
+                    for words in [
+                        txt(head, 18.0, 600.0, t.accent),
+                        txt(rest, 13.0, 400.0, t.ink),
+                    ] {
+                        read_out(&ui.add(egui::Label::new(words).wrap()));
+                    }
                 }
-                Err(e) => wrapped(ui, txt(e, 13.0, 400.0, t.error)),
+                Err(e) => {
+                    let words = txt(e, 13.0, 400.0, t.error);
+                    read_out(&ui.add(egui::Label::new(words).wrap()));
+                }
             }
         } else {
             match k.id {
