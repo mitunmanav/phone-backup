@@ -757,7 +757,8 @@ footer { position: relative; background: var(--hero); }
 @media (max-width: 560px) { .line-up { grid-template-columns: minmax(0, 1fr); row-gap: 32px; } .line-up li { padding-right: 0; } .line-up h3::before { right: 0; } }
 @media (max-width: 480px) { .page-head .scene { display: none; } .live .log { height: 380px; } .big .store-badge img { width: 230px; } .find input { min-height: 58px; font-size: 1.1rem; } }
 @media (max-width: 380px) { .top .wrap { gap: 0 10px; } .brand { gap: 7px; font-size: 1rem; } .brand img { width: 30px; height: 30px; } .top .get { padding-inline: 10px; } }
-@media (max-width: 350px) { .top nav { gap: 0 8px; font-size: .84rem; } .top .get { padding-inline: 10px; } }
+/* On the smallest phones the menu needs the whole row. The source code is linked at the bottom of every page. */
+@media (max-width: 350px) { .top nav { gap: 0 8px; width: 100%; } .top .gh { display: none; } }
 
 /* --- Motion. Only transform, clip-path and opacity move, and nothing is hidden where this does not run. --- */
 @media (prefers-reduced-motion: reduce) { summary::after, .cord, .curtain, .cinema, .house > *, .reel { transition: none; } }
