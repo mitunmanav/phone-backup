@@ -565,8 +565,12 @@ fn button_geometry(
     } else {
         egui::Sense::hover()
     };
-    let (rect, r) = ui.allocate_exact_size(vec2(g.size().x + 32.0, HIT), sense);
+    let (rect, mut r) = ui.allocate_exact_size(vec2(g.size().x + 32.0, HIT), sense);
     r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    if !enabled {
+        // Only a response that says it is disabled shows its `on_disabled_hover_text`.
+        r.flags.remove(egui::response::Flags::ENABLED);
+    }
     let press =
         ui.ctx()
             .animate_bool_with_time(r.id, r.is_pointer_button_down_on(), quick(ui, 0.1));

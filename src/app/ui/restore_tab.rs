@@ -2452,6 +2452,23 @@ mod tests {
     use crate::on_screen::{NORMAL, Window};
 
     #[test]
+    fn a_grey_button_says_why_when_the_pointer_rests_on_it() {
+        let mut app = App::with(
+            egui::Context::default(),
+            crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),
+        );
+        app.tab = Tab::Restore;
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let mut window = Window::of(&mut app, NORMAL);
+
+        window.rest_on(&mut app, "Find another…");
+
+        assert!(window.control("Find another…").is_some_and(|b| b.off));
+        assert!(window.sees("Wait for the job to finish."));
+    }
+
+    #[test]
     fn a_backup_is_offered_a_test_restore_when_never_tested_failed_or_tested_long_ago() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)

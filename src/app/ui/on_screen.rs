@@ -118,11 +118,25 @@ impl Window {
             .find(|h| h.label == label && h.role != Role::Label)
     }
 
+    fn middle_of(&self, label: &str) -> egui::Pos2 {
+        match self.control(label) {
+            Some(h) => h.at.center(),
+            None => panic!("nothing named {label:?} among {:?}", self.names()),
+        }
+    }
+
+    /// Rests the pointer on what is named `label` until its hint would show.
+    pub(crate) fn rest_on(&mut self, app: &mut App, label: &str) {
+        let at = self.middle_of(label);
+        self.frame(app, vec![egui::Event::PointerMoved(at)]);
+        for _ in 0..3 {
+            self.settle(app);
+        }
+    }
+
     /// Presses the middle of what is named `label`, then draws what came of it.
     pub(crate) fn press(&mut self, app: &mut App, label: &str) {
-        let Some(at) = self.control(label).map(|h| h.at.center()) else {
-            panic!("nothing named {label:?} among {:?}", self.names());
-        };
+        let at = self.middle_of(label);
         let button = |pressed| egui::Event::PointerButton {
             pos: at,
             button: egui::PointerButton::Primary,
