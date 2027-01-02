@@ -219,6 +219,21 @@ impl App {
     /// The first-run steps: what the app does, adb, USB debugging and the backup folder. Each
     /// step fades in; the first one's shelf of backups rises once.
     pub(crate) fn intro_page(&mut self, ui: &mut egui::Ui, t: &Tokens, step: usize) {
+        // In the middle of the window, each step starting at the same height.
+        let (seen, from) = (ui.available_width(), ui.cursor().top());
+        let wide = seen.min(560.0);
+        let above = ((self.room_below(ui, from) - INTRO_TALL) / 2.0).max(0.0);
+        ui.add_space(above);
+        let column = Rect::from_min_size(
+            ui.cursor().min + vec2((seen - wide) / 2.0, 0.0),
+            vec2(wide, ui.available_height()),
+        );
+        ui.scope_builder(egui::UiBuilder::new().max_rect(column), |ui| {
+            self.intro_step(ui, t, step);
+        });
+    }
+
+    fn intro_step(&mut self, ui: &mut egui::Ui, t: &Tokens, step: usize) {
         const LAST: usize = 3;
         let muted = |s: &str| RichText::new(s).color(t.muted);
         let big = |s: &str| {
@@ -226,7 +241,6 @@ impl App {
                 .font(semibold(28.0))
                 .extra_letter_spacing(-0.5)
         };
-        ui.set_max_width(ui.available_width().min(560.0));
         ui.horizontal(|ui| {
             for i in 0..=LAST {
                 let w = if i == step { 32.0 } else { 16.0 };
@@ -399,6 +413,9 @@ impl App {
     }
 }
 
+/// About as tall as the intro's tallest step.
+const INTRO_TALL: f32 = 470.0;
+
 const AGREE_FIRST: &str = "Tick the box, then press Get adb. Later works too: it is in Settings.";
 
 /// What removing the app leaves behind. On Linux, besides the backups, the hidden folders in the
@@ -422,6 +439,20 @@ mod tests {
         );
         app.adb = phone::AdbState::Missing;
         app
+    }
+
+    #[test]
+    fn the_intro_stands_in_the_middle_of_the_window() {
+        let mut app = without_adb();
+        for size in [NORMAL, vec2(1900.0, 1000.0), SMALLEST] {
+            let window = Window::intro(&mut app, 2, size);
+            let back = window.control("Back").unwrap().at;
+            let next = window.control("Next").unwrap().at;
+
+            assert!((back.center().y - next.center().y).abs() < 1.0);
+            let (left, right) = (back.left(), size.x - next.right());
+            assert!((left - right).abs() < 24.0, "{left} and {right}");
+        }
     }
 
     #[test]
