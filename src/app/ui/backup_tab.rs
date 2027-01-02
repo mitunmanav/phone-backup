@@ -1332,6 +1332,7 @@ impl App {
         }
         let needs = what.map(|what| match personal_on && !on_page {
             true => format!("{what}. {helper}"),
+            false if what.contains(". ") => format!("{what}."),
             false => what,
         });
         // A phone that failed has no report: its reason is on screen.
@@ -3090,7 +3091,7 @@ mod tests {
 
         assert_eq!(outcome(FIRST_PERSONAL), ("Saved".into(), true));
         assert_eq!(outcome(0), ("Copied".into(), true));
-        assert_eq!(outcome(1), ("2 KB of 8 KB".into(), false));
+        assert_eq!(outcome(1), ("2 of 8 KB".into(), false));
         assert_eq!(outcome(3), ("Not copied".into(), false));
     }
 
@@ -3256,6 +3257,22 @@ mod tests {
         for name in ["Contacts", "Call history", "Messages", "Calendar"] {
             assert_eq!(row(name), row("Apps"), "{name}");
         }
+    }
+
+    #[test]
+    fn how_much_of_a_kind_is_copied_is_never_cut() {
+        let mut app = r58m_app();
+        app.tab = Tab::Backup;
+        app.job = Job::Backup;
+        app.moved = Some((
+            [199_900_000_000, 0, 0, 0, 0, 0],
+            [256_400_000_000, 0, 0, 0, 0, 0],
+        ));
+        app.result = Some(Err(job::JobError::Stopped.into()));
+
+        let window = Window::in_own_fonts(&mut app, NORMAL);
+
+        assert!(!window.find("199 of 256 GB").unwrap().cut);
     }
 
     #[test]

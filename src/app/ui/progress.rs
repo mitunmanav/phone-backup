@@ -70,7 +70,7 @@ pub(super) fn tile_progress(done: u64, total: u64, stopped: bool) -> String {
     } else if done >= total {
         "Copied".into()
     } else if done > 0 {
-        format!("{} of {}", size(done), size(total))
+        phone_backup::words::part_of(done, total)
     } else if stopped {
         "Not copied".into()
     } else {
@@ -355,7 +355,14 @@ mod tests {
         assert_eq!(tile_progress(0, 5, false), "Waiting");
         assert_eq!(tile_progress(0, 5, true), "Not copied");
         assert_eq!(tile_progress(5, 5, true), "Copied");
-        assert!(tile_progress(2_000_000_000, 5_000_000_000, false).contains(" of "));
+        assert_eq!(
+            tile_progress(270_000_000, 331_000_000, false),
+            "270 of 331 MB"
+        );
+        assert_eq!(
+            tile_progress(900_000_000, 12_000_000_000, true),
+            "0.9 of 12.0 GB"
+        );
     }
 
     fn at(base: Instant, secs: f64) -> Instant {

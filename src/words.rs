@@ -14,6 +14,22 @@ pub fn size(bytes: u64) -> String {
     }
 }
 
+/// How much of `total` is done, short enough for a tile: both in the total's unit, which is said
+/// once. 34 MB and 331 MB -> "34 of 331 MB"
+pub fn part_of(done: u64, total: u64) -> String {
+    let whole = size(total);
+    if (100_000_000_000..999_950_000_000).contains(&total) {
+        return format!("{} of {} GB", done / 1_000_000_000, total / 1_000_000_000);
+    }
+    let part = match whole.rsplit(' ').next() {
+        Some("KB") => done.div_ceil(1_000).to_string(),
+        Some("MB") => done.div_ceil(1_000_000).to_string(),
+        Some("GB") => format!("{:.1}", done as f64 / 1e9),
+        _ => format!("{:.1}", done as f64 / 1e12),
+    };
+    format!("{part} of {whole}")
+}
+
 /// 1280 -> "1,280"
 pub fn count(n: usize) -> String {
     let s = n.to_string();
