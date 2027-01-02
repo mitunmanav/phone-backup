@@ -185,6 +185,9 @@ impl Fresh {
     }
 }
 
+/// A phone is plugged in, but the page cannot use it.
+const NOT_READY: &str = "Your phone is not ready yet";
+
 /// The switch that lets the connected phone back itself up when plugged in.
 const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
 
@@ -788,10 +791,6 @@ impl App {
             || self.dest.display().to_string(),
             |n| n.to_string_lossy().into(),
         );
-        let allow = self
-            .phones
-            .as_ref()
-            .is_some_and(|p| p.contains(&Phone::Unauthorized));
         let (name, how) = match (adb.as_slice(), mtp) {
             ([(model, _)], _) => (
                 model.clone(),
@@ -811,15 +810,7 @@ impl App {
             ),
             (_, Some(name)) => (name, "File transfer mode".to_string()),
             _ if phase == Phase::Running => ("Your phone".to_string(), String::new()),
-            _ if self.phones.is_none() => ("Looking for your phone".to_string(), String::new()),
-            _ if allow => (
-                "Tap Allow on your phone".to_string(),
-                "Unlock it to see the question".to_string(),
-            ),
-            _ => (
-                "No phone yet".to_string(),
-                "Plug it in with a USB cable and unlock it".to_string(),
-            ),
+            _ => self.no_phone_words("Plug it in with a USB cable and unlock it"),
         };
         let percent = self
             .fraction
@@ -1328,7 +1319,13 @@ impl App {
                 }),
                 "Copied files are safe.".into(),
             ),
-            Phase::Idle if !ready => ("Connect a phone to start".into(), String::new()),
+            Phase::Idle if !ready => (
+                match self.no_phone_words("") {
+                    (name, _) if name == NOT_READY => name,
+                    _ => "Connect a phone to start".into(),
+                },
+                String::new(),
+            ),
             Phase::Idle if two_mtp => ("Connect one phone at a time".into(), TWO_PHONES.into()),
             Phase::Idle if !picked => ("Pick something to back up".into(), NOTHING_PICKED.into()),
             Phase::Idle if nothing_to_copy => ("Nothing to back up".into(), NOTHING_TO_COPY.into()),
@@ -1371,12 +1368,36 @@ impl App {
         }
     }
 
+    /// What a page says in place of the phone's name while none can be used: that one is plugged
+    /// in but not ready, when it is, or `plug_in` when there is none.
+    pub(crate) fn no_phone_words(&self, plug_in: &str) -> (String, String) {
+        let Some(phones) = &self.phones else {
+            return ("Looking for your phone".into(), String::new());
+        };
+        let (name, how) = if phones.contains(&Phone::Unauthorized) {
+            ("Tap Allow on your phone", "Unlock it to see the question")
+        } else if phones.contains(&Phone::Stuck) {
+            (NOT_READY, "Unplug it, unlock it and plug it in again")
+        } else if phones.contains(&Phone::NoPermission) {
+            (NOT_READY, "This computer may not use it yet")
+        } else if phones.iter().any(|p| matches!(p, Phone::Mtp { .. })) {
+            (NOT_READY, "Turn on USB debugging on it")
+        } else {
+            ("No phone yet", plug_in)
+        };
+        (name.into(), how.into())
+    }
+
     /// How to get a phone connected: the help page, and Wi-Fi when `wifi`. Without adb, the way
     /// to get it comes first.
     pub(crate) fn connect_help(&mut self, ui: &mut egui::Ui, t: &Tokens, wifi: bool) {
         // While a job runs, Wi-Fi waits; Settings and Help open, as from the bar.
         let free = !self.running();
         ui.horizontal_wrapped(|ui| {
+            // What is said about adb that does not start ends in "Press Check again".
+            if self.adb_trouble().is_some() && !self.adb_working {
+                self.check_adb_button(ui, t);
+            }
             if !self.adb_ok() && quiet(ui, t, "Get adb in Settings", true).clicked() {
                 self.go(Tab::Settings);
                 self.to_adb = self.tab == Tab::Settings;
@@ -3074,6 +3095,39 @@ mod tests {
         assert_ne!(app.pick.kinds, before);
         assert!(app.result.is_none());
         assert!(window.control("Back up now").is_some());
+    }
+
+    #[test]
+    fn a_phone_plugged_in_but_not_ready_never_reads_no_phone_yet() {
+        for (phone, said) in [
+            (Phone::Stuck, NOT_READY),
+            (Phone::NoPermission, NOT_READY),
+            (Phone::Unauthorized, "Tap Allow on your phone"),
+        ] {
+            for tab in [Tab::Backup, Tab::Restore] {
+                let mut app = r58m_app();
+                app.tab = tab;
+                app.phones = Some(vec![phone.clone()]);
+
+                let window = Window::of(&mut app, NORMAL);
+
+                assert!(window.sees(said), "{said}");
+                assert!(window.find("No phone yet").is_none(), "{said}");
+            }
+        }
+    }
+
+    #[test]
+    fn press_check_again_has_its_button_beside_it() {
+        let mut app = r58m_app();
+        app.tab = Tab::Backup;
+        app.phones = Some(Vec::new());
+        app.adb = phone::AdbState::TooSlow;
+
+        let window = Window::of(&mut app, vec2(960.0, 1600.0));
+
+        assert!(window.find("Press Check again").is_some());
+        assert!(window.control("Check again").is_some_and(|b| !b.off));
     }
 
     /// A backup of 9 files that went well.

@@ -702,10 +702,7 @@ impl App {
     fn restore_phone_words(&self) -> (String, String) {
         match self.adb_phone() {
             Some((serial, model)) => (model.to_string(), self.phone_note(serial)),
-            None => (
-                "No phone yet".to_string(),
-                "Plug it in with USB debugging on".to_string(),
-            ),
+            None => self.no_phone_words("Plug it in with USB debugging on"),
         }
     }
 
