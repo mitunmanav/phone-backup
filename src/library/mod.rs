@@ -260,6 +260,17 @@ fn try_saved(path: &Path, top: bool) -> std::io::Result<Option<Saved>> {
     }))
 }
 
+/// How big the backup `root` is: everything in its folder but what Export put there, which is a
+/// second copy of what the backup holds.
+pub fn backup_size(root: &Path) -> u64 {
+    let exported = root.at(&BackupRel::fixed(crate::export::EXPORTS));
+    let exported = match disk::is_plain_dir(&exported) {
+        true => disk::folder_size(&exported),
+        false => 0,
+    };
+    disk::folder_size(root).saturating_sub(exported)
+}
+
 /// The name a backup folder goes by where nothing but its path is known: as `saved` names it.
 pub fn name_of(folder: &str) -> String {
     model_of(folder, true)
@@ -281,6 +292,17 @@ fn model_of(folder: &str, marked: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exported_files_do_not_count_in_a_backups_size() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("files")).unwrap();
+        fs::write(dir.path().join("files/a.jpg"), "12345").unwrap();
+        fs::create_dir_all(dir.path().join("exports/photos")).unwrap();
+        fs::write(dir.path().join("exports/photos/a.jpg"), "12345").unwrap();
+
+        assert_eq!(backup_size(dir.path()), 5);
+    }
 
     #[test]
     fn a_second_phones_folder_shows_the_model_alone() {

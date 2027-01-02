@@ -1835,7 +1835,7 @@ impl App {
                 paths
                     .into_iter()
                     .map(|p| {
-                        let n = disk::folder_size(&p);
+                        let n = library::backup_size(&p);
                         (p, n)
                     })
                     .collect::<Vec<_>>()
