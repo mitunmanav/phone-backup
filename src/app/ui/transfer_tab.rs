@@ -153,6 +153,10 @@ impl App {
                 finished_with(n),
                 restore_done_note(n, self.restore_report.is_some()).into(),
             ),
+            Phase::Done(_) if self.read_this() => (
+                "Finished, but read this".into(),
+                "The top of the page says what.".into(),
+            ),
             Phase::Done(_) => (
                 "Transfer finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),

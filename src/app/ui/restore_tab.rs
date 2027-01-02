@@ -53,6 +53,13 @@ fn said(r: &Result<String, String>) -> (&str, bool) {
     }
 }
 
+/// One paragraph for each sentence of `lines`.
+fn said_lines(ui: &mut egui::Ui, lines: &[String], ink: Color32) {
+    for line in lines {
+        ui.add(egui::Label::new(RichText::new(line).color(ink)).wrap());
+    }
+}
+
 /// Where the command bar sends the user for the rest of a job's result.
 pub(crate) fn answer_note(bad: bool) -> &'static str {
     if bad {
@@ -441,6 +448,12 @@ impl App {
             Some(Ok((_, failed))) => Phase::Done(*failed),
             Some(Err(_)) => Phase::Stopped,
         }
+    }
+
+    /// Whether a restore or transfer that finished without a failure still says something the
+    /// user must see, such as airplane mode left on.
+    pub(crate) fn read_this(&self) -> bool {
+        matches!(&self.restore_msg, Some(Ok((m, 0))) if !sorted(m).0.is_empty())
     }
 
     /// How far a restore that stopped got with its files. None when it stopped before them or
@@ -1112,6 +1125,10 @@ impl App {
                 (a.title.into(), answer_note(a.bad).into())
             }),
             Phase::Idle if cannot => ("Cannot restore".into(), answer_note(true).into()),
+            Phase::Done(0) if self.read_this() => (
+                "Finished, but read this".into(),
+                "The top of the page says what.".into(),
+            ),
             Phase::Done(0) => (
                 "Restore finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
@@ -1307,12 +1324,15 @@ impl App {
                 ui.label(RichText::new(title).font(semibold(16.0)).color(color));
                 match rows {
                     Some((rows, plan)) if !rows.is_empty() => {
+                        let (wrong, rest) = sorted(&lines_kept(&text, &rows, &plan));
+                        said_lines(ui, &wrong, t.warning);
                         self.preview_table(ui, t, &rows, &plan);
-                        ui.add_space(6.0);
-                        let rest = lines_kept(&text, &rows, &plan);
-                        if !rest.is_empty() {
-                            ui.label(rest);
-                        }
+                        said_lines(ui, &rest, t.ink);
+                    }
+                    _ if r.is_ok() => {
+                        let (wrong, rest) = sorted(&text);
+                        said_lines(ui, &wrong, t.warning);
+                        said_lines(ui, &rest, t.ink);
                     }
                     _ => {
                         ui.label(text.as_str());
@@ -1330,14 +1350,16 @@ impl App {
                     } else {
                         "Restore"
                     };
-                    let (how, ink) = if *failed == 0 {
-                        ("finished", t.ink)
-                    } else {
-                        ("finished with problems", t.warning)
+                    let (wrong, rest) = sorted(m);
+                    let (how, ink) = match (*failed, wrong.is_empty()) {
+                        (0, true) => ("finished", t.ink),
+                        (0, false) => ("finished, but read this", t.warning),
+                        _ => ("finished with problems", t.warning),
                     };
                     let title = RichText::new(format!("{what} {how}"));
                     ui.label(title.font(semibold(16.0)).color(ink));
-                    ui.label(m);
+                    said_lines(ui, &wrong, t.error);
+                    said_lines(ui, &rest, t.ink);
                     // A clean one has the report on the main button.
                     if *failed > 0 {
                         self.open_restore_report(ui);
@@ -1357,7 +1379,9 @@ impl App {
                         .font(semibold(16.0))
                         .color(t.error),
                     );
-                    ui.label(e);
+                    let (wrong, rest) = sorted(e);
+                    said_lines(ui, &wrong, t.error);
+                    said_lines(ui, &rest, t.ink);
                     self.open_restore_report(ui);
                 });
             }
@@ -3116,6 +3140,27 @@ mod tests {
         assert!(!app.restore_personal[0]);
         assert!(app.restore_msg.is_none() && app.back.is_empty());
         assert!(window.control("Check restore").is_some_and(|b| !b.off));
+    }
+
+    #[test]
+    fn airplane_mode_left_on_is_said_first_in_red_and_in_the_bar() {
+        let mut app = ready_to_restore();
+        app.restore_msg = Some(Ok((
+            "Copied 3 files back to the phone.\nAirplane mode is still on: the phone did not answer.".into(),
+            0,
+        )));
+
+        for size in [NORMAL, SMALLEST] {
+            let window = Window::of(&mut app, size);
+            let t = tokens(app.ctx.global_style().visuals.dark_mode);
+
+            assert!(window.sees("Finished, but read this"));
+            assert!(window.sees("Airplane mode is still on"));
+            let airplane = window.find("Airplane mode is still on").unwrap();
+            let copied = window.find("Copied 3 files").unwrap();
+            assert_eq!(airplane.color, t.error);
+            assert!(airplane.at.top() < copied.at.top());
+        }
     }
 
     #[test]

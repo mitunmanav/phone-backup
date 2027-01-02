@@ -14,6 +14,8 @@ mod read_page;
 mod recovery_key;
 mod restore_preview;
 mod restore_tab;
+mod result_words;
+
 mod settings;
 mod shell;
 mod theme;
@@ -29,6 +31,7 @@ pub(crate) use picker::*;
 pub(crate) use progress::{Pace, problems};
 pub(crate) use read_page::*;
 pub(crate) use restore_preview::{lines_kept, narrows, parts_of};
+pub(crate) use result_words::sorted;
 pub(crate) use shell::{WAIT_FOR_JOB, side_page};
 pub(crate) use theme::*;
 pub(crate) use thumbs::{forget_thumbs, thumbnail};
