@@ -99,11 +99,16 @@
           <li>Text and picture messages</li>
           <li>Calendar</li>
         </ul>
-        <p>Copying starts only when you start a backup, restore, transfer or tool. The app also reads the phone's model, Android version, serial number, Android ID, free storage and battery level. They name the phone, keep its backups apart from other phones', and show if a backup fits.</p>
+        <p>Copying starts when you start a backup, restore, transfer or tool. You can also let a phone back itself up. Then copying starts when you plug that phone in, once a day, while the app is open. This is off until you turn it on.</p>
+        <p class="next-to">The app also reads the phone's model, Android version, serial number, Android ID, free storage and battery level. They name the phone, keep its backups apart from other phones', and show if a backup fits.</p>
         <div class="notes">
           <div>
             <h3>What it adds</h3>
             <p>A restore or transfer adds the files, apps, contacts, call history, messages and calendar events you choose. Tools that delete from the phone, such as freeing up space, do so only after you confirm.</p>
+          </div>
+          <div>
+            <h3>Accounts, for phone to phone</h3>
+            <p>Phone to phone reads the list of accounts on the old phone. It shows you where to sign in again on the new one. The names are partly hidden on the screen, and the list is not saved.</p>
           </div>
           <div>
             <h3>One small hidden file</h3>
@@ -125,6 +130,7 @@
             <li><strong>It leaves when the job ends.</strong> If the phone is unplugged first, the next backup removes it.</li>
             <li><strong>You can let it stay.</strong> Turn on "Keep the helper app on the phone between backups", new in version 2.1.2 and off by default. The next backup then installs it again only for a newer helper, or when Android took back its permissions after months unused. A restore or phone to phone still installs it fresh and removes it after.</li>
             <li><strong>It asks first.</strong> It needs your permission to read and add contacts, call history, messages and calendar events. It also asks to receive messages while it is the messages app, and to show a notification while it works. During a restore it shows "Restore in progress" on the phone's screen.</li>
+            <li><strong>It never sends a text.</strong> New in version 2.2.0, it also asks Android for the right to send texts and to read emergency alerts. It uses neither. Android lets an app put messages back only if it holds both.</li>
             <li><strong>It talks only to your computer.</strong> It has internet permission just so the computer can reach it. It listens on the phone's own internal address (127.0.0.1). Only the computer that started it can talk to it, over the adb connection. It sends data to nothing else.</li>
           </ul>
         </div>
@@ -143,7 +149,7 @@
         <div class="notes">
           <div>
             <h3>Your backups</h3>
-            <p>They are ordinary files, with checksums and a list of versions. The folder is "Phone backups" in your Windows user folder, unless you pick another. Exports go where you save them.</p>
+            <p>They are ordinary files, with checksums and a list of versions. The folder is "Phone backups" in your user folder, unless you pick another. Exports go where you save them. Test copies some files to a temporary folder, checks them and deletes them.</p>
           </div>
           <div>
             <h3>Phone to phone</h3>
@@ -151,7 +157,9 @@
           </div>
           <div>
             <h3>The app's settings</h3>
-            <p>The backup folder, what you chose to back up, sound and display choices, and the Wi-Fi address of a phone you paired. They are in your Windows user folder (AppData).</p>
+            <p>The backup folder, what you chose to back up, sound and display choices, and the Wi-Fi address of a phone you paired.</p>
+            <p>New in version 2.2.0: how fast each phone model copies, and when each backup last had a test restore. For a phone that backs itself up, also when it last did and what it copies.</p>
+            <p>They are in your Windows user folder (AppData). On Linux they are in ".local/share" in your home folder.</p>
           </div>
           <div>
             <h3>A note while a job runs</h3>
@@ -159,11 +167,11 @@
           </div>
           <div>
             <h3>Google's adb</h3>
-            <p>If you download it, it is kept in the app's tools folder. It keeps its own key for phones that trust this computer, in a ".android" folder in your Windows user folder.</p>
+            <p>If you download it, it is kept in the app's tools folder. It keeps its own key for phones that trust this computer, in a ".android" folder in your user folder.</p>
           </div>
           <div>
             <h3>Diagnostics</h3>
-            <p>Save diagnostics, in Settings, writes a text file where you choose. It holds the app and Windows versions, the backup folder's path, and adb's list of connected phones with their models and serial numbers. Nothing is sent. Read it before you share it.</p>
+            <p>Save diagnostics, in Settings, writes a text file where you choose. It holds the app and system versions, the backup folder's path, and adb's list of connected phones with their models and serial numbers. Nothing is sent. Read it before you share it.</p>
           </div>
         </div>
       </div>
@@ -218,7 +226,7 @@
         <div class="notes">
           <div>
             <h3>See it</h3>
-            <p>Everything the app keeps is on your computer. Open the backup folder in Explorer. Read, in Tools, shows a backup's contacts, calls and messages. Export, in Restore, saves them as files you can open.</p>
+            <p>Everything the app keeps is on your computer. Open the backup folder in Explorer, or in your file manager on Linux. Read, in Tools, shows a backup's contacts, calls and messages. Export, in Restore, saves them as files you can open.</p>
           </div>
           <div>
             <h3>Lock it</h3>
@@ -234,7 +242,7 @@
           </div>
           <div>
             <h3>Remove the app</h3>
-            <p>The GitHub download leaves its settings in AppData until you delete them. The Store version removes its settings and adb when you uninstall it.</p>
+            <p>The GitHub download leaves its settings in AppData until you delete them. The Store version removes its settings and adb when you uninstall it. On Linux, three hidden folders stay in your home folder. Privacy, in the app, names them.</p>
           </div>
           <div>
             <h3>Remove the helper</h3>
@@ -250,13 +258,13 @@
       <div class="side">
         <span data-px="ask" aria-hidden="true"></span>
         <h2>About this policy</h2>
-        <p class="lead">Last updated 22 December 2026.</p>
+        <p class="lead">Last updated 2 January 2027.</p>
       </div>
       <div>
         <div class="notes">
           <div>
             <h3>What it covers</h3>
-            <p>Phone Backup for Windows, version 2.0.0 and later, from GitHub or the Microsoft Store. Also its helper app for Android, and this website. Phone Backup is free, open-source software made by Mitun Manav.</p>
+            <p>Phone Backup for Windows, version 2.0.0 and later, from GitHub or the Microsoft Store. The test version for Linux. Also its helper app for Android, and this website. Phone Backup is free, open-source software made by Mitun Manav.</p>
           </div>
           <div>
             <h3>If it changes</h3>
