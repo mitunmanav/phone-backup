@@ -145,15 +145,15 @@ fn backup_card(
         (
             "\u{E9D5}",
             "Verify",
-            "Checks every file against its checksum. Nothing changes.",
+            "Are the files still the same? Reads every file of this backup and looks for damage. Nothing changes.",
         ),
         (
             "\u{E777}",
             "Test",
             concat!(
-                "Restores a sample of this backup to a temporary folder on ",
+                "Does it come back? Puts a sample of this backup in a temporary folder on ",
                 phone_backup::this_pc!(),
-                " and checks that it came back whole. Nothing goes to the phone, and the backup is not changed."
+                " and looks if it came back whole. Nothing goes to the phone, and the backup is not changed."
             ),
         ),
         (
@@ -309,6 +309,10 @@ fn backup_card(
 }
 
 const ICON_FOLDER: &str = "\u{E8B7}";
+
+/// Under the list: which of the buttons of a backup answers what.
+const IS_IT_GOOD: &str =
+    "Is this backup good? Verify: are its files still the same? Test: does it come back?";
 
 /// What [`backup_card`] answers when "Finish now" was pressed: no place in its row of actions.
 const FINISH: usize = usize::MAX;
@@ -824,7 +828,7 @@ impl App {
             ),
         )
         .on_hover_text(
-            "Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive.",
+            "Are they still as they were saved? Leaves out any file that changed on this computer since the backup. Also used when moving to a new phone. Slower on a slow drive.",
         );
         ui.add_enabled(
             !locked,
@@ -834,7 +838,7 @@ impl App {
             ),
         )
         .on_hover_text(
-            "The phone reads back each copy and removes any that arrived damaged. Also used when moving to a new phone. Slower.",
+            "Did they arrive whole? The phone reads back each copy and removes any that arrived damaged. Also used when moving to a new phone. Slower.",
         );
         ui.add(
             egui::Label::new(txt(
@@ -1059,6 +1063,10 @@ impl App {
             }
         }
         ui.spacing_mut().item_spacing.y = gap;
+        if row.is_some() {
+            ui.add_space(6.0);
+            ui.add(egui::Label::new(txt(IS_IT_GOOD, 12.0, 400.0, t.muted)).wrap());
+        }
         if pressed.is_some() {
             self.choose(pressed);
         }
@@ -1175,7 +1183,7 @@ impl App {
             ),
             Phase::Idle => (
                 "Ready to check".into(),
-                "Changes nothing on the phone.".into(),
+                "Shows what would come back. Changes nothing on the phone.".into(),
             ),
         };
         let open = match phase {
