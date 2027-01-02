@@ -899,11 +899,32 @@ impl Sort {
     }
 }
 
+/// A file's name for sorting: in any case, and with its numbers by their size, so "2" comes
+/// before "10".
+fn by_number(name: &str) -> String {
+    let mut out = String::with_capacity(name.len() + 8);
+    let mut digits = String::new();
+    for c in name.to_lowercase().chars().chain([' ']) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            // A longer number is a larger one, so its length goes first.
+            let number = digits.trim_start_matches('0');
+            out += &format!("{:03}{number}", number.len());
+            digits.clear();
+        }
+        out.push(c);
+    }
+    out
+}
+
 /// Puts `rows`, places in `list`, in the order `by`, by the names shown. Files that tie keep the
 /// list's order.
 fn sort_rows(rows: &mut [usize], list: &[(PathBuf, u64, i64)], names: &[String], by: Sort) {
     use std::cmp::Reverse;
-    let name = |i: usize| names.get(i).map(|n| n.to_lowercase()).unwrap_or_default();
+    let name = |i: usize| names.get(i).map(|n| by_number(n)).unwrap_or_default();
     let kind = |i: usize| {
         names
             .get(i)
@@ -3000,6 +3021,28 @@ mod tests {
             assert!(!window.find(name).unwrap().cut, "{name}");
         }
         assert!(window.sees("PXL_2024"));
+    }
+
+    #[test]
+    fn numbers_in_names_go_by_their_size() {
+        let mut names = [
+            "IMG 10.jpg",
+            "img 1.jpg",
+            "IMG 2.jpg",
+            "IMG 11.jpg",
+            "Cat.jpg",
+        ];
+
+        names.sort_by_cached_key(|n| by_number(n));
+
+        let sorted = [
+            "Cat.jpg",
+            "img 1.jpg",
+            "IMG 2.jpg",
+            "IMG 10.jpg",
+            "IMG 11.jpg",
+        ];
+        assert_eq!(names, sorted);
     }
 
     #[test]
