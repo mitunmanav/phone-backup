@@ -391,7 +391,9 @@ fn toggle_personal(pick: &mut Pick, p: usize) {
 
 /// Switches one type of file. With files off altogether, turning one on means only that one.
 fn toggle_kind(pick: &mut Pick, k: usize) {
-    if !pick.files {
+    // A kind chosen takes the place of single files picked, as none was ticked beside them.
+    if !pick.files || !pick.only.is_empty() {
+        pick.only = Arc::default();
         pick.files = true;
         pick.kinds = [false; 5];
     }
@@ -1476,7 +1478,8 @@ impl App {
                         FIRST_PERSONAL.. => {
                             !dim && pick.data && pick.personal[PERSONAL_TILES[i - FIRST_PERSONAL]]
                         }
-                        k => pick.files && pick.kinds[k],
+                        // Single files picked decide alone, whatever their kind.
+                        k => pick.files && pick.kinds[k] && pick.only.is_empty(),
                     };
                     let on_phone = match (i, measured) {
                         (0..5, Some((_, Some(kinds), _))) => Some(kinds[i]),
@@ -2926,7 +2929,9 @@ impl App {
                         }
                         ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
-                            if quiet(ui, t, "Open backup folder", true).clicked() {
+                            // With one phone and nothing wrong, the main button opens it.
+                            let main = summaries.len() == 1 && self.phase() == Phase::Done(0);
+                            if !main && quiet(ui, t, "Open backup folder", true).clicked() {
                                 let _ = phone::start_alone(phone::explorer().arg(&s.root));
                             }
                             if s.report_saved && quiet(ui, t, "Open report", true).clicked() {
@@ -3244,6 +3249,36 @@ mod tests {
         for name in ["Contacts", "Call history", "Messages", "Calendar"] {
             assert_eq!(row(name), row("Apps"), "{name}");
         }
+    }
+
+    #[test]
+    fn with_single_files_picked_no_kind_looks_ticked() {
+        let mut app = r58m_app();
+        app.tab = Tab::Backup;
+        app.pick.only = Arc::new(BTreeSet::from(["/sdcard/DCIM/a.jpg".to_string()]));
+        let mut window = Window::of(&mut app, NORMAL);
+
+        assert!(!window.control("Photos").unwrap().ticked);
+        assert!(window.control("Contacts").unwrap().ticked);
+        assert!(window.find("Only 1 picked file.").is_some());
+
+        // A kind clicked is backed up in their place.
+        window.press(&mut app, "Videos");
+        assert!(app.pick.only.is_empty());
+        assert!(window.control("Videos").unwrap().ticked);
+        assert!(!window.control("Photos").unwrap().ticked);
+    }
+
+    #[test]
+    fn the_backup_folder_has_one_button() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        app.result = Some(Ok(vec![backed_up(true)]));
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.control("Open folder").is_some());
+        assert!(window.control("Open backup folder").is_none());
     }
 
     #[test]

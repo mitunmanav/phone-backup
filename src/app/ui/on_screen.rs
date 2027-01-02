@@ -33,6 +33,7 @@ pub(crate) struct Heard {
     /// Said as soon as it comes up.
     pub(crate) read_out: bool,
     pub(crate) focused: bool,
+    pub(crate) ticked: bool,
     pub(crate) off: bool,
     pub(crate) at: Rect,
 }
@@ -260,6 +261,7 @@ fn heard(n: &egui::accesskit::Node, focused: bool) -> Option<Heard> {
         value: n.value().unwrap_or_default().to_string(),
         role: n.role(),
         focused,
+        ticked: n.toggled() == Some(egui::accesskit::Toggled::True),
         read_out: n.live() == Some(egui::accesskit::Live::Polite),
         off: n.is_disabled(),
         at: Rect::from_min_max(at(b.x0, b.y0), at(b.x1, b.y1)),
