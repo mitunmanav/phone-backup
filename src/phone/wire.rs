@@ -37,6 +37,7 @@
     )
 )]
 
+use crate::phone::prompt::Prompt;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -127,7 +128,7 @@ impl Server {
         }
     }
 
-    fn connect(&self) -> Got<TcpStream> {
+    fn connect(&self) -> Got<Prompt> {
         let addr = self
             .addr
             .ok_or_else(|| failed("adb is set to use another server"))?;
@@ -145,7 +146,7 @@ impl Server {
         socket.set_nodelay(true)?;
         socket.set_read_timeout(Some(ANSWER_WITHIN))?;
         socket.set_write_timeout(Some(WRITE_WITHIN))?;
-        Ok(socket)
+        Ok(Prompt::new(socket))
     }
 
     /// The text the server answers to the host request `request`, such as `host:devices-l`.
@@ -158,7 +159,7 @@ impl Server {
 
     /// A connection to the service `service` (`shell:...`, `exec:...`, `sync:`) on the phone
     /// `serial`, once the phone has taken it: what comes next is the service's own.
-    pub(crate) fn open(&self, serial: &str, service: &str) -> Got<TcpStream> {
+    pub(crate) fn open(&self, serial: &str, service: &str) -> Got<Prompt> {
         let mut socket = self.connect()?;
         ask(&mut socket, &format!("host:transport:{serial}"))?;
         ask(&mut socket, service)?;
@@ -168,7 +169,7 @@ impl Server {
     /// A connection on which the server tells of each change to its list of devices
     /// (`host:track-devices`), once it has sent the list as it is now. Read each later list
     /// with [`next_list`]; the connection stays silent while nothing changes.
-    pub(crate) fn follow(&self) -> Got<TcpStream> {
+    pub(crate) fn follow(&self) -> Got<Prompt> {
         let mut socket = self.connect()?;
         ask(&mut socket, "host:track-devices")?;
         next_list(&mut socket)?;
@@ -188,13 +189,13 @@ impl Server {
 }
 
 /// The next list of devices on a connection from [`Server::follow`]: Err once it closes.
-pub(crate) fn next_list(socket: &mut TcpStream) -> Got<String> {
+pub(crate) fn next_list(socket: &mut Prompt) -> Got<String> {
     let bytes = read_block(socket, MOST_TEXT)?;
     String::from_utf8(bytes).map_err(|_| failed("the answer was not text"))
 }
 
 /// Sends `request` in hex-length form and reads its `OKAY`.
-fn ask(socket: &mut TcpStream, request: &str) -> Got<()> {
+fn ask(socket: &mut Prompt, request: &str) -> Got<()> {
     if request.len() > MOST_TEXT {
         return Err(failed("the request is too long for the adb server"));
     }
@@ -351,7 +352,7 @@ impl Stat {
 /// gave any error is never used again.
 #[derive(Debug)]
 pub(crate) struct SyncConn {
-    socket: TcpStream,
+    socket: Prompt,
     /// Bytes the phone has sent on this connection.
     heard: u64,
 }
@@ -1434,6 +1435,7 @@ mod tests {
         });
         let socket = TcpStream::connect(addr).unwrap();
         socket.set_read_timeout(Some(LOOK)).unwrap();
+        let socket = Prompt::new(socket);
         (SyncConn { socket, heard: 0 }, kept)
     }
 
@@ -1529,6 +1531,31 @@ mod tests {
     /// Timing runs: `cargo speed`.
     mod speed {
         use super::*;
+
+        /// 100 files of 4 KiB and 100 of 300 KB copied one by one on one sync connection, as
+        /// every file too big for a `tar` stream is. The fake server sends each answer in
+        /// packets of its own with Nagle's algorithm on, as the real one does.
+        #[test]
+        #[ignore = "timing run"]
+        fn files_received_one_by_one() {
+            for size in [4096, 300_000] {
+                let bytes = vec![7; size];
+                let fake = FakeServer::start(&[("/sdcard/a.jpg", &bytes)], true);
+                let mut sync = SyncConn::open(&fake.server(), SERIAL).unwrap();
+
+                let started = Instant::now();
+                for _ in 0..100 {
+                    sync.recv("/sdcard/a.jpg", &mut io::sink(), &mut go_on())
+                        .unwrap();
+                }
+                let took = started.elapsed();
+
+                println!(
+                    "recv: {size} bytes: {:.2} ms a file (100 files one by one)",
+                    took.as_secs_f64() * 10.0
+                );
+            }
+        }
 
         /// Sending 1 GiB over a sync connection to a phone that takes it at once, so what is
         /// timed is this side's work per chunk.

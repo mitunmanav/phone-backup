@@ -8,6 +8,7 @@ mod device;
 mod devices;
 pub(crate) mod helper;
 pub(crate) mod link;
+pub(crate) mod prompt;
 mod setup;
 pub(crate) mod tar;
 mod track;

@@ -16,6 +16,7 @@ use crate::phone::adb::{
     COPY, LINE, MAX_QUICK_OUTPUT, QUICK, Watch, adb, log_direct, logged_up_to, run_logged_counted,
     sh_quote, stall,
 };
+use crate::phone::prompt::Prompt;
 use crate::phone::tar;
 use crate::phone::wire::{DATA_MAX, Got, LOOK, Miss, Server, SyncConn, Unpack};
 use crate::phone::{Landed, Listed, Outgoing, Sent};
@@ -23,7 +24,6 @@ use crate::store::Tee;
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read};
-use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -443,7 +443,7 @@ impl Link {
     /// A connection on which the adb server tells of each change to its list of devices, or
     /// None when it cannot be followed. adb.exe has no such thing to take over: until the server
     /// can be followed again, the list is asked for with [`Link::devices`].
-    pub(crate) fn follow(&self) -> Option<TcpStream> {
+    pub(crate) fn follow(&self) -> Option<Prompt> {
         let started = Instant::now();
         let args = words(&["track-devices"]);
         match self.server.follow() {
@@ -996,7 +996,7 @@ fn stream_parts<'a>(dir: &str, all: &'a [usize], files: &[Listed<'_>]) -> Vec<&'
 /// A `tar` stream's connection, read as the phone sends it: `go_on` is asked before each read
 /// and while the phone is silent, and false ends the read with `halted` set.
 struct Patient<'a> {
-    socket: std::net::TcpStream,
+    socket: Prompt,
     go_on: &'a mut dyn FnMut() -> bool,
     halted: bool,
 }

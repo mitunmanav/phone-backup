@@ -14,6 +14,7 @@
 
 use crate::job::stopped;
 use crate::phone::helper::{deadline, field};
+use crate::phone::prompt::Prompt;
 use serde_json::Value;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -54,7 +55,7 @@ pub(super) trait Wire: Read {
     fn wait_at_most(&self, most: Duration);
 }
 
-impl Wire for TcpStream {
+impl Wire for Prompt {
     fn wait_at_most(&self, most: Duration) {
         let _ = self.set_read_timeout(Some(most));
     }
@@ -68,7 +69,7 @@ impl Wire for std::io::Cursor<Vec<u8>> {
 
 /// One open connection: lines are written to `writer` and read through one `reader` that lives
 /// as long as the connection, so nothing read ahead is ever thrown away.
-pub(super) struct Conn<W = TcpStream, R = TcpStream> {
+pub(super) struct Conn<W = TcpStream, R = Prompt> {
     pub(super) writer: W,
     pub(super) reader: BufReader<R>,
     /// The longest answer line taken, in bytes.
@@ -102,7 +103,8 @@ impl Conn {
         // A request goes out at once: it is one write, so nothing waits for the phone to
         // acknowledge an earlier packet.
         socket.set_nodelay(true)?;
-        let reader = socket.try_clone()?;
+        // adb passes the helper's answers on in small packets too.
+        let reader = Prompt::new(socket.try_clone()?);
         Ok(Self::over(socket, reader))
     }
 }
