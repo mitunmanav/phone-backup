@@ -1071,7 +1071,7 @@ impl App {
             - 3.0 * ui.spacing().item_spacing.y
             - low * 28.0
             - limits_row
-            - auto_rows * 24.0;
+            - auto_rows * 32.0;
         let hero = picture_height(rest - block, width < 560.0);
         self.hero(ui, t, hero);
         ui.add_space(8.0);
@@ -3594,6 +3594,18 @@ mod tests {
         let shown = page(&mut before);
         assert!(shown.contains(AUTO_SWITCH) && shown.contains(AUTO_WHEN));
         assert!(!page(&mut never).contains(AUTO_SWITCH));
+    }
+
+    #[test]
+    fn the_ten_choices_stay_in_two_rows_once_a_phone_can_back_itself_up() {
+        let mut app = estimating(&[("DCIM/a.jpg", GB)], 0, Some((&[], Some(0))));
+
+        let window = Window::in_own_fonts(&mut app, NORMAL);
+
+        assert!(window.sees(AUTO_SWITCH));
+        let across = |label| window.control(label).unwrap().at.top();
+        assert_eq!(across("Photos"), across("Other files"));
+        assert!(window.find(AUTO_WHEN).unwrap().in_sight());
     }
 
     #[test]

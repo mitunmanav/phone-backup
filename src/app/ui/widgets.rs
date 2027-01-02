@@ -845,7 +845,7 @@ pub(crate) fn tile_grid(width: f32, room: f32, n: usize) -> (usize, egui::Vec2) 
 /// [`tile_grid`] with at most `most` tiles across.
 pub(crate) fn tile_grid_most(width: f32, room: f32, n: usize, most: usize) -> (usize, egui::Vec2) {
     // Room for every tile's words.
-    const LEAST: f32 = 138.0;
+    const LEAST: f32 = 136.0;
     let fit = ((width + TILE_GAP) / (LEAST + TILE_GAP)) as usize;
     let mut cols = fit.clamp(1, n.min(most).max(1));
     if cols > 2 && n % cols == 1 {
