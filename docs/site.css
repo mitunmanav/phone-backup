@@ -7,6 +7,7 @@
   --ink: #202731; --soft: #4F5A68; --line: #DCE1E7; --tint: #FFF1E4;
   --link: #A5480F; --btn: #202731; --btn-ink: #FFFFFF; --number: #C4500B; --hero-soft: #46382D;
   --orange: #FF741C; --deep: #C4500B; --peach: #FFC997; --skin: #DB9A6C; --jacket: #2F3440; --shoes: #141414; --frame: #202731; --edge: #FFFFFF;
+  --ring: #202731;
 }
 /* Dark follows the device unless the header's button (theme.js) picked a theme; the two dark blocks must match. */
 @media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
@@ -14,6 +15,7 @@
   --ink: #FFFFFF; --soft: #C2CAD4; --line: #414C5A; --tint: #2D3643;
   --link: #FFC997; --btn: #FF741C; --btn-ink: #1A1006; --number: #FF8A3F; --hero-soft: #C2CAD4;
   --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; --edge: transparent;
+  --ring: #FF741C;
 } }
 :root[data-theme="dark"] {
   color-scheme: dark;
@@ -21,6 +23,7 @@
   --ink: #FFFFFF; --soft: #C2CAD4; --line: #414C5A; --tint: #2D3643;
   --link: #FFC997; --btn: #FF741C; --btn-ink: #1A1006; --number: #FF8A3F; --hero-soft: #C2CAD4;
   --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; --edge: transparent;
+  --ring: #FF741C;
 }
 :root[data-theme="light"] { color-scheme: light; }
 :root[data-theme="dark"] .top .gh { color: #FFFFFF; }
@@ -44,7 +47,11 @@ a { color: var(--link); text-underline-offset: 3px; }
 a, button, summary { touch-action: manipulation; }
 button { font: inherit; }
 code { font-family: "Cascadia Code", Consolas, monospace; font-size: .92em; overflow-wrap: anywhere; }
-:focus-visible { outline: 3px solid var(--orange); outline-offset: 3px; border-radius: 4px; }
+:focus-visible { outline: 3px solid var(--ring); outline-offset: 3px; border-radius: 4px; }
+/* The parts that go against the theme, dark on a light page and the other way round. */
+:is(.folder, .sheets .dark, .moving, .room.night) { --ring: var(--panel-ink); }
+/* These stand over any of them, so they carry their own ground with them. */
+:is(.to-top, .crate, .pal-body):focus-visible { box-shadow: 0 0 0 3px var(--page); }
 [id] { scroll-margin-top: 88px; }
 .wrap { width: min(1200px, 100% - 48px); margin-inline: auto; }
 .skip { position: absolute; left: -999px; }
@@ -549,9 +556,9 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 @media (max-width: 640px) { .route { --u: 5px; } .way { min-height: 190px; } .way [data-px="courier"] { width: 40px; height: 64px; transform: translateX(calc(100cqw - 46px)); } .cloud b { font-size: .92rem; } }
 
 /* --- Promo: a small cinema --- */
-.cinema { --hero: #151A21; --ink: #FFFFFF; --hero-soft: #C2CAD4; --btn: #FF741C; --btn-ink: #1A1006; --tint: #2D3643; --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; }
+.cinema { --ring: #FF741C; --hero: #151A21; --ink: #FFFFFF; --hero-soft: #C2CAD4; --btn: #FF741C; --btn-ink: #1A1006; --tint: #2D3643; --jacket: #6B7486; --shoes: #A7B0BD; --frame: #4A5666; }
 /* The header is in the dark with it. */
-.top:has(+ main .cinema) { --hero: #151A21; --ink: #FFFFFF; --btn: #FF741C; --btn-ink: #1A1006; }
+.top:has(+ main .cinema) { --ring: #FF741C; --hero: #151A21; --ink: #FFFFFF; --btn: #FF741C; --btn-ink: #1A1006; }
 :root .top:has(+ main .cinema) .gh { color: #FFFFFF; }
 .cinema { position: relative; padding-block: 36px 64px; overflow: clip; background: #2A2024; color: var(--ink); transition: background-color .9s; }
 .cinema.playing { background: #0B0E12; }
