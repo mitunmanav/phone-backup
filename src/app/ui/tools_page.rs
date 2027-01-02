@@ -559,7 +559,7 @@ impl App {
                     // also offers Fix contacts, quieter, as the contacts may be newer.
                     let just_merged = matches!(
                         self.tool_result("contacts"),
-                        Some(Ok(m)) if !m.starts_with("Removed")
+                        Some(Ok(m)) if m.starts_with("Merged")
                     );
                     let seen = folder.as_deref().and_then(|f| self.merged_file(f));
                     let holds_merged = seen.unwrap_or(just_merged);

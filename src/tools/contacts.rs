@@ -26,24 +26,20 @@ pub fn merge_contacts(folder: &Path) -> Result<String, String> {
         }
     };
     let (merged, before, after) = merge_vcards(&text);
+    if before == after {
+        return Ok("No double contacts found. Nothing was changed.".into());
+    }
     let out = folder.join("data").join(MERGED);
     // Writing it also removes a copy of the other kind, left from before the backup's password
     // changed, so the file just written is the only one: a plain copy left in a protected
     // backup would be a leak.
     store::write_file(folder, &out, merged.as_bytes())
         .map_err(|e| format!("Cannot save {MERGED}: {e}"))?;
-    Ok(if before == after {
-        format!(
-            "No duplicates among {} contacts. {MERGED} is a plain copy.",
-            words::count(before)
-        )
-    } else {
-        format!(
-            "Merged {} contacts into {}, saved as {MERGED} next to contacts.vcf. The original is unchanged.",
-            words::count(before),
-            words::count(after)
-        )
-    })
+    Ok(format!(
+        "Merged {} contacts into {}, saved as {MERGED} next to contacts.vcf. The original is unchanged.",
+        words::count(before),
+        words::count(after)
+    ))
 }
 
 pub const MERGED: &str = "contacts-merged.vcf";
@@ -395,6 +391,19 @@ mod tests {
         assert!(text.unwrap().contains("FN:Ann"));
         assert!(undone.unwrap().starts_with("Removed"));
         assert!(store::stored(&out).is_none());
+    }
+
+    #[test]
+    fn with_no_double_contacts_no_copy_is_made() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        fs::create_dir_all(&data).unwrap();
+        fs::write(data.join("contacts.vcf"), card("FN:Ann|TEL:5550100100")).unwrap();
+
+        let said = merge_contacts(dir.path()).unwrap();
+
+        assert_eq!(said, "No double contacts found. Nothing was changed.");
+        assert!(!data.join(MERGED).exists());
     }
 
     #[test]
