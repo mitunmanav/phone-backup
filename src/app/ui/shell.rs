@@ -109,7 +109,7 @@ impl App {
             self.tab
         };
         if tab != from && !side_page(tab) && matches!(from, Tab::Restore | Tab::Transfer) {
-            self.restore_msg = None;
+            self.clear_restore_result();
         }
         self.side_from = from;
         self.tab = tab;
@@ -488,12 +488,11 @@ impl App {
                     // A finished or stopped job must not be the end of the road.
                     if cmd.again && !busy {
                         ui.add_space(4.0);
-                        if link(ui, t, "Start again") {
+                        if link(ui, t, "Back to choosing") {
                             if self.tab == Tab::Backup {
-                                self.result = None;
-                                self.phones_failed.clear();
+                                self.clear_backup_result();
                             } else {
-                                self.restore_msg = None;
+                                self.clear_restore_result();
                                 self.preview = None;
                             }
                         }

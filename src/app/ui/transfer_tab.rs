@@ -161,20 +161,19 @@ impl App {
             ),
         };
         let open = match phase {
-            Phase::Done(_) => self.restore_report.clone(),
+            Phase::Done(0) => self.restore_report.clone(),
             _ => None,
         };
         Cmd {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open report",
-                Phase::Stopped => "Try again",
+                Phase::Done(0) => "Open report",
+                Phase::Done(_) | Phase::Stopped => "Try again",
                 _ if checked => "Transfer now",
                 _ => "Check transfer",
             },
-            enabled: !busy
-                && (open.is_some() || (ready && picked && !matches!(phase, Phase::Done(_)))),
+            enabled: !busy && (open.is_some() || (ready && picked && phase != Phase::Done(0))),
             plan: plan.map(|p| (p, !checked)),
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -193,7 +192,7 @@ impl App {
         phase: Phase,
     ) {
         let ready = adb.len() >= 2;
-        let free = ready && phase == Phase::Idle;
+        let free = ready && !self.running();
         // A faint frame makes the phones and cable one object; Swap sits across its edge, so it
         // belongs to both.
         let frame = Rect::from_min_max(r.min, egui::pos2(r.right() - 32.0, r.bottom()));
@@ -299,6 +298,9 @@ impl App {
             names,
         );
         // Choosing the other phone on one side swaps the two.
+        if first.is_some() || second.is_some() {
+            self.clear_restore_result();
+        }
         if let Some(n) = first {
             let new = Some(adb[n].0.clone());
             if new == self.to {
@@ -327,6 +329,7 @@ impl App {
                 )
                 .inner;
             if hit.clicked() {
+                self.clear_restore_result();
                 std::mem::swap(&mut self.from, &mut self.to);
             }
         }
@@ -352,7 +355,7 @@ impl App {
         ready: bool,
         folder: Option<PathBuf>,
     ) {
-        let locked = phase != Phase::Idle;
+        let locked = self.running();
         self.battery_warnings(ui, t);
         if !ready && !locked {
             self.connect_help(ui, t, true);

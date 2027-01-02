@@ -1125,7 +1125,8 @@ impl App {
                 };
                 ui.label(txt(heading, 13.0, 600.0, t.ink));
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if phase == Phase::Idle && quiet(ui, t, CHOOSE_BUTTON, true).clicked() {
+                    if phase != Phase::Running && quiet(ui, t, CHOOSE_BUTTON, true).clicked() {
+                        self.clear_backup_result();
                         self.choosing = true;
                     }
                 });
@@ -1343,7 +1344,7 @@ impl App {
             note
         };
         let open = match (phase, &self.result) {
-            (Phase::Done(_), Some(Ok(done))) => Some(match done.as_slice() {
+            (Phase::Done(0), Some(Ok(done))) => Some(match done.as_slice() {
                 [one] => one.root.clone(),
                 _ => self.dest.clone(),
             }),
@@ -1353,8 +1354,8 @@ impl App {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open folder",
-                Phase::Stopped => "Try again",
+                Phase::Done(0) => "Open folder",
+                Phase::Done(_) | Phase::Stopped => "Try again",
                 _ => "Back up now",
             },
             // The phone takes one File transfer session: the folder list's ends in a moment.
@@ -1448,7 +1449,9 @@ impl App {
                         each
                     };
                     let item = (*glyph, *name, line.as_str());
-                    if tile(ui, t, item, mark, phase != Phase::Idle, dim, this) {
+                    if tile(ui, t, item, mark, phase == Phase::Running, dim, this) {
+                        // What was backed up is over once other things are chosen.
+                        self.clear_backup_result();
                         match i {
                             5 => self.pick.apps = !self.pick.apps,
                             FIRST_PERSONAL.. => {
@@ -3038,6 +3041,38 @@ mod tests {
         for claim in ["Backed up", "No errors"] {
             assert!(window.find(claim).is_none(), "{claim}");
         }
+    }
+
+    #[test]
+    fn after_a_backup_with_a_problem_one_press_tries_again() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        let mut s = backed_up(true);
+        s.errors = vec!["DCIM/a.jpg".into()];
+        app.result = Some(Ok(vec![s]));
+
+        let window = Window::of(&mut app, NORMAL);
+
+        assert!(window.control("Try again").is_some_and(|b| !b.off));
+        assert!(window.control("Open backup folder").is_some());
+    }
+
+    #[test]
+    fn choosing_other_things_after_a_backup_makes_the_page_ready_again() {
+        let mut app = r58m_app();
+        app.job = Job::Backup;
+        app.tab = Tab::Backup;
+        app.result = Some(Ok(vec![backed_up(true)]));
+        let mut window = Window::of(&mut app, vec2(960.0, 1600.0));
+        assert!(window.control("Open folder").is_some());
+        let before = app.pick.kinds;
+
+        window.press(&mut app, "Photos");
+
+        assert_ne!(app.pick.kinds, before);
+        assert!(app.result.is_none());
+        assert!(window.control("Back up now").is_some());
     }
 
     /// A backup of 9 files that went well.

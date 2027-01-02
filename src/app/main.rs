@@ -47,7 +47,8 @@ struct Cmd {
     plan: Option<(Plan, bool)>,
     /// A finished job: the main button opens this instead of running anything.
     open: Option<PathBuf>,
-    /// A finished or stopped job: offer Start again, so it is not the end of the road.
+    /// A finished or stopped job: offer a way back to the choices, so it is not the end of the
+    /// road.
     again: bool,
 }
 

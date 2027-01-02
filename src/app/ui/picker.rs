@@ -1666,7 +1666,7 @@ impl App {
             self.tool_msg = None;
             self.merged_seen = None;
             self.export_msg = None;
-            self.restore_msg = None;
+            self.clear_restore_result();
         }
     }
 

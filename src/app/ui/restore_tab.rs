@@ -672,7 +672,7 @@ impl App {
     /// What can come back from the chosen backup.
     fn restore_rows(&mut self, ui: &mut egui::Ui, t: &Tokens, room: f32) {
         let phase = self.restore_phase();
-        let locked = self.running() || phase != Phase::Idle;
+        let locked = self.running();
         self.battery_warnings(ui, t);
         if phase == Phase::Idle && self.adb_phone().is_none() {
             self.connect_help(ui, t, true);
@@ -866,6 +866,8 @@ impl App {
                 ui.spacing_mut().item_spacing.x = TILE_GAP;
                 for (k, (glyph, name, line, mark, dim)) in chunk.iter().enumerate() {
                     if tile(ui, t, (glyph, name, line), *mark, locked, *dim, each) {
+                        // What the last restore did is over once other things are chosen.
+                        self.clear_restore_result();
                         match row * cols + k {
                             0 => self.restore_files = !self.restore_files,
                             1 => self.restore_apps = !self.restore_apps,
@@ -889,7 +891,7 @@ impl App {
 
     /// The backups in the folder. Returns where the chosen one sits, so the cable can leave from it.
     fn backup_list(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Option<f32> {
-        let locked = self.running() || self.restore_phase() != Phase::Idle;
+        let locked = self.running();
         let w = ui.available_width();
         let mut find = false;
         ui.allocate_ui_with_layout(vec2(w, HIT), Layout::left_to_right(Align::Center), |ui| {
@@ -1072,19 +1074,19 @@ impl App {
             ),
         };
         let open = match phase {
-            Phase::Done(_) => self.restore_report.clone(),
+            Phase::Done(0) => self.restore_report.clone(),
             _ => None,
         };
         Cmd {
             title,
             note,
             label: match phase {
-                Phase::Done(_) => "Open report",
-                Phase::Stopped => "Try again",
+                Phase::Done(0) => "Open report",
+                Phase::Done(_) | Phase::Stopped => "Try again",
                 _ if checked => "Restore now",
                 _ => "Check restore",
             },
-            enabled: open.is_some() || (plan.is_some() && !matches!(phase, Phase::Done(_))),
+            enabled: open.is_some() || (plan.is_some() && phase != Phase::Done(0)),
             plan: plan.map(|p| (p, !checked)),
             open,
             again: matches!(phase, Phase::Done(_) | Phase::Stopped),
@@ -1239,6 +1241,10 @@ impl App {
                     let title = RichText::new(format!("{what} {how}"));
                     ui.label(title.font(semibold(16.0)).color(ink));
                     ui.label(m);
+                    // A clean one has the report on the main button.
+                    if *failed > 0 {
+                        self.open_restore_report(ui);
+                    }
                 });
             }
             Some(Err(e)) => {
@@ -2864,6 +2870,43 @@ mod tests {
         assert!(window.find("Finished").is_some());
         assert!(window.find("Restore finished with problems").is_some());
         assert!(window.find("Not all copied").is_some());
+    }
+
+    #[test]
+    fn another_backup_can_be_chosen_as_soon_as_a_restore_ends() {
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.phones = Some(vec![phone("R58M")]);
+        app.backups = vec![saved("Pixel 8_abc", "Pixel 8"), saved("Jo_def", "Jo")];
+        app.chosen = Some(app.backups[0].path.clone());
+        app.restore_msg = Some(Ok(("Copied 3 files.".into(), 0)));
+        let mut window = Window::of(&mut app, vec2(960.0, 1600.0));
+        assert!(window.control("Verify").is_some_and(|b| !b.off));
+
+        window.press(&mut app, "Jo");
+
+        assert_eq!(app.chosen, Some(app.backups[1].path.clone()));
+        assert!(window.find("Restore finished").is_none());
+        assert!(window.sees("Ready to check"));
+    }
+
+    #[test]
+    fn changing_what_to_restore_after_a_restore_makes_the_page_ready_again() {
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.phones = Some(vec![phone("R58M")]);
+        app.backups = vec![saved("Pixel 8_abc", "Pixel 8")];
+        app.chosen = Some(app.backups[0].path.clone());
+        app.restore_msg = Some(Err("You stopped the restore.".into()));
+        app.back = vec![(restore::Part::Files, true)];
+        let mut window = Window::of(&mut app, vec2(960.0, 1600.0));
+        assert!(window.control("Back to choosing").is_some());
+
+        window.press(&mut app, "Contacts");
+
+        assert!(!app.restore_personal[0]);
+        assert!(app.restore_msg.is_none() && app.back.is_empty());
+        assert!(window.control("Check restore").is_some_and(|b| !b.off));
     }
 
     #[test]

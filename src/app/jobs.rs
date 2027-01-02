@@ -559,6 +559,22 @@ impl App {
         });
     }
 
+    /// The last backup's result goes: a choice was changed, or the user is done with it.
+    pub(crate) fn clear_backup_result(&mut self) {
+        self.result = None;
+        self.phones_failed.clear();
+        self.settled.clear();
+        self.moved = None;
+        self.ran = None;
+    }
+
+    /// The last restore's or transfer's result goes: a choice was changed, another job began, or
+    /// the user is done with it.
+    pub(crate) fn clear_restore_result(&mut self) {
+        self.restore_msg = None;
+        self.back.clear();
+    }
+
     /// Marks a job as running, before its worker starts. False when another job is running, or
     /// on test data, where a job would act on made-up folders and phones.
     pub(crate) fn begin(&mut self, job: Job) -> bool {
@@ -590,7 +606,7 @@ impl App {
         // The job may set or remove a password.
         self.auto_password = None;
         self.settled.clear();
-        self.back.clear();
+        self.clear_restore_result();
         self.tidying = None;
         self.transfer_run = None;
         // An old copy or delete result would otherwise read as this job's.
@@ -826,7 +842,7 @@ impl App {
             self.only = None;
         }
         self.preview = None;
-        self.restore_msg = None;
+        self.clear_restore_result();
         self.version = name.map(|n| (folder, n));
     }
 
