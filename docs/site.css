@@ -622,7 +622,8 @@ main > .other { padding-block: 36px; background: var(--tint); }
 .other h2 { font-size: 1.5rem; }
 .other p { margin-top: 8px; }
 .other .actions { margin: 0; }
-.facts { display: flex; flex-wrap: wrap; gap: 0 20px; }
+.facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 20px; }
+.facts a { padding-block: 5px; }
 #after { border-top: 0; }
 .lost-links { padding-block: 32px 120px; }
 
