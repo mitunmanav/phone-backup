@@ -534,6 +534,16 @@
     if (d) { d.open = true; d.scrollIntoView(); }
   };
 
+  // --- On slow internet the letters come late and move the page. Jump once more then, unless you have moved on.
+  // Back and reload put you where you were, so they are left alone ---
+  if (location.hash.length > 1 && performance.getEntriesByType?.("navigation")[0]?.type === "navigate") {
+    let stay = true;
+    const moved = () => { stay = false; }, hands = ["wheel", "touchstart", "pointerdown", "keydown"];
+    for (const h of hands) addEventListener(h, moved, { once: true, passive: true });
+    const again = () => { if (stay) document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "instant" }); };
+    document.fonts?.addEventListener("loadingdone", again, { once: true });
+  }
+
   // --- Questions page: search ----------------------------------------------------------------------
   // Every question carries other words people use for it (data-also). A word counts most in the
   // question, then in those, then in the answer; rare words count more than common ones; endings do
