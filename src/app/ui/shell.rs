@@ -705,7 +705,7 @@ mod tests {
         let pages = [Tab::Backup, Tab::Restore, Tab::Transfer, Tab::Settings];
         let widths = [360.0, 640.0, 800.0, 960.0];
         for (tab, width) in pages.iter().flat_map(|p| widths.map(|w| (*p, w))) {
-            for test_data in ["pixel", "empty"] {
+            for test_data in ["pixel", "empty", "one"] {
                 let mut app = App::with(
                     egui::Context::default(),
                     crate::prefs::Prefs::from_kv(|_| None, std::env::temp_dir()),

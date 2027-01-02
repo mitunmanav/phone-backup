@@ -13,7 +13,7 @@ const TILES: [(&str, &str, &str); 10] = [
     ("\u{E91B}", KINDS[0], "All pictures"),
     ("\u{E714}", KINDS[1], "Clips"),
     ("\u{E8D6}", KINDS[2], "Music, voice"),
-    ("\u{E8A5}", KINDS[3], "PDFs, Office files"),
+    ("\u{E8A5}", KINDS[3], "PDFs, Office"),
     ("\u{E8B7}", KINDS[4], "Everything else"),
     ("\u{E71D}", "Apps", "Without logins"),
     ("\u{E77B}", "Contacts", "Phone book"),
@@ -1061,7 +1061,12 @@ impl App {
             );
         // The switch for a phone that backs itself up, and what became of the last plug-in.
         let auto_folder = if busy { None } else { self.auto_folder() };
+        let auto_password = match &auto_folder {
+            Some(folder) => self.auto_password(folder),
+            None => false,
+        };
         let auto_rows = 2.0 * f32::from(u8::from(auto_folder.is_some()))
+            + f32::from(u8::from(auto_password))
             + f32::from(u8::from(self.auto_said.is_some()));
         // The body starts below the page heading, which this leaves out.
         let rest = self.room_below(ui, ui.cursor().top())
@@ -1161,7 +1166,7 @@ impl App {
             if let Some(folder) = auto_folder {
                 let mut on = self.auto.contains_key(&folder);
                 let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
-                let when = if self.auto_password(&folder) {
+                let when = if auto_password {
                     format!("{AUTO_WHEN} {AUTO_PASSWORD}")
                 } else {
                     AUTO_WHEN.to_string()
@@ -1467,6 +1472,8 @@ impl App {
             (Phase::Idle, _) | (_, None) => self.pick.clone(),
             (_, Some(ran)) => ran.clone(),
         };
+        // Nothing went wrong yet: it goes on once the password is typed.
+        let waits = self.backup_waits_for_password();
         for (row, chunk) in TILES.chunks(cols).enumerate() {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = TILE_GAP;
@@ -1486,7 +1493,7 @@ impl App {
                         (5, Some((apps, ..))) => Some(apps),
                         _ => None,
                     };
-                    let outcome = if on && phase != Phase::Idle {
+                    let outcome = if on && phase != Phase::Idle && !waits {
                         self.tile_outcome(i, &pick, phase, on_phone)
                     } else {
                         None
@@ -3315,6 +3322,7 @@ mod tests {
         assert!(window.sees(WAITS_FOR_PASSWORD));
         assert!(window.sees("Password for Galaxy"));
         assert!(!window.sees("Backup stopped"));
+        assert!(!window.sees("Not copied") && !window.sees("Not saved"));
     }
 
     /// A backup of 9 files that went well.
