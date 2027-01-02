@@ -147,6 +147,10 @@ impl App {
                 let mut area = egui::ScrollArea::vertical()
                     .auto_shrink(false)
                     .id_salt((self.tab as u8, self.intro.is_some()));
+                // A result stands at the top of the page, which may be scrolled past it.
+                if !side_page(self.tab) && std::mem::take(&mut self.to_result) {
+                    area = area.vertical_scroll_offset(0.0);
+                }
                 // Held every frame: the first frames do not know the content height yet.
                 if let Some(y) = self.scroll {
                     area = area.vertical_scroll_offset(y);

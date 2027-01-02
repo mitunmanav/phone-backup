@@ -72,6 +72,7 @@ impl App {
             Event::End(job, _) if job != self.job_id => {}
             Event::End(_, end) => {
                 self.busy.store(false, Ordering::Relaxed);
+                self.to_result = true;
                 self.sync_lookout();
                 // A job that wrote, or a failed check, may mean the folder sizes shown changed;
                 // a passing Verify or test restore only read the backup.

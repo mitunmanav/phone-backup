@@ -745,6 +745,8 @@ struct App {
     ask: Option<Ask>,
     /// What the last copy between backups or delete said.
     tidy_msg: Option<Result<String, String>>,
+    /// A job just ended: its page scrolls up once, to the result.
+    to_result: bool,
     tool_tx: mpsc::Sender<tools::Done>,
     tool_rx: mpsc::Receiver<tools::Done>,
     /// The Tools panel whose job is running, and what it says.
@@ -1197,6 +1199,7 @@ impl App {
             source: None,
             ask: None,
             tidy_msg: None,
+            to_result: false,
             tool_tx,
             tool_rx,
             tool: 0,

@@ -10,18 +10,55 @@ pub(crate) fn restore_done_note(problems: usize, report_saved: bool) -> &'static
         (0, true) => "No errors. Report saved.",
         (0, false) => "No errors.",
         (_, true) => "The report says what failed.",
-        (_, false) => "The message below says what failed.",
+        (_, false) => "The top of the page says what failed.",
     }
 }
 use crate::*;
 
-/// The title and color above a test restore's result. A test that had no room, was stopped or
+/// The title above a test restore's result, and whether it is bad news. A test that had no room, was stopped or
 /// could not start found nothing out about the backup.
-fn test_title(r: &Result<String, String>, t: &Tokens) -> (&'static str, egui::Color32) {
+fn test_title(r: &Result<String, String>) -> (&'static str, bool) {
     match (test_ran(r), r.is_ok()) {
-        (true, true) => ("Test restore passed", t.ink),
-        (true, false) => ("Test restore did not pass", t.error),
-        (false, _) => ("Test restore not finished", t.ink),
+        (true, true) => ("Test restore passed", false),
+        (true, false) => ("Test restore did not pass", true),
+        (false, _) => ("Test restore not finished", false),
+    }
+}
+
+/// What a job on a backup found, as the Restore page says it.
+struct Answer<'a> {
+    title: &'static str,
+    text: &'a str,
+    bad: bool,
+    /// What the job made, to open.
+    open: Option<&'a PathBuf>,
+}
+
+impl<'a> Answer<'a> {
+    fn new(title: &'static str, text: &'a str, bad: bool) -> Self {
+        Answer {
+            title,
+            text,
+            bad,
+            open: None,
+        }
+    }
+}
+
+/// A result's words, and whether they are bad news.
+fn said(r: &Result<String, String>) -> (&str, bool) {
+    match r {
+        Ok(m) => (m, false),
+        Err(e) => (e, true),
+    }
+}
+
+/// Where the command bar sends the user for the rest of a job's result.
+pub(crate) fn answer_note(bad: bool) -> &'static str {
+    if bad {
+        "The top of the page says why."
+    } else {
+        "The top of the page says more."
     }
 }
 
@@ -444,18 +481,21 @@ impl App {
     /// The page: the backups beside the phone when there is room, the cable across the top when not.
     pub(crate) fn restore_tab(&mut self, ui: &mut egui::Ui, t: &Tokens) -> Cmd {
         let plan = self.restore_plan();
-        let width = ui.available_width();
-        if width >= 730.0 {
-            self.restore_columns(ui, t, plan.as_ref());
+        // What the last check or job found comes first, in sight without scrolling.
+        let answered = self.restore_result(ui, t, plan.as_ref());
+        // Room for the page's scroll bar, which a result brings: the page keeps its shape.
+        if ui.available_width() >= 715.0 {
+            // Under a result the page scrolls, so the columns need not squeeze into what is left.
+            self.restore_columns(ui, t, if answered { 420.0 } else { 240.0 });
         } else {
-            self.restore_band(ui, t, plan.as_ref());
+            self.restore_band(ui, t);
         }
         self.restore_cmd(plan)
     }
 
-    fn restore_columns(&mut self, ui: &mut egui::Ui, t: &Tokens, plan: Option<&Plan>) {
+    fn restore_columns(&mut self, ui: &mut egui::Ui, t: &Tokens, least: f32) {
         let top = ui.cursor().min;
-        let height = (ui.clip_rect().bottom() - top.y - 14.0).max(240.0);
+        let height = (ui.clip_rect().bottom() - top.y - 14.0).max(least);
         let area = Rect::from_min_size(top, vec2(ui.available_width(), height));
         ui.allocate_rect(area, egui::Sense::hover());
         let gutter = (area.width() * 0.16).clamp(130.0, 280.0);
@@ -533,12 +573,12 @@ impl App {
         ui.scope_builder(egui::UiBuilder::new().max_rect(rows), |ui| {
             own_scroll(ui, "restore-rows", rows.height(), |ui| {
                 self.restore_rows(ui, t, room);
-                self.restore_result(ui, t, plan);
+                self.test_due_line(ui, t);
             });
         });
     }
 
-    fn restore_band(&mut self, ui: &mut egui::Ui, t: &Tokens, plan: Option<&Plan>) {
+    fn restore_band(&mut self, ui: &mut egui::Ui, t: &Tokens) {
         let w = ui.available_width();
         let narrow = w < 560.0;
         let (cols, each) = tile_grid(w, 0.0, 4);
@@ -655,7 +695,7 @@ impl App {
             ui.add_space(18.0);
             self.backup_list(ui, t);
         }
-        self.restore_result(ui, t, plan);
+        self.test_due_line(ui, t);
     }
 
     /// The phone's name and state, or what to do without one.
@@ -1023,9 +1063,15 @@ impl App {
         let phase = self.restore_phase();
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
         let phone = self.adb_phone().is_some();
+        let cannot = matches!(self.preview_for(plan.as_ref()), Some(Err(_)));
+        let answer = self.job_answer();
         let (title, note): (String, String) = match phase {
             Phase::Running => running_words(&self.status, &self.now),
             _ if busy => self.other_job_words(),
+            Phase::Idle if answer.is_some() => answer.map_or(Default::default(), |a| {
+                (a.title.into(), answer_note(a.bad).into())
+            }),
+            Phase::Idle if cannot => ("Cannot restore".into(), answer_note(true).into()),
             Phase::Done(0) => (
                 "Restore finished".into(),
                 restore_done_note(0, self.restore_report.is_some()).into(),
@@ -1108,68 +1154,93 @@ impl App {
             .map(|(_, r)| r)
     }
 
-    /// What the last check or restore found. Verify and Export are Restore's own: their results
-    /// never show on Transfer.
-    pub(crate) fn restore_result(&mut self, ui: &mut egui::Ui, t: &Tokens, plan: Option<&Plan>) {
-        let restore = self.tab == Tab::Restore;
-        if let Some((_, r)) = self
-            .verified
-            .as_ref()
-            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
-            .filter(|_| !self.busy.load(Ordering::Relaxed))
-        {
-            ui.add_space(16.0);
-            result_box(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let (title, color, text) = match r {
-                    Ok(m) => ("Backup verified", t.ink, m),
-                    Err(e) => ("Backup not verified", t.error, e),
-                };
-                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
-            });
+    /// What the last job on a backup itself found: Verify, Test, Export, Copy, Delete or its
+    /// password. Restore's own: it never shows on Transfer.
+    fn job_answer(&self) -> Option<Answer<'_>> {
+        if self.tab != Tab::Restore || self.busy.load(Ordering::Relaxed) {
+            return None;
         }
-        if let Some((_, r)) = self
-            .drilled
-            .as_ref()
-            .filter(|(folder, _)| restore && Some(folder) == self.chosen.as_ref())
-            .filter(|_| !self.busy.load(Ordering::Relaxed))
-        {
-            ui.add_space(16.0);
-            result_box(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let (title, color) = test_title(r, t);
-                let text = match r {
-                    Ok(m) | Err(m) => m,
-                };
-                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
-            });
-        } else if restore
-            && !self.busy.load(Ordering::Relaxed)
+        let of_chosen =
+            |(folder, _): &&(PathBuf, Result<String, String>)| Some(folder) == self.chosen.as_ref();
+        if let Some(r) = &self.tidy_msg {
+            let (text, bad) = said(r);
+            let title = match (bad, self.job) {
+                (false, Job::Protect) => "Password changed",
+                (true, Job::Protect) => "Not finished",
+                (false, Job::Delete) => "Backup deleted",
+                (true, Job::Delete) => "Backup not deleted",
+                (false, _) => "Copy finished",
+                (true, _) => "Copy stopped",
+            };
+            return Some(Answer::new(title, text, bad));
+        }
+        if let Some((_, r)) = self.verified.as_ref().filter(of_chosen) {
+            let (text, bad) = said(r);
+            let title = if bad {
+                "Backup not verified"
+            } else {
+                "Backup verified"
+            };
+            return Some(Answer::new(title, text, bad));
+        }
+        if let Some((_, r)) = self.drilled.as_ref().filter(of_chosen) {
+            let (title, bad) = test_title(r);
+            return Some(Answer::new(title, said(r).0, bad));
+        }
+        self.export_msg.as_ref().map(|(folder, r)| {
+            let (text, bad) = said(r);
+            let title = if bad {
+                "Export stopped"
+            } else {
+                "Export finished"
+            };
+            Answer {
+                open: Some(folder),
+                ..Answer::new(title, text, bad)
+            }
+        })
+    }
+
+    /// Shows `said` as the answer to what was just pressed, in sight at the top of the page.
+    fn answer_with(&mut self, said: Result<String, String>) {
+        self.tidy_msg = Some(said);
+        self.to_result = true;
+    }
+
+    /// Says when the chosen backup has not had a test restore for long.
+    fn test_due_line(&self, ui: &mut egui::Ui, t: &Tokens) {
+        if !self.busy.load(Ordering::Relaxed)
             && let Some(chosen) = &self.chosen
             && test_due(self.drills.get(chosen).copied())
         {
             ui.add_space(12.0);
             ui.add(egui::Label::new(txt(TEST_DUE, 12.0, 400.0, t.muted)).wrap());
         }
-        if self.tab == Tab::Restore
-            && let Some(r) = &self.tidy_msg
-            && !self.busy.load(Ordering::Relaxed)
-        {
-            ui.add_space(16.0);
+    }
+
+    /// What the last check, restore or other job found, above everything else on the page. True
+    /// when there is anything to show.
+    pub(crate) fn restore_result(
+        &mut self,
+        ui: &mut egui::Ui,
+        t: &Tokens,
+        plan: Option<&Plan>,
+    ) -> bool {
+        let restore = self.tab == Tab::Restore;
+        let top = ui.cursor().top();
+        if let Some(answer) = self.job_answer() {
+            ui.add_space(8.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                let (title, color, text) = match (r, self.job) {
-                    (Ok(m), Job::Protect) => ("Password changed", t.ink, m),
-                    (Err(e), Job::Protect) => ("Not finished", t.error, e),
-                    (Ok(m), Job::Delete) => ("Backup deleted", t.ink, m),
-                    (Ok(m), _) => ("Copy finished", t.ink, m),
-                    (Err(e), Job::Delete) => ("Backup not deleted", t.error, e),
-                    (Err(e), _) => ("Copy stopped", t.error, e),
-                };
-                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
+                let ink = if answer.bad { t.error } else { t.ink };
+                ui.label(RichText::new(answer.title).font(semibold(16.0)).color(ink));
+                ui.label(answer.text);
+                if let Some(folder) = answer.open {
+                    ui.add_space(4.0);
+                    if quiet(ui, t, "Open folder", true).clicked() {
+                        let _ = phone::start_alone(phone::explorer().arg(folder));
+                    }
+                }
             });
         }
         if let Some(r) = self
@@ -1183,7 +1254,7 @@ impl App {
                     .map(|rows| (rows.to_vec(), plan.clone())),
                 _ => None,
             };
-            ui.add_space(16.0);
+            ui.add_space(8.0);
             result_box(t).show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 let (title, color, text) = match &r {
@@ -1207,25 +1278,9 @@ impl App {
                 }
             });
         }
-        if let Some((folder, r)) = self.export_msg.as_ref().filter(|_| restore) {
-            ui.add_space(16.0);
-            result_box(t).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                let (title, color, text) = match r {
-                    Ok(m) => ("Export finished", t.ink, m),
-                    Err(e) => ("Export stopped", t.error, e),
-                };
-                ui.label(RichText::new(title).font(semibold(16.0)).color(color));
-                ui.label(text.as_str());
-                ui.add_space(4.0);
-                if ui.button("Open folder").clicked() {
-                    let _ = phone::start_alone(phone::explorer().arg(folder));
-                }
-            });
-        }
         match &self.restore_msg {
             Some(Ok((m, failed))) => {
-                ui.add_space(16.0);
+                ui.add_space(8.0);
                 result_box(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let what = if self.tab == Tab::Transfer {
@@ -1248,7 +1303,7 @@ impl App {
                 });
             }
             Some(Err(e)) => {
-                ui.add_space(16.0);
+                ui.add_space(8.0);
                 result_box(t).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     ui.label(
@@ -1266,6 +1321,11 @@ impl App {
             }
             None => {}
         }
+        let shown = ui.cursor().top() > top;
+        if shown {
+            ui.add_space(8.0);
+        }
+        shown
     }
 
     /// A backup's name in lists. Two phones of the same model: told apart by the end of the ID
@@ -1788,7 +1848,7 @@ impl App {
                             Ok(()) => {
                                 app.ask = None;
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Ok(
+                                app.answer_with(Ok(
                                     "The password is changed. Use the new one from now on.".into(),
                                 ));
                             }
@@ -1816,11 +1876,11 @@ impl App {
             // dialog held, so no job can start before the files are changed to match.
             PwStep::Finish if self.running() => {
                 self.job = Job::Protect;
-                self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+                self.answer_with(Err(PROTECT_WAITS.into()));
             }
             PwStep::Scope(_) if self.running() => {
                 self.job = Job::Protect;
-                self.tidy_msg = Some(Err(SCOPE_WAITS.into()));
+                self.answer_with(Err(SCOPE_WAITS.into()));
             }
             PwStep::Finish => {
                 let root = path.clone();
@@ -1838,11 +1898,11 @@ impl App {
                             Ok(Some(password::Pending::Protect)) => app.protect_now(path, false),
                             Ok(None) => {
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Err("No unfinished password change was found for this backup. Check that its drive is connected, then try again.".into()));
+                                app.answer_with(Err("No unfinished password change was found for this backup. Check that its drive is connected, then try again.".into()));
                             }
                             Err(e) => {
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Err(e));
+                                app.answer_with(Err(e));
                             }
                         }
                     },
@@ -1861,7 +1921,7 @@ impl App {
                             Ok(()) => app.protect_now(path, false),
                             Err(e) => {
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Err(e));
+                                app.answer_with(Err(e));
                             }
                         }
                     },
@@ -1885,7 +1945,7 @@ impl App {
                             Ok(key) => app.offer_ask(Ask::Recovery(path, key, false)),
                             Err(e) => {
                                 app.job = Job::Protect;
-                                app.tidy_msg = Some(Err(e));
+                                app.answer_with(Err(e));
                             }
                         }
                     },
@@ -1927,7 +1987,7 @@ impl App {
             Err(e) => {
                 self.ask_busy = false;
                 self.job = Job::Protect;
-                self.tidy_msg = Some(Err(e));
+                self.answer_with(Err(e));
                 false
             }
         }
@@ -1946,7 +2006,7 @@ impl App {
     fn protect_now(&mut self, folder: PathBuf, remove: bool) {
         if self.running() {
             self.job = Job::Protect;
-            self.tidy_msg = Some(Err(PROTECT_WAITS.into()));
+            self.answer_with(Err(PROTECT_WAITS.into()));
         } else {
             self.protect(folder, remove);
         }
@@ -2455,7 +2515,7 @@ fn password_dialog(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::on_screen::{NORMAL, Window};
+    use crate::on_screen::{NORMAL, SMALLEST, Window};
 
     #[test]
     fn a_grey_button_says_why_when_the_pointer_rests_on_it() {
@@ -2491,22 +2551,21 @@ mod tests {
 
     #[test]
     fn a_test_restore_title_says_when_it_did_not_check_the_backup() {
-        let t = tokens(false);
-        let title = |r: &Result<String, String>| test_title(r, &t);
+        let title = |r: &Result<String, String>| test_title(r);
         assert_eq!(
             title(&Ok("Test restore passed.".into())),
-            ("Test restore passed", t.ink)
+            ("Test restore passed", false)
         );
         assert_eq!(
             title(&Err("Test restore failed. 1 of the 50...".into())),
-            ("Test restore did not pass", t.error)
+            ("Test restore did not pass", true)
         );
         for r in [
             "The test restore could not finish: this computer has no room for a test copy of files/DCIM/film.mp4.".to_string(),
             "You stopped the test restore. The backup was not changed.".to_string(),
             "This backup has a password. Enter it first: a test restore opens the backup the way a restore does.".to_string(),
         ] {
-            assert_eq!(title(&Err(r)), ("Test restore not finished", t.ink));
+            assert_eq!(title(&Err(r)), ("Test restore not finished", false));
         }
     }
 
@@ -2872,6 +2931,78 @@ mod tests {
         assert!(window.find("Not all copied").is_some());
     }
 
+    /// The Restore page with a phone and the backup of one chosen.
+    fn ready_to_restore() -> App {
+        let mut app = app();
+        app.tab = Tab::Restore;
+        app.phones = Some(vec![phone("R58M")]);
+        app.backups = vec![saved("Pixel 8_abc", "Pixel 8")];
+        app.chosen = Some(app.backups[0].path.clone());
+        app
+    }
+
+    #[test]
+    fn a_check_that_finds_no_room_is_said_in_sight_and_in_the_bar() {
+        let mut app = ready_to_restore();
+        let plan = app.restore_plan().unwrap();
+        app.preview = Some((plan, Err("There is not enough room on the phone.".into())));
+
+        for size in [NORMAL, SMALLEST] {
+            let window = Window::of(&mut app, size);
+
+            assert!(window.sees("There is not enough room on the phone."));
+            let titles = window.words.iter().filter(|w| w.text == "Cannot restore");
+            assert_eq!(titles.count(), 2, "the page and the bar");
+        }
+    }
+
+    #[test]
+    fn a_page_scrolled_down_comes_back_up_to_the_result_of_its_job() {
+        let mut app = ready_to_restore();
+        app.job = Job::Verify;
+        app.busy.store(true, Ordering::Relaxed);
+        let mut window = Window::of(&mut app, SMALLEST);
+        window.scroll(&mut app, 400.0);
+        assert!(!window.sees("Put a backup back"));
+
+        let folder = app.chosen.clone().unwrap();
+        let found = Msg::Verified(folder, Err("2 files are changed.".into()));
+        app.on_event(Event::End(app.job_id, crate::jobs::End::Msg(found)));
+        window.settle(&mut app);
+
+        assert!(window.sees("2 files are changed."));
+        assert!(window.control("Check restore").is_some());
+        assert!(window.sees("The top of the page says why."));
+    }
+
+    #[test]
+    fn the_result_of_an_older_job_makes_way_for_the_next() {
+        let mut app = ready_to_restore();
+        let folder = app.chosen.clone().unwrap();
+        app.verified = Some((folder.clone(), Ok("All files are as they were.".into())));
+        app.export_msg = Some((folder, Ok("Exported contacts.".into())));
+
+        assert!(app.begin(Job::Drill));
+
+        assert!(app.verified.is_none() && app.export_msg.is_none());
+    }
+
+    #[test]
+    fn the_table_of_a_check_is_in_sight_and_nothing_of_it_is_cut_off() {
+        let mut app = ready_to_restore();
+        app.fixture_checked();
+
+        for size in [NORMAL, SMALLEST] {
+            let window = Window::of(&mut app, size);
+
+            assert!(window.sees("What will happen"));
+            assert!(window.sees("6,212 (2.1 GB)"));
+            for w in window.words.iter().filter(|w| !w.text.is_empty()) {
+                assert!(w.at.right() <= size.x, "{:?} is cut off", w.text);
+            }
+        }
+    }
+
     #[test]
     fn another_backup_can_be_chosen_as_soon_as_a_restore_ends() {
         let mut app = app();
@@ -3050,7 +3181,10 @@ mod tests {
     fn a_finished_restore_does_not_claim_its_report_was_saved_when_it_was_not() {
         let notes = [restore_done_note(0, false), restore_done_note(3, false)];
 
-        assert_eq!(notes, ["No errors.", "The message below says what failed."]);
+        assert_eq!(
+            notes,
+            ["No errors.", "The top of the page says what failed."]
+        );
     }
 
     #[test]

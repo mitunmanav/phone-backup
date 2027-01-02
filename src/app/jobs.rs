@@ -609,8 +609,11 @@ impl App {
         self.clear_restore_result();
         self.tidying = None;
         self.transfer_run = None;
-        // An old copy or delete result would otherwise read as this job's.
+        // An older job's result would otherwise read as this job's.
         self.tidy_msg = None;
+        self.verified = None;
+        self.drilled = None;
+        self.export_msg = None;
         self.job_warning = None;
         self.settings_press.clear();
         true
@@ -851,7 +854,6 @@ impl App {
         if !self.begin(Job::Verify) {
             return;
         }
-        self.verified = None;
         let failed = folder.clone();
         let fail = |e| End::Msg(Msg::Verified(failed, Err(e)));
         self.spawn_job(fail, move |report| {
@@ -866,7 +868,6 @@ impl App {
         if self.ask_password(&folder, true) || !self.begin(Job::Drill) {
             return;
         }
-        self.drilled = None;
         let failed = folder.clone();
         let fail = |e| End::Msg(Msg::Drilled(failed, Err(e)));
         // A new sample each time, so test after test covers more of the backup.
@@ -887,7 +888,6 @@ impl App {
         if self.ask_password(&folder, false) || !self.begin(Job::Export) {
             return;
         }
-        self.export_msg = None;
         let out = folder.join(export::EXPORTS);
         let failed = out.clone();
         let fail = |e: String| End::Msg(Msg::Exported(failed, Err(e.into())));
@@ -931,6 +931,7 @@ impl App {
         let (to, files, apps, personal) = match &plan {
             Some(((to, _, files, apps, Some(_), personal), false)) => {
                 if !self.has_adb_phone(to) {
+                    self.to_result = true;
                     self.preview = None;
                     self.restore_msg = Some(Err(format!(
                         "The phone this transfer was checked for ({to}) is no longer connected. Nothing was copied. Connect it, then check the transfer again."

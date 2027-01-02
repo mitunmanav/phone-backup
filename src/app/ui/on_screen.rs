@@ -125,6 +125,21 @@ impl Window {
         }
     }
 
+    /// Turns the wheel over the middle of the window, to move the page up by `points`.
+    pub(crate) fn scroll(&mut self, app: &mut App, points: f32) {
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -points),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let middle = egui::pos2(self.size.x / 2.0, self.size.y / 2.0);
+        self.frame(app, vec![egui::Event::PointerMoved(middle), wheel]);
+        self.settle(app);
+        self.settle(app);
+    }
+
     /// Rests the pointer on what is named `label` until its hint would show.
     pub(crate) fn rest_on(&mut self, app: &mut App, label: &str) {
         let at = self.middle_of(label);

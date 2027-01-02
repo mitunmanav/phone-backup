@@ -1,6 +1,6 @@
 use super::backup_tab::{Cord, Phase};
 use super::progress::finished_with;
-use super::restore_tab::restore_done_note;
+use super::restore_tab::{answer_note, restore_done_note};
 use crate::*;
 use egui::Pos2;
 
@@ -87,6 +87,8 @@ impl App {
             _ => None,
         };
 
+        // What the last check or transfer found comes first, in sight without scrolling.
+        self.restore_result(ui, t, plan.as_ref());
         let top = ui.cursor().min;
         let height = (ui.clip_rect().bottom() - top.y - 14.0).max(300.0);
         let area = Rect::from_min_size(top, vec2(ui.available_width(), height));
@@ -118,12 +120,12 @@ impl App {
             own_scroll(ui, "transfer", list.height(), |ui| {
                 let folder = plan.as_ref().map(|p| p.1.clone());
                 self.transfer_body(ui, t, room, phase, ready, folder);
-                self.restore_result(ui, t, plan.as_ref());
             });
         });
 
         let (from_name, to_name) = (self.pair_name(&self.from), self.pair_name(&self.to));
         let checked = matches!(self.preview_for(plan.as_ref()), Some(Ok(_)));
+        let cannot = matches!(self.preview_for(plan.as_ref()), Some(Err(_)));
         let (title, note): (String, String) = match phase {
             Phase::Running if self.checking.is_some() => (
                 format!("Backing up {from_name} and checking…"),
@@ -154,6 +156,7 @@ impl App {
             ),
             Phase::Idle if !ready => ("Connect two phones to start".into(), String::new()),
             Phase::Idle if !picked => ("Pick something to copy".into(), String::new()),
+            Phase::Idle if cannot => ("Cannot transfer".into(), answer_note(true).into()),
             Phase::Idle if checked => ("Ready to transfer".into(), "Nothing changes yet.".into()),
             Phase::Idle => (
                 "Ready to check".into(),
