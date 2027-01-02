@@ -857,7 +857,7 @@ fn no_room(need: u64) -> Option<String> {
 /// Opens a photo, video or music file in the program Windows has for it; never any other file.
 /// A protected file is opened from a plain copy, when its drive has room for one: the folder of
 /// that copy is returned, to be deleted later. Err in words for the user.
-fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
+pub(super) fn open_plain(path: &Path) -> Result<Option<PathBuf>, String> {
     if media(path).is_none() {
         return Err("Only photos, videos and music open from here.".into());
     }

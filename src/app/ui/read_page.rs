@@ -518,8 +518,9 @@ fn preview_paths<T>(
     paths
 }
 
-/// A picture message's attachment: a preview if it is a picture, and its name. Clicking shows the
-/// file in its folder rather than opening it: the sender chose its type and name.
+/// A picture message's attachment: a preview if it is a picture, and its name. Clicking the name
+/// shows the file in its folder rather than opening it: the sender chose its type and name. Only
+/// a picture this app could draw, named as one, opens.
 fn attachment(
     ui: &mut egui::Ui,
     t: &Tokens,
@@ -531,8 +532,7 @@ fn attachment(
         ui.add(egui::Label::new(name).wrap());
         return;
     };
-    let mut clicked = false;
-    let hint = "Show in folder";
+    let mut clicked: Option<fn(&Path) -> Result<(), String>> = None;
     if let Some(Some(texture)) = previews.get(path) {
         let image = egui::Image::new(texture)
             .corner_radius(4)
@@ -540,12 +540,15 @@ fn attachment(
         let r = ui.add(image);
         r.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, name));
         ring(ui, &r, r.rect, 4, t);
-        clicked = r
-            .on_hover_cursor(egui::CursorIcon::PointingHand)
-            .on_hover_text(hint)
-            .clicked();
+        let (hint, act) = on_picture(path);
+        let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
+        if r.on_hover_text(hint).clicked() {
+            clicked = Some(act);
+        }
     }
-    clicked |= ui.link(name).on_hover_text(hint).clicked();
+    if ui.link(name).on_hover_text(IN_FOLDER).clicked() {
+        clicked = Some(show_copy);
+    }
     let failed = NOT_SHOWN.lock().ok().and_then(|n| match n.as_ref() {
         Some((p, why)) if p == path => Some(why.clone()),
         _ => None,
@@ -553,10 +556,9 @@ fn attachment(
     if let Some(why) = failed {
         ui.add(egui::Label::new(RichText::new(why).color(ui.visuals().error_fg_color)).wrap());
     }
-    // A sealed file means nothing in Explorer, so a plain copy is made and shown instead, never
-    // opened: opening a file named "photo.bat" would run it.
+    // A sealed file means nothing in Explorer, so a plain copy is made and shown instead.
     // Making it reads the whole file, maybe a long video: off the window's thread, one at a time.
-    if clicked {
+    if let Some(act) = clicked {
         static OPENING: AtomicBool = AtomicBool::new(false);
         if !OPENING.swap(true, Ordering::Relaxed) {
             let path = path.to_path_buf();
@@ -570,7 +572,7 @@ fn attachment(
                     }
                 }
                 let _opened = Opened;
-                let shown = show_copy(&path);
+                let shown = act(&path);
                 if let Ok(mut n) = NOT_SHOWN.lock() {
                     *n = shown.err().map(|why| (path, why));
                 }
@@ -578,6 +580,21 @@ fn attachment(
             });
         }
     }
+}
+
+const IN_FOLDER: &str = "Show in folder";
+
+/// What a click on a picture's preview does, and its hint: opens it when its name says it is a
+/// picture. Any other is only shown in its folder: opening a file named "photo.bat" would run it.
+fn on_picture(path: &Path) -> (&'static str, fn(&Path) -> Result<(), String>) {
+    match super::picker::media(path) {
+        Some(super::picker::Media::Photo) => ("Open the picture", open_picture),
+        _ => (IN_FOLDER, show_copy),
+    }
+}
+
+fn open_picture(path: &Path) -> Result<(), String> {
+    super::picker::open_plain(path).map(|_| ())
 }
 
 /// The attachment last clicked that could not be shown, and why: said under it until a click on
@@ -757,6 +774,16 @@ impl App {
 mod tests {
     use super::*;
     use crate::export::Thread;
+
+    #[test]
+    fn only_a_picture_named_as_one_opens() {
+        let does = |name: &str| on_picture(Path::new(name)).0;
+
+        assert_eq!(does("data/mms/PART_1.jpg"), "Open the picture");
+        // Its first bytes may be a picture's, but Windows would run it.
+        assert_eq!(does("data/mms/photo.bat"), IN_FOLDER);
+        assert_eq!(does("data/mms/photo.jpg.exe"), IN_FOLDER);
+    }
 
     /// Waits for the worker making the lower-case copy, and leaves the copy for `refilter` to
     /// take, as it would find it on a later frame.
