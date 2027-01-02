@@ -119,12 +119,10 @@ pub fn missing_folders<'a>(
 }
 
 /// The USB-debugging phones in `now` that `before` did not list, by serial. With no earlier
-/// list (the app has just opened) nothing counts as plugged in: phones already there wait for
-/// the user.
+/// list (the app has just opened) every phone counts: one left plugged in would otherwise never
+/// back itself up.
 pub fn arrived(before: Option<&[String]>, now: &[String]) -> Vec<String> {
-    let Some(before) = before else {
-        return Vec::new();
-    };
+    let before = before.unwrap_or_default();
     now.iter()
         .filter(|serial| !before.contains(serial))
         .cloned()
@@ -294,8 +292,8 @@ mod tests {
     }
 
     #[test]
-    fn phones_there_when_the_app_opens_wait_for_the_user() {
-        assert!(arrived(None, &serials(&["R58M"])).is_empty());
+    fn phones_there_when_the_app_opens_count_as_plugged_in() {
+        assert_eq!(arrived(None, &serials(&["R58M"])), ["R58M"]);
     }
 
     #[test]

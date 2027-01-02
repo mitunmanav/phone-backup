@@ -529,11 +529,11 @@ impl App {
                     ));
                     self.auto_tries
                         .insert(look.root.clone(), (now, tries.saturating_add(1)));
-                    self.auto_said = Some(format!(
-                        "{model} started a backup by itself when it was plugged in."
-                    ));
+                    self.auto_said = Some(format!("{model} started a backup by itself."));
                 }
             }
+            // Opening the app again on the same day is no news.
+            Err(auto::Wait::DoneToday) if self.there_at_open.iter().any(|s| s == serial) => {}
             Err(wait) => self.auto_said = Some(wait.words(model)),
         }
     }
@@ -587,6 +587,8 @@ impl App {
         self.tiles = None;
         self.moved = None;
         self.ran = None;
+        // The job may set or remove a password.
+        self.auto_password = None;
         self.settled.clear();
         self.back.clear();
         self.tidying = None;
@@ -1758,6 +1760,31 @@ mod tests {
             app.auto[&root], 0,
             "a skipped backup is not counted as done"
         );
+    }
+
+    #[test]
+    fn a_phone_already_there_when_the_app_opens_is_looked_at_as_if_plugged_in() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, 0);
+        let phones = app.phones.take().unwrap();
+        let asked = app.sizes_asked;
+
+        app.on_msg(Msg::Phones(phones));
+
+        assert_eq!(app.there_at_open, ["R58M"]);
+        assert!(app.sizes_asked > asked, "its look has begun");
+    }
+
+    #[test]
+    fn opening_the_app_again_after_todays_backup_says_nothing() {
+        let root = env::temp_dir().join("Galaxy A14_R58M");
+        let mut app = plugged(None, &root, now());
+        app.there_at_open = vec!["R58M".into()];
+
+        app.back_up_by_itself("R58M", "Galaxy A14", None, &look(&root));
+
+        assert_eq!(app.auto_said, None);
+        assert!(!app.running());
     }
 
     #[test]

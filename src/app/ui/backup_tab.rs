@@ -188,8 +188,15 @@ impl Fresh {
 /// The switch that lets the connected phone back itself up when plugged in.
 const AUTO_SWITCH: &str = "Back up this phone by itself when it is plugged in";
 
-/// What the switch does, on hover.
-const AUTO_HOW: &str = "Once a day, while Phone Backup is open, into the same backup folder and with the same choices as its last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
+/// Under the switch: when it works.
+const AUTO_WHEN: &str = "Only while Phone Backup is open, once a day.";
+
+/// Added to it for a backup with a password.
+const AUTO_PASSWORD: &str =
+    "This backup has a password: type it once each time you open the app, or the backup waits.";
+
+/// What else the switch does, on hover.
+const AUTO_HOW: &str = "It goes into the same backup folder, with the same choices as the last backup made here. It waits when another job is running, the phone's battery is low and not charging, or the backup drive has no room.";
 
 /// What "Check file contents" costs: over File transfer every file comes from the phone again.
 fn check_contents_note(file_transfer: bool) -> &'static str {
@@ -1047,7 +1054,7 @@ impl App {
             );
         // The switch for a phone that backs itself up, and what became of the last plug-in.
         let auto_folder = if busy { None } else { self.auto_folder() };
-        let auto_rows = f32::from(u8::from(auto_folder.is_some()))
+        let auto_rows = 2.0 * f32::from(u8::from(auto_folder.is_some()))
             + f32::from(u8::from(self.auto_said.is_some()));
         // The body starts below the page heading, which this leaves out.
         let rest = ui.clip_rect().bottom()
@@ -1134,6 +1141,12 @@ impl App {
             if let Some(folder) = auto_folder {
                 let mut on = self.auto.contains_key(&folder);
                 let switch = ui.checkbox(&mut on, AUTO_SWITCH).on_hover_text(AUTO_HOW);
+                let when = if self.auto_password(&folder) {
+                    format!("{AUTO_WHEN} {AUTO_PASSWORD}")
+                } else {
+                    AUTO_WHEN.to_string()
+                };
+                ui.add(egui::Label::new(txt(&when, 12.0, 400.0, t.muted)).wrap());
                 if switch.changed() {
                     if on {
                         self.auto_picks.insert(folder.clone(), self.pick.clone());
@@ -1450,6 +1463,27 @@ impl App {
                 ui.add_space(TILE_GAP - ui.spacing().item_spacing.y);
             }
         }
+    }
+
+    /// Whether the backup `folder` has a password. Looked for once, off the window's thread, as
+    /// the drive may be slow.
+    fn auto_password(&mut self, folder: &Path) -> bool {
+        match &self.auto_password {
+            Some((of, known)) if of == folder => return known.unwrap_or(false),
+            _ => self.auto_password = Some((folder.to_path_buf(), None)),
+        }
+        let (asked, root) = (folder.to_path_buf(), folder.to_path_buf());
+        self.later(
+            move || password::has_password(&root),
+            move |app, r| {
+                if let Some((of, known)) = &mut app.auto_password
+                    && *of == asked
+                {
+                    *known = r.ok();
+                }
+            },
+        );
+        false
     }
 
     /// What tile `i` of what was asked for says while a backup runs or after it, and whether it
@@ -3280,8 +3314,23 @@ mod tests {
         let mut before = estimating(&[("DCIM/a.jpg", GB)], 0, Some((&[], Some(0))));
         let mut never = estimating(&[("DCIM/a.jpg", GB)], 0, None);
 
-        assert!(page(&mut before).contains(AUTO_SWITCH));
+        let shown = page(&mut before);
+        assert!(shown.contains(AUTO_SWITCH) && shown.contains(AUTO_WHEN));
         assert!(!page(&mut never).contains(AUTO_SWITCH));
+    }
+
+    #[test]
+    fn a_backup_by_itself_with_a_password_says_it_waits_for_it() {
+        let dir = tempfile::tempdir().unwrap();
+        password::set_password(dir.path(), "password", password::Scope::Data).unwrap();
+        let mut app = r58m_app();
+
+        assert!(!app.auto_password(dir.path()), "not looked at yet");
+        let found = app.rx.recv_timeout(Duration::from_secs(30)).unwrap();
+        app.on_event(found);
+
+        assert!(app.auto_password(dir.path()));
+        password::forget(dir.path());
     }
 
     #[test]

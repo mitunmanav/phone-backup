@@ -614,6 +614,10 @@ struct App {
     /// (None when not asked for, Some(None) when it could not be read, Some(Some(_)) when read)
     /// or why the folder could not be read; all None before the phone's first backup there.
     held: Option<(String, PathBuf, Option<HeldReading>)>,
+    /// Whether the folder that backs itself up has a password, once looked for; None while it is.
+    auto_password: Option<(PathBuf, Option<bool>)>,
+    /// The phones that were plugged in when the app opened.
+    there_at_open: Vec<String>,
     /// The number of the newest reading of what a phone's backup folder holds; only its
     /// answer is taken.
     held_asked: u64,
@@ -1122,6 +1126,8 @@ impl App {
             free_asked: 0,
             drive_size: None,
             held: None,
+            auto_password: None,
+            there_at_open: Vec::new(),
             held_asked: 0,
             held_more: false,
             speeds: prefs.speeds,

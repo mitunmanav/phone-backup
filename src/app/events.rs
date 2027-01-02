@@ -142,6 +142,9 @@ impl App {
                 self.airplane_tried.retain(|serial| now.contains(serial));
                 self.awake_tried.retain(|serial| now.contains(serial));
                 let now_mtp = mtp_phones(&p);
+                if before.is_none() {
+                    self.there_at_open.clone_from(&now);
+                }
                 let plugged = auto::arrived(before.as_deref(), &now);
                 // Words go once none of the phones listed before is still here; "More than one
                 // phone" also goes once at most one is left. This runs before `plugged_in`, so
