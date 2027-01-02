@@ -597,6 +597,8 @@ h2 + .goods, p + .goods, .goods + .note { margin-top: 28px; }
 :is(.on-phone, .on-linux) { display: none; width: fit-content; margin-top: 18px; padding: 12px 16px; border-radius: 8px; background: var(--page); color: var(--ink); }
 [data-on="phone"] .on-phone, [data-on="linux"] .on-linux { display: block; }
 .on-phone strong { overflow-wrap: anywhere; }
+.send { display: flex; align-items: center; min-height: 44px; margin-top: 8px; padding: 0 16px; border: 0; border-radius: 6px; background: var(--btn); color: var(--btn-ink); font-weight: 600; cursor: pointer; }
+.last .on-phone { flex-basis: 100%; margin-top: 4px; }
 main > .other { padding-block: 36px; background: var(--tint); }
 .other .test { background: var(--page); }
 .other .actions .btn { justify-content: center; }

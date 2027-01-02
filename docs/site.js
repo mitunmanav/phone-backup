@@ -606,6 +606,18 @@
   addEventListener("hashchange", unfold);
   unfold();
 
+  // A button that hands a link on: in the device's own share window where there is one; anywhere else the link is copied.
+  const passOn = (b, text, title, url) => {
+    const what = navigator.share ? text : "Copy the link";
+    b.hidden = !(navigator.share || navigator.clipboard);
+    b.textContent = what;
+    const said = text => { b.textContent = text; setTimeout(() => b.textContent = what, 2000); };
+    b.addEventListener("click", async () => {
+      try { if (navigator.share) { await navigator.share({ title, url }); return; } } catch (e) { if (e.name === "AbortError") return; }
+      try { await navigator.clipboard.writeText(url); said("Link copied"); } catch { said("Could not copy"); }
+    });
+  };
+
   // --- Promo page: a small cinema. The lights go down while the film plays, and he watches it too ---
   const film = $(".cinema video");
   if (film) {
@@ -616,16 +628,11 @@
     film.addEventListener("ended", () => { lights(true); tell("That was me! Did you see me?", 4200); });
     for (const b of scenes) b.addEventListener("click", () => { film.currentTime = Number(b.dataset.at); film.play(); film.scrollIntoView({ block: "center", behavior: still.matches ? "auto" : "smooth" }); });
     film.addEventListener("timeupdate", () => { const now = scenes.findLast(b => film.currentTime >= Number(b.dataset.at) - 0.05); for (const b of scenes) b === now && film.currentTime > 0 ? b.setAttribute("aria-current", "true") : b.removeAttribute("aria-current"); });
-    // The device's own share window where there is one; anywhere else the link is copied.
-    const share = $(".share"), url = "https://phonebackup.oddlybuilt.in/promo", what = navigator.share ? "Share the film" : "Copy the link";
-    share.hidden = !(navigator.share || navigator.clipboard);
-    share.textContent = what;
-    const said = text => { share.textContent = text; setTimeout(() => share.textContent = what, 2000); };
-    share.addEventListener("click", async () => {
-      try { if (navigator.share) { await navigator.share({ title: "Phone Backup, the film", url }); return; } } catch (e) { if (e.name === "AbortError") return; }
-      try { await navigator.clipboard.writeText(url); said("Link copied"); } catch { said("Could not copy"); }
-    });
+    passOn($(".share"), "Share the film", "Phone Backup, the film", "https://phonebackup.oddlybuilt.in/promo");
   }
+
+  // --- On a phone: the link to the download, to open on the PC ---
+  for (const b of $$(".send")) passOn(b, "Send the link", "Phone Backup for your PC", "https://phonebackup.oddlybuilt.in/download");
 
   // --- Download page: on Linux, how to install the package is open from the start ---
   if (document.documentElement.dataset.on === "linux" && $("#linux-install")) $("#linux-install").open = true;
